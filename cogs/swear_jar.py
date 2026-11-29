@@ -96,7 +96,7 @@ SPAM_EMOJI = "🚫"
 NOTICE_SECONDS = 5
 # Seconds a server's cached JarState is reused before it is rebuilt from the database.
 STATE_TTL = 300.0
-# How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database lock leaves the ID out.
+# How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database's flush lock leaves the ID out.
 FORGET_SECONDS = 60.0
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0
@@ -886,7 +886,7 @@ class JarSettingsView(SectionMenu):
             if running:
                 self._done(ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
             elif member_only and self.reset_user_id is not None:
-                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for db_lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
+                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                 if jar is not None:
                     jar.forget_member(self.guild.id, self.reset_user_id)
                 await self.bot.db.jar_reset_members(self.guild.id, self.reset_user_id)
@@ -959,7 +959,7 @@ class SwearJar(commands.Cog):
         self._building.pop(guild_id, None)
 
     def forget(self, target_id: int) -> None:
-        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the owner data commands call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database lock ahead of the delete (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
+        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the owner data commands call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
         self.invalidate(target_id)
         for store in (self.recent, self.spam_until, self.day_counts):
             for key in [key for key in store if target_id in key]:
@@ -1107,7 +1107,7 @@ class SwearJar(commands.Cog):
         if not amount:
             return
         key = (message.guild.id, message.author.id)
-        # Prior-fine dedup and delta calculation run inside db_lock, so concurrent edits can't double-charge.
+        # Prior-fine dedup and delta calculation run under the server's database lock, so concurrent edits can't double-charge.
         member, reached, added_amount, spam = await self.bot.db.jar_record_fine(
             message.guild.id,
             message.author.id,
@@ -1207,7 +1207,7 @@ class SwearJar(commands.Cog):
         # Swap in a new dict before the write, so messages that arrive during it are counted in the new one.
         counts, self.day_counts = self.day_counts, defaultdict(int)
         try:
-            # The rows are read as the write starts, and `_write` queues for the database lock with no await in between, so an ID forgotten before this is left out and a reset that forgets it afterwards deletes after this write.
+            # The rows are read as the write starts, and `_write` queues for the database's flush lock with no await in between, so an ID forgotten before this is left out and a reset that forgets it afterwards (it takes the flush lock too) deletes after this write.
             await self.bot.db.jar_add_day_messages(
                 (guild_id, user_id, day, n) for (guild_id, user_id, day), n in counts.items() if not self._is_forgotten(guild_id, user_id)
             )

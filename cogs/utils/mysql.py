@@ -1,17 +1,21 @@
-"""A thin async layer over asyncmy, so the rest of the code writes `?` placeholders and shares one connection.
+"""A thin async layer over asyncmy, so the rest of the code writes `?` placeholders and borrows pooled connections.
 
-`SessionLock` is what `WordCounterDatabase.db_lock` is. `async with db_lock` takes the pool's only connection and sets `owner.db` to a `Session` for the block. The connection autocommits: a block's first write (or locking read) begins a transaction in the same round trip, and that transaction is committed when the block ends and rolled back if it raised, so a block's writes still succeed or fail together while a block that only read has nothing to commit. If the connection was lost before that commit (the server then rolls the transaction back), the block's end raises OperationalError 2013 even though the block itself finished, so its writes are never taken as saved. Reads before a block's first write run outside its transaction, which is safe because this connection, behind this lock, is the only one that writes.
+`SessionPool` is what `WordCounterDatabase.db_session` is. `async with db_session` borrows one connection from the pool and makes `owner.db` that block's `Session` for the task that opened it. The connection autocommits: a block's first write (or locking read) begins a transaction in the same round trip, and that transaction is committed when the block ends and rolled back if it raised, so a block's writes still succeed or fail together while a block that only read has nothing to commit. If the connection was lost before that commit (the server then rolls the transaction back), the block's end raises OperationalError 2013 even though the block itself finished, so its writes are never taken as saved.
+
+Blocks run side by side, up to MYSQL_POOL_MAX connections. Reads before a block's first write run outside its transaction, so a block that reads a value and writes back what it worked out from it must not race another block doing the same: the database layer runs those under a lock per server, and every write to the counter tables under its flush lock (database.py), never under one lock for everything.
 
 The database is about 90 ms away, so round trips are what a block costs: `Session.run_many` sends several statements as one (sql_batch.py).
 
-`SessionLock` is an asyncio.Lock, so database blocks run one at a time and the pool needs only one connection. The lock is not re-entrant, so a block must never open another one.
+A block must never open another one in the same task: it would borrow a second connection, and with the pool full the task would wait on itself. SessionPool raises RuntimeError instead.
 """
 
 from __future__ import annotations
 import asyncio
+import contextvars
 import logging
 import re
 import time
+import weakref
 from typing import Any, Iterable, List, Optional, Sequence, Set, Tuple
 import asyncmy
 from asyncmy import errors
@@ -30,12 +34,12 @@ DATABASE_TRIES = 6
 DATABASE_RETRY_SECONDS = 2.0
 DATABASE_RETRY_MAX_SECONDS = 30.0
 DATABASE_CONNECT_SECONDS = 10
-# How long a statement's answer may take before asyncmy gives up, closes the connection and raises OperationalError 2013 (which the next block's ping recovers from). Without it a socket that died without closing holds the database lock until TCP gives up, which can be many minutes. It is longer than the host's innodb_lock_wait_timeout (50 s), so a statement waiting on a row lock gets MySQL's own error first; a statement that really needs longer (an ALTER TABLE of a very big table) would be cut off, so such a change is run by hand.
+# How long a statement's answer may take before asyncmy gives up, closes the connection and raises OperationalError 2013 (which the next block on that connection recovers from with a ping). Without it a socket that died without closing holds its block until TCP gives up, which can be many minutes. It is longer than the host's innodb_lock_wait_timeout (50 s), so a statement waiting on a row lock gets MySQL's own error first; a statement that really needs longer (an ALTER TABLE of a very big table) would be cut off, so such a change is run by hand.
 DATABASE_READ_SECONDS = 60
 DATABASE_NOT_RETRIED = (1044, 1045, 1049, 1130)
-# The connection is checked with a ping (one round trip to the server) only when it has sat unused for this long, or after an error that means the connection broke. The host's MySQL keeps an idle connection for 180 seconds, so one used less than this long ago is still open.
+# A connection is checked with a ping (one round trip to the server) when a block borrows it only if it has sat unused for this long, or after an error that means it broke. The host's MySQL keeps an idle connection for 180 seconds, so one used less than this long ago is still open.
 PING_IDLE_SECONDS = 150.0
-# A database block that waited for the lock, or held it, longer than this is logged, because every other answer that needs the database waits behind it.
+# A database block that held its connection longer than this is logged, with what it began with and how many round trips it made, because a pool connection held that long is one fewer for everything else.
 LOCK_SLOW_SECONDS = 1.0
 
 log = logging.getLogger(__name__)
@@ -237,174 +241,161 @@ class Session:
             await self.connection.commit()
 
 
+class _Block:
+    """One open `async with db_session` block: the task that opened it, its session and connection, the pool the connection goes back to, when it asked for the connection, when it got it (`held_since`, so the time held includes the ping) and how long the ping took."""
+    __slots__ = ("task", "session", "connection", "pool", "token", "owner_token", "asked", "held_since", "ping_took")
+
+    def __init__(self, task: Optional[asyncio.Task], session: Session, connection: Any, pool: Any, asked: float, held_since: float, ping_took: float) -> None:
+        self.task = task
+        self.session = session
+        self.connection = connection
+        self.pool = pool
+        self.token: Optional[contextvars.Token] = None
+        self.owner_token: Optional[contextvars.Token] = None
+        self.asked = asked
+        self.held_since = held_since
+        self.ping_took = ping_took
+
+
+def running_task() -> Optional[asyncio.Task]:
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+class SessionPool:
+    """The async context manager behind `db_session`. Each block borrows its own connection from the pool as a `Session`, so blocks run side by side, sets it as the owner's `db` for the task that opened it (through the owner's `session_var`, a ContextVar, when it has one), and commits the block's transaction on a clean exit or rolls it back when the block raised (a block that wrote nothing has none). A clean exit whose transaction can't be committed because the connection is gone raises OperationalError 2013.
+
+    The open block is kept in a ContextVar with the task that opened it, so each task sees only its own session and a task started from inside a block (which copies the context) never sees its parent's. Both ContextVars are reset by their tokens when the block ends, however it ends. Opening a block inside a block of the same task raises RuntimeError, because the second would take a second connection and the first could wait on it forever.
+    """
+    def __init__(self, owner: Any) -> None:
+        self.owner = owner
+        self._block: contextvars.ContextVar[Optional[_Block]] = contextvars.ContextVar("wc_db_session", default=None)
+        # When each connection last ended a block, and the connections that must be pinged before they are trusted again (one whose block ended in an error that means the connection broke). Weak, so a connection the pool dropped is forgotten with it.
+        self._last_used: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
+        self._broken: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+    def mark_used(self, connection: Any) -> None:
+        """Records that `connection` just answered (keep_warm pings it while it waits in the pool), so the next block that borrows it doesn't ping it again."""
+        self._last_used[connection] = time.monotonic()
+        self._broken.discard(connection)
+
+    @property
+    def session(self) -> Optional[Session]:
+        """The session of the block the current task has open, or None outside one."""
+        block = self._block.get()
+        return block.session if block is not None and block.task is running_task() else None
+
+    def _needs_ping(self, connection: Any, now: float) -> bool:
+        return connection in self._broken or now - self._last_used.get(connection, float("-inf")) > PING_IDLE_SECONDS
+
+    async def __aenter__(self) -> Session:
+        task = running_task()
+        open_block = self._block.get()
+        if open_block is not None and open_block.task is task:
+            raise RuntimeError("db_session is not re-entrant")
+        asked = time.monotonic()
+        if self.owner.pool is None:
+            await self.owner.connect_pool()
+        # Kept with the block, so the connection goes back to the pool it came from even if `owner.pool` was set to None by `close` while the block ran. asyncmy's `wait_closed` waits for every connection to be given back.
+        pool = self.owner.pool
+        connection = await pool.acquire()
+        ping_took = 0.0
+        try:
+            started = time.monotonic()
+            # Reopens this connection if the server closed it while it sat idle, or checks it after an error that said it broke. A connection used a moment ago isn't asked again, and the ping is bounded by PING_TIMEOUT_SECONDS so a silent half-open socket can't hold a block for the whole read_timeout (60 s).
+            if self._needs_ping(connection, started):
+                self._broken.add(connection)
+                await asyncio.wait_for(connection.ping(reconnect=True), keep_warm.PING_TIMEOUT_SECONDS)
+                ping_took = time.monotonic() - started
+                self._broken.discard(connection)
+        except BaseException:
+            # Also covers a cancelled ping, whose answer may still be on the socket: the connection is closed before it goes back, so the pool never hands out a half-dead one.
+            _close(connection)
+            pool.release(connection)
+            raise
+        block = _Block(task, Session(connection), connection, pool, asked, started, ping_took)
+        block.token = self._block.set(block)
+        owner_var = getattr(self.owner, "session_var", None)
+        if owner_var is not None:
+            block.owner_token = owner_var.set((task, block.session))
+        return block.session
+
+    async def __aexit__(self, kind, error, trace) -> None:
+        block = self._block.get()
+        if block is None or block.token is None:
+            return
+        connection, session = block.connection, block.session
+        held = time.monotonic() - block.held_since
+        try:
+            if held > LOCK_SLOW_SECONDS:
+                _warn(
+                    "A database block held its connection for %.1f s, beginning with: %s (waited %.2f s for a connection; ping %.2f s; %d round trips)",
+                    held, session.first_sql or "no statement", block.held_since - block.asked, block.ping_took, session.trips,
+                )
+            if kind is not None and not issubclass(kind, Exception):
+                # A cancelled block can leave an in-flight read on the socket; discard the connection so the pool opens a clean one.
+                _close(connection)
+            elif kind is not None and issubclass(kind, BROKEN_CONNECTION):
+                # The next block to borrow it checks it before trusting it.
+                self._broken.add(connection)
+            await session.close()
+            if sql_batch.connection_closed(connection):
+                _close(connection)
+                # A write block that ended cleanly on a dead socket never committed; raise instead of silently pretending it did.
+                if kind is None and connection.get_transaction_status():
+                    raise errors.OperationalError(2013, "Lost connection to MySQL server before commit")
+            # Only a block that opened a transaction has one to end; one that only read sends nothing here.
+            elif connection.get_transaction_status():
+                if kind is None:
+                    await connection.commit()
+                else:
+                    await connection.rollback()
+            self._last_used[connection] = time.monotonic()
+        except BaseException:
+            # A cursor close, commit or rollback that failed (or was cancelled) leaves the connection in an unknown state, so it is closed and the pool opens a fresh one.
+            _close(connection)
+            raise
+        finally:
+            try:
+                # Right after the commit or rollback, so nobody reads the old rows from memory any longer than that took. A block that wrote to a kept table makes the layer forget however it ended, because a commit inside the block may already have saved part of it.
+                if session.touches_kept:
+                    forget = getattr(self.owner, "forget_kept", None)
+                    if forget is not None:
+                        if not session._kept_all and session._kept_guilds:
+                            for guild_id in session._kept_guilds:
+                                forget(guild_id)
+                        else:
+                            forget()
+            finally:
+                try:
+                    if block.owner_token is not None:
+                        self.owner.session_var.reset(block.owner_token)
+                    self._block.reset(block.token)
+                finally:
+                    block.token = block.owner_token = None
+                    block.pool.release(connection)
+
+
+def _close(connection: Any) -> None:
+    """Closes a connection that may already be closed; the pool then drops it instead of handing it out."""
+    if connection is not None and getattr(connection, "connected", True):
+        close = getattr(connection, "close", None)
+        if callable(close):
+            close()
+
+
 def _warn(text: str, *args: Any) -> None:
-    """Logs a warning and swallows anything the logging itself raises: a log line must never be the reason the lock isn't given back or a block isn't committed."""
+    """Logs a warning and swallows anything the logging itself raises: a log line must never be the reason a connection isn't given back or a block isn't committed."""
     try:
         log.warning(text, *args)
     except Exception:
         pass
 
 
-class SessionLock:
-    """The async context manager behind `db_lock`. It hands out the pool's one connection as a `Session`, and commits the block's transaction on a clean exit or rolls it back when the block raised (a block that wrote nothing has none). A clean exit whose transaction can't be committed because the connection is gone raises OperationalError 2013."""
-    def __init__(self, owner: Any) -> None:
-        self.owner = owner
-        self.lock = asyncio.Lock()
-        self.connection: Optional[asyncmy.Connection] = None
-        self._owner: Optional[asyncio.Task] = None
-        self._held_since = 0.0
-        # The connection the last block used, when that block ended, and whether it ended in an error that says the connection broke.
-        # The pool the connection came from, so it goes back there even if `owner.pool` was set to None by `close` while the block ran. asyncmy's `wait_closed` waits for every connection to be given back.
-        self._pool: Optional[asyncmy.Pool] = None
-        self._last_connection: Optional[asyncmy.Connection] = None
-        self._last_used = float("-inf")
-        self._needs_ping = True
-        self._ping_took = self._flush_took = 0.0
-        self._flush_trips = 0
-
-    async def __aenter__(self) -> Session:
-        current = asyncio.current_task()
-        if current is not None and self._owner is current:
-            raise RuntimeError("db_lock is not re-entrant")
-        asked = time.monotonic()
-        await self.lock.acquire()
-        self._owner = current
-        self._held_since = time.monotonic()
-        try:
-            if self._held_since - asked > LOCK_SLOW_SECONDS:
-                _warn("Waited %.1f s for the database lock", self._held_since - asked)
-            if self.owner.pool is None:
-                await self.owner.connect_pool()
-            self._pool = self.owner.pool
-            self.connection = await self._pool.acquire()
-            # Where the time before the block went, for the warning about a lock held too long: a ping is one round trip to the server.
-            self._ping_took = self._flush_took = 0.0
-            self._flush_trips = 0
-            # Reopens the connection if the server closed it while it sat idle. A connection used a moment ago isn't asked again, and the ping is bounded by PING_TIMEOUT_SECONDS so a silent half-open socket can't hold the lock for the whole read_timeout (60 s).
-            if self._needs_ping or self.connection is not self._last_connection or self._held_since - self._last_used > PING_IDLE_SECONDS:
-                self._needs_ping = True
-                started = time.monotonic()
-                await asyncio.wait_for(self.connection.ping(reconnect=True), keep_warm.PING_TIMEOUT_SECONDS)
-                self._ping_took = time.monotonic() - started
-                self._needs_ping = False
-            # Counts that were waiting in memory go in first, in their own transaction (see activity_buffer.py).
-            flush = getattr(self.owner, "flush_before_block", None)
-            if flush is not None:
-                flushing = Session(self.connection)
-                started = time.monotonic()
-                try:
-                    await flush(flushing)
-                finally:
-                    try:
-                        await flushing.close()
-                    finally:
-                        self._flush_took = time.monotonic() - started
-                        self._flush_trips = flushing.trips
-        except BaseException:
-            # Also covers a cancelled task, and counts that couldn't be written. Give the lock back or every later caller waits forever.
-            self._close_connection()
-            self._needs_ping = True
-            await self._release()
-            raise
-        # owner.db exists only while the block is open, which is why queries must run inside `async with db_lock`.
-        self.owner.db = Session(self.connection)
-        return self.owner.db
-
-    def _close_connection(self) -> None:
-        if self.connection is not None and getattr(self.connection, "connected", True):
-            close = getattr(self.connection, "close", None)
-            if callable(close):
-                close()
-
-    async def __aexit__(self, kind, error, trace) -> None:
-        held = time.monotonic() - self._held_since
-        session = self.owner.db
-        try:
-            if held > LOCK_SLOW_SECONDS:
-                began = getattr(session, "first_sql", None)
-                _warn(
-                    "The database lock was held for %.1f s by a block that began with: %s (ping %.2f s; waiting counts %.2f s in %d round trips; the block's own %d round trips)",
-                    held, began or "no statement", self._ping_took, self._flush_took, self._flush_trips, getattr(session, "trips", 0),
-                )
-            if kind is not None and not issubclass(kind, Exception):
-                # A cancelled block can leave an in-flight read on the socket; discard the connection so the pool opens a clean one.
-                self._close_connection()
-                self._needs_ping = True
-            elif kind is not None and issubclass(kind, BROKEN_CONNECTION):
-                # The next block checks the connection before trusting it.
-                self._needs_ping = True
-            if session is not None:
-                await session.close()
-            if self.connection is not None and sql_batch.connection_closed(self.connection):
-                self._close_connection()
-                self._needs_ping = True
-                # A write block that ended cleanly on a dead socket never committed; raise instead of silently pretending it did.
-                if kind is None and self.connection.get_transaction_status():
-                    raise errors.OperationalError(2013, "Lost connection to MySQL server before commit")
-            # Only a block that opened a transaction has one to end; one that only read sends nothing here.
-            elif self.connection is not None and self.connection.get_transaction_status():
-                if kind is None:
-                    await self.connection.commit()
-                else:
-                    await self.connection.rollback()
-            self._last_connection, self._last_used = self.connection, time.monotonic()
-        except BaseException:
-            # A cursor close, commit or rollback that failed leaves the connection in an unknown state, so close it and force a fresh one.
-            self._close_connection()
-            self._needs_ping = True
-            raise
-        finally:
-            try:
-                # Right after the commit or rollback and before the lock is given back, so nobody reads the old rows from memory any longer than that took. A block that wrote to a kept table makes the layer forget however it ended, because a commit inside the block may already have saved part of it.
-                if getattr(self.owner.db, "touches_kept", False):
-                    forget = getattr(self.owner, "forget_kept", None)
-                    if forget is not None:
-                        kept_guilds = getattr(self.owner.db, "_kept_guilds", None)
-                        if not getattr(self.owner.db, "_kept_all", True) and kept_guilds:
-                            for guild_id in kept_guilds:
-                                forget(guild_id)
-                        else:
-                            forget()
-            finally:
-                await self._release()
-
-    async def ping_idle(self, idle: float) -> bool:
-        """Pings the connection when nobody holds the lock and it has sat unused for `idle` seconds, and returns whether it answered (keep_warm.py calls it). It never waits for the lock: a block holding it is using the connection anyway. One that doesn't answer is closed, so the next block gets a fresh one."""
-        pool = self.owner.pool
-        if pool is None or self.lock.locked() or time.monotonic() - self._last_used < idle:
-            return False
-        async with self.lock:
-            connection = await pool.acquire()
-            try:
-                await keep_warm.ping(connection)
-                keep_warm.fresh(connection)
-            except asyncio.CancelledError:
-                # Cancelled mid-ping (the keeper stopped at shutdown): its answer may be unread, so the connection mustn't go back to the pool open.
-                connection.close()
-                self._needs_ping = True
-                raise
-            except Exception:
-                connection.close()
-                self._needs_ping = True
-                return False
-            finally:
-                pool.release(connection)
-            self._last_connection, self._last_used, self._needs_ping = connection, time.monotonic(), False
-            return True
-
-    async def _release(self) -> None:
-        connection, self.connection = self.connection, None
-        self.owner.db = None
-        try:
-            if connection is not None and self._pool is not None:
-                self._pool.release(connection)
-        finally:
-            self._owner = None
-            self.lock.release()
-
-
 async def create_pool() -> asyncmy.Pool:
-    """Opens the single-connection MySQL pool with a bounded connect timeout and exponential backoff on transient errors."""
+    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) with a bounded connect timeout and exponential backoff on transient errors."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
         raise RuntimeError("MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env.")
     wait = DATABASE_RETRY_SECONDS
@@ -422,9 +413,9 @@ async def create_pool() -> asyncmy.Pool:
                 # Makes an UPDATE's rowcount count matched rows, so 0 means the row isn't there even when no value changed.
                 # FOUND_ROWS for the rowcount above; MULTI_STATEMENTS so several statements cost one round trip (sql_batch.py).
                 client_flag=CLIENT.FOUND_ROWS | CLIENT.MULTI_STATEMENTS,
-                # A single connection: the session lock already runs database blocks one at a time.
+                # One connection opens at start; more open as blocks run side by side, up to MYSQL_POOL_MAX.
                 minsize=1,
-                maxsize=1,
+                maxsize=config.MYSQL_POOL_MAX,
                 connect_timeout=DATABASE_CONNECT_SECONDS,
                 read_timeout=DATABASE_READ_SECONDS,
                 pool_recycle=RECYCLE_SECONDS,

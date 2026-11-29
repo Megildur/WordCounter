@@ -185,11 +185,11 @@ class DataConfirmView(AuthorOnlyView):
             self.bot.blacklisted.add(self.target.id)
         # Counts that are only in memory, waiting for the next batch, can't be reached by the database delete, so they are dropped first.
         self.bot.db.forget_activity(self.target.id)
-        # The swear jar also keeps counts in memory before it saves them, which the database delete can't reach, so it is told to forget this ID, before the delete and again after it: a day-count write that starts after the first call leaves the ID out, one already waiting for the database lock is ahead of the delete, which removes what it wrote, and the second call drops counts that came in meanwhile.
+        # The swear jar also keeps counts in memory before it saves them, which the database delete can't reach, so it is told to forget this ID, before the delete and again after it: a day-count write that starts after the first call leaves the ID out, one already waiting for the database's flush lock is ahead of the delete, which takes that lock too and removes what it wrote, and the second call drops counts that came in meanwhile.
         jar = self.bot.get_cog("SwearJar")
         if jar is not None:
             jar.forget(self.target.id)
-        # A running /analyze_chat keeps counts in memory too, until its next checkpoint, and would save them (and mark the member analyzed) after the delete. It is told before the delete and checks again when its own write gets the database lock. It is told again after the delete, like the jar, because a run that was interrupted and resumed while the delete was working read the saved row before the ID was taken out of it.
+        # A running /analyze_chat keeps counts in memory too, until its next checkpoint, and would save them (and mark the member analyzed) after the delete. It is told before the delete and checks again when its own write gets the database's flush lock, which the delete holds too. It is told again after the delete, like the jar, because a run that was interrupted and resumed while the delete was working read the saved row before the ID was taken out of it.
         analysis = self.bot.get_cog("AnalyzeChat")
         if analysis is not None:
             analysis.forget(self.target.id)
@@ -601,7 +601,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target_id is None:
             await interaction.response.send_message(view=error_view(BAD_ID, title="Can't use that ID"), ephemeral=True)
             return
-        # The look-up and the write wait for the database lock, which can take longer than the 3 seconds Discord gives for a reply, so defer first.
+        # The look-up and the write wait for the database (the delete also waits for any count being written), which can take longer than the 3 seconds Discord gives for a reply, so defer first.
         await interaction.response.defer(ephemeral=True)
         entry = await self.bot.db.blacklist_entry(target_id)
         if entry is None:

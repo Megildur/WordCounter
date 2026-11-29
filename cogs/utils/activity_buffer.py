@@ -1,6 +1,6 @@
-"""Counts that wait in memory for a moment before they are written, so a busy server doesn't take the database's one connection for every message.
+"""Counts that wait in memory for a moment before they are written, so a busy server doesn't take a database connection for every message.
 
-`WordCounterDatabase.queue_activity` adds each message's changes here, and they are written together in one transaction: every couple of seconds, before any other database block runs (so a read, a reset or a deletion always sees them applied first, in the order they happened), and when the bot shuts down. A crash or a kill can lose the last couple of seconds of counts.
+`WordCounterDatabase.queue_activity` adds each message's changes here, and they are written together in one transaction: every couple of seconds, before every read of the counter tables and every reset or deletion (so those always see them applied first, in the order they happened), and when the bot shuts down. A crash or a kill can lose the last couple of seconds of counts.
 
 The changes to one counter row are kept in the order they arrived. When they are all additions they are summed into one upsert, which is the same as applying them one by one. When any of them takes a count away (a deleted or shortened message), they are applied one after another as before, because a count never goes below zero and so the order matters.
 """

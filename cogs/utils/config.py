@@ -38,6 +38,8 @@ MYSQL_USER = _env("MYSQL_USER")
 # The password is read as it is, without trimming.
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DB = _env("MYSQL_DB", "wordcounter")
+# The most MySQL connections open at once, so that many database blocks can run side by side: 8 if it isn't set, and never below 1 or above 15.
+MYSQL_POOL_MAX = min(15, max(1, int(_env("MYSQL_POOL_MAX")))) if _env("MYSQL_POOL_MAX").lstrip("-").isdigit() else 8
 # How long, in seconds, a message's counts wait in memory so they can be written together with others'. 0 writes every message at once, as before.
 try:
     ACTIVITY_FLUSH_SECONDS = max(0.0, float(_env("ACTIVITY_FLUSH_SECONDS", "2")))

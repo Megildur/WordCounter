@@ -1,6 +1,6 @@
 """Where the live stats panel is posted, mixed into WordCounterDatabase.
 
-One row per server: the channel and the message the bot keeps up to date, and when the row was made. Public methods take db_lock themselves, so don't call them from inside a lock block.
+One row per server: the channel and the message the bot keeps up to date, and when the row was made. Public methods open their own database block, so don't call them from inside one.
 """
 
 from __future__ import annotations
@@ -21,14 +21,14 @@ Panel = Tuple[int, int, int]
 class StatsPanelQueries:
     async def stats_panels(self) -> List[Panel]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT guild_id, channel_id, message_id FROM stats_panels ORDER BY guild_id", ())
             rows = await cursor.fetchall()
         return [(int(guild_id), int(channel_id), int(message_id)) for guild_id, channel_id, message_id in rows]
 
     async def stats_panel(self, guild_id: int) -> Optional[Panel]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT guild_id, channel_id, message_id FROM stats_panels WHERE guild_id = ?", (guild_id,))
             row = await cursor.fetchone()
         return (int(row[0]), int(row[1]), int(row[2])) if row else None

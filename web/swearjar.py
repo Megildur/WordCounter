@@ -325,7 +325,7 @@ async def swearjar_action(request: web.Request) -> web.Response:
         elif action == "language" and form.get("lang") in LANGUAGE_COLUMNS:
             column = LANGUAGE_COLUMNS[form.get("lang")]
             turning_on = form.get("state") == "on"
-            # At least one language has to stay on, checked atomically inside db_lock as in the Discord menu.
+            # At least one language has to stay on, checked atomically under the server's database lock as in the Discord menu.
             if not await db.jar_set_language(guild.id, column, turning_on):
                 result = "need_language"
             else:
@@ -361,7 +361,7 @@ async def swearjar_action(request: web.Request) -> web.Response:
             # Needs confirm=yes, and is refused while an analysis is running here.
             result = await confirmed_and_free(request, form, guild, running_only=True) or "jar_reset"
             if result == "jar_reset":
-                # Drop unsaved day counts and spam tracking before the delete, so a flush that starts while it waits leaves them out (one already waiting for db_lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
+                # Drop unsaved day counts and spam tracking before the delete, so a flush that starts while it waits leaves them out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                 cog = request.app["bot"].get_cog("SwearJar")
                 if cog is not None:
                     cog.forget(guild.id)

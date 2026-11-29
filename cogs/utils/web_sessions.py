@@ -25,6 +25,7 @@ log = logging.getLogger(__name__)
 KEEP_NEWEST = """DELETE FROM web_sessions WHERE user_id = ? AND token_hash NOT IN (
     SELECT token_hash FROM (SELECT token_hash FROM web_sessions WHERE user_id = ? ORDER BY created DESC, token_hash LIMIT ?) AS newest)"""
 INSERT_SESSION = "INSERT INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, ?, ?, ?)"
+INSERT_SESSION_IF_MISSING = "INSERT IGNORE INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, ?, ?, ?)"
 
 # How long a session found in the table is trusted without asking again, and how long one found missing is remembered. A session can't come back, so a missing one is remembered longer.
 ALIVE_SECONDS = 30.0
@@ -41,7 +42,7 @@ SERVERS_LIMIT = 2000
 
 
 class WebSessionQueries:
-    """Mixed into WordCounterDatabase. Public methods take `db_lock` themselves. `_web_kept`, `_web_epoch` and `_web_servers` are set up in its __init__: {token hash: (when it was looked up, the user ID, or None when the session doesn't exist)}, a number that goes up whenever something is forgotten, and {user ID: (when it was kept, their servers, the timer that drops them)}."""
+    """Mixed into WordCounterDatabase. Public methods open their own database block. `_web_kept`, `_web_epoch` and `_web_servers` are set up in its __init__: {token hash: (when it was looked up, the user ID, or None when the session doesn't exist)}, a number that goes up whenever something is forgotten, and {user ID: (when it was kept, their servers, the timer that drops them)}."""
 
     async def create_web_session(self, token_hash: str, user_id: int, lifetime: int) -> None:
         """Records a new session that ends `lifetime` seconds from now, clears out up to EXPIRED_BATCH ended sessions at most once per EXPIRED_PRUNE_SECONDS, and drops someone's oldest sessions beyond SESSIONS_PER_USER, all in one round trip. Raises only when the session couldn't be saved: clearing and dropping are tidying, and if they fail the login still stands."""
@@ -55,17 +56,16 @@ class WebSessionQueries:
         statements.extend([(INSERT_SESSION, row), (KEEP_NEWEST, (user_id, user_id, SESSIONS_PER_USER))])
         await self.ensure_connected()
         try:
-            async with self.db_lock:
+            async with self.db_session:
                 await self.db.run_many(statements)
                 await self.db.commit()
         except Exception as error:
             # The batch can fail without the session being the problem: the connection dropping, or a tidying statement failing. The block was rolled back, so the session is saved by itself in a block of its own (unless the commit went through after all), and only a failure there fails the login.
             await self.ensure_connected()
-            async with self.db_lock:
-                cursor = await self.db.execute("SELECT 1 FROM web_sessions WHERE token_hash = ?", (token_hash,))
-                if await cursor.fetchone() is None:
-                    await self.db.execute(INSERT_SESSION, row)
-                    await self.db.commit()
+            async with self.db_session:
+                # INSERT IGNORE in one statement, so a commit that went through after all (or a second login on another connection) can't make it fail on the duplicate key.
+                await self.db.execute(INSERT_SESSION_IF_MISSING, row)
+                await self.db.commit()
             log.warning("Saved a login session but couldn't tidy the old ones: %s", error)
         else:
             if should_prune:
@@ -84,7 +84,7 @@ class WebSessionQueries:
             self._web_kept.pop(token_hash, None)
         await self.ensure_connected()
         epoch = self._web_epoch
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT user_id FROM web_sessions WHERE token_hash = ? AND expires > ?", (token_hash, int(time.time())))
             row = await cursor.fetchone()
         owner = int(row[0]) if row else None

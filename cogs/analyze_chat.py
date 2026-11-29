@@ -350,7 +350,7 @@ class StatusMessage:
 
 
 class WithoutForgotten(Mapping):
-    """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it has the database lock. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
+    """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it holds the flush lock, which a deletion holds too. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
     def __init__(self, counts: Mapping[int, Any], forgotten: Set[int]) -> None:
         self.counts, self.forgotten = counts, forgotten
 
@@ -671,7 +671,7 @@ class AnalyzeChat(commands.Cog):
         return guild_id in self.running_guilds or await self.bot.db.has_analysis_run(guild_id)
 
     def forget(self, target_id: int) -> None:
-        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. The owner data commands call it before deleting stored data. A write that already took its counts and is waiting for the database lock checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and the owner commands call this again after it, in case the run was resumed in between from the row as it was before."""
+        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. The owner data commands call it before deleting stored data. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and the owner commands call this again after it, in case the run was resumed in between from the row as it was before."""
         if self.running_guilds:
             self.forgotten.add(target_id)
 
@@ -1264,7 +1264,7 @@ class AnalyzeChat(commands.Cog):
                 finished = await self.bot.db.finish_analysis_run(
                     guild.id,
                     results,
-                    # A generator, read when the write has the database lock, so an ID forgotten while it waited isn't marked analyzed again.
+                    # A generator, read when the write holds the flush lock, so an ID forgotten while it waited isn't marked analyzed again.
                     (user_id for user_id in run.authors if user_id not in self.forgotten),
                     swear_counts,
                     run.scan_before if run.counts_swears else None,
@@ -1351,7 +1351,7 @@ class AnalyzeChat(commands.Cog):
             if target.id in self.forgotten or self._guild_blocked(guild.id):
                 await status.show(error_view(f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."))
                 return
-            # Both are read when the write has the database lock, so an ID forgotten while it waited is left out.
+            # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
                 guild.id,
                 WithoutForgotten({target.id: tally.activity} if tally.messages else {}, self.forgotten),
