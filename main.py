@@ -57,6 +57,7 @@ SLOW_EXTENSION_SECONDS = 0.5
 # How long discord.py's HTTP session remembers the address it looked up for discord.com. Its default is 10 seconds, so a press after a quiet minute waited for a new lookup before its first answer could leave, and lookups on this host fail or take seconds now and then.
 DNS_CACHE_SECONDS = 300.0
 
+COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
 # The extensions loaded before the cogs: the ones at the repo root, `web` (the website) and the timing log lines in cogs/utils.
 CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands", "web", "cogs.utils.timing")
 
@@ -133,8 +134,8 @@ class MyBot(commands.Bot):
         loading = time.monotonic()
         for extension in CORE_EXTENSIONS:
             await self._load(extension)
-        # Every .py file in cogs/ is loaded as a cog, so a new cog only needs a `setup` function. Folders such as utils/ are skipped because only names ending in .py are loaded.
-        for filename in sorted(os.listdir("cogs")):
+        # Every .py file in cogs/ (next to this file, whatever the working directory) is loaded as a cog, so a new cog only needs a `setup` function. Folders such as utils/ are skipped because only names ending in .py are loaded. The folder is listed in a worker thread, as every disk read is.
+        for filename in sorted(await asyncio.to_thread(os.listdir, COGS_DIR)):
             if filename.endswith(".py"):
                 await self._load(f"cogs.{filename[:-3]}")
         log.info("Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s)", time.monotonic() - LAUNCHED, connected - began, time.monotonic() - loading)
