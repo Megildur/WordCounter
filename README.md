@@ -151,6 +151,7 @@ Right-click menus:
    ```bash
    python main.py
    ```
+   An uptime monitor can poll `GET /health` on the website: it answers `200` with `{"status": "ok", "discord": "ready", "database": "ok"}` when the bot is connected to Discord and the database answers, and `503` with `"degraded"` (and `"starting"` or `"error"` for the part that isn't) otherwise. It is never cached, names nothing else, and asks the database at most once every 5 seconds however often it is polled. Poll it at `BASE_URL`, because a request to another address is redirected there and, with `ORIGIN_SECRET` enforcing, one that doesn't come through Cloudflare is refused.
 
 6. Invite the bot to a server in `ALLOWED_GUILDS`. In the Developer Portal, under **OAuth2 > URL Generator**, pick the `bot` and `applications.commands` scopes and these permissions (integer `277295131712`):
    - View Channels, Read Message History, Send Messages, Send Messages in Threads, Connect (for reading tracked voice channel chats in `/analyze_chat`)
