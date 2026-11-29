@@ -176,6 +176,13 @@ Right-click menus:
    ```
    then run `/owner sync sync_type:Guild` (or `Global` to publish everywhere).
 
+### Tests
+The offline checks are in `tests/` and need no `.env`, network or database. Run them all from the repo root:
+```bash
+python tests/run_all.py
+```
+It prints each failing check and the totals, and exits with an error if any failed. GitHub Actions (`.github/workflows/ci.yml`) runs them on Python 3.14 for every push to `development` or `main` and every pull request, after installing `requirements.txt` and compiling the code.
+
 ## Support
 
 Questions, bug reports and ideas go in the [support server](https://discord.gg/prUsgFHvRS), or by email to [support@wordcounter.dev](mailto:support@wordcounter.dev).

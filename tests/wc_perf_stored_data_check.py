@@ -1,0 +1,136 @@
+"""Checks WordCounter stored_data.find_by_id(rows=True) and delete_by_id round-trip batching."""
+import asyncio
+import json
+import os
+import sys
+import types
+
+sys.path.insert(0, os.getcwd())
+from cogs.utils import database as D
+from cogs.utils.sql_batch import Outcome
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class FakeSession:
+    def __init__(self, tables):
+        self.tables = tables
+        self.exec_calls = 0
+        self.batches = []
+
+    async def execute(self, sql, params=()):
+        self.exec_calls += 1
+        if "FROM information_schema.COLUMNS" in sql:
+            rows = []
+            for t, info in self.tables.items():
+                for col, dtype in info["cols"]:
+                    rows.append((t, col, dtype))
+            return types.SimpleNamespace(fetchall=lambda r=rows: _ret(r), rowcount=0)
+        if "FROM `analysis_runs`" in sql and "LIKE" in sql:
+            rows = [(10, json.dumps({"credited": [params[0]], "swear_members": []}))] if params[0] == "%42%" else []
+            return types.SimpleNamespace(fetchall=lambda r=rows: _ret(r), rowcount=0)
+        if sql.startswith("UPDATE `analysis_runs`"):
+            return types.SimpleNamespace(rowcount=1)
+        return types.SimpleNamespace(fetchall=lambda: _ret([]), rowcount=0)
+
+    async def run_many(self, statements):
+        batch = [(sql, tuple(params)) for sql, params in statements]
+        self.batches.append(batch)
+        outcomes = []
+        for sql, params in batch:
+            tbl = sql.split("FROM `", 1)[1].split("`", 1)[0]
+            rows = [r for r in self.tables[tbl]["rows"] if params[0] in r]
+            if sql.startswith("SELECT COUNT(*)"):
+                if "CASE WHEN" in sql:
+                    id_cols = [c for c, dt in self.tables[tbl]["cols"] if c.endswith("_id") and dt == "bigint"]
+                    col_names = [c for c, _ in self.tables[tbl]["cols"]]
+                    counts = [sum(1 for r in rows if r[col_names.index(c)] == params[0]) for c in id_cols]
+                    outcomes.append(Outcome(0, [(len(rows), *counts)], 0))
+                else:
+                    outcomes.append(Outcome(0, [(len(rows),)], 0))
+            elif sql.startswith("SELECT *"):
+                outcomes.append(Outcome(0, rows, 0))
+            elif sql.startswith("DELETE FROM"):
+                self.tables[tbl]["rows"] = [r for r in self.tables[tbl]["rows"] if params[0] not in r]
+                outcomes.append(Outcome(len(rows), [], 0))
+        return outcomes
+
+    async def commit(self):
+        pass
+
+
+async def _ret(val):
+    return val
+
+
+class FakeLock:
+    def __init__(self, db, session):
+        self.db = db
+        self.session = session
+
+    async def __aenter__(self):
+        self.db.db = self.session
+        return self.session
+
+    async def __aexit__(self, *args):
+        self.db.db = None
+        return False
+
+
+def make_tables():
+    tables = {}
+    for i in range(25):
+        tables[f"t_{i:02d}"] = {
+            "cols": [("guild_id", "bigint"), ("user_id", "bigint"), ("val", "bigint")],
+            "rows": [(1, 42, 99)] if i in (2, 17) else [(1, 999, 1)],
+        }
+    tables["analysis_runs"] = {"cols": [("guild_id", "bigint"), ("totals", "mediumtext")], "rows": []}
+    return tables
+
+
+async def main() -> int:
+    tables = make_tables()
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    session = FakeSession(tables)
+    db.db_session = FakeLock(db, session)
+    db.ensure_connected = lambda: _ret(None)
+
+    found = await db.find_by_id(42, rows=True)
+    check(len(session.batches) == 2, f"find_by_id(rows=True) uses 2 run_many batches across 26 tables ({len(session.batches)})")
+    check(len(session.batches[0]) == 26 and len(session.batches[1]) == 2,
+          f"second batch fetches SELECT * only for the 2 matching tables ({len(session.batches[1])})")
+    check(found.rows == 2 and [t.name for t in found.tables if t.name.startswith("t_")] == ["t_02", "t_17"],
+          f"find_by_id(rows=True) returns exact matching tables and rows ({found.rows})")
+    check(found.tables[0].columns == ["guild_id", "user_id", "val"] and found.tables[0].rows == [(1, 42, 99)],
+          "find_by_id(rows=True) preserves column order and row tuples")
+
+    # Empty ID export skips the second batch completely.
+    session2 = FakeSession(make_tables())
+    db.db_session = FakeLock(db, session2)
+    empty_found = await db.find_by_id(12345, rows=True)
+    check(empty_found.empty and len(session2.batches) == 1,
+          f"find_by_id(rows=True) with 0 hits uses only 1 run_many batch ({len(session2.batches)})")
+
+    # delete_by_id counts in 1 batch and deletes only matching tables in 1 batch.
+    session3 = FakeSession(make_tables())
+    db.db_session = FakeLock(db, session3)
+    deleted = await db.delete_by_id(42)
+    check(len(session3.batches) == 2 and len(session3.batches[0]) == 26 and len(session3.batches[1]) == 2,
+          f"delete_by_id uses 2 batches and deletes only the 2 matching tables ({len(session3.batches[1])})")
+    check(deleted.removed == {"t_02": 1, "t_17": 1}, f"delete_by_id removed counts accurate ({deleted.removed})")
+
+    if FAILS:
+        print(f"\nFAILED: {len(FAILS)} checks")
+        return 1
+    print("\nALL PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

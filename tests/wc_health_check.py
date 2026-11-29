@@ -1,0 +1,153 @@
+"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 when the bot is still starting, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; nothing but the three fields; and it isn't in the sitemap.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_health_check.py
+"""
+import asyncio
+import os
+import sys
+import types
+from unittest import mock
+
+from aiohttp.test_utils import TestClient, TestServer
+
+sys.path.insert(0, os.getcwd())
+os.environ.setdefault("API_TOKEN", "test-bot-token")
+
+import web as wc_web  # noqa: E402
+from web import health  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class Cursor:
+    async def fetchone(self):
+        return (1,)
+
+
+class Session:
+    def __init__(self, db):
+        self.db = db
+
+    async def execute(self, sql, params=()):
+        self.db.queries.append(sql)
+        if self.db.delay:
+            await asyncio.sleep(self.db.delay)
+        if self.db.fail:
+            raise OSError("database down at 10.0.0.1 with password hunter2")
+        return Cursor()
+
+
+class Block:
+    def __init__(self, db):
+        self.db = db
+
+    async def __aenter__(self):
+        self.db.db = Session(self.db)
+        return self.db.db
+
+    async def __aexit__(self, *exc):
+        self.db.db = None
+
+
+class Database:
+    def __init__(self):
+        self.queries = []
+        self.delay = 0.0
+        self.fail = False
+        self.db = None
+        self.db_session = Block(self)
+
+    async def ensure_connected(self):
+        pass
+
+
+def make_bot(ready=True):
+    database = Database()
+    tree = types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: [])
+    bot = types.SimpleNamespace(db=database, guilds=[], blacklisted=set(), application_id=1, user=types.SimpleNamespace(id=1), tree=tree,
+                                get_guild=lambda _: None, get_user=lambda _: None, get_cog=lambda _: None)
+    bot.ready = ready
+    bot.is_ready = lambda: bot.ready
+    return bot
+
+
+async def get(client, path="/health"):
+    response = await client.get(path, headers={"Accept-Encoding": "gzip, br"})
+    return response, await response.json(content_type=None) if path == "/health" else await response.text()
+
+
+async def main():
+    bot = make_bot()
+    app = wc_web.create_app(bot)
+    async with TestClient(TestServer(app)) as client:
+        response, body = await get(client)
+        check(response.status == 200 and body == {"status": "ok", "discord": "ready", "database": "ok"}, f"ready and the database answers: 200 ok ({response.status} {body})")
+        csp = response.headers.get("Content-Security-Policy", "")
+        check("script-src 'none'" in csp and "object-src 'none'" in csp and "default-src 'self'" in csp, "the zero-JS CSP is on /health too")
+        check(all(response.headers.get(name) for name in ("X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options", "Permissions-Policy", "Cross-Origin-Opener-Policy")), "every other security header is there")
+        check(response.headers.get("Cache-Control") == "no-store", f"never stored ({response.headers.get('Cache-Control')})")
+        check(response.headers.get("Content-Encoding") is None, "never compressed")
+        check(response.content_type == "application/json", "it is JSON")
+        check(set(body) == {"status", "discord", "database"}, "it names nothing but the three fields")
+
+        # Kept for CACHE_SECONDS: a second request asks nothing.
+        bot.db.queries.clear()
+        await get(client)
+        check(bot.db.queries == [], "a request within CACHE_SECONDS uses the kept answer")
+
+        # Concurrent requests after the answer has aged share one query.
+        app[health.HEALTH]._checked_at = None
+        bot.db.delay = 0.2
+        results = await asyncio.gather(*(get(client) for _ in range(12)))
+        bot.db.delay = 0.0
+        check(len(bot.db.queries) == 1 and all(r.status == 200 for r, _ in results), f"12 requests at once send one query ({len(bot.db.queries)})")
+
+        # Still starting: 503, database still checked.
+        bot.ready = False
+        response, body = await get(client)
+        check(response.status == 503 and body == {"status": "degraded", "discord": "starting", "database": "ok"}, f"not ready yet: 503 ({response.status} {body})")
+        check(response.headers.get("Cache-Control") == "no-store" and "script-src 'none'" in response.headers.get("Content-Security-Policy", ""), "a 503 has no-store and the CSP too")
+        bot.ready = True
+
+        # The database raises: 503, and nothing of the error is shown.
+        app[health.HEALTH]._checked_at = None
+        bot.db.fail = True
+        response, body = await get(client)
+        text = str(body)
+        check(response.status == 503 and body == {"status": "degraded", "discord": "ready", "database": "error"}, f"the database raises: 503 ({response.status} {body})")
+        check("hunter2" not in text and "10.0.0.1" not in text and "OSError" not in text, "the error's text never reaches the answer")
+        bot.db.fail = False
+
+        # The check runs out of time: 503 after DATABASE_SECONDS, not the whole wait.
+        app[health.HEALTH]._checked_at = None
+        bot.db.delay = 2.0
+        with mock.patch.object(health, "DATABASE_SECONDS", 0.1):
+            started = asyncio.get_running_loop().time()
+            response, body = await get(client)
+            took = asyncio.get_running_loop().time() - started
+        bot.db.delay = 0.0
+        check(response.status == 503 and body["database"] == "error" and took < 1.0, f"a database that doesn't answer in time: 503 after {took:.2f} s")
+
+        # The kept answer ages out, and the next request asks again.
+        with mock.patch.object(health, "CACHE_SECONDS", 0.0):
+            bot.db.queries.clear()
+            response, body = await get(client)
+        check(response.status == 200 and len(bot.db.queries) == 1, "once the kept answer is older than CACHE_SECONDS the next request asks again")
+
+        response, text = await get(client, "/sitemap.xml")
+        check("/health" not in text, "it isn't in the sitemap")
+        head = await client.head("/health")
+        check(head.status == 200, "HEAD /health answers too")
+    print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

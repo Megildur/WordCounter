@@ -1,0 +1,285 @@
+"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while two servers' run at once, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_pool_concurrency_check.py
+"""
+import asyncio
+import contextlib
+import os
+import sys
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+
+import asyncmy_wire as W  # noqa: E402
+from cogs.utils import config, database as D, keep_warm, mysql as M  # noqa: E402
+
+FAILS = []
+STEP = 0.05
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def answer(sql):
+    text = " ".join(sql.split())
+    if text.startswith("SELECT user_id FROM web_sessions"):
+        return [(42,)]
+    if text.startswith("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members"):
+        return [(-5, 0, 0, 5, 0.0)]
+    if text.startswith("SELECT swears, amount, units FROM jar_fines") or text.startswith("SELECT label, target") or text.startswith("SELECT d.user_id"):
+        return []
+    if text.startswith("UPDATE analysis_runs"):
+        return 1
+    head = text.split(None, 1)[0].upper() if text else ""
+    return [(1,)] if head == "SELECT" else 0
+
+
+class Wire:
+    """A pool of wire connections whose statements can be held at a gate, with the order every statement reached the wire and how many were in flight at once."""
+
+    def __init__(self, size):
+        self.connections = [W.make_connection(answer) for _ in range(size)]
+        self.pool = W.make_pool(self.connections, maxsize=size)
+        self.gates = {}
+        self.arrived = {}
+        self.order = []
+        self.ran = []
+        self.in_flight = 0
+        self.most = 0
+        for conn in self.connections:
+            self._wrap(conn)
+
+    def gate(self, prefix):
+        self.gates[prefix] = asyncio.Event()
+        self.arrived[prefix] = asyncio.Event()
+        return self.gates[prefix]
+
+    def _wrap(self, conn):
+        inner = conn.query
+
+        async def query(sql, unbuffered=False):
+            text = sql.decode() if isinstance(sql, (bytes, bytearray)) else sql
+            flat = " ".join(text.split())
+            self.order.append(flat)
+            self.in_flight += 1
+            self.most = max(self.most, self.in_flight)
+            try:
+                for prefix, gate in self.gates.items():
+                    if prefix in flat:
+                        self.arrived[prefix].set()
+                        await gate.wait()
+                result = await inner(sql, unbuffered)
+                self.ran.append(flat)
+                return result
+            finally:
+                self.in_flight -= 1
+
+        conn.query = query
+
+    def first(self, needle, ran=False):
+        """Where the first statement holding `needle` reached the wire, or with `ran` where it ran (after any gate)."""
+        return next((i for i, text in enumerate(self.ran if ran else self.order) if needle in text), None)
+
+
+def database(wire):
+    db = D.WordCounterDatabase(bot=None)
+    db.pool = wire.pool
+    for conn in wire.connections:
+        db.db_session.mark_used(conn)
+    return db
+
+
+async def reads_side_by_side():
+    wire = Wire(3)
+    db = database(wire)
+    stuck = wire.gate("UPDATE analysis_runs")
+    both = wire.gate("SELECT user_id FROM web_sessions")
+    stats = wire.gate("SELECT count FROM server WHERE guild_id")
+    checkpoint = asyncio.create_task(db.checkpoint_analysis_run(7, {}, {}, {}, 10, lambda: "{}"))
+    await asyncio.wait_for(wire.arrived["UPDATE analysis_runs"].wait(), 2)
+    session_read = asyncio.create_task(db.web_session_user("token"))
+    stats_read = asyncio.create_task(db.get_user_full_stats(8, 9))
+    # Both reads have to reach the wire while the checkpoint still holds its connection: only then are they let go.
+    await asyncio.wait_for(asyncio.gather(wire.arrived["SELECT user_id FROM web_sessions"].wait(), wire.arrived["SELECT count FROM server WHERE guild_id"].wait()), 2)
+    check(wire.in_flight == 3 and not checkpoint.done(), f"two reads are on the wire at once, on their own connections, while a third is held inside a checkpoint ({wire.in_flight} in flight)")
+    both.set()
+    stats.set()
+    owner = await asyncio.wait_for(session_read, 2)
+    totals = await asyncio.wait_for(stats_read, 2)
+    check(owner == 42 and totals[0] == 1 and not checkpoint.done(), "both reads finish while the checkpoint is still held")
+    stuck.set()
+    check(await asyncio.wait_for(checkpoint, 2) is True, "the checkpoint then finishes")
+    check(wire.pool.freesize == 3, f"every connection went back to the pool ({wire.pool.freesize})")
+
+
+async def sessions_are_per_task():
+    wire = Wire(2)
+    db = database(wire)
+    seen = {}
+    inside = asyncio.Event()
+    leave = asyncio.Event()
+
+    async def block(name):
+        async with db.db_session as session:
+            seen[name] = (session, db.db)
+            if len(seen) == 2:
+                inside.set()
+            await asyncio.wait_for(inside.wait(), 2)
+            seen[name + " still"] = db.db
+            await leave.wait()
+        seen[name + " after"] = db.db
+
+    one, two = asyncio.create_task(block("one")), asyncio.create_task(block("two"))
+    await asyncio.wait_for(inside.wait(), 2)
+    await asyncio.sleep(STEP)
+    leave.set()
+    await asyncio.gather(one, two)
+    check(seen["one"][0] is seen["one"][1] and seen["two"][0] is seen["two"][1] and seen["one"][0] is not seen["two"][0], "two overlapping blocks each see their own session as db")
+    check(seen["one still"] is seen["one"][0] and seen["two still"] is seen["two"][0], "neither block's db changes while the other's is open")
+    check(seen["one after"] is None and seen["two after"] is None and db.db is None, "db is None once a block ends, and outside every block")
+
+    refused = None
+    child_saw = "unset"
+    async with db.db_session:
+        try:
+            async with db.db_session:
+                pass
+        except RuntimeError as error:
+            refused = error
+
+        async def child():
+            return db.db
+
+        child_saw = await asyncio.create_task(child())
+    check(isinstance(refused, RuntimeError), "a second block in the same task raises RuntimeError")
+    check(child_saw is None, "a task started inside a block doesn't see its parent's session")
+    check(db.session_var.get() is None and db.db_session._block.get() is None and wire.pool.freesize == 2, "both ContextVars are reset by their tokens and the connections are back")
+
+
+async def fines_and_pay(mutate):
+    wire = Wire(3)
+    db = database(wire)
+    if mutate:
+        # The mutation: every call gets a lock of its own, so nothing waits.
+        db._guild_lock = lambda guild_id: asyncio.Lock()
+    hold = wire.gate("SELECT swears, amount, units FROM jar_fines")
+    fine = asyncio.create_task(db.jar_record_fine(1, 2, 3, 4, swears=1, amount=5, day=100))
+    await asyncio.wait_for(wire.arrived["SELECT swears, amount, units FROM jar_fines"].wait(), 2)
+    pay = asyncio.create_task(db.jar_credit_day(1, 99, 3, lambda streak: 1))
+    await asyncio.sleep(STEP)
+    pay_started = wire.first("SELECT d.user_id") is not None
+    hold.set()
+    await asyncio.wait_for(asyncio.gather(fine, pay), 2)
+    # The fine's writes go in one round trip and its block commits before the server's lock is let go, so the pay's read comes after them.
+    wrote, paid = wire.first("INSERT INTO jar_fines"), wire.first("SELECT d.user_id")
+    same_ok = not pay_started and wrote is not None and paid is not None and paid > wrote
+
+    wire = Wire(3)
+    db = database(wire)
+    hold = wire.gate("SELECT swears, amount, units FROM jar_fines")
+    fine = asyncio.create_task(db.jar_record_fine(1, 2, 3, 4, swears=1, amount=5, day=100))
+    await asyncio.wait_for(wire.arrived["SELECT swears, amount, units FROM jar_fines"].wait(), 2)
+    pay = asyncio.create_task(db.jar_credit_day(2, 99, 3, lambda streak: 1))
+    await asyncio.sleep(STEP)
+    other_ran = pay.done()
+    hold.set()
+    await asyncio.wait_for(asyncio.gather(fine, pay), 2)
+    return same_ok, other_ran
+
+
+async def reset_against_flush(mutate):
+    wire = Wire(3)
+    db = database(wire)
+    with mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 3600.0):
+        await db.queue_activity(5, 6, 7, 2026, 11, words=3, messages=1)
+    if db._flusher is not None:
+        db._flusher.cancel()
+    hold = wire.gate("INSERT INTO server")
+    flush = asyncio.create_task(db.flush_activity())
+    await asyncio.wait_for(wire.arrived["INSERT INTO server"].wait(), 2)
+    if mutate:
+        # The mutation: the reset as one plain block, with neither the flush lock nor the server's lock.
+        async def reset():
+            async with db.db_session:
+                await db._clear_counts(5, None, None)
+                await db.db.commit()
+        resetting = asyncio.create_task(reset())
+    else:
+        resetting = asyncio.create_task(db.reset_counts(5))
+    await asyncio.sleep(STEP)
+    hold.set()
+    await asyncio.wait_for(asyncio.gather(flush, resetting), 2)
+    inserted, deleted = wire.first("INSERT INTO server", ran=True), wire.first("DELETE FROM `server`", ran=True)
+    return inserted is not None and deleted is not None and inserted < deleted, (inserted, deleted)
+
+
+class FakeConnection:
+    def __init__(self, fail):
+        self.fail = fail
+        self.closed = False
+        self.closed_when_released = None
+        self.gate = asyncio.Event()
+
+    @property
+    def connected(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+
+    async def ping(self, reconnect=True):
+        if self.fail == "cancel":
+            await self.gate.wait()
+        raise M.DatabaseError("gone")
+
+
+class FakePool:
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def acquire(self):
+        return self.connection
+
+    def release(self, connection):
+        connection.closed_when_released = connection.closed
+
+
+async def broken_pings():
+    for fail in ("error", "cancel"):
+        conn = FakeConnection(fail)
+        owner = type("Owner", (), {"pool": FakePool(conn)})()
+        sessions = M.SessionPool(owner)
+        task = asyncio.create_task(sessions.__aenter__())
+        await asyncio.sleep(STEP)
+        if fail == "cancel":
+            task.cancel()
+        result = await asyncio.gather(task, return_exceptions=True)
+        check(isinstance(result[0], BaseException) and conn.closed_when_released is True and sessions.session is None,
+              f"a ping that {'fails' if fail == 'error' else 'is cancelled'} closes the connection before it goes back to the pool, and no block opens")
+
+
+async def main():
+    with mock.patch.object(keep_warm, "PING_TIMEOUT_SECONDS", 1.0):
+        await reads_side_by_side()
+        await sessions_are_per_task()
+        same_ok, other_ran = await fines_and_pay(mutate=False)
+        check(same_ok, "one server's daily pay waits until its fine has committed")
+        check(other_ran, "another server's daily pay runs while the fine is held")
+        same_mutated, _ = await fines_and_pay(mutate=True)
+        check(not same_mutated, "mutation (no server lock): the daily pay reads the balances while the fine is still open, so the check bites")
+        ordered, where = await reset_against_flush(mutate=False)
+        check(ordered, f"counts a flush already took are written before the reset's delete, never after it ({where})")
+        ordered, where = await reset_against_flush(mutate=True)
+        check(not ordered, f"mutation (a reset with neither lock): the waiting counts land after the delete and bring the row back, so the check bites ({where})")
+        await broken_pings()
+    print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

@@ -1,0 +1,208 @@
+"""Checks WordCounter dashboard member bundle, targeted /members totals, and paginated /leaderboard."""
+import asyncio
+import os
+import sys
+import types
+from unittest import mock
+
+from aiohttp.test_utils import TestClient, TestServer
+import discord
+
+sys.path.insert(0, os.getcwd())
+os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
+from cogs.utils import database as D
+from cogs.utils.sql_batch import Outcome
+import web as wc_web
+from web import auth, dashboard
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class RecordingSession:
+    def __init__(self, handler):
+        self.handler = handler
+        self.batches = []
+
+    async def run_many(self, statements):
+        batch = [(sql, tuple(params)) for sql, params in statements]
+        self.batches.append(batch)
+        return [self.handler(sql, params) for sql, params in batch]
+
+
+class RecordingLock:
+    def __init__(self, db, handler):
+        self.db = db
+        self.handler = handler
+        self.acquires = 0
+        self.sessions = []
+
+    async def __aenter__(self):
+        self.acquires += 1
+        s = RecordingSession(self.handler)
+        self.sessions.append(s)
+        self.db.db = s
+        return s
+
+    async def __aexit__(self, *args):
+        self.db.db = None
+        return False
+
+
+def make_db(handler):
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    lock = RecordingLock(db, handler)
+    db.db_session = lock
+    db.ensure_connected = lambda: _ret(None)
+    return db, lock
+
+
+async def _ret(val):
+    return val
+
+
+def make_guild(member_count=30):
+    perms = discord.Permissions(manage_guild=True)
+    members = []
+    for uid in range(1, member_count + 1):
+        name = f"User{uid:02d}"
+        m = types.SimpleNamespace(
+            id=uid,
+            name=name.lower(),
+            display_name=name,
+            bot=False,
+            guild_permissions=perms if uid == 1 else discord.Permissions.none(),
+            is_timed_out=lambda: False,
+            display_avatar=types.SimpleNamespace(with_size=lambda s: types.SimpleNamespace(url=f"https://cdn.example/{s}.png")),
+        )
+        members.append(m)
+    ch = types.SimpleNamespace(id=501, name="general", type=discord.ChannelType.text, category=None, position=0)
+    guild = types.SimpleNamespace(
+        id=77,
+        name="Test Guild",
+        icon=None,
+        chunked=True,
+        members=members,
+        channels=[ch],
+        text_channels=[ch],
+        get_member=lambda uid: next((m for m in members if m.id == uid), None),
+        get_channel=lambda cid: ch if cid == 501 else None,
+        by_category=lambda: [(None, [ch])],
+        roles=[],
+    )
+    return guild
+
+
+async def main() -> int:
+    def handler(sql, params):
+        if "FROM server WHERE guild_id = ? AND user_id = ?" in sql:
+            return Outcome(1, [(250,)], 0)
+        if "FROM message_user WHERE guild_id = ? AND user_id = ?" in sql:
+            return Outcome(1, [(12,)], 0)
+        if "FROM attachments_users" in sql or "FROM emojis_users" in sql:
+            return Outcome(1, [(3,)], 0)
+        if "FROM keyword_user" in sql:
+            return Outcome(1, [("python", 5)], 0)
+        if "FROM monthly_user_stats" in sql:
+            return Outcome(1, [(2026, 11, 501, 250, 12, 3, 3)], 0)
+        if "FROM monthly_user_keywords" in sql:
+            return Outcome(1, [(2026, 11, 501, "python", 5)], 0)
+        if "FROM jar_settings" in sql:
+            return Outcome(1, [(1, 0, "money", 25, "token", "tokens", 1, 1, 4, 10, 1, 1, 0, None, None, 0, 0, 0)], 0)
+        if "FROM jar_members" in sql:
+            return Outcome(1, [(-2, 1, 3, 2, 0.0)], 0)
+        if "FROM swears_users" in sql:
+            return Outcome(1, [(2,)], 0)
+        if "FROM jar_fines" in sql:
+            return Outcome(1, [(2,)], 0)
+        if "FROM channels" in sql or "FROM analyzed_users" in sql:
+            return Outcome(1, [(1,)], 0)
+        if "user_id IN" in sql and "FROM server" in sql:
+            return Outcome(1, [(uid, uid * 10) for uid in params[1:]], 0)
+        if "user_id IN" in sql and "FROM message_user" in sql:
+            return Outcome(1, [(uid, uid) for uid in params[1:]], 0)
+        if sql.startswith("SELECT COUNT(*)"):
+            return Outcome(1, [(40,)], 0)
+        if "LIMIT ? OFFSET ?" in sql:
+            limit, offset = params[-2], params[-1]
+            return Outcome(1, [(offset + i + 1, 100 - (offset + i)) for i in range(min(limit, 40 - offset))], 0)
+        return Outcome(0, [], 0)
+
+    db, lock = make_db(handler)
+    db.web_session_user = mock.AsyncMock(return_value=1)
+    db.web_servers = lambda uid: []
+    db.get_leaderboard = mock.AsyncMock(side_effect=AssertionError("full get_leaderboard must not be called!"))
+
+    guild = make_guild(30)
+    bot = types.SimpleNamespace(
+        application_id=123456,
+        user=types.SimpleNamespace(id=999),
+        guilds=[guild],
+        blacklisted=set(),
+        db=db,
+        get_guild=lambda gid: guild if gid == 77 else None,
+        get_cog=lambda name: None,
+    )
+    app = wc_web.create_app(bot)
+
+    with mock.patch.object(dashboard, "analysis_state", return_value=(False, False)):
+        async with TestClient(TestServer(app)) as client:
+            base_user = {"id": "1", "username": "u1", "name": "User01", "avatar_url": "https://cdn.example/1.png"}
+            sid = auth.new_session_id()
+            cookies = {auth.SESSION_COOKIE: auth.sign_session(base_user, sid)}
+
+            # 1. own_stats -> 1 lock hold, 1 run_many batch
+            lock.acquires = 0
+            lock.sessions.clear()
+            r1 = await client.get("/dashboard/77", cookies=cookies)
+            html1 = await r1.text()
+            check(r1.status == 200 and lock.acquires == 1 and len(lock.sessions[-1].batches) == 1,
+                  f"own_stats runs in 1 lock hold and 1 run_many RT (status={r1.status}, locks={lock.acquires})")
+            check("250" in html1 and "python" in html1, "own_stats renders bundled stats and keywords")
+
+            # 2. member_page -> 1 lock hold, 1 run_many batch
+            lock.acquires = 0
+            lock.sessions.clear()
+            r2 = await client.get("/dashboard/77/members/2", cookies=cookies)
+            html2 = await r2.text()
+            check(r2.status == 200 and lock.acquires == 1 and len(lock.sessions[-1].batches) == 1,
+                  f"member_page runs in 1 lock hold and 1 run_many RT (status={r2.status}, locks={lock.acquires})")
+            check("User02" in html2 and "250" in html2, "member_page renders target member bundled stats")
+
+            # 3. /members -> queries only the 25 visible IDs, never get_leaderboard
+            lock.acquires = 0
+            lock.sessions.clear()
+            r3 = await client.get("/dashboard/77/members", cookies=cookies)
+            html3 = await r3.text()
+            in_params = lock.sessions[-1].batches[0][0][1]
+            check(r3.status == 200 and lock.acquires == 1 and len(in_params) == 26,
+                  f"/members queries only 25 displayed user IDs in 1 RT (status={r3.status}, params={len(in_params)})")
+            check("User01" in html3 and "User25" in html3 and "User26" not in html3, "/members renders page 1 of 25 users")
+
+            # 4. /leaderboard -> SQL LIMIT/OFFSET + COUNT(*) in 1 RT, and clamps page=99 to page 2
+            lock.acquires = 0
+            lock.sessions.clear()
+            r4 = await client.get("/dashboard/77/leaderboard?page=1", cookies=cookies)
+            check(r4.status == 200 and lock.acquires == 1 and "LIMIT ? OFFSET ?" in lock.sessions[-1].batches[0][1][0],
+                  f"/leaderboard page 1 uses SQL LIMIT/OFFSET in 1 RT (status={r4.status}, locks={lock.acquires})")
+
+            lock.acquires = 0
+            lock.sessions.clear()
+            r5 = await client.get("/dashboard/77/leaderboard?page=99", cookies=cookies)
+            check(r5.status == 200 and lock.acquires == 2,
+                  f"/leaderboard clamps out-of-range page 99 to last page (status={r5.status}, locks={lock.acquires})")
+
+    if FAILS:
+        print(f"\nFAILED: {len(FAILS)} checks")
+        return 1
+    print("\nALL PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

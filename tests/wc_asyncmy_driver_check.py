@@ -1,0 +1,297 @@
+"""WordCounter's database layer on asyncmy's own Connection, Pool and cursors, with only the wire faked (tests/helpers/asyncmy_wire.py): lazy transactions, the sync cursor(), connection_closed, run_many's multi-statement query with mogrify and nextset, Decimal values, the pool's flags, a cancelled read, keep_warm.fresh against the pool's recycle check, and the driver's escaping. Also that nothing imports aiomysql or PyMySQL any more.
+
+Run from the WordCounter root:
+    .venv\\Scripts\\python.exe tests\\wc_asyncmy_driver_check.py
+"""
+import ast
+import asyncio
+import decimal
+import logging
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+
+import asyncmy  # noqa: E402
+from asyncmy import errors  # noqa: E402
+from asyncmy.constants import CLIENT  # noqa: E402
+
+import asyncmy_wire as W  # noqa: E402
+from cogs.utils import keep_warm, mysql as M, sql_batch  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def lock_for(conn):
+    pool = W.make_pool([conn])
+    owner = SimpleNamespace(pool=pool, db=None)
+    lock = M.SessionPool(owner)
+    # Used a moment ago, so the first block doesn't ping it.
+    lock.mark_used(conn)
+    return lock, pool, owner
+
+
+async def lazy_transactions():
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    async with lock as db:
+        cur = await db.execute("SELECT 1")
+        check(await cur.fetchone() == (1,), "a read on asyncmy's own cursor returns its row")
+    check(conn.wire.trips == ["SELECT 1"], f"a block that only reads sends its read and nothing else, no BEGIN or COMMIT ({conn.wire.trips})")
+
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    async with lock as db:
+        await db.execute("UPDATE t SET a = ? WHERE b = ?", (1, 2))
+        await db.execute("UPDATE t SET a = ? WHERE b = ?", (3, 4))
+    trips = conn.wire.trips
+    check(trips[0] == "START TRANSACTION;\nUPDATE t SET a = 1 WHERE b = 2" and trips[1] == "UPDATE t SET a = 3 WHERE b = 4" and trips[2] == "COMMIT" and len(trips) == 3,
+          f"the first write opens the transaction in its own round trip, the second goes alone, and the block commits once ({trips})")
+    check(not conn.get_transaction_status() and pool.freesize == 1, "after the commit the connection is out of its transaction and back in the pool")
+
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    try:
+        async with lock as db:
+            await db.execute("UPDATE t SET a = ?", (1,))
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    check(conn.wire.trips[-1] == "ROLLBACK" and pool.freesize == 1 and not W_closed(conn), "a block that raised after writing rolls back and keeps the connection")
+
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    async with lock as db:
+        await db.executemany("INSERT INTO t (a, b) VALUES (?, ?)", [(1, 2), (3, 4)])
+    check(conn.wire.trips[0] == "START TRANSACTION;\nINSERT INTO t (a, b) VALUES (1, 2), (3, 4)" and conn.wire.trips[-1] == "COMMIT",
+          f"executemany folds its rows into one INSERT and opens the transaction in the same round trip ({conn.wire.trips[:1]})")
+
+
+def W_closed(conn):
+    return sql_batch.connection_closed(conn)
+
+
+async def sync_cursor_and_closed():
+    conn = W.make_connection()
+    cur = conn.cursor()
+    check(isinstance(cur, asyncmy.cursors.Cursor) and not asyncio.iscoroutine(cur), "asyncmy's Connection.cursor() hands back the cursor itself, not a coroutine")
+    check(not sql_batch.connection_closed(conn), "an open connection isn't closed")
+    conn._proto.eof = True
+    check(conn.connected and sql_batch.connection_closed(conn), "a connection whose server hung up (asyncmy still says connected) counts as closed")
+    conn = W.make_connection()
+    conn.close()
+    check(sql_batch.connection_closed(conn), "a closed connection counts as closed")
+    check(not sql_batch.connection_closed(SimpleNamespace()), "something with neither attribute counts as open")
+
+
+async def run_many_on_real_cursor():
+    answers = {"SELECT SUM(a) FROM t": [(decimal.Decimal("42"), decimal.Decimal("3.50"))], "UPDATE t SET a = 1 WHERE b = 'it''s'": 2}
+
+    def answer(sql):
+        return answers.get(sql, 0) if not sql.startswith("SELECT 7") else [(7,)]
+
+    conn = W.make_connection(answer)
+    lock, pool, _ = lock_for(conn)
+    async with lock as db:
+        outcomes = await db.run_many([("SELECT SUM(a) FROM t", ()), ("UPDATE t SET a = ? WHERE b = ?", (1, "it's")), ("SELECT 7", ())])
+    first = conn.wire.trips[0]
+    check(first == "START TRANSACTION;\nSELECT SUM(a) FROM t;\nUPDATE t SET a = 1 WHERE b = 'it\\'s';\nSELECT 7", f"run_many sends the statements as one query, escaped by asyncmy's mogrify, opening the transaction in it ({first!r})")
+    check([o.rows for o in outcomes] == [[(42, 3.5)], [], [(7,)]], f"each statement's result comes back in order through nextset, Decimal as int or float ({[o.rows for o in outcomes]})")
+    check(isinstance(outcomes[0].rows[0][0], int) and isinstance(outcomes[0].rows[0][1], float), "a whole Decimal becomes int and the rest float")
+
+
+async def pool_flags():
+    given = {}
+
+    async def create_pool(**kwargs):
+        given.update(kwargs)
+        return "pool"
+
+    with mock.patch.object(asyncmy, "create_pool", create_pool), mock.patch.object(M.config, "MYSQL_HOST", "db.example"), mock.patch.object(M.config, "MYSQL_USER", "u"):
+        await M.create_pool()
+    check(given.get("client_flag", 0) & CLIENT.FOUND_ROWS and given["client_flag"] & CLIENT.MULTI_STATEMENTS, "the pool asks for FOUND_ROWS (rowcount counts matched rows) and multi-statement queries")
+    check(given.get("autocommit") is True and given.get("minsize") == 1 and given.get("maxsize") == M.config.MYSQL_POOL_MAX and given.get("database") is not None and given.get("charset") == "utf8mb4", f"up to MYSQL_POOL_MAX connections ({given.get('maxsize')}), autocommit on, the database by asyncmy's `database` name, utf8mb4")
+    check(given.get("read_timeout") == M.DATABASE_READ_SECONDS and M.DATABASE_READ_SECONDS > 50, f"the pool gives up on an answer after DATABASE_READ_SECONDS ({given.get('read_timeout')}), longer than the host's innodb_lock_wait_timeout of 50 s")
+
+    async def refuse(**kwargs):
+        raise errors.OperationalError(1045, "Access denied")
+
+    with mock.patch.object(asyncmy, "create_pool", refuse), mock.patch.object(M.config, "MYSQL_HOST", "db.example"), mock.patch.object(M.config, "MYSQL_USER", "u"):
+        try:
+            await M.create_pool()
+            raised = None
+        except errors.OperationalError as error:
+            raised = error
+    check(raised is not None and raised.args[0] == 1045, "a refused login (asyncmy's OperationalError 1045) is raised at once")
+
+
+async def cancelled_read():
+    conn = W.make_connection()
+    lock, pool, owner = lock_for(conn)
+    conn.wire.delay = 5
+
+    async def block():
+        async with lock as db:
+            await db.execute("SELECT 1")
+
+    task = asyncio.create_task(block())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    check(sql_batch.connection_closed(conn) and lock.session is None, "a block cancelled mid-read leaves its connection closed (asyncmy's _close_on_cancel), the block over and a ping due")
+    check(pool.freesize == 0 and not pool._used, "asyncmy's pool drops the closed connection instead of keeping it")
+
+    conn = W.make_connection(read_timeout=0.05)
+    lock, pool, owner = lock_for(conn)
+    conn.wire.delay = 5
+    try:
+        async with lock as db:
+            await db.execute("UPDATE t SET a = ?", (1,))
+        raised = None
+    except errors.OperationalError as error:
+        raised = error
+    check(raised is not None and raised.args[0] == 2013 and isinstance(raised, M.BROKEN_CONNECTION), "a write with no answer within read_timeout raises asyncmy's OperationalError 2013, a broken connection")
+    check(sql_batch.connection_closed(conn) and lock.session is None and pool.freesize == 0 and "ROLLBACK" not in conn.wire.trips, "after a read timeout the connection is closed and dropped, the lock is free, a ping is due, and no ROLLBACK is sent on the dead socket")
+
+    # Server hangs up after a write succeeds and before COMMIT: must raise OperationalError 2013 instead of silently dropping the transaction.
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    raised = None
+    try:
+        async with lock as db:
+            await db.execute("UPDATE t SET a = ?", (1,))
+            conn._proto.eof = True
+    except errors.OperationalError as error:
+        raised = error
+    check(raised is not None and raised.args[0] == 2013 and isinstance(raised, M.BROKEN_CONNECTION) and not conn.connected and pool.freesize == 0 and lock.session is None and "COMMIT" not in conn.wire.trips,
+          "a write block whose server hung up before COMMIT raises 2013, closes and drops the connection, and frees the lock")
+
+    # Read-only block whose server hangs up before exit: read succeeded, so no error, but the dead connection is closed and dropped.
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    async with lock as db:
+        await db.execute("SELECT 1")
+        conn._proto.eof = True
+    check(not conn.connected and pool.freesize == 0 and lock.session is None,
+          "a read-only block whose server hung up before exit closes and drops the dead connection cleanly")
+
+    # Cancelled block on a half-closed socket (_stream_broken=True, connected=True) still closes the connection so the pool drops it.
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    try:
+        async with lock as db:
+            await db.execute("SELECT 1")
+            conn._proto.eof = True
+            raise asyncio.CancelledError()
+    except asyncio.CancelledError:
+        pass
+    check(not conn.connected and pool.freesize == 0 and lock.session is None,
+          "a cancelled block on a hung-up socket still closes the connection so the pool drops it instead of keeping it free")
+
+    # SessionPool.__aenter__ bounds its ping(reconnect=True) by PING_TIMEOUT_SECONDS so a silent socket can't hold a block for 60 s.
+    conn = W.make_connection()
+    conn.wire.delay = 5
+    lock, pool, _ = lock_for(conn)
+    lock._broken.add(conn)
+    with mock.patch.object(keep_warm, "PING_TIMEOUT_SECONDS", 0.05):
+        try:
+            async with lock:
+                pass
+            ping_err = None
+        except TimeoutError as error:
+            ping_err = error
+    check(isinstance(ping_err, M.BROKEN_CONNECTION) and not conn.connected and pool.freesize == 0 and lock.session is None,
+          "SessionPool.__aenter__ cuts off a silent ping at PING_TIMEOUT_SECONDS, closes and drops the connection, and opens no block")
+
+
+async def keep_warm_against_recycle():
+    loop = asyncio.get_running_loop()
+    conn = W.make_connection(loop=loop)
+    pool = W.make_pool([conn], recycle=M.RECYCLE_SECONDS)
+    conn._last_usage = loop.time() - (M.RECYCLE_SECONDS + 10)
+    keep_warm.fresh(conn)
+    try:
+        got = await asyncio.wait_for(pool.acquire(), 0.2)
+    except asyncio.TimeoutError:
+        got = None
+    check(got is conn, "a connection marked fresh after a ping is handed out again by asyncmy's pool past the recycle age")
+    if got is not None:
+        pool.release(got)
+    opened = []
+
+    def opener():
+        opened.append(W.make_connection(loop=loop))
+        return opened[-1]
+
+    stale = W.make_connection(loop=loop)
+    pool = W.make_pool([stale], recycle=M.RECYCLE_SECONDS, opener=opener)
+    stale._last_usage = loop.time() - (M.RECYCLE_SECONDS + 10)
+    got = await asyncio.wait_for(pool.acquire(), 1)
+    check(got is not stale and opened == [got] and not stale.connected, "without fresh, asyncmy's pool closes a connection idle past the recycle age and opens a new one")
+
+    conn = W.make_connection()
+    conn._last_usage = 0.0
+    await keep_warm.ping(conn)
+    check(conn._last_usage == 0.0 and conn.wire.trips == ["PING"], "a ping alone doesn't move _last_usage, which is why fresh is needed")
+
+
+async def escaping_and_logger():
+    conn = W.make_connection()
+    cur = conn.cursor()
+    check(cur.mogrify("SELECT %s IN %s", (1, (2, 3))) == "SELECT 1 IN (2,3)", "asyncmy writes a tuple value as a list of values")
+    for value in ([2, 3], {2}, bytearray(b"x")):
+        try:
+            cur.mogrify("SELECT %s", (value,))
+            ok = False
+        except TypeError:
+            ok = True
+        check(ok, f"asyncmy refuses a {type(value).__name__} value (PyMySQL took it), so none may be passed")
+    check(logging.getLogger("asyncmy").level == logging.ERROR, "the asyncmy logger shows only errors, not MySQL's notes")
+    check(issubclass(M.DatabaseError, errors.MySQLError) and M.DatabaseError is errors.MySQLError, "DatabaseError is asyncmy's MySQLError")
+    check(issubclass(errors.OperationalError, M.BROKEN_CONNECTION) or errors.OperationalError in M.BROKEN_CONNECTION, "asyncmy's OperationalError (2013 lost connection, read timeout) counts as a broken connection")
+
+
+def no_old_driver():
+    root = Path(os.getcwd())
+    found = []
+    for path in root.rglob("*.py"):
+        if any(part in (".venv", "venv", ".claude", "__pycache__") for part in path.parts):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            for name in names:
+                if name.split(".")[0] in ("aiomysql", "pymysql"):
+                    found.append(f"{path.relative_to(root)}: {name}")
+    check(not found, f"no WordCounter file imports aiomysql or pymysql ({found})")
+    reqs = (root / "requirements.txt").read_text(encoding="utf-8").lower()
+    check("asyncmy==0.2.18" in reqs and "aiomysql" not in reqs and "pymysql" not in reqs, "requirements.txt pins asyncmy and lists neither aiomysql nor PyMySQL")
+
+
+async def main():
+    await lazy_transactions()
+    await sync_cursor_and_closed()
+    await run_many_on_real_cursor()
+    await pool_flags()
+    await cancelled_read()
+    await keep_warm_against_recycle()
+    await escaping_and_logger()
+    no_old_driver()
+    print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
+    sys.exit(1 if FAILS else 0)
+
+
+asyncio.run(main())

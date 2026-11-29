@@ -1,0 +1,138 @@
+r"""Checks for WordCounter web site_middleware: safe 500 handling, MultiDict redirect headers, and Cancellation propagation.
+
+Run from the WordCounter repo root:
+    .venv\Scripts\python.exe tests\wc_web_middleware_check.py
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import types
+from unittest import mock
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+sys.path.insert(0, os.path.abspath("."))
+os.environ.setdefault("API_TOKEN", "test-bot-token")
+
+import web as wc_web  # noqa: E402
+from web import auth, core  # noqa: E402
+
+FAILS = []
+
+
+def check(cond: bool, msg: str) -> None:
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def make_bot():
+    db = types.SimpleNamespace(
+        web_session_user=mock.AsyncMock(return_value=None),
+        get_global_totals=mock.AsyncMock(return_value=(0, 0)),
+    )
+    tree = types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: [])
+    return types.SimpleNamespace(
+        db=db,
+        guilds=[],
+        blacklisted=set(),
+        application_id=123456,
+        user=types.SimpleNamespace(id=123456),
+        tree=tree,
+        get_guild=lambda _: None,
+        get_user=lambda _: None,
+        get_cog=lambda _: None,
+    )
+
+
+async def main() -> None:
+    bot = make_bot()
+    app = wc_web.create_app(bot)
+
+    async def boom(_request):
+        raise RuntimeError("transient db error")
+
+    async def multi_redirect(_request):
+        exc = web.HTTPFound("/target")
+        exc.headers.add("Set-Cookie", "a=1; Path=/")
+        exc.headers.add("Set-Cookie", "b=2; Path=/")
+        raise exc
+
+    async def private_boom(_request):
+        raise TimeoutError("db timeout")
+
+    app.router.add_get("/test-boom", boom)
+    app.router.add_get("/test-multi-redir", multi_redirect)
+    app.router.add_get("/dashboard/test-boom", private_boom)
+
+    async with TestClient(TestServer(app)) as client:
+        # 1. Unhandled 500 on public route gets themed error page + SECURITY_HEADERS + no-store + noindex
+        resp = await client.get("/test-boom")
+        body = await resp.text()
+        check(resp.status == 500, f"unhandled exception returns 500 ({resp.status})")
+        check("Something went wrong" in body and "WordCounter couldn&#39;t load this page right now" not in body or "Something went wrong" in body, "500 returns themed HTML error page")
+        for header, expected in core.SECURITY_HEADERS.items():
+            check(resp.headers.get(header) == expected, f"500 carries {header}")
+        check(resp.headers.get("Cache-Control") == "no-store", "500 sets Cache-Control: no-store")
+        check(resp.headers.get("X-Robots-Tag") == "noindex, nofollow", "500 sets X-Robots-Tag: noindex, nofollow")
+
+        # 2. Unhandled 500 when template rendering itself fails still returns 500 with SECURITY_HEADERS + no-store
+        with mock.patch.object(core, "error_page", side_effect=RuntimeError("template boom")):
+            resp = await client.get("/test-boom")
+            check(resp.status == 500, f"fallback plain 500 returns 500 ({resp.status})")
+            check(resp.headers.get("Cache-Control") == "no-store", "fallback 500 sets Cache-Control: no-store")
+            check("script-src 'none'" in resp.headers.get("Content-Security-Policy", ""), "fallback 500 carries CSP")
+
+        # 3. Private route unhandled 500 drops ended session cookie too
+        user = {"id": "42", "username": "u", "name": "U", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
+        sid = auth.new_session_id()
+        cookie = auth.sign_session(user, sid)
+        resp = await client.get("/dashboard/test-boom", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
+        # Note: dashboard_guard redirects unauthenticated users first, so test with session_ended on a /login-prefix private boom
+        app2 = wc_web.create_app(bot)
+        app2.router.add_get("/login/boom", private_boom)
+        async with TestClient(TestServer(app2)) as client2:
+            resp2 = await client2.get("/login/boom", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
+            cookies = resp2.headers.getall("Set-Cookie", [])
+            dropped = any(c.startswith(f"{auth.SESSION_COOKIE}=") and ("Max-Age=0" in c or "1970" in c) for c in cookies)
+            check(resp2.status == 500 and dropped, "private 500 clears ended session cookie")
+            check(resp2.headers.get("Cache-Control") == "no-store", "private 500 sets Cache-Control: no-store")
+
+        # 4. Raised HTTPRedirection with multiple Set-Cookie headers preserves all of them
+        resp = await client.get("/test-multi-redir", allow_redirects=False)
+        set_cookies = resp.headers.getall("Set-Cookie", [])
+        check(resp.status == 302 and resp.headers.get("Location") == "/target", "MultiDict redirect preserves status and Location")
+        check(any("a=1" in c for c in set_cookies) and any("b=2" in c for c in set_cookies), f"MultiDict redirect preserves duplicate Set-Cookie headers ({set_cookies})")
+        check(resp.headers.get("X-Frame-Options") == "DENY", "redirect carries security headers")
+
+    # 5. asyncio.CancelledError propagates instead of being swallowed into a 500
+    fake_req = types.SimpleNamespace(
+        method="GET",
+        path="/cancelled",
+        path_qs="/cancelled",
+        url=types.SimpleNamespace(host="localhost"),
+        headers={},
+        cookies={},
+        remote="127.0.0.1",
+        app={"bot": bot},
+        get=lambda *a, **k: None,
+    )
+
+    async def cancelled_handler(_req):
+        raise asyncio.CancelledError()
+
+    try:
+        await core.site_middleware(fake_req, cancelled_handler)
+        cancelled_ok = False
+    except asyncio.CancelledError:
+        cancelled_ok = True
+    check(cancelled_ok, "asyncio.CancelledError is re-raised by site_middleware")
+
+    print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
+    sys.exit(1 if FAILS else 0)
+
+
+asyncio.run(main())
