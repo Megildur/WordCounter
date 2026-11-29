@@ -328,16 +328,33 @@ class HelpCog(commands.Cog, name="Help"):
         if not await can_attach(interaction, "Can't post the card here"):
             return
         channel = interaction.channel
-        # The owner's ad is posted as WordCounter, without the "used /ad" header, in a server channel WordCounter is in (as Botzilla's /ad does). The cached owner IDs are read first, so a cold start never waits on fetch_application_info past Discord's 3 seconds.
-        direct = interaction.guild is not None and isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)) and await self._is_owner(interaction.user)
+        # The owner's ad is posted as WordCounter, without the "used /ad" header, in a server channel WordCounter is actually in (as Botzilla's /ad does). The cached owner IDs are read first, so a cold start never waits on fetch_application_info past Discord's 3 seconds.
+        in_server = interaction.guild is not None and self.bot.get_guild(interaction.guild.id) is not None
+        direct = in_server and isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)) and await self._is_owner(interaction.user)
         if not direct:
             await interaction.response.send_message(
                 view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
             )
             return
+        perms = interaction.app_permissions
+        send_attr = "send_messages_in_threads" if isinstance(channel, discord.Thread) else "send_messages"
+        send_label = "Send Messages in Threads" if isinstance(channel, discord.Thread) else "Send Messages"
+        missing = [label for attr, label in (("view_channel", "View Channel"), (send_attr, send_label)) if not getattr(perms, attr, True)]
+        if missing:
+            await interaction.response.send_message(
+                view=error_view(f"WordCounter needs **{', '.join(missing)}** in this channel to post the ad directly.", title="Missing permission"),
+                ephemeral=True,
+            )
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             await channel.send(view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                view=error_view("WordCounter doesn't have permission to post in this channel.", title="Missing permission"),
+                ephemeral=True,
+            )
+            return
         except discord.HTTPException:
             log.warning("Could not post the ad in %s", channel.id, exc_info=True)
             await interaction.followup.send(view=error_view("Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"), ephemeral=True)
@@ -350,9 +367,9 @@ class HelpCog(commands.Cog, name="Help"):
         if self.bot.owner_id:
             return user.id == self.bot.owner_id
         try:
-            return await asyncio.wait_for(self.bot.is_owner(user), timeout=1.0)
-        except asyncio.TimeoutError:
-            log.debug("Timed out checking the bot owner before /ad answered")
+            return bool(await asyncio.wait_for(self.bot.is_owner(user), timeout=1.0))
+        except Exception:
+            log.debug("Owner lookup failed before /ad answered", exc_info=True)
             return False
 
     @commands.Cog.listener()

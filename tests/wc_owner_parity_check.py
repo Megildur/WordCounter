@@ -35,12 +35,12 @@ def texts(view):
 class Interaction:
     """A press that records how it was answered: defers, follow-ups and edits, each with whether it was private."""
 
-    def __init__(self, user_id=1, guild=True, channel=None, attach=True):
+    def __init__(self, user_id=1, guild=True, channel=None, attach=True, send=True, thread_send=True, view_channel=True):
         self.user = types.SimpleNamespace(id=user_id, timed_out_until=None, is_timed_out=lambda: False)
         self.guild = types.SimpleNamespace(id=GUILD, name="Lab") if guild else None
         self.channel = channel
         self.permissions = types.SimpleNamespace(administrator=True)
-        self.app_permissions = types.SimpleNamespace(attach_files=attach)
+        self.app_permissions = types.SimpleNamespace(attach_files=attach, send_messages=send, send_messages_in_threads=thread_send, view_channel=view_channel)
         self.deferred, self.sent, self.edits, self.messages, self.deleted = [], [], [], [], 0
         self.response = types.SimpleNamespace(defer=self._defer, send_message=self._send_message, is_done=lambda: bool(self.deferred or self.messages))
         self.followup = types.SimpleNamespace(send=self._followup)
@@ -113,9 +113,10 @@ async def owner_commands_are_private():
         ext = Interaction()
         await OC.OwnerCog.ext.callback(cog, ext, "reload", "cogs.help")
         check(ext.deferred == [True] and ext.sent[-1].get("ephemeral") and loaded == ["cogs.help"], "/owner ext answers privately")
-        refused = Interaction()
-        await OC.OwnerCog.ext.callback(cog, refused, "unload", "OwnerCommands")
-        check(refused.sent[-1].get("ephemeral") and "Use `reload` instead" in texts(refused.sent[-1]["view"]), "unloading OwnerCommands is refused, privately")
+        for variant in ("OwnerCommands", "ownercommands", " OwnerCommands "):
+            refused = Interaction()
+            await OC.OwnerCog.ext.callback(cog, refused, "unload", variant)
+            check(refused.sent[-1].get("ephemeral") and "Use `reload` instead" in texts(refused.sent[-1]["view"]), f"unloading {variant!r} is refused, privately")
         everything = Interaction()
         await OC.OwnerCog.cogs.callback(cog, everything)
         check(everything.deferred == [True] and everything.sent[-1].get("ephemeral"), "/owner cogs answers privately")
@@ -193,7 +194,14 @@ async def ad_posts_as_wordcounter_for_the_owner():
         async def send(self, **kw):
             posted.append(kw)
 
-    owner = types.SimpleNamespace(owner_ids={1}, owner_id=None, user=types.SimpleNamespace(id=99))
+    class Thread(discord.Thread):
+        def __init__(self):
+            self.id = 10
+
+        async def send(self, **kw):
+            posted.append(kw)
+
+    owner = types.SimpleNamespace(owner_ids={1}, owner_id=None, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object())
     cog = H.HelpCog(owner)
     with mock.patch.object(H, "AdvertisementView", lambda bot: discord.ui.LayoutView()):
         mine = Interaction(user_id=1, channel=Channel())
@@ -202,9 +210,27 @@ async def ad_posts_as_wordcounter_for_the_owner():
         await H.HelpCog.ad_command.callback(cog, theirs)
         in_dm = Interaction(user_id=1, guild=False, channel=None)
         await H.HelpCog.ad_command.callback(cog, in_dm)
+        no_send = Interaction(user_id=1, channel=Channel(), send=False)
+        await H.HelpCog.ad_command.callback(cog, no_send)
+        no_thread = Interaction(user_id=1, channel=Thread(), thread_send=False)
+        await H.HelpCog.ad_command.callback(cog, no_thread)
+        user_install_cog = H.HelpCog(types.SimpleNamespace(owner_ids={1}, owner_id=None, user=types.SimpleNamespace(id=99), get_guild=lambda gid: None))
+        outside = Interaction(user_id=1, channel=Channel())
+        await H.HelpCog.ad_command.callback(user_install_cog, outside)
+
+        async def broken_owner(_user):
+            raise RuntimeError("application_info failed")
+
+        failing_cog = H.HelpCog(types.SimpleNamespace(owner_ids=set(), owner_id=None, is_owner=broken_owner, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object()))
+        fallback = Interaction(user_id=1, channel=Channel())
+        await H.HelpCog.ad_command.callback(failing_cog, fallback)
     check(len(posted) == 1 and mine.deferred == [True] and mine.sent[-1].get("ephemeral") and "Ad posted" in texts(mine.sent[-1]["view"]), "the owner's /ad is posted in the channel as WordCounter, with a private note")
     check(theirs.messages and not theirs.deferred and "file" in theirs.messages[0], "anyone else's /ad is their own reply, as before")
     check(in_dm.messages and len(posted) == 1, "outside a server the owner's /ad is a plain reply too")
+    check(no_send.messages and no_send.messages[0].get("ephemeral") and "Send Messages" in texts(no_send.messages[0]["view"]) and len(posted) == 1, "owner direct-post refuses privately when Send Messages is missing")
+    check(no_thread.messages and no_thread.messages[0].get("ephemeral") and "Send Messages in Threads" in texts(no_thread.messages[0]["view"]) and len(posted) == 1, "owner direct-post in a thread refuses privately when Send Messages in Threads is missing")
+    check(outside.messages and not outside.deferred and len(posted) == 1, "owner /ad in a user-install guild WordCounter isn't in replies normally without channel.send")
+    check(fallback.messages and not fallback.deferred and len(posted) == 1, "a failing owner lookup falls back to a normal reply instead of crashing /ad")
     check(H.HelpCog.ad_command.name == "ad", "the command is named /ad")
 
 

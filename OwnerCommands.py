@@ -345,7 +345,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if not await self._admin_only(interaction):
             return
         await interaction.response.defer(ephemeral=True)
-        if action == "unload" and extension == "OwnerCommands":
+        if action == "unload" and extension.strip().lower() == __name__.lower():
             await interaction.followup.send(
                 view=create_v2_view(
                     "Couldn't unload `OwnerCommands`",
