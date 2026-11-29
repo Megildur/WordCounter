@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, SUCCESS_COLOR, can_attach, create_v2_container, create_v2_view, error_view, make_button
+from cogs.utils.components import BRAND_COLOR, can_attach, create_v2_container, make_button
 from cogs.utils.config import BOTZILLA_URL, PRIVACY_URL, SITE_URL, SUPPORT_EMAIL, SUPPORT_URL, TERMS_URL, invite_url
 from cogs.utils.jar import SPAM_NOTE
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
@@ -316,7 +316,7 @@ class HelpCog(commands.Cog, name="Help"):
         name="ad",
         description="Post a card about WordCounter with invite links",
         extras={
-            "details": "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. It's your reply to the command, so Discord shows who posted it; WordCounter's owner posts it as WordCounter instead. Nobody is pinged.",
+            "details": "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. It's your reply to the command, so Discord shows who posted it. Nobody is pinged.",
             "bot_perms": (
                 "Attach Files, for the poster"
             ),
@@ -327,50 +327,10 @@ class HelpCog(commands.Cog, name="Help"):
     async def ad_command(self, interaction: discord.Interaction) -> None:
         if not await can_attach(interaction, "Can't post the card here"):
             return
-        channel = interaction.channel
-        # The owner's ad is posted as WordCounter, without the "used /ad" header, in a server channel WordCounter is actually in (as Botzilla's /ad does). The cached owner IDs are read first, so a cold start never waits on fetch_application_info past Discord's 3 seconds.
-        in_server = interaction.guild is not None and self.bot.get_guild(interaction.guild.id) is not None
-        direct = in_server and isinstance(channel, (discord.TextChannel, discord.Thread, discord.VoiceChannel)) and await self._is_owner(interaction.user)
-        if not direct:
-            await interaction.response.send_message(
-                view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
-            )
-            return
-        perms = interaction.app_permissions
-        send_attr = "send_messages_in_threads" if isinstance(channel, discord.Thread) else "send_messages"
-        send_label = "Send Messages in Threads" if isinstance(channel, discord.Thread) else "Send Messages"
-        missing = [label for attr, label in (("view_channel", "View Channel"), (send_attr, send_label)) if not getattr(perms, attr, True)]
-        if missing:
-            await interaction.response.send_message(
-                view=error_view(f"WordCounter needs **{', '.join(missing)}** in this channel to post the ad directly.", title="Missing permission"),
-                ephemeral=True,
-            )
-            return
-        await interaction.response.defer(ephemeral=True)
-        try:
-            await channel.send(view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS)
-        except discord.Forbidden:
-            await interaction.followup.send(
-                view=error_view("WordCounter doesn't have permission to post in this channel.", title="Missing permission"),
-                ephemeral=True,
-            )
-            return
-        except discord.HTTPException:
-            log.warning("Could not post the ad in %s", channel.id, exc_info=True)
-            await interaction.followup.send(view=error_view("Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"), ephemeral=True)
-            return
-        await interaction.followup.send(view=create_v2_view("Ad posted", f"Posted in {channel.mention}.", color=SUCCESS_COLOR), ephemeral=True)
-
-    async def _is_owner(self, user: discord.abc.User) -> bool:
-        if self.bot.owner_ids:
-            return user.id in self.bot.owner_ids
-        if self.bot.owner_id:
-            return user.id == self.bot.owner_id
-        try:
-            return bool(await asyncio.wait_for(self.bot.is_owner(user), timeout=1.0))
-        except Exception:
-            log.debug("Owner lookup failed before /ad answered", exc_info=True)
-            return False
+        # Everyone's ad, the owner's included, is their own public reply (as Botzilla's /ad is): Discord shows who used /ad, the server's Use Application Commands setting decides who may, and WordCounter never posts in the channel on someone's behalf, so nobody can use it to get past a channel's Send Messages lock.
+        await interaction.response.send_message(
+            view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
+        )
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:

@@ -1,9 +1,10 @@
-r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad posts as WordCounter only for the bot owner.
+r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same public reply for everyone, the bot owner included, never a post WordCounter makes in the channel itself.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_owner_parity_check.py
 """
 import asyncio
+import inspect
 import os
 import sys
 import types
@@ -183,12 +184,11 @@ async def blacklist_pages_fit():
     check(OC.blacklist_pages(lines) == [["x" * 5000], ["short"]], "one line longer than the budget gets a page of its own")
 
 
-async def ad_posts_as_wordcounter_for_the_owner():
+async def ad_is_everyones_own_reply():
     posted = []
 
     class Channel(discord.TextChannel):
         def __init__(self):
-            # TextChannel.mention is worked out from the id.
             self.id = 9
 
         async def send(self, **kw):
@@ -201,36 +201,35 @@ async def ad_posts_as_wordcounter_for_the_owner():
         async def send(self, **kw):
             posted.append(kw)
 
-    owner = types.SimpleNamespace(owner_ids={1}, owner_id=None, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object())
-    cog = H.HelpCog(owner)
+    looked_up = []
+
+    async def is_owner(user):
+        looked_up.append(user.id)
+        raise RuntimeError("application_info failed")
+
+    def bot(in_guild=True):
+        return types.SimpleNamespace(owner_ids={1}, owner_id=1, is_owner=is_owner, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object() if in_guild else None)
+
+    cases = {
+        "the owner in a server channel": (bot(), Interaction(user_id=1, channel=Channel())),
+        "anyone else in a server channel": (bot(), Interaction(user_id=2, channel=Channel())),
+        "the owner in a thread": (bot(), Interaction(user_id=1, channel=Thread())),
+        "a DM": (bot(), Interaction(user_id=2, guild=False, channel=None)),
+        "a user-install server WordCounter isn't in": (bot(in_guild=False), Interaction(user_id=1, channel=Channel())),
+        "a channel where WordCounter can't send or see": (bot(), Interaction(user_id=2, channel=Channel(), send=False, thread_send=False, view_channel=False)),
+    }
     with mock.patch.object(H, "AdvertisementView", lambda bot: discord.ui.LayoutView()):
-        mine = Interaction(user_id=1, channel=Channel())
-        await H.HelpCog.ad_command.callback(cog, mine)
-        theirs = Interaction(user_id=2, channel=Channel())
-        await H.HelpCog.ad_command.callback(cog, theirs)
-        in_dm = Interaction(user_id=1, guild=False, channel=None)
-        await H.HelpCog.ad_command.callback(cog, in_dm)
-        no_send = Interaction(user_id=1, channel=Channel(), send=False)
-        await H.HelpCog.ad_command.callback(cog, no_send)
-        no_thread = Interaction(user_id=1, channel=Thread(), thread_send=False)
-        await H.HelpCog.ad_command.callback(cog, no_thread)
-        user_install_cog = H.HelpCog(types.SimpleNamespace(owner_ids={1}, owner_id=None, user=types.SimpleNamespace(id=99), get_guild=lambda gid: None))
-        outside = Interaction(user_id=1, channel=Channel())
-        await H.HelpCog.ad_command.callback(user_install_cog, outside)
-
-        async def broken_owner(_user):
-            raise RuntimeError("application_info failed")
-
-        failing_cog = H.HelpCog(types.SimpleNamespace(owner_ids=set(), owner_id=None, is_owner=broken_owner, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object()))
-        fallback = Interaction(user_id=1, channel=Channel())
-        await H.HelpCog.ad_command.callback(failing_cog, fallback)
-    check(len(posted) == 1 and mine.deferred == [True] and mine.sent[-1].get("ephemeral") and "Ad posted" in texts(mine.sent[-1]["view"]), "the owner's /ad is posted in the channel as WordCounter, with a private note")
-    check(theirs.messages and not theirs.deferred and "file" in theirs.messages[0], "anyone else's /ad is their own reply, as before")
-    check(in_dm.messages and len(posted) == 1, "outside a server the owner's /ad is a plain reply too")
-    check(no_send.messages and no_send.messages[0].get("ephemeral") and "Send Messages" in texts(no_send.messages[0]["view"]) and len(posted) == 1, "owner direct-post refuses privately when Send Messages is missing")
-    check(no_thread.messages and no_thread.messages[0].get("ephemeral") and "Send Messages in Threads" in texts(no_thread.messages[0]["view"]) and len(posted) == 1, "owner direct-post in a thread refuses privately when Send Messages in Threads is missing")
-    check(outside.messages and not outside.deferred and len(posted) == 1, "owner /ad in a user-install guild WordCounter isn't in replies normally without channel.send")
-    check(fallback.messages and not fallback.deferred and len(posted) == 1, "a failing owner lookup falls back to a normal reply instead of crashing /ad")
+        for label, (owner_bot, press) in cases.items():
+            await H.HelpCog.ad_command.callback(H.HelpCog(owner_bot), press)
+            reply = press.messages[0] if press.messages else {}
+            check(len(press.messages) == 1 and not press.deferred and not press.sent and not reply.get("ephemeral") and reply.get("file") is not None and reply.get("allowed_mentions") is H.NO_PINGS, f"/ad in {label} is the user's own public reply with the poster, pinging nobody")
+        refused = Interaction(user_id=1, channel=Channel(), attach=False)
+        await H.HelpCog.ad_command.callback(H.HelpCog(bot()), refused)
+    check(refused.messages and refused.messages[0].get("ephemeral") and "file" not in refused.messages[0], "without Attach Files, /ad is refused privately, the owner's too")
+    check(not posted, f"WordCounter never posts the ad in the channel itself, for anyone ({len(posted)} posts)")
+    check(not looked_up, f"/ad never asks who the bot owner is ({looked_up})")
+    source = inspect.getsource(H.HelpCog.ad_command.callback)
+    check("channel.send" not in source and "is_owner" not in source and "owner_id" not in source, "the /ad handler has no channel post and no owner branch")
     check(H.HelpCog.ad_command.name == "ad", "the command is named /ad")
 
 
@@ -239,7 +238,7 @@ async def main():
     await extensions_listed_off_the_loop()
     await export_is_private_by_default()
     await blacklist_pages_fit()
-    await ad_posts_as_wordcounter_for_the_owner()
+    await ad_is_everyones_own_reply()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0
 

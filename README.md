@@ -61,7 +61,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 | Command | Who can use it | What it does |
 | :--- | :--- | :--- |
 | `/help [ephemeral]` | Everyone | A guide to every command, opening on a pixel-art banner, with invite links. Needs Attach Files where it's used. |
-| `/ad` | Everyone | Posts a card about WordCounter with its pixel-art poster and invite links (WordCounter's owner posts it as WordCounter). Needs Attach Files where it's used. |
+| `/ad` | Everyone | Posts a card about WordCounter with its pixel-art poster and invite links, as the user's own reply, so Discord shows who posted it. Needs Attach Files where it's used. |
 | `/leaderboard [channel]` | Everyone | Leaderboards for words, messages, attachments, emojis, keywords and swears, with the top three on a pixel-art podium. Needs Attach Files. |
 | `/stats user [member]` | Everyone | Your stats card, or a member's (their words on WordCounter's flip counter), totals and monthly and per-channel history. Needs Attach Files. |
 | `/keyword list` | Everyone | The keywords this server tracks. |
