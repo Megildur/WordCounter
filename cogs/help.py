@@ -30,8 +30,10 @@ AD_DETAILS = (
     "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. "
     "In a server WordCounter is in, WordCounter posts the card in the channel itself, without the \"used /ad\" line, and tells only you that it's up. You need Send Messages (Send Messages in Threads in a thread) and Attach Files in that channel yourself, so nobody can use it to post where they couldn't, and a timed-out member can't use it. "
     "In a DM, a group DM or a server that only has your user-installed WordCounter, it can't post on its own, so the card is your reply to the command and Discord shows who posted it. "
-    "It can be posted once a minute in each channel. Nobody is pinged."
+    "It can be posted once a minute in each channel, and a try that's refused or doesn't go out doesn't count. Nobody is pinged."
 )
+# Each channel's /ad turn. It is taken by hand once every check has passed (a cooldown decorator runs before them), so a refused or failed try doesn't use up the channel's minute; reading the mapping drops every channel whose minute is over, so it only holds channels used in the last minute.
+AD_COOLDOWNS = commands.CooldownMapping.from_cooldown(1, AD_COOLDOWN, lambda interaction: interaction.channel_id)
 
 # (file in assets/, filename it is attached under, alt text).
 Picture = Tuple[str, str, str]
@@ -208,6 +210,19 @@ def ad_refusal(interaction: discord.Interaction) -> Optional[Tuple[str, str]]:
     return None
 
 
+def take_ad_turn(interaction: discord.Interaction) -> app_commands.Cooldown:
+    """Takes this channel's /ad turn and returns its bucket, to `reset()` when the card doesn't go out.
+
+    Raises CommandOnCooldown, which Errors.py answers like any command's cooldown, while the channel's minute isn't over. Timed by when Discord made the interaction, as discord.py's cooldown decorator is.
+    """
+    now = interaction.created_at.timestamp()
+    bucket = AD_COOLDOWNS.get_bucket(interaction, now)
+    retry_after = bucket.update_rate_limit(now)
+    if retry_after:
+        raise app_commands.CommandOnCooldown(bucket, retry_after)
+    return bucket
+
+
 def picture_file(picture: Picture) -> discord.File:
     """Builds a new discord.File from cached banner bytes. Make one for each message, because a File is used up once it has been sent."""
     name, filename, _ = picture
@@ -356,34 +371,47 @@ class HelpCog(commands.Cog, name="Help"):
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.checks.cooldown(1, AD_COOLDOWN, key=lambda i: i.channel_id)
     async def ad_command(self, interaction: discord.Interaction) -> None:
         if not await can_attach(interaction, "Can't post the card here"):
             return
         channel = interaction.channel
         # Only a server WordCounter is really in has a channel it can post in on its own (a user-installed command in another server gets a stand-in guild); in a DM, a group DM or such a server the card is the user's own reply, which Discord's own rules govern.
         if not (self.bot.get_guild(interaction.guild_id or 0) is not None and isinstance(channel, discord.abc.Messageable)):
-            await interaction.response.send_message(
-                view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
-            )
+            turn = take_ad_turn(interaction)
+            posted = False
+            try:
+                await interaction.response.send_message(
+                    view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
+                )
+                posted = True
+            finally:
+                if not posted:
+                    turn.reset()
             return
         refusal = ad_refusal(interaction)
         if refusal is not None:
             await interaction.response.send_message(view=error_view(refusal[1], title=refusal[0]), ephemeral=True)
             return
-        # Deferred privately so the only answer the invoker sees is the private confirmation, never a "used /ad" reply.
-        await interaction.response.defer(ephemeral=True)
+        turn = take_ad_turn(interaction)
+        posted = False
         try:
-            await channel.send(view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS)
-        except discord.Forbidden:
-            await interaction.followup.send(
-                view=error_view("WordCounter doesn't have permission to post in this channel.", title="Missing permission"), ephemeral=True,
-            )
-            return
-        except discord.HTTPException:
-            log.warning("Could not post the ad in %s", interaction.channel_id, exc_info=True)
-            await interaction.followup.send(view=error_view("Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"), ephemeral=True)
-            return
+            # Deferred privately so the only answer the invoker sees is the private confirmation, never a "used /ad" reply.
+            await interaction.response.defer(ephemeral=True)
+            try:
+                await channel.send(view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS)
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    view=error_view("WordCounter doesn't have permission to post in this channel.", title="Missing permission"), ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                log.warning("Could not post the ad in %s", interaction.channel_id, exc_info=True)
+                await interaction.followup.send(view=error_view("Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"), ephemeral=True)
+                return
+            posted = True
+        finally:
+            if not posted:
+                turn.reset()
         await interaction.followup.send(view=create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR), ephemeral=True)
 
     @commands.Cog.listener()

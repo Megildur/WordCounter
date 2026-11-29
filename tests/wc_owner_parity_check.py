@@ -1,4 +1,4 @@
-r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel.
+r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel, where a refused or failed try doesn't count.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_owner_parity_check.py
@@ -22,6 +22,7 @@ from cogs.utils import blacklist  # noqa: E402
 
 FAILS = []
 GUILD = 555555555555555555
+START = discord.utils.utcnow()
 
 
 def check(cond, msg):
@@ -37,7 +38,7 @@ def texts(view):
 class Interaction:
     """A press that records how it was answered: defers, follow-ups and edits, each with whether it was private."""
 
-    def __init__(self, user_id=1, guild=True, channel=None, attach=True, send=True, thread_send=True, view_channel=True, member=None, timed_out=False):
+    def __init__(self, user_id=1, guild=True, channel=None, attach=True, send=True, thread_send=True, view_channel=True, member=None, timed_out=False, at=0.0):
         self.user = types.SimpleNamespace(id=user_id, timed_out_until=None, is_timed_out=lambda: timed_out)
         self.guild = types.SimpleNamespace(id=GUILD, name="Lab") if guild else None
         self.guild_id = GUILD if guild else None
@@ -48,6 +49,9 @@ class Interaction:
         self.deferred, self.sent, self.edits, self.messages, self.deleted = [], [], [], [], 0
         self.response = types.SimpleNamespace(defer=self._defer, send_message=self._send_message, is_done=lambda: bool(self.deferred or self.messages))
         self.followup = types.SimpleNamespace(send=self._followup)
+        # When Discord made the interaction, `at` seconds after START: what the /ad cooldown is timed by.
+        self.created_at = START + datetime.timedelta(seconds=at)
+        self.cooldown = None
 
     async def _defer(self, ephemeral=False, **kw):
         self.deferred.append(ephemeral)
@@ -218,8 +222,16 @@ async def ad_posts_standalone():
 
     can_post = discord.Permissions(view_channel=True, send_messages=True, attach_files=True)
 
-    async def run(press, owner_bot=None):
-        await H.HelpCog.ad_command.callback(H.HelpCog(owner_bot or bot()), press)
+    async def run(press, owner_bot=None, keep_turns=False):
+        # The command's checks, then its callback, as discord.py runs them; every channel's turn is free first unless `keep_turns`.
+        if not keep_turns:
+            H.AD_COOLDOWNS._cache.clear()
+        try:
+            for predicate in H.HelpCog.ad_command.checks:
+                await predicate(press)
+            await H.HelpCog.ad_command.callback(H.HelpCog(owner_bot or bot()), press)
+        except discord.app_commands.CommandOnCooldown as error:
+            press.cooldown = error
         return press
 
     def posted_standalone(press, channel):
@@ -289,25 +301,66 @@ async def ad_posts_standalone():
         press = await run(Interaction(user_id=2, guild=False, channel=None, attach=False))
         check(press.messages and press.messages[0].get("ephemeral") and "file" not in press.messages[0], "in a DM without Attach Files it is refused privately")
 
-    # The cooldown is discord.py's own check on the command, one post a minute per channel whoever asks; the tree's error handler answers it.
-    checks = H.HelpCog.ad_command.checks
-    start = discord.utils.utcnow()
+    # One post a minute per channel, whoever asks, taken only once every check has passed and given back when the card doesn't go out; the tree's error handler answers it.
+    check(not H.HelpCog.ad_command.checks, "/ad has no cooldown decorator, which would take the channel's minute before the permission checks run")
+    with mock.patch.object(H, "AdvertisementView", lambda bot: discord.ui.LayoutView()):
+        def ok(press, channel):
+            return posted_standalone(press, channel) and press.cooldown is None
 
-    async def allowed(channel_id, user_id, later=0.0):
-        press = types.SimpleNamespace(channel_id=channel_id, user=types.SimpleNamespace(id=user_id), created_at=start + datetime.timedelta(seconds=later), command=H.HelpCog.ad_command)
+        for label, kw in (("a timed-out member", {"member": can_post, "timed_out": True}), ("a member without Send Messages", {"member": discord.Permissions(view_channel=True, attach_files=True)}),
+                          ("a member without Attach Files", {"member": discord.Permissions(view_channel=True, send_messages=True)}),
+                          ("a channel where WordCounter can't see", {"member": can_post, "view_channel": False}),
+                          ("a channel where WordCounter can't attach", {"member": can_post, "attach": False})):
+            refused_try = await run(Interaction(user_id=2, channel=Channel(30), **kw))
+            channel = Channel(30)
+            after = await run(Interaction(user_id=3, channel=channel, member=can_post, at=1), keep_turns=True)
+            check(refused_try.cooldown is None and ok(after, channel), f"a refused /ad from {label} doesn't use the channel's minute: a member who may post gets it posted right after")
+        for label, error in (("Forbidden", discord.Forbidden(types.SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")),
+                             ("server error", discord.HTTPException(types.SimpleNamespace(status=500, reason="Server Error"), "boom"))):
+            failed = await run(Interaction(user_id=2, channel=Channel(31, fail=error), member=can_post))
+            channel = Channel(31)
+            after = await run(Interaction(user_id=2, channel=channel, member=can_post, at=1), keep_turns=True)
+            check(failed.cooldown is None and ok(after, channel), f"a post Discord refused ({label}) gives the channel's turn back, so a retry isn't locked out for a minute")
+
+        channel = Channel(32)
+        first = await run(Interaction(user_id=2, channel=channel, member=can_post))
+        again_channel = Channel(32)
+        again = await run(Interaction(user_id=1, channel=again_channel, member=can_post, at=5), keep_turns=True)
+        check(ok(first, channel) and isinstance(again.cooldown, discord.app_commands.CommandOnCooldown) and not again_channel.posted and not again.response.is_done(),
+              "two posts in the same channel within a minute: the second is on cooldown, whoever runs it, and the command posts and answers nothing itself")
+        check(H.AD_COOLDOWN == 60 and isinstance(again.cooldown, discord.app_commands.CommandOnCooldown) and 50 < again.cooldown.retry_after <= 60,
+              f"the cooldown is {H.AD_COOLDOWN} seconds, counted from the post ({getattr(again.cooldown, 'retry_after', None)})")
+        other_channel, later_channel = Channel(33), Channel(32)
+        other = await run(Interaction(user_id=2, channel=other_channel, member=can_post, at=6), keep_turns=True)
+        later = await run(Interaction(user_id=2, channel=later_channel, member=can_post, at=H.AD_COOLDOWN + 1), keep_turns=True)
+        check(ok(other, other_channel) and ok(later, later_channel), "another channel is not held up, and the channel is free again after a minute")
+        last_channel = Channel(37)
+        last = await run(Interaction(user_id=2, channel=last_channel, member=can_post, at=10 * H.AD_COOLDOWN), keep_turns=True)
+        check(ok(last, last_channel) and list(H.AD_COOLDOWNS._cache) == [37], f"channels whose minute is over are dropped, so the map only holds the last minute's ({list(H.AD_COOLDOWNS._cache)})")
+
+        shared = Channel(34)
+        H.AD_COOLDOWNS._cache.clear()
+        presses = await asyncio.gather(*(run(Interaction(user_id=2, channel=shared, member=can_post), keep_turns=True) for _ in range(2)))
+        check(len(shared.posted) == 1 and sum(p.cooldown is not None for p in presses) == 1, "two /ad at the same moment in one channel post once: the turn is taken before the first await")
+
+        dm_first = await run(Interaction(user_id=2, guild=False, channel=None))
+        dm_again = await run(Interaction(user_id=2, guild=False, channel=None, at=5), keep_turns=True)
+        check(dm_first.cooldown is None and len(dm_first.messages) == 1 and isinstance(dm_again.cooldown, discord.app_commands.CommandOnCooldown) and not dm_again.messages,
+              "in a DM the minute counts too")
+
+        class Refused(Interaction):
+            async def _send_message(self, **kw):
+                raise discord.HTTPException(types.SimpleNamespace(status=500, reason="Server Error"), "boom")
         try:
-            for predicate in checks:
-                await predicate(press)
-            return True
-        except discord.app_commands.CommandOnCooldown as error:
-            return error
+            await run(Refused(user_id=2, guild=False, channel=None))
+            raised = False
+        except discord.HTTPException:
+            raised = True
+        dm_after = await run(Interaction(user_id=2, guild=False, channel=None, at=1), keep_turns=True)
+        check(raised and dm_after.cooldown is None and len(dm_after.messages) == 1, "a DM reply Discord refused gives the turn back too, and the error still reaches the error handler")
 
-    first, again, other_user = await allowed(901, 1), await allowed(901, 1, 5), await allowed(901, 2, 10)
-    check(len(checks) == 1 and first is True and isinstance(again, discord.app_commands.CommandOnCooldown) and isinstance(other_user, discord.app_commands.CommandOnCooldown), "a second /ad in the same channel within a minute is on cooldown, whoever runs it")
-    check(await allowed(902, 1, 10) is True and await allowed(901, 3, H.AD_COOLDOWN + 1) is True, "another channel is not held up, and the channel is free again after a minute")
-    check(H.AD_COOLDOWN == 60 and isinstance(again, discord.app_commands.CommandOnCooldown) and 50 < again.retry_after <= 60, f"the cooldown is {H.AD_COOLDOWN} seconds ({getattr(again, 'retry_after', None)})")
     import Errors
-    title, description, _ = Errors.format_error_details(again)
+    title, description, _ = Errors.format_error_details(again.cooldown)
     check(title == "Slow down" and "Try again in" in description, "the error handler answers the cooldown with a plain Slow down notice")
 
     check(not looked_up, f"/ad never asks who the bot owner is ({looked_up})")
