@@ -268,7 +268,7 @@ def no_old_driver():
     root = Path(os.getcwd())
     found = []
     for path in root.rglob("*.py"):
-        if any(part in (".venv", "venv", ".claude", "__pycache__") for part in path.parts):
+        if any(part.startswith(".") or part in ("venv", "__pycache__") for part in path.relative_to(root).parts):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
         for node in ast.walk(tree):

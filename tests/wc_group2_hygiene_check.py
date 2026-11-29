@@ -42,7 +42,7 @@ def check_requirements() -> None:
     local = {p.stem for p in ROOT.glob("*.py")} | {p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith(".")}
     direct = set()
     for p in ROOT.rglob("*.py"):
-        if any(part in {".git", "venv", ".venv", ".claude", "__pycache__", "tools", "tests"} for part in p.parts):
+        if any(part.startswith(".") or part in {"venv", "__pycache__", "tools", "tests"} for part in p.relative_to(ROOT).parts):
             continue
         tree = ast.parse(p.read_text(encoding="utf-8-sig"))
         for node in ast.walk(tree):
