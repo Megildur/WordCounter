@@ -156,8 +156,33 @@ def session_lock_check():
     check(ensure.count("await ") == 1 and "if self.pool is None:" in ensure, "ensure_connected only waits when the pool isn't open yet")
 
 
+async def cancel_restores_buffer():
+    db = D.WordCounterDatabase(bot=None)
+    db._activity.add(("server", (1, 2)), 7)
+
+    class CancelConn:
+        connected = True
+
+        async def rollback(self):
+            raise asyncio.CancelledError("second cancel during rollback")
+
+    class CancelSession:
+        connection = CancelConn()
+
+        async def run_many(self, statements):
+            raise asyncio.CancelledError("cancelled mid-write")
+
+    cancelled = False
+    try:
+        await db.flush_into(CancelSession())
+    except asyncio.CancelledError:
+        cancelled = True
+    check(cancelled and db._activity.count == 1, f"a cancelled flush restores its batch even if rollback would cancel too (count={db._activity.count})")
+
+
 async def main():
     await runtime_checks()
+    await cancel_restores_buffer()
     static_checks()
     session_lock_check()
 

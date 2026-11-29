@@ -839,15 +839,17 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             committing = True
             await self._commit_batch(session)
         except BaseException as error:
-            await self._rollback(session)
+            if not committing and (not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION)):
+                # A lost connection, or a task that was cancelled: nothing is wrong with the counts, so put them back before any rollback await that could itself be cancelled.
+                self._activity.restore(taken)
+            if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
+                await self._rollback(session)
             if committing:
                 # Whether the server had already committed when this failed can't be known, and putting the batch back could count it twice. Writing each message on its own never wrote one twice either, so it is dropped and said so.
                 if isinstance(error, Exception):
                     log.error("Waiting counts may not have been saved: the commit failed and its outcome isn't known, so they are not written again: %s", _error_summary(error))
                 raise
             if not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
-                # A lost connection, or a task that was cancelled: nothing is wrong with the counts, so they all wait for the next try.
-                self._activity.restore(taken)
                 raise
             # The database refused something in the batch (a value out of range, or a mistake in the code). Holding the whole batch back would make every database block fail until the bot restarts, so the rows are written one at a time and only the one that is refused is dropped.
             await self._write_activity_by_row(session, taken)
@@ -897,15 +899,18 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 committing = True
                 await self._commit_batch(session)
             except BaseException as error:
-                await self._rollback(session)
                 if committing:
                     # As in flush_into: the rows after this one wait, this one isn't written twice.
                     self._activity.restore(dict(rows[position + 1:]))
+                elif not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
+                    self._activity.restore(dict(rows[position:]))
+                if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
+                    await self._rollback(session)
+                if committing:
                     if isinstance(error, Exception):
                         log.error("Waiting counts for one row of %s may not have been saved: the commit failed and its outcome isn't known, so it is not written again: %s", key[0], _error_summary(error))
                     raise
                 if not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
-                    self._activity.restore(dict(rows[position:]))
                     raise
                 # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
                 log.warning("Waiting counts for one row of %s were refused by the database and dropped: %s", key[0], _error_summary(error))

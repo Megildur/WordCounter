@@ -263,6 +263,42 @@ async def broken_pings():
               f"a ping that {'fails' if fail == 'error' else 'is cancelled'} closes the connection before it goes back to the pool, and no block opens")
 
 
+async def failed_rollback_preserves_error():
+    class DeadRollbackConnection:
+        def __init__(self):
+            self.closed = False
+            self.closed_when_released = None
+
+        @property
+        def connected(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+        def get_transaction_status(self):
+            return True
+
+        async def rollback(self):
+            raise M.errors.InterfaceError(0, "socket gone during rollback")
+
+    for original in (ValueError("block failed"), M.errors.OperationalError(2013, "Lost connection")):
+        conn = DeadRollbackConnection()
+        owner = type("Owner", (), {"pool": FakePool(conn)})()
+        sessions = M.SessionPool(owner)
+        sessions.mark_used(conn)
+        caught = None
+        try:
+            async with sessions:
+                raise original
+        except Exception as err:
+            caught = err
+        check(
+            caught is original and conn.closed_when_released is True and sessions.session is None,
+            f"a failed rollback closes the connection without masking {type(original).__name__} ({caught!r})",
+        )
+
+
 async def main():
     with mock.patch.object(keep_warm, "PING_TIMEOUT_SECONDS", 1.0):
         await reads_side_by_side()
@@ -277,6 +313,7 @@ async def main():
         ordered, where = await reset_against_flush(mutate=True)
         check(not ordered, f"mutation (a reset with neither lock): the waiting counts land after the delete and bring the row back, so the check bites ({where})")
         await broken_pings()
+        await failed_rollback_preserves_error()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

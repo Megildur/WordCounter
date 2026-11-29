@@ -353,8 +353,13 @@ class SessionPool:
                 else:
                     await connection.rollback()
             self._last_used[connection] = time.monotonic()
+        except Exception:
+            # A cursor close, commit or rollback that failed leaves the connection in an unknown state, so it is closed and the pool opens a fresh one. When the block already raised, closing rolls the transaction back on the server without masking the block's own error.
+            _close(connection)
+            if kind is None:
+                raise
         except BaseException:
-            # A cursor close, commit or rollback that failed (or was cancelled) leaves the connection in an unknown state, so it is closed and the pool opens a fresh one.
+            # A cancelled close, commit or rollback still discards the connection before propagating the cancel.
             _close(connection)
             raise
         finally:
