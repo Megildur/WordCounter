@@ -36,9 +36,13 @@ jobs:
 
       - name: No local working files in the repository
         run: |
-          tracked=$(git ls-files | grep -E '^((AGENTS|CLAUDE|PROGRESS)[.]md$|[.](claude|agents)/)' || true)
-          if [ -n "$tracked" ]; then
-            echo "These must stay out of the repository:"
-            echo "$tracked"
+          unexpected=$(git ls-files | {
+            grep -E '(^|/)\.|^[^/]+\.[Mm][Dd]$' || true
+          } | {
+            grep -Ev '^(\.github/|\.gitignore$|\.gitattributes$|README\.md$|LICENSE\.md$|CHANGELOG\.md$)' || true
+          })
+          if [ -n "$unexpected" ]; then
+            echo "Unexpected tracked paths:"
+            echo "$unexpected"
             exit 1
           fi
