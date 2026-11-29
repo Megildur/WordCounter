@@ -26,8 +26,9 @@ class HealthCheck:
         self._database_ok = False
 
     async def _probe(self, bot: Any) -> None:
-        db = bot.db
-        await db.ensure_connected()
+        db = getattr(bot, "db", None)
+        if db is None or getattr(db, "pool", None) is None:
+            raise ConnectionError("no database pool yet")
         async with db.db_session:
             cursor = await db.db.execute("SELECT 1")
             await cursor.fetchone()

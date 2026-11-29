@@ -536,8 +536,8 @@ def _tell_about_proxy(request: web.Request) -> None:
 
 
 def limit_by_address(request: web.Request) -> None:
-    """Raises HTTPTooManyRequests when this visitor has asked for too many pages lately. Does nothing for static files, and for a visitor whose address can't be trusted."""
-    if request.path.startswith("/static/"):
+    """Raises HTTPTooManyRequests when this visitor has asked for too many pages lately. Does nothing for static files, `/health`, and a visitor whose address can't be trusted."""
+    if request.path.startswith("/static/") or request.path == "/health":
         return
     address = client_address(request)
     if address is None:
@@ -663,7 +663,7 @@ def origin_allowed(request: web.Request) -> bool:
 async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     if not origin_allowed(request):
         return web.Response(status=403, text="Forbidden", headers={"Cache-Control": "no-store", **SECURITY_HEADERS})
-    if _old_address(request):
+    if _old_address(request) and request.path != "/health":
         return web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}", **SECURITY_HEADERS})
     try:
         limit_by_address(request)

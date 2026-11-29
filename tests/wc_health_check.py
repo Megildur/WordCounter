@@ -15,7 +15,7 @@ sys.path.insert(0, os.getcwd())
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import web as wc_web  # noqa: E402
-from web import health  # noqa: E402
+from web import core, health  # noqa: E402
 
 FAILS = []
 
@@ -58,6 +58,8 @@ class Block:
 
 class Database:
     def __init__(self):
+        self.pool = object()
+        self.connect_calls = 0
         self.queries = []
         self.delay = 0.0
         self.fail = False
@@ -65,7 +67,7 @@ class Database:
         self.db_session = Block(self)
 
     async def ensure_connected(self):
-        pass
+        self.connect_calls += 1
 
 
 def make_bot(ready=True):
@@ -140,6 +142,33 @@ async def main():
             bot.db.queries.clear()
             response, body = await get(client)
         check(response.status == 200 and len(bot.db.queries) == 1, "once the kept answer is older than CACHE_SECONDS the next request asks again")
+
+        # No database pool yet: 503 without triggering ensure_connected/connect.
+        saved_pool = bot.db.pool
+        bot.db.pool = None
+        app[health.HEALTH]._checked_at = None
+        response, body = await get(client)
+        check(response.status == 503 and body["database"] == "error" and bot.db.connect_calls == 0, f"no pool yet: 503 without opening a pool ({response.status} {body}, connects={bot.db.connect_calls})")
+        bot.db.pool = saved_pool
+        app[health.HEALTH]._checked_at = None
+
+        # /health is never blocked by rate-limit or alternate-host redirect middleware, while keeping the zero-JS CSP.
+        with mock.patch.object(core, "CLIENT_IP_HEADER", "peer"):
+            core.PAGE_LIMIT.hits.clear()
+            for _ in range(core.PAGE_LIMIT.limit + 5):
+                core.PAGE_LIMIT.wait("8.8.8.8")
+            limited_req = types.SimpleNamespace(path="/health", remote="8.8.8.8", headers={})
+            try:
+                core.limit_by_address(limited_req)
+                bypassed_limit = True
+            except Exception:
+                bypassed_limit = False
+            core.PAGE_LIMIT.hits.clear()
+        check(bypassed_limit, "/health is exempt from PAGE_LIMIT rate limiting")
+
+        alt_resp = await client.get("/health", headers={"Host": "other.example.com", "Accept-Encoding": "gzip, br"}, allow_redirects=False)
+        alt_body = await alt_resp.json(content_type=None)
+        check(alt_resp.status == 200 and alt_body["status"] == "ok" and "script-src 'none'" in alt_resp.headers.get("Content-Security-Policy", ""), f"/health is not 301-redirected on alternate hosts and keeps the zero-JS CSP ({alt_resp.status})")
 
         response, text = await get(client, "/sitemap.xml")
         check("/health" not in text, "it isn't in the sitemap")
