@@ -1,4 +1,4 @@
-"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 when the bot is still starting, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; nothing but the three fields; and it isn't in the sitemap.
+"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 when the bot is still starting, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; no pool yet answers 503 without opening one; exempt from the per-address limit and the alternate-host redirect by its exact path only, with the origin secret still checked; nothing but the three fields; and it isn't in the sitemap.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_health_check.py
@@ -163,8 +163,23 @@ async def main():
                 bypassed_limit = True
             except Exception:
                 bypassed_limit = False
+            # Only the exact path is exempt: a look-alike path stays counted.
+            near_misses_limited = []
+            for near in ("/healthz", "/health/x", "/Health"):
+                try:
+                    core.limit_by_address(types.SimpleNamespace(path=near, remote="8.8.8.8", headers={}))
+                    near_misses_limited.append(False)
+                except core.web.HTTPTooManyRequests:
+                    near_misses_limited.append(True)
             core.PAGE_LIMIT.hits.clear()
         check(bypassed_limit, "/health is exempt from PAGE_LIMIT rate limiting")
+        check(all(near_misses_limited), f"only the exact /health path skips the limit; /healthz, /health/x and /Health stay counted ({near_misses_limited})")
+
+        # The origin secret still guards /health: without it, enforce mode answers a bare 403.
+        with mock.patch.object(core, "ORIGIN_SECRET", "s3cret"), mock.patch.object(core, "ORIGIN_SECRET_MODE", "enforce"):
+            refused = await client.get("/health")
+            allowed = await client.get("/health", headers={core.ORIGIN_HEADER: "s3cret"})
+        check(refused.status == 403 and allowed.status == 200, f"/health keeps the origin-secret check ({refused.status} without it, {allowed.status} with it)")
 
         alt_resp = await client.get("/health", headers={"Host": "other.example.com", "Accept-Encoding": "gzip, br"}, allow_redirects=False)
         alt_body = await alt_resp.json(content_type=None)
