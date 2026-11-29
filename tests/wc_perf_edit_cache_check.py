@@ -152,7 +152,7 @@ async def test_per_guild_forget_kept() -> None:
     await db.add_watched_channels(1, [11])
     check(1 not in db._config_kept and 1 not in db._keywords_kept, "guild 1 cache evicted on guild 1 write")
     check(2 in db._config_kept and 2 in db._keywords_kept, "guild 2 cache preserved on guild 1 write")
-    check(db._kept_epoch == 0 and db._guild_epochs[1] == 1 and db._guild_epochs[2] == 0, "only guild 1 epoch bumped once")
+    check(db._kept_epoch == 0 and db._guild_epochs.get(1) == 1 and db._guild_epochs.get(2, 0) == 0, "only guild 1 epoch bumped once")
 
     # Session._note without kept_scope still invalidates globally.
     async with db.db_session:
@@ -160,9 +160,33 @@ async def test_per_guild_forget_kept() -> None:
     check(2 not in db._config_kept and 2 not in db._keywords_kept and db._kept_epoch == 1, "unscoped write invalidates all guilds")
 
 
+def test_kept_caches_are_bounded() -> None:
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    saved, D.MAX_KEPT_GUILDS = D.MAX_KEPT_GUILDS, 3
+    try:
+        for guild in (1, 2, 3):
+            D._keep_bounded(db._config_kept, guild, (1e12, {guild}, set()))
+        # Guild 1 is used again, so guild 2 is now the one used longest ago.
+        D._touch(db._config_kept, 1)
+        D._keep_bounded(db._config_kept, 4, (1e12, {4}, set()))
+        check(list(db._config_kept) == [3, 1, 4], f"the kept settings hold MAX_KEPT_GUILDS servers and drop the one used longest ago ({list(db._config_kept)})")
+        for guild in (1, 2, 3):
+            db.forget_kept(guild)
+        check(db._kept_epoch == 0 and len(db._guild_epochs) == 3, "change counts within the limit leave the shared count alone")
+        began = db._epoch_for(1)
+        db.forget_kept(1)
+        db.forget_kept(4)
+        check(len(db._guild_epochs) == 3 and 2 not in db._guild_epochs and db._kept_epoch == 1, f"a fourth server drops the oldest change count and moves the shared count on ({dict(db._guild_epochs)}, {db._kept_epoch})")
+        stale = db._epoch_for(2)
+        check(stale != (0, 1) and began != db._epoch_for(1), "a read that began before a dropped server's last change can no longer match its epoch")
+    finally:
+        D.MAX_KEPT_GUILDS = saved
+
+
 async def main() -> int:
     await test_on_message_edit_early_return()
     await test_per_guild_forget_kept()
+    test_kept_caches_are_bounded()
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")
         return 1

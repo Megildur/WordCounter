@@ -157,6 +157,23 @@ async def test_database_batching() -> None:
     check(lock.acquires == 1 and s.round_trips == 1 and len(s.run_many_batches[0]) >= 25,
           f"reset_entire_server runs all deletes in 1 RT ({s.round_trips}, {len(s.run_many_batches[0])} statements)")
 
+    # 2b. start_analysis_run: the old run's three deletes and the new run row in 1 RT, then the members' executemany
+    db, lock = make_db()
+    await db.start_analysis_run(1, "member", 99, None, None, [5, 6])
+    s = lock.sessions[-1]
+    first = [sql.split(" WHERE")[0].split(" (")[0] for sql, _ in s.run_many_batches[0]] if s.run_many_batches else []
+    check(s.round_trips == 2 and first == ["DELETE FROM `analysis_runs`", "DELETE FROM `analysis_run_members`", "DELETE FROM `analysis_run_channels`", "INSERT INTO analysis_runs"] and len(s.execmany_calls[0][1]) == 2,
+          f"start_analysis_run runs in 2 RTs ({s.round_trips}, {first})")
+
+    # 2c. finish_analysis_run clears the two remaining run tables in 1 RT
+    db, lock = make_db()
+    db._flush_held = lambda: _ret(None)
+    finished = await db.finish_analysis_run(1, {}, [])
+    s = lock.sessions[-1]
+    last = [sql for sql, _ in s.run_many_batches[-1]] if s.run_many_batches else []
+    check(finished and last == ["DELETE FROM `analysis_run_members` WHERE guild_id = ?", "DELETE FROM `analysis_run_channels` WHERE guild_id = ?"],
+          f"finish_analysis_run clears the run tables in one batch ({last})")
+
     # 3. _clear_counts guild vs channel
     db, lock = make_db()
     await db.reset_counts(1)

@@ -264,6 +264,25 @@ CREATED_TABLE = re.compile(r"^\s*CREATE TABLE IF NOT EXISTS\s+`?(\w+)`?", re.IGN
 # How long the tracking settings and keywords of a server stay in memory, and how long the totals do.
 KEPT_SECONDS = 60.0
 TOTALS_SECONDS = 120.0
+# The most servers whose tracking settings, keywords and change counts are kept at once; the one used longest ago goes first, so a bot in many servers never grows them without end.
+MAX_KEPT_GUILDS = 5000
+
+
+def _keep_bounded(store: Dict[int, Any], key: int, value: Any) -> int:
+    """Stores `value` as the newest entry of `store` and drops the oldest past MAX_KEPT_GUILDS. Returns how many it dropped."""
+    store[key] = value
+    if isinstance(store, OrderedDict):
+        store.move_to_end(key)
+    dropped = 0
+    while len(store) > MAX_KEPT_GUILDS:
+        store.pop(next(iter(store)))
+        dropped += 1
+    return dropped
+
+
+def _touch(store: Dict[int, Any], key: int) -> None:
+    if isinstance(store, OrderedDict):
+        store.move_to_end(key)
 # Columns added after their table first shipped, as (table, column, definition). They are in CREATE TABLE too, and `create_tables` adds them to databases made before them.
 ADDED_COLUMNS = (
     ("monthly_user_stats", "emojis", "BIGINT NOT NULL DEFAULT 0"),
@@ -332,11 +351,12 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         # One lock per server, alive while it is held or waited for (never pruned by `locked()`, which is also false between a release and the next waiter running).
         self._guild_locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
         self.bot = bot
-        # What every message needs and almost never changes, per server: (time read, watched IDs, ignored IDs) and (time read, keywords). They last KEPT_SECONDS at most, so a change made some way `forget_kept` didn't see still shows up soon.
-        self._config_kept: Dict[int, Tuple[float, Set[int], Set[int]]] = {}
-        self._keywords_kept: Dict[int, Tuple[float, List[str]]] = {}
+        # What every message needs and almost never changes, per server: (time read, watched IDs, ignored IDs) and (time read, keywords). They last KEPT_SECONDS at most, so a change made some way `forget_kept` didn't see still shows up soon, and each keeps MAX_KEPT_GUILDS servers at most.
+        self._config_kept: "OrderedDict[int, Tuple[float, Set[int], Set[int]]]" = OrderedDict()
+        self._keywords_kept: "OrderedDict[int, Tuple[float, List[str]]]" = OrderedDict()
+        # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
-        self._guild_epochs: Dict[int, int] = defaultdict(int)
+        self._guild_epochs: "OrderedDict[int, int]" = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: Dict[Tuple[str, int], Tuple[Tuple[int, int], "asyncio.Future[Any]"]] = {}
         # The totals every status line and home page view asks for, which sum whole tables, and the lock that makes callers share one read.
@@ -424,8 +444,10 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             return
         guild_epochs = getattr(self, "_guild_epochs", None)
         if guild_epochs is None:
-            guild_epochs = self._guild_epochs = defaultdict(int)
-        guild_epochs[guild_id] += 1
+            guild_epochs = self._guild_epochs = OrderedDict()
+        if _keep_bounded(guild_epochs, guild_id, guild_epochs.get(guild_id, 0) + 1):
+            # A dropped server's count reads as 0 again, which a read that began before its last change could match; moving the shared count on makes every read in flight miss instead.
+            self._kept_epoch += 1
         self._config_kept.pop(guild_id, None)
         self._keywords_kept.pop(guild_id, None)
 
@@ -612,6 +634,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Returns (watched IDs, ignored IDs), as copies. Either set can hold categories as well as channels, and 1 in the watched set means the entire server. Every message asks, so the answer is kept for KEPT_SECONDS and dropped when a change to the tables is committed, and callers that ask while it is read again share that read."""
         kept = self._config_kept.get(guild_id)
         if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
+            _touch(self._config_kept, guild_id)
             return set(kept[1]), set(kept[2])
         watched_ids, ignored_ids = await self._read_once("config", guild_id, lambda epoch: self._read_tracking_config(guild_id, epoch))
         return set(watched_ids), set(ignored_ids)
@@ -627,7 +650,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         ignored_ids = {row[0] for row in ignored.rows}
         # Only kept when nothing was committed to these tables since the read began.
         if epoch == self._epoch_for(guild_id):
-            self._config_kept[guild_id] = (time.monotonic(), set(watched_ids), set(ignored_ids))
+            _keep_bounded(self._config_kept, guild_id, (time.monotonic(), set(watched_ids), set(ignored_ids)))
         return watched_ids, ignored_ids
 
     async def has_tracking_enabled(self, guild_id: int) -> bool:
@@ -1040,13 +1063,15 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Records a new run so it can resume after a restart, replacing any earlier run for the server. `kind` is member, server or swears, `cutoff` is the snowflake the crawl reads back from, and `user_ids` are the members to mark analyzed when it finishes."""
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
-            for table in ANALYSIS_RUN_TABLES:
-                await self.db.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
-            await self.db.execute(
-                """INSERT INTO analysis_runs (guild_id, kind, cutoff, status_channel_id, status_message_id, started_at, totals)
-                VALUES (?, ?, ?, ?, ?, ?, '{}')""",
-                (guild_id, kind, cutoff, status_channel_id, status_message_id, time.time()),
-            )
+            # The earlier run's rows go and the new run row is written in one round trip.
+            await self.db.run_many([
+                *((f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES),
+                (
+                    """INSERT INTO analysis_runs (guild_id, kind, cutoff, status_channel_id, status_message_id, started_at, totals)
+                    VALUES (?, ?, ?, ?, ?, ?, '{}')""",
+                    (guild_id, kind, cutoff, status_channel_id, status_message_id, time.time()),
+                ),
+            ])
             await self.db.executemany(
                 "INSERT IGNORE INTO analysis_run_members (guild_id, user_id) VALUES (?, ?)",
                 [(guild_id, user_id) for user_id in user_ids],
@@ -1156,9 +1181,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     await self._write_swear_counts(guild_id, swears)
                 if swear_history_before is not None:
                     await self._cover_swear_history(guild_id, swear_history_before)
-                # analysis_runs is already deleted, so this clears the other two run tables.
-                for table in ANALYSIS_RUN_TABLES[1:]:
-                    await self.db.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
+                # analysis_runs is already deleted, so this clears the other two run tables, in one round trip.
+                await self.db.run_many([(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES[1:]])
                 await self.db.commit()
                 return True
 
@@ -1281,6 +1305,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Returns the server's keywords, sorted, as a copy. Every message asks, so they are kept, and read again once, like the tracking settings are."""
         kept = self._keywords_kept.get(guild_id)
         if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
+            _touch(self._keywords_kept, guild_id)
             return list(kept[1])
         return list(await self._read_once("keywords", guild_id, lambda epoch: self._read_keywords(guild_id, epoch)))
 
@@ -1290,7 +1315,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             cursor = await self.db.execute("SELECT keyword FROM keyword WHERE guild_id = ? ORDER BY keyword ASC", (guild_id,))
             keywords = [row[0] for row in await cursor.fetchall()]
         if epoch == self._epoch_for(guild_id):
-            self._keywords_kept[guild_id] = (time.monotonic(), list(keywords))
+            _keep_bounded(self._keywords_kept, guild_id, (time.monotonic(), list(keywords)))
         return keywords
 
     async def add_keywords(self, guild_id: int, keywords: Sequence[str]) -> Tuple[List[str], List[str]]:
