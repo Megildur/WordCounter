@@ -24,7 +24,7 @@ import discord
 from discord.ext import commands
 from cogs.utils import blacklist, expired, nettrace, people, startup
 from cogs.utils.config import API_TOKEN, daily_log_handler
-from cogs.utils.database import NotMigrated, WordCounterDatabase
+from cogs.utils.database import WordCounterDatabase
 from cogs.utils.http import close_session
 
 # Print as UTF-8 so non-ASCII text in log lines, like emoji in server names, can't raise on a console with a legacy code page.
@@ -162,8 +162,4 @@ bot = MyBot()
 if __name__ == "__main__":
     if not API_TOKEN:
         sys.exit("API_TOKEN is missing. Add it to your .env file.")
-    try:
-        bot.run(API_TOKEN, log_handler=None)
-    except NotMigrated as error:
-        # The SQLite copy didn't finish, so exit with its message instead of running on half-copied data.
-        sys.exit(str(error))
+    bot.run(API_TOKEN, log_handler=None)

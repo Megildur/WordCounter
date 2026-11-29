@@ -143,14 +143,12 @@ Right-click menus:
    - `ORIGIN_SECRET` and `ORIGIN_SECRET_MODE`: optional, for a website behind Cloudflare whose server address can also be reached directly. Add a Cloudflare request-header rule (Rules > Transform Rules > Modify Request Header) that sets `X-Origin-Secret` to a long random value on every request to your domain, and give the same value to `ORIGIN_SECRET`. When `ORIGIN_SECRET` is set, `ORIGIN_SECRET_MODE` defaults to `enforce` (requests without the secret get a bare 403). Set `ORIGIN_SECRET_MODE=log` explicitly while testing a new rule; switching to `enforce` before the rule exists takes the website down for everyone. The start-up log says which state is in force (off, logging or enforcing), and while enforcing it notes the first few refusals and then how many were refused, at most every 10 minutes.
    - `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`: the MySQL database WordCounter keeps everything in (the same names Botzilla uses). Give it its own database; WordCounter creates its tables on first start. `MYSQL_PORT` defaults to 3306 and `MYSQL_DB` to `wordcounter`.
 
-5. Moving from SQLite: WordCounter used to keep its data in `Data/WordCounter.db`. The first time it starts on MySQL with that file in place, it copies every table into MySQL, checks each one's row count and records that it's done, then starts. If anything doesn't copy, it stops with the reason instead of starting on half the data; restart it to try again (rows are replaced, never counted twice).
-
-6. Run the bot:
+5. Run the bot:
    ```bash
    python main.py
    ```
 
-7. Invite the bot to a server in `ALLOWED_GUILDS`. In the Developer Portal, under **OAuth2 > URL Generator**, pick the `bot` and `applications.commands` scopes and these permissions (integer `277295131712`):
+6. Invite the bot to a server in `ALLOWED_GUILDS`. In the Developer Portal, under **OAuth2 > URL Generator**, pick the `bot` and `applications.commands` scopes and these permissions (integer `277295131712`):
    - View Channels, Read Message History, Send Messages, Send Messages in Threads, Connect (for reading tracked voice channel chats in `/analyze_chat`)
    - Embed Links, Attach Files, Add Reactions, Use Slash Commands
    - Manage Messages (swear jar delete mode), Manage Roles (swear jar roles), Mention Everyone (swear jar goal pings)
@@ -161,13 +159,13 @@ Right-click menus:
 
    `/analyze_chat whole_server` can read private archived threads only if the bot has **Manage Threads** or was added to those threads.
 
-8. Set up website logins. In the Developer Portal, under **OAuth2 > Redirects**, add `BASE_URL` followed by `/callback`, for example:
+7. Set up website logins. In the Developer Portal, under **OAuth2 > Redirects**, add `BASE_URL` followed by `/callback`, for example:
    ```text
    https://wordcounter.dev/callback
    ```
    The website starts with the bot and asks Discord who you are and which servers you are in (the `identify` and `guilds` scopes). The server list is only used to show the servers you manage on the dashboard, and is kept in memory for an hour.
 
-9. Sync slash commands. In a server listed in `ALLOWED_GUILDS`, send:
+8. Sync slash commands. In a server listed in `ALLOWED_GUILDS`, send:
    ```text
    !wcquicksync
    ```

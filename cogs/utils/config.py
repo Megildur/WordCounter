@@ -38,8 +38,6 @@ MYSQL_USER = _env("MYSQL_USER")
 # The password is read as it is, without trimming.
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DB = _env("MYSQL_DB", "wordcounter")
-# The database file from before MySQL, which sqlite_import copies over the first time the bot starts with it.
-SQLITE_PATH = "Data/WordCounter.db"
 # How long, in seconds, a message's counts wait in memory so they can be written together with others'. 0 writes every message at once, as before.
 try:
     ACTIVITY_FLUSH_SECONDS = max(0.0, float(_env("ACTIVITY_FLUSH_SECONDS", "2")))

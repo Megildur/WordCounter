@@ -2,25 +2,22 @@
 
 This file holds the schema, the counter upserts, tracking periods, resets and the analysis run tables that `/analyze_chat` checkpoints into. The swear jar and the owner data tools add their own methods through `SwearJarQueries` (swear_store.py) and `StoredDataQueries` (stored_data.py).
 
-The connection and `?` placeholder handling live in mysql.py, and the one-time copy of the old SQLite file in sqlite_import.py.
+The connection and `?` placeholder handling live in mysql.py.
 """
 
 from __future__ import annotations
 import asyncio
-import os
 import re
 import time
 from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import logging
-from pathlib import Path
 from cogs.utils import config, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
 from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, SessionLock, create_pool
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
-from cogs.utils.sqlite_import import copy_sqlite
 from cogs.utils.stats_panel_store import STATS_PANEL_SCHEMA, StatsPanelQueries
 from cogs.utils.swear_store import JAR_DEFAULTS, JAR_SCHEMA, JAR_TABLES, SWEAR_COUNT_TABLES, SwearCounts, SwearJarQueries
 from cogs.utils.web_sessions import WEB_SESSION_SCHEMA, WebSessionQueries
@@ -259,10 +256,8 @@ POOL_CLOSE_SECONDS = 5.0
 # A change that couldn't be saved is logged at most this often.
 ACTIVITY_LOG_SECONDS = 60.0
 
-# The db_meta row that records the SQLite copy as done.
 # The table a CREATE TABLE IF NOT EXISTS statement makes. A statement that doesn't match is always run.
 CREATED_TABLE = re.compile(r"^\s*CREATE TABLE IF NOT EXISTS\s+`?(\w+)`?", re.IGNORECASE)
-SQLITE_IMPORT = "sqlite_import"
 # How long the tracking settings and keywords of a server stay in memory, and how long the totals do.
 KEPT_SECONDS = 60.0
 TOTALS_SECONDS = 120.0
@@ -295,11 +290,6 @@ def _is_duplicate_index(error: Exception) -> bool:
         return True
     args = getattr(error, "args", ())
     return bool(args and args[0] == 1061)
-
-
-class NotMigrated(RuntimeError):
-    """Raised at start-up when copying the old SQLite file into MySQL didn't finish. main.py exits with its message."""
-    pass
 
 
 class _Planned:
@@ -444,22 +434,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
             await self._ensure_indexes(existing, present_indexes)
 
-    async def sqlite_imported(self) -> bool:
-        async with self.db_lock:
-            return bool(await self._fetch_value("SELECT COUNT(*) FROM db_meta WHERE name = ?", (SQLITE_IMPORT,)))
-
-    async def mark_sqlite_imported(self, note: str) -> None:
-        await self._write([("REPLACE INTO db_meta (name, value) VALUES (?, ?)", [(SQLITE_IMPORT, note)])])
-
     async def initialize_database(self) -> None:
-        """Creates the tables, then copies the old SQLite file once, if it exists and db_meta doesn't already record a copy. A failed copy raises NotMigrated, which stops the bot from starting."""
+        """Creates the tables and adds the columns and indexes that older databases lack."""
         await self.create_tables()
-        if os.path.isfile(config.SQLITE_PATH) and not await self.sqlite_imported():
-            log.info("Copying %s into MySQL before starting", config.SQLITE_PATH)
-            result = await copy_sqlite(self, Path(config.SQLITE_PATH))
-            if not result.ok:
-                raise NotMigrated(result.problem())
-            log.info("Copied %s rows from %s into MySQL", f"{sum(result.copied.values()):,}", config.SQLITE_PATH)
 
     async def _fetch_value(self, sql: str, params: Sequence[Any]) -> int:
         """Returns the first column of the first row, or 0 when there is no row or the value is NULL (a SUM over no rows). Call it inside `db_lock`."""
