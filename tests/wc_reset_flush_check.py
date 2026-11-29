@@ -180,9 +180,67 @@ async def cancel_restores_buffer():
     check(cancelled and db._activity.count == 1, f"a cancelled flush restores its batch even if rollback would cancel too (count={db._activity.count})")
 
 
+async def failed_rollback_keeps_counts(old_rollback=False):
+    """A batch the database refuses part-way, whose rollback then fails without closing the socket (asyncmy's out-of-sync reply), must not let the row-by-row retry commit the batch's earlier statements along with its first row. Returns what was committed and how many changes wait."""
+    errors = D.sql_batch.errors
+    db = D.WordCounterDatabase(bot=None)
+    db._activity.add(("server", (1, 2)), 7)
+    db._activity.add(("server", (1, 3)), 4)
+
+    class Conn:
+        def __init__(self):
+            self.connected = True
+            self.pending, self.committed = [], []
+
+        def close(self):
+            self.connected = False
+
+        async def rollback(self):
+            raise errors.OperationalError(2014, "Command Out of Sync")
+
+    class Sess:
+        def __init__(self):
+            self.connection = Conn()
+            self.calls = 0
+
+        async def run_many(self, statements):
+            if not self.connection.connected:
+                raise errors.OperationalError(2006, "MySQL server has gone away")
+            self.calls += 1
+            self.connection.pending.extend(statements)
+            if self.calls == 1:
+                raise errors.DataError(1264, "Out of range value")
+
+        async def commit(self):
+            self.connection.committed.extend(self.connection.pending)
+            self.connection.pending.clear()
+
+    async def swallowing_rollback(session):
+        try:
+            await session.connection.rollback()
+        except Exception:
+            pass
+
+    session = Sess()
+    real = D.WordCounterDatabase._rollback
+    if old_rollback:
+        D.WordCounterDatabase._rollback = staticmethod(swallowing_rollback)
+    try:
+        await db.flush_into(session)
+    except Exception:
+        pass
+    finally:
+        D.WordCounterDatabase._rollback = real
+    return session.connection.committed, db._activity.count
+
+
 async def main():
     await runtime_checks()
     await cancel_restores_buffer()
+    committed, waiting = await failed_rollback_keeps_counts()
+    check(not committed and waiting == 2, f"a failed rollback closes the connection, so the row-by-row retry commits nothing and both changes wait (committed {len(committed)}, waiting {waiting})")
+    committed, waiting = await failed_rollback_keeps_counts(old_rollback=True)
+    check(len(committed) > 2, f"mutation (a rollback that swallows its failure and keeps the connection): the retry commits the refused batch's statements as well as each row's, so the check bites (committed {len(committed)})")
     static_checks()
     session_lock_check()
 

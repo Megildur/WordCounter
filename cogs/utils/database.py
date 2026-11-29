@@ -885,10 +885,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
     @staticmethod
     async def _rollback(session) -> None:
+        """Rolls back the batch. A rollback that fails (asyncmy raises on an error or out-of-sync reply without closing the socket) leaves the half-written batch possibly still open, so the connection is closed: the server then discards it, and the row-by-row retry fails on the closed connection and keeps the counts waiting instead of committing the rest of the batch along with its first row."""
         try:
             await session.connection.rollback()
         except Exception:
-            pass
+            sql_batch.close_connection(session)
 
     async def _write_activity_by_row(self, session, taken: Taken) -> None:
         rows = list(taken.items())
