@@ -6,6 +6,7 @@ Run from the WordCounter repo root:
 import asyncio
 import inspect
 import os
+import pathlib
 import ssl
 import sys
 import types
@@ -148,6 +149,11 @@ def runs():
         and config._parse_pool_max("6") == 6,
         "MYSQL_POOL_MAX clamps 1..15 and ignores malformed values safely",
     )
+    flush = {raw: config._parse_flush_seconds(raw) for raw in ("2", "0", "0.5", "-3", "inf", "-inf", "nan", "soon", "")}
+    main_source = pathlib.Path("main.py").read_text(encoding="utf-8")
+    handler = main_source[main_source.index("def handle_async_exception"):main_source.index("set_exception_handler(handle_async_exception)")]
+    check('"shielded future"' in handler and handler.index("log.warning") < handler.index("log.error"), "a lookup that fails after its request gave up is logged as a warning, before the error branch")
+    check(flush == {"2": 2.0, "0": 0.0, "0.5": 0.5, "-3": 0.0, "inf": 2.0, "-inf": 2.0, "nan": 2.0, "soon": 2.0, "": 2.0}, f"ACTIVITY_FLUSH_SECONDS falls back to 2 for inf, nan and text, and clamps negatives to 0 ({flush})")
 
 
 def contexts():

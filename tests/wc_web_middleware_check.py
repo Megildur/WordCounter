@@ -1,4 +1,4 @@
-r"""Checks for WordCounter web site_middleware: safe 500 handling, MultiDict redirect headers, and Cancellation propagation.
+r"""Checks for WordCounter web site_middleware: safe 500 handling, MultiDict redirect headers, HEAD answers never compressed, and Cancellation propagation.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_middleware_check.py
@@ -107,6 +107,17 @@ async def main() -> None:
         check(resp.status == 302 and resp.headers.get("Location") == "/target", "MultiDict redirect preserves status and Location")
         check(any("a=1" in c for c in set_cookies) and any("b=2" in c for c in set_cookies), f"MultiDict redirect preserves duplicate Set-Cookie headers ({set_cookies})")
         check(resp.headers.get("X-Frame-Options") == "DENY", "redirect carries security headers")
+
+        # 4b. HEAD of a page and of the stylesheet answers like GET minus the body, never compressed (aiohttp can't compress an empty body and drops the connection)
+        for path in ("/", "/static/css/style.css"):
+            try:
+                resp = await client.head(path, headers={"Accept-Encoding": "gzip"})
+                status, encoding = resp.status, resp.headers.get("Content-Encoding")
+            except Exception as error:  # a dropped connection
+                status, encoding = repr(error), None
+            check(status == 200 and encoding is None, f"HEAD {path} answers 200 uncompressed ({status}, {encoding})")
+            resp = await client.get(path, headers={"Accept-Encoding": "gzip"})
+            check(resp.status == 200 and resp.headers.get("Content-Encoding") == "gzip", f"GET {path} is still compressed ({resp.status}, {resp.headers.get('Content-Encoding')})")
 
     # 5. asyncio.CancelledError propagates instead of being swallowed into a 500
     fake_req = types.SimpleNamespace(

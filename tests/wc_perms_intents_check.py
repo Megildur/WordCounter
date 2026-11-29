@@ -39,8 +39,9 @@ def main():
     # Check main.py defines explicit intents (not Intents.all()).
     main_src = pathlib.Path("main.py").read_text(encoding="utf-8")
     check("Intents.all()" not in main_src, "main.py no longer uses Intents.all()")
-    check("presences=True" in main_src and "message_content=True" in main_src and "members=True" in main_src,
-          "main.py enables guilds, members, messages, message_content, presences explicitly")
+    check("presences=True" in main_src and "message_content=True" in main_src and "members=True" in main_src and "guild_messages=True" in main_src,
+          "main.py enables guilds, members, guild_messages, message_content, presences explicitly")
+    check(" messages=True" not in main_src and "dm_messages" not in main_src, "main.py asks for no DM messages (nothing reads them)")
 
     # Check blacklist.screen skips high-frequency internal/non-actionable events without scanning args.
     bot = types.SimpleNamespace(blacklisted={123}, extra_events={})

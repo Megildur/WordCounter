@@ -64,8 +64,8 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 class MyBot(commands.Bot):
     """The bot. Nobody is pinged by default, so a message that must ping passes its own `allowed_mentions`."""
     def __init__(self) -> None:
-        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping message content, members (for stats/dashboard) and presences (for the home-page developer card).
-        intents = discord.Intents(guilds=True, members=True, messages=True, message_content=True, presences=True)
+        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping server messages and their content (nothing reads DMs), members (for stats/dashboard) and presences (for the home-page developer card).
+        intents = discord.Intents(guilds=True, members=True, guild_messages=True, message_content=True, presences=True)
         super().__init__(
             command_prefix="!wc", intents=intents, allowed_mentions=discord.AllowedMentions.none(), http_trace=nettrace.trace_config(),
         )
@@ -117,6 +117,10 @@ class MyBot(commands.Bot):
 
         def handle_async_exception(loop: asyncio.AbstractEventLoop, context: dict) -> None:
             error = context.get("exception")
+            if isinstance(error, OSError) and "shielded future" in (context.get("message") or ""):
+                # aiohttp finishes looking up an address even after the request gave up (a timeout), so a host DNS or network blip lands here with nobody waiting for it. The caller already handled the failure; it's not a bug in WordCounter.
+                log.warning("A network request that had already given up failed afterwards: %s: %s", type(error).__name__, error)
+                return
             task = context.get("task") or context.get("future")
             detail = f" ({task!r})" if task is not None else ""
             log.error("Unhandled background error: %s%s", context.get("message") or error, detail, exc_info=error)

@@ -730,13 +730,13 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             response.headers.setdefault("Cache-Control", f"public, max-age={STATIC_MAX_AGE}")
         else:
             response.headers.setdefault("Cache-Control", "no-cache")
-        # A part of a file (Range) is sent as it is: compressing it would make its Content-Range wrong.
-        if request.path.endswith(".css") and "Range" not in request.headers and (isinstance(response, web.FileResponse) or response.status == 200):
+        # A part of a file (Range) is sent as it is: compressing it would make its Content-Range wrong. An answer to HEAD has no body, and aiohttp asserts (dropping the connection) when one is compressed.
+        if request.path.endswith(".css") and "Range" not in request.headers and request.method != "HEAD" and (isinstance(response, web.FileResponse) or response.status == 200):
             response.enable_compression()
     elif isinstance(response, web.Response) and response.content_type in ("text/html", "text/plain", "application/xml"):
         response.headers.setdefault("Cache-Control", "private, no-cache")
-        # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles).
-        if not (private or authenticated or is_error):
+        # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles), nor one with no body (an answer to HEAD), which aiohttp can't compress.
+        if not (private or authenticated or is_error) and request.method != "HEAD" and response.body is not None:
             response.enable_compression()
     for name, value in SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)
