@@ -6,7 +6,7 @@
 from __future__ import annotations
 import asyncio
 import calendar
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import discord
 from discord import app_commands
 from discord.ext import commands

@@ -7,6 +7,7 @@ ON DUPLICATE KEY UPDATE, named keys) and runs the rest as it is.
 import datetime
 import re
 import sqlite3
+import weakref
 
 from asyncmy import errors
 from asyncmy.cursors import RE_INSERT_VALUES
@@ -236,6 +237,8 @@ class FakeConn:
 class FakePool:
     def __init__(self):
         self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+        # Closed with the pool (or at exit), so no test leaves a database open for Python to warn about.
+        weakref.finalize(self, self.db.close)
         self.log = []
         self.fail = False
         # Round trips to the server: each execute, begin, commit and rollback, however many statements an execute holds.

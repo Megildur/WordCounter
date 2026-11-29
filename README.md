@@ -131,6 +131,7 @@ Right-click menus:
    ```
    - `API_TOKEN`: your bot token.
    - `BOT_SERVER`: support server invite shown in help and error messages.
+   - `DEVELOPER_INVITE_URL`: optional, the invite on the home page's developer card. It is `https://discord.gg/2X4fUapJ` if it isn't set.
    - `SUPPORT_EMAIL`: optional, the support address shown next to it on the website, in help and in error messages. It is `support@wordcounter.dev` if it isn't set.
    - `BOT_WEBHOOK_URL`: optional webhook that gets a message when the bot joins or leaves a server.
    - `ALLOWED_GUILDS`: servers where the `/owner` commands (administrators only) are available.

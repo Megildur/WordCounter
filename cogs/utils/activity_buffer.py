@@ -6,7 +6,7 @@ The changes to one counter row are kept in the order they arrived. When they are
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 
 # (table, the values of the table's key columns, in the order the table lists them). A change is an int, or four ints for the monthly table's words, messages, attachments and emojis.
 Key = Tuple[str, Tuple[Any, ...]]
