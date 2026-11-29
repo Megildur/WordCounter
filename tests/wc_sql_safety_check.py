@@ -208,7 +208,7 @@ async def main():
         pass
     check(conn.cursors[0].closed and conn.rolled_back == 1 and not conn.closed, "IntegrityError after START TRANSACTION closes cursor and rolls back")
 
-    # 7. Rollback failure closes the connection, so the pool drops it and the next block gets a clean one.
+    # 7. Rollback failure closes the connection, so the pool drops it and the next block gets a clean one, without masking the block's own IntegrityError.
     conn = FakeConn(mode="begin_error", rollback_fails=True)
     pool = FakePool(conn)
     owner = Owner(pool)
@@ -216,9 +216,9 @@ async def main():
     try:
         async with lock as db:
             await db.execute("INSERT INTO t (a) VALUES (?)", (1,))
-    except RuntimeError:
+    except errors.IntegrityError:
         pass
-    check(conn.closed and lock.session is None and pool.released == 1, "failed rollback closes the connection and gives it back once")
+    check(conn.closed and lock.session is None and pool.released == 1, "failed rollback closes the connection and gives it back once without masking the original error")
 
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
 
