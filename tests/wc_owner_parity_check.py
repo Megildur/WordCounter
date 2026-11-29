@@ -1,9 +1,10 @@
-r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same public reply for everyone, the bot owner included, never a post WordCounter makes in the channel itself.
+r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_owner_parity_check.py
 """
 import asyncio
+import datetime
 import inspect
 import os
 import sys
@@ -36,11 +37,13 @@ def texts(view):
 class Interaction:
     """A press that records how it was answered: defers, follow-ups and edits, each with whether it was private."""
 
-    def __init__(self, user_id=1, guild=True, channel=None, attach=True, send=True, thread_send=True, view_channel=True):
-        self.user = types.SimpleNamespace(id=user_id, timed_out_until=None, is_timed_out=lambda: False)
+    def __init__(self, user_id=1, guild=True, channel=None, attach=True, send=True, thread_send=True, view_channel=True, member=None, timed_out=False):
+        self.user = types.SimpleNamespace(id=user_id, timed_out_until=None, is_timed_out=lambda: timed_out)
         self.guild = types.SimpleNamespace(id=GUILD, name="Lab") if guild else None
+        self.guild_id = GUILD if guild else None
         self.channel = channel
-        self.permissions = types.SimpleNamespace(administrator=True)
+        self.channel_id = getattr(channel, "id", 7)
+        self.permissions = member if member is not None else types.SimpleNamespace(administrator=True)
         self.app_permissions = types.SimpleNamespace(attach_files=attach, send_messages=send, send_messages_in_threads=thread_send, view_channel=view_channel)
         self.deferred, self.sent, self.edits, self.messages, self.deleted = [], [], [], [], 0
         self.response = types.SimpleNamespace(defer=self._defer, send_message=self._send_message, is_done=lambda: bool(self.deferred or self.messages))
@@ -184,22 +187,25 @@ async def blacklist_pages_fit():
     check(OC.blacklist_pages(lines) == [["x" * 5000], ["short"]], "one line longer than the budget gets a page of its own")
 
 
-async def ad_is_everyones_own_reply():
-    posted = []
+async def ad_posts_standalone():
+    def texts_of(kw):
+        return texts(kw["view"]) if kw.get("view") is not None else ""
 
     class Channel(discord.TextChannel):
-        def __init__(self):
-            self.id = 9
+        def __init__(self, cid=9, fail=None):
+            self.id, self.fail, self.posted = cid, fail, []
 
         async def send(self, **kw):
-            posted.append(kw)
+            if self.fail:
+                raise self.fail
+            self.posted.append(kw)
 
     class Thread(discord.Thread):
-        def __init__(self):
-            self.id = 10
+        def __init__(self, cid=10):
+            self.id, self.posted = cid, []
 
         async def send(self, **kw):
-            posted.append(kw)
+            self.posted.append(kw)
 
     looked_up = []
 
@@ -208,29 +214,106 @@ async def ad_is_everyones_own_reply():
         raise RuntimeError("application_info failed")
 
     def bot(in_guild=True):
-        return types.SimpleNamespace(owner_ids={1}, owner_id=1, is_owner=is_owner, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object() if in_guild else None)
+        return types.SimpleNamespace(owner_ids={1}, owner_id=1, is_owner=is_owner, user=types.SimpleNamespace(id=99), get_guild=lambda gid: object() if in_guild and gid else None)
 
-    cases = {
-        "the owner in a server channel": (bot(), Interaction(user_id=1, channel=Channel())),
-        "anyone else in a server channel": (bot(), Interaction(user_id=2, channel=Channel())),
-        "the owner in a thread": (bot(), Interaction(user_id=1, channel=Thread())),
-        "a DM": (bot(), Interaction(user_id=2, guild=False, channel=None)),
-        "a user-install server WordCounter isn't in": (bot(in_guild=False), Interaction(user_id=1, channel=Channel())),
-        "a channel where WordCounter can't send or see": (bot(), Interaction(user_id=2, channel=Channel(), send=False, thread_send=False, view_channel=False)),
-    }
+    can_post = discord.Permissions(view_channel=True, send_messages=True, attach_files=True)
+
+    async def run(press, owner_bot=None):
+        await H.HelpCog.ad_command.callback(H.HelpCog(owner_bot or bot()), press)
+        return press
+
+    def posted_standalone(press, channel):
+        post = channel.posted[0] if channel.posted else {}
+        ack = press.sent[0] if press.sent else {}
+        return (len(channel.posted) == 1 and post.get("file") is not None and post.get("allowed_mentions") is H.NO_PINGS
+                and not press.messages and press.deferred == [True] and len(press.sent) == 1 and ack.get("ephemeral") is True
+                and "Ad posted" in texts_of(ack) and f"<#{channel.id}>" in texts_of(ack))
+
+    def refused(press, channel, words):
+        reply = (press.messages or press.sent or [{}])[0]
+        return not channel.posted and reply.get("ephemeral") is True and "file" not in reply and words in texts_of(reply)
+
     with mock.patch.object(H, "AdvertisementView", lambda bot: discord.ui.LayoutView()):
-        for label, (owner_bot, press) in cases.items():
-            await H.HelpCog.ad_command.callback(H.HelpCog(owner_bot), press)
+        channel = Channel(11)
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post))
+        check(posted_standalone(press, channel), "a regular member's /ad is posted in the channel by WordCounter itself (no 'used /ad' reply), pinging nobody, and confirmed only to them")
+        channel = Channel(12)
+        press = await run(Interaction(user_id=1, channel=channel, member=can_post))
+        check(posted_standalone(press, channel), "the owner's /ad is posted exactly the same way: no owner branch")
+        channel = Channel(13)
+        press = await run(Interaction(user_id=3, channel=channel, member=discord.Permissions(administrator=True)))
+        check(posted_standalone(press, channel), "an administrator can post it without the separate permission bits")
+
+        channel = Channel(14)
+        press = await run(Interaction(user_id=2, channel=channel, member=discord.Permissions(view_channel=True, attach_files=True)))
+        check(refused(press, channel, "You need **Send Messages**"), "a member without Send Messages (a read-only channel) is refused privately and nothing is posted")
+        channel = Channel(15)
+        press = await run(Interaction(user_id=2, channel=channel, member=discord.Permissions(view_channel=True, send_messages=True)))
+        check(refused(press, channel, "You need **Attach Files**"), "a member who can't attach files there can't have WordCounter post the poster for them")
+        channel = Channel(16)
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post, timed_out=True))
+        check(refused(press, channel, "timed out"), "a timed-out member is refused privately")
+        thread = Thread(17)
+        press = await run(Interaction(user_id=2, channel=thread, member=discord.Permissions(view_channel=True, send_messages=True, attach_files=True)))
+        check(refused(press, thread, "You need **Send Messages in Threads**"), "in a thread the member needs Send Messages in Threads, not Send Messages")
+        thread = Thread(18)
+        press = await run(Interaction(user_id=2, channel=thread, member=discord.Permissions(view_channel=True, send_messages_in_threads=True, attach_files=True)))
+        check(posted_standalone(press, thread), "in a thread a member with Send Messages in Threads gets it posted there")
+
+        channel = Channel(19)
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post, view_channel=False))
+        check(refused(press, channel, "WordCounter needs **View Channel**"), "without View Channel for WordCounter it is refused privately")
+        channel = Channel(20)
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post, send=False))
+        check(refused(press, channel, "WordCounter needs **Send Messages**"), "without Send Messages for WordCounter it is refused privately")
+        thread = Thread(21)
+        press = await run(Interaction(user_id=2, channel=thread, member=discord.Permissions(send_messages_in_threads=True, attach_files=True), thread_send=False))
+        check(refused(press, thread, "WordCounter needs **Send Messages in Threads**"), "in a thread without Send Messages in Threads for WordCounter it is refused privately")
+        channel = Channel(22)
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post, attach=False))
+        check(refused(press, channel, "Attach Files") and not press.deferred, "without Attach Files for WordCounter it is refused privately before anything is deferred")
+        channel = Channel(23, fail=discord.Forbidden(types.SimpleNamespace(status=403, reason="Forbidden"), "Missing Access"))
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post))
+        check(refused(press, channel, "doesn't have permission") and press.deferred == [True], "a Forbidden from Discord ends in a private error, not a public one")
+        channel = Channel(24, fail=discord.HTTPException(types.SimpleNamespace(status=500, reason="Server Error"), "boom"))
+        press = await run(Interaction(user_id=2, channel=channel, member=can_post))
+        check(refused(press, channel, "didn't take the post"), "any other Discord error ends in a private error")
+
+        for label, owner_bot, press in (
+            ("a DM", bot(), Interaction(user_id=2, guild=False, channel=None)),
+            ("a server that only has the user-installed WordCounter", bot(in_guild=False), Interaction(user_id=2, channel=Channel(25), member=discord.Permissions.none())),
+        ):
+            await run(press, owner_bot)
             reply = press.messages[0] if press.messages else {}
-            check(len(press.messages) == 1 and not press.deferred and not press.sent and not reply.get("ephemeral") and reply.get("file") is not None and reply.get("allowed_mentions") is H.NO_PINGS, f"/ad in {label} is the user's own public reply with the poster, pinging nobody")
-        refused = Interaction(user_id=1, channel=Channel(), attach=False)
-        await H.HelpCog.ad_command.callback(H.HelpCog(bot()), refused)
-    check(refused.messages and refused.messages[0].get("ephemeral") and "file" not in refused.messages[0], "without Attach Files, /ad is refused privately, the owner's too")
-    check(not posted, f"WordCounter never posts the ad in the channel itself, for anyone ({len(posted)} posts)")
+            check(len(press.messages) == 1 and not press.deferred and not press.sent and not reply.get("ephemeral") and reply.get("file") is not None and reply.get("allowed_mentions") is H.NO_PINGS, f"in {label}, where WordCounter can't post on its own, the card is the user's own public reply")
+        press = await run(Interaction(user_id=2, guild=False, channel=None, attach=False))
+        check(press.messages and press.messages[0].get("ephemeral") and "file" not in press.messages[0], "in a DM without Attach Files it is refused privately")
+
+    # The cooldown is discord.py's own check on the command, one post a minute per channel whoever asks; the tree's error handler answers it.
+    checks = H.HelpCog.ad_command.checks
+    start = discord.utils.utcnow()
+
+    async def allowed(channel_id, user_id, later=0.0):
+        press = types.SimpleNamespace(channel_id=channel_id, user=types.SimpleNamespace(id=user_id), created_at=start + datetime.timedelta(seconds=later), command=H.HelpCog.ad_command)
+        try:
+            for predicate in checks:
+                await predicate(press)
+            return True
+        except discord.app_commands.CommandOnCooldown as error:
+            return error
+
+    first, again, other_user = await allowed(901, 1), await allowed(901, 1, 5), await allowed(901, 2, 10)
+    check(len(checks) == 1 and first is True and isinstance(again, discord.app_commands.CommandOnCooldown) and isinstance(other_user, discord.app_commands.CommandOnCooldown), "a second /ad in the same channel within a minute is on cooldown, whoever runs it")
+    check(await allowed(902, 1, 10) is True and await allowed(901, 3, H.AD_COOLDOWN + 1) is True, "another channel is not held up, and the channel is free again after a minute")
+    check(H.AD_COOLDOWN == 60 and isinstance(again, discord.app_commands.CommandOnCooldown) and 50 < again.retry_after <= 60, f"the cooldown is {H.AD_COOLDOWN} seconds ({getattr(again, 'retry_after', None)})")
+    import Errors
+    title, description, _ = Errors.format_error_details(again)
+    check(title == "Slow down" and "Try again in" in description, "the error handler answers the cooldown with a plain Slow down notice")
+
     check(not looked_up, f"/ad never asks who the bot owner is ({looked_up})")
     source = inspect.getsource(H.HelpCog.ad_command.callback)
-    check("channel.send" not in source and "is_owner" not in source and "owner_id" not in source, "the /ad handler has no channel post and no owner branch")
-    check(H.HelpCog.ad_command.name == "ad", "the command is named /ad")
+    check("is_owner" not in source and "owner_id" not in source, "the /ad handler has no owner branch")
+    check(H.HelpCog.ad_command.name == "ad" and H.HelpCog.ad_command.extras["details"] == H.AD_DETAILS, "the command is named /ad and its details are the AD_DETAILS text")
 
 
 async def main():
@@ -238,7 +321,7 @@ async def main():
     await extensions_listed_off_the_loop()
     await export_is_private_by_default()
     await blacklist_pages_fit()
-    await ad_is_everyones_own_reply()
+    await ad_posts_standalone()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0
 
