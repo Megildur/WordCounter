@@ -1,4 +1,4 @@
-"""Shared with Botzilla's tests (the same file there). A stand-in for bot.db_pool that runs the modules' MySQL against in-memory SQLite.
+"""A stand-in for bot.db_pool that runs the modules' MySQL against in-memory SQLite.
 
 Modules that read MySQL every time need real query results in tests, so this
 translates the few MySQL-only bits they use (%s, AUTO_INCREMENT, INSERT IGNORE,
