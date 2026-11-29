@@ -21,7 +21,7 @@ import asyncmy
 from asyncmy import errors
 from asyncmy.constants import CLIENT
 from asyncmy.cursors import Cursor as DriverCursor
-from cogs.utils import config, keep_warm, sql_batch
+from cogs.utils import config, keep_warm, runtime, sql_batch
 
 # Every error asyncmy raises for MySQL is one of these, so this catches any MySQL failure.
 DatabaseError = errors.MySQLError
@@ -395,13 +395,15 @@ def _warn(text: str, *args: Any) -> None:
 
 
 async def create_pool() -> asyncmy.Pool:
-    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) with a bounded connect timeout and exponential backoff on transient errors."""
+    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) with a bounded connect timeout and exponential backoff on transient errors. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
         raise RuntimeError("MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env.")
+    # Built before the first try, so a mode that isn't one of the four stops the start at once.
+    tls = runtime.build_ssl_context(config.MYSQL_SSL_MODE, config.MYSQL_SSL_CA)
     wait = DATABASE_RETRY_SECONDS
     for attempt in range(1, DATABASE_TRIES + 1):
         try:
-            return await asyncmy.create_pool(
+            pool = await asyncmy.create_pool(
                 host=config.MYSQL_HOST,
                 port=config.MYSQL_PORT,
                 user=config.MYSQL_USER,
@@ -419,6 +421,7 @@ async def create_pool() -> asyncmy.Pool:
                 connect_timeout=DATABASE_CONNECT_SECONDS,
                 read_timeout=DATABASE_READ_SECONDS,
                 pool_recycle=RECYCLE_SECONDS,
+                ssl=tls,
             )
         except errors.OperationalError as error:
             if attempt == DATABASE_TRIES or (error.args and error.args[0] in DATABASE_NOT_RETRIED):
@@ -432,3 +435,13 @@ async def create_pool() -> asyncmy.Pool:
             )
             await asyncio.sleep(wait)
             wait = min(wait * 2, DATABASE_RETRY_MAX_SECONDS)
+            continue
+        if tls is not None:
+            try:
+                async with pool.acquire() as connection:
+                    await runtime.require_tls(connection)
+            except BaseException:
+                pool.close()
+                await pool.wait_closed()
+                raise
+        return pool

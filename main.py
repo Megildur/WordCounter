@@ -19,13 +19,12 @@ import logging.handlers
 import queue
 import sys
 from typing import Any, Set
-import aiohttp
 import discord
 from discord.ext import commands
-from cogs.utils import blacklist, expired, nettrace, people, startup
+from cogs.utils import blacklist, expired, nettrace, people, runtime, startup
 from cogs.utils.config import API_TOKEN, daily_log_handler
 from cogs.utils.database import WordCounterDatabase
-from cogs.utils.http import close_session
+from cogs.utils.http import close_session, make_connector
 
 # Print as UTF-8 so non-ASCII text in log lines, like emoji in server names, can't raise on a console with a legacy code page.
 for stream in (sys.stdout, sys.stderr):
@@ -39,7 +38,7 @@ file_handler.setLevel(logging.INFO)
 console_handler = logging.StreamHandler(sys.stdout)
 console_handler.setFormatter(formatter)
 console_handler.setLevel(logging.INFO)
-# Everything, discord.py included, logs through a queue on the root logger so slow disk or console writes never block the event loop. bot.run is given log_handler=None below so discord.py doesn't add its own.
+# Everything, discord.py included, logs through a queue on the root logger so slow disk or console writes never block the event loop. runtime.run_bot, like bot.run with log_handler=None, leaves logging as it is set up here.
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
 root_logger.handlers.clear()
@@ -85,8 +84,8 @@ class MyBot(commands.Bot):
 
     async def login(self, token: str) -> None:
         # discord.py makes its HTTP session when it logs in, from this connector, so it is set here, where an event loop is running.
-        # limit=0 is what discord.py uses when it makes the connector itself: no cap on open connections.
-        self.http.connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=DNS_CACHE_SECONDS)
+        # limit=0 is what discord.py uses when it makes the connector itself: no cap on open connections. Lookups go through aiodns unless DNS_RESOLVER=threaded (http.make_connector).
+        self.http.connector = make_connector(limit=0, ttl_dns_cache=DNS_CACHE_SECONDS)
         await super().login(token)
 
     async def _load(self, extension: str) -> float:
@@ -162,4 +161,4 @@ bot = MyBot()
 if __name__ == "__main__":
     if not API_TOKEN:
         sys.exit("API_TOKEN is missing. Add it to your .env file.")
-    bot.run(API_TOKEN, log_handler=None)
+    runtime.run_bot(bot, API_TOKEN)

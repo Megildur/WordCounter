@@ -40,6 +40,9 @@ MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DB = _env("MYSQL_DB", "wordcounter")
 # The most MySQL connections open at once, so that many database blocks can run side by side: 8 if it isn't set, and never below 1 or above 15.
 MYSQL_POOL_MAX = min(15, max(1, int(_env("MYSQL_POOL_MAX")))) if _env("MYSQL_POOL_MAX").lstrip("-").isdigit() else 8
+# TLS for the MySQL connections: disabled (the default), required, verify_ca or verify_identity (runtime.build_ssl_context), with MYSQL_SSL_CA the CA file the last two check the server's certificate against (the system's CAs when it is empty).
+MYSQL_SSL_MODE = _env("MYSQL_SSL_MODE", "disabled").lower()
+MYSQL_SSL_CA = _env("MYSQL_SSL_CA")
 # How long, in seconds, a message's counts wait in memory so they can be written together with others'. 0 writes every message at once, as before.
 try:
     ACTIVITY_FLUSH_SECONDS = max(0.0, float(_env("ACTIVITY_FLUSH_SECONDS", "2")))

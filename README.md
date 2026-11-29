@@ -87,7 +87,7 @@ Right-click menus:
 ## Self-hosting
 
 ### Requirements
-- Python 3.10 or newer
+- Python 3.12 or newer (the host runs 3.14)
 - A MySQL 8 (or MariaDB 10.5+) database for WordCounter, separate from Botzilla's
 - A [Discord application](https://discord.com/developers/applications) with the **Message Content**, **Server Members**, and **Presence** intents turned on (Presence is used for the home-page developer card)
 
@@ -143,6 +143,9 @@ Right-click menus:
    - `ORIGIN_SECRET` and `ORIGIN_SECRET_MODE`: optional, for a website behind Cloudflare whose server address can also be reached directly. Add a Cloudflare request-header rule (Rules > Transform Rules > Modify Request Header) that sets `X-Origin-Secret` to a long random value on every request to your domain, and give the same value to `ORIGIN_SECRET`. When `ORIGIN_SECRET` is set, `ORIGIN_SECRET_MODE` defaults to `enforce` (requests without the secret get a bare 403). Set `ORIGIN_SECRET_MODE=log` explicitly while testing a new rule; switching to `enforce` before the rule exists takes the website down for everyone. The start-up log says which state is in force (off, logging or enforcing), and while enforcing it notes the first few refusals and then how many were refused, at most every 10 minutes.
    - `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`: the MySQL database WordCounter keeps everything in (the same names Botzilla uses). Give it its own database; WordCounter creates its tables on first start. `MYSQL_PORT` defaults to 3306 and `MYSQL_DB` to `wordcounter`.
    - `MYSQL_POOL_MAX`: optional, the most MySQL connections open at once, so that many database reads and writes can run side by side: `8` if it isn't set, and kept between `1` and `15`. Each one counts against the database user's connection limit on the host.
+   - `MYSQL_SSL_MODE` and `MYSQL_SSL_CA`: optional TLS for the database connections. `MYSQL_SSL_MODE` is `disabled` if it isn't set (no TLS); `required` encrypts without checking the server's certificate (for a self-signed one), `verify_ca` also checks it against `MYSQL_SSL_CA` (a CA file; the system's CAs when it is empty) and `verify_identity` also checks the host name. With a TLS mode a server that has no TLS is refused at connect, and the start checks the first connection is encrypted; any other value stops the start. The Wispbyte MariaDB (11.1.6) reports `have_ssl=DISABLED`, so leave it `disabled` there until TLS is turned on on the database host.
+   - `DNS_RESOLVER`: optional. Address lookups for Discord and the website's outgoing requests go through aiodns, without a thread each; `threaded` uses aiohttp's thread-pool lookups instead (also used, with a warning, if aiodns can't start).
+   - `UVLOOP`: optional. On Linux the bot runs on uvloop's faster event loop; `0` keeps asyncio's own. Windows always uses asyncio's own, because uvloop has no Windows build. Stopping the bot with SIGTERM closes it as cleanly as Ctrl+C.
 
 5. Run the bot:
    ```bash
