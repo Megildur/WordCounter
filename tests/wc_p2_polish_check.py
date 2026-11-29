@@ -34,7 +34,7 @@ def test_owner_extensions_and_sync_clear() -> None:
     bot.unload_extension = AsyncMock()
     cog = OwnerCog(bot)
     cog._admin_only = AsyncMock(return_value=True)
-    listed = cog.all_extensions()
+    listed = asyncio.run(cog.all_extensions())
     for name in CORE_EXTENSIONS:
         assert name in listed
 

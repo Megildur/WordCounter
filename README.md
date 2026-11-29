@@ -61,7 +61,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 | Command | Who can use it | What it does |
 | :--- | :--- | :--- |
 | `/help [ephemeral]` | Everyone | A guide to every command, opening on a pixel-art banner, with invite links. Needs Attach Files where it's used. |
-| `/advertisement` | Everyone | Posts a card about WordCounter with its pixel-art poster and invite links. Needs Attach Files where it's used. |
+| `/ad` | Everyone | Posts a card about WordCounter with its pixel-art poster and invite links (WordCounter's owner posts it as WordCounter). Needs Attach Files where it's used. |
 | `/leaderboard [channel]` | Everyone | Leaderboards for words, messages, attachments, emojis, keywords and swears, with the top three on a pixel-art podium. Needs Attach Files. |
 | `/stats user [member]` | Everyone | Your stats card, or a member's (their words on WordCounter's flip counter), totals and monthly and per-channel history. Needs Attach Files. |
 | `/keyword list` | Everyone | The keywords this server tracks. |
@@ -74,7 +74,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 | `/swearjar goal` | Everyone | What the swear jar is saving up for. |
 | `/swearjar settings` | Manage Server | Turn the swear jar on, and set fines, words, channels, roles and a goal. |
 | `/owner delete_data <User/Server> <id>` | Administrator | Find everything stored under a user's or server's ID in every table, and delete it once you confirm. |
-| `/owner export_data <User/Server> <id>` | Administrator | Post a text file in the channel with every row stored under the ID, table by table. |
+| `/owner export_data <User/Server> <id> [public]` | Administrator | A text file with every row stored under the ID, table by table, sent only to you, or posted in the channel with `public`. |
 | `/owner stats_panel [channel] [remove]` | Administrator | Post WordCounter's live stats in a channel, or move the panel there if this server already has one. The panel is a pixel-art card with the numbers on it and the same numbers in text under it: servers, unique users (each person once, bots never counted, the same count the home page shows), slash commands, words and messages counted, latency and how long WordCounter has been up since it last started. It is edited every 5 minutes, posted again if its message is deleted, and forgotten if its channel is deleted (one deleted while WordCounter was offline is noticed once it's back) or WordCounter leaves the server. Use either `channel` or `remove`, not both. With no options it says where the panel is, and `remove` deletes it. |
 | `/owner kept_data <User/Server> <id>` | Administrator | After a deletion, post in the channel what WordCounter still keeps under the ID (a ban from WordCounter) and why, quoting the Privacy Policy's "What we keep after a deletion request" and the GDPR articles it relies on. Refuses until everything a deletion removes is gone. |
 | `/owner blacklist <Add/Remove/List> [kind] [id] [reason]` | Administrator | Ban a user or server from WordCounter, lift a ban, or list them. A banned user's messages aren't counted, and their commands, buttons and dashboard answer that they're banned. In servers where the swear jar removes swearing, it still removes theirs, without a fine. Adding a ban deletes their data once you confirm. |
