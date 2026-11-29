@@ -101,7 +101,53 @@ def runs():
                 quiet = False
         check(quiet, f"{error.__name__} out of the run ends it quietly")
     source = inspect.getsource(runtime.run_bot)
-    check('sys.platform != "win32"' in source and "add_signal_handler(signal.SIGTERM, main.cancel)" in source, "off Windows, SIGTERM cancels the run, which closes the bot through `async with bot`")
+    check('sys.platform != "win32"' in source and "add_signal_handler(signal.SIGTERM, _stop)" in source, "off Windows, SIGTERM cancels the run once, which closes the bot through `async with bot`")
+
+    # Simulate Linux SIGTERM firing twice: once during start() and again while close() is awaiting cleanup.
+    handlers = {}
+    state = {"closing": False, "closed": False, "cancelled_in_close": False}
+
+    class GracefulBot:
+        async def __aenter__(self):
+            return self
+
+        async def start(self, token):
+            await asyncio.sleep(0)
+            handlers[runtime.signal.SIGTERM]()
+            await asyncio.sleep(10)
+
+        async def __aexit__(self, *exc):
+            state["closing"] = True
+            try:
+                handlers[runtime.signal.SIGTERM]()
+                await asyncio.sleep(0.01)
+                state["closed"] = True
+            except asyncio.CancelledError:
+                state["cancelled_in_close"] = True
+                raise
+
+    real_run = asyncio.run
+
+    def linux_run(coro, loop_factory=None):
+        loop = asyncio.new_event_loop()
+        loop.add_signal_handler = lambda sig, cb, *a: handlers.__setitem__(sig, lambda: cb(*a))
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    with mock.patch.object(runtime, "loop_factory", lambda: None), mock.patch.object(runtime.sys, "platform", "linux"), mock.patch.object(runtime.asyncio, "run", linux_run):
+        runtime.run_bot(GracefulBot(), "token")
+    check(state["closed"] and not state["cancelled_in_close"], f"a second SIGTERM during shutdown does not cancel bot.close() ({state})")
+    check(
+        config._parse_pool_max("") == 8
+        and config._parse_pool_max("--5") == 8
+        and config._parse_pool_max("²") == 8
+        and config._parse_pool_max("0") == 1
+        and config._parse_pool_max("99") == 15
+        and config._parse_pool_max("6") == 6,
+        "MYSQL_POOL_MAX clamps 1..15 and ignores malformed values safely",
+    )
 
 
 def contexts():

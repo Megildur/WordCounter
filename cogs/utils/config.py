@@ -38,8 +38,16 @@ MYSQL_USER = _env("MYSQL_USER")
 # The password is read as it is, without trimming.
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DB = _env("MYSQL_DB", "wordcounter")
+def _parse_pool_max(raw: str) -> int:
+    """Clamps MYSQL_POOL_MAX to 1..15, falling back to 8 when unset or not a plain integer."""
+    try:
+        return min(15, max(1, int(raw)))
+    except ValueError:
+        return 8
+
+
 # The most MySQL connections open at once, so that many database blocks can run side by side: 8 if it isn't set, and never below 1 or above 15.
-MYSQL_POOL_MAX = min(15, max(1, int(_env("MYSQL_POOL_MAX")))) if _env("MYSQL_POOL_MAX").lstrip("-").isdigit() else 8
+MYSQL_POOL_MAX = _parse_pool_max(_env("MYSQL_POOL_MAX"))
 # TLS for the MySQL connections: disabled (the default), required, verify_ca or verify_identity (runtime.build_ssl_context), with MYSQL_SSL_CA the CA file the last two check the server's certificate against (the system's CAs when it is empty).
 MYSQL_SSL_MODE = _env("MYSQL_SSL_MODE", "disabled").lower()
 MYSQL_SSL_CA = _env("MYSQL_SSL_CA")

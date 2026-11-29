@@ -36,7 +36,16 @@ def run_bot(bot: Any, token: str) -> None:
     async def runner() -> None:
         if sys.platform != "win32":
             main = asyncio.current_task()
-            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, main.cancel)
+            stopping = False
+
+            def _stop() -> None:
+                # A second SIGTERM while `async with bot` is closing must not cancel the final flush or pool drain.
+                nonlocal stopping
+                if not stopping:
+                    stopping = True
+                    main.cancel()
+
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _stop)
         async with bot:
             await bot.start(token)
 
