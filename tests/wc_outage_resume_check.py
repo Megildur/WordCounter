@@ -1,0 +1,208 @@
+"""Checks how /analyze_chat and the swear jar ride out an outage.
+
+/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_outage_resume_check.py
+"""
+import asyncio
+import os
+import sys
+from collections import defaultdict
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+
+import aiohttp  # noqa: E402
+import discord  # noqa: E402
+from asyncmy import errors as mysql_errors  # noqa: E402
+
+from cogs import analyze_chat as A  # noqa: E402
+from cogs import swear_jar as J  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def http_error(status):
+    return discord.HTTPException(SimpleNamespace(status=status, reason="x"), {"code": 0, "message": "x"})
+
+
+async def startup_retries():
+    tries = []
+
+    class Db:
+        async def ensure_tracking_periods(self, starts):
+            tries.append(len(tries))
+            if len(tries) < 3:
+                raise mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
+
+        async def list_analysis_runs(self):
+            return []
+
+    cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
+    cog.bot = SimpleNamespace(db=Db(), guilds=[], get_guild=lambda gid: None, is_ready=lambda: True)
+    cog._started_up, cog._closed, cog._tasks, cog.running_guilds = False, False, set(), set()
+    with mock.patch.object(A, "STARTUP_RETRY_SECONDS", 0.001), mock.patch.object(A, "STARTUP_RETRY_MAX_SECONDS", 0.002), mock.patch.object(A.log, "warning"):
+        await asyncio.wait_for(cog._startup(), 2)
+        again = len(tries)
+        await cog._startup()
+    check(again == 3 and len(tries) == 3 and cog._started_up, f"start-up is tried again while the database is down and runs once it answers, then never again ({again} tries)")
+
+
+class Channel:
+    def __init__(self, failures):
+        self.id = 77
+        self.failures = list(failures)
+        self.reads = 0
+
+    def history(self, limit=None, before=None):
+        channel = self
+
+        class History:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                channel.reads += 1
+                if channel.failures:
+                    raise channel.failures.pop(0)
+                raise StopAsyncIteration
+
+        return History()
+
+
+async def crawl(failures, give_up=1.0):
+    cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
+    cog.bot = SimpleNamespace(blacklisted=set())
+    cog.forgotten, cog.crawl_slots = set(), asyncio.Semaphore(1)
+    run = SimpleNamespace(cursors={}, scan_before=10 ** 18, finished={}, counts_swears=False, authors=set())
+    channel = Channel(failures)
+    progress = A.Progress()
+    scope = SimpleNamespace(check=lambda c: (True, c.id))
+    with mock.patch.object(A, "CRAWL_RETRY_SECONDS", 0.001), mock.patch.object(A, "CRAWL_RETRY_MAX_SECONDS", 0.002), mock.patch.object(A, "CRAWL_GIVE_UP_SECONDS", give_up), mock.patch.object(A.log, "warning"):
+        await asyncio.wait_for(cog._crawl_channel(channel, run, [], scope, progress), 5)
+    return run.finished.get(77), channel.reads
+
+
+async def crawl_outages():
+    outage = [aiohttp.ClientConnectionError("no route")] * 6 + [OSError("Temporary failure in name resolution"), http_error(503), http_error(429)]
+    outcome, reads = await crawl(outage)
+    check(outcome == "done" and reads == 10, f"a channel read through an outage of 9 failures (network, DNS, 503, 429) finishes once Discord answers ({outcome}, {reads} reads)")
+    outcome, reads = await crawl([aiohttp.ClientConnectionError("no route")] * 10_000, give_up=0.05)
+    check(outcome == "failed", f"a channel that keeps failing past CRAWL_GIVE_UP_SECONDS is marked failed ({outcome})")
+    outcome, reads = await crawl([http_error(400)] * 5)
+    check(outcome == "failed" and reads == A.CRAWL_ATTEMPTS, f"a refusal that won't fix itself (400) still gets CRAWL_ATTEMPTS tries ({outcome}, {reads})")
+
+
+def jar():
+    cog = J.SwearJar.__new__(J.SwearJar)
+    cog.states, cog._building = {1: object(), 2: object()}, {}
+    cog.day_counts = defaultdict(int)
+    cog._forgotten, cog._forgotten_pairs = {}, {}
+    cog.recent, cog.spam_until = defaultdict(list), {}
+    cog.last_daily, cog._pruned_day = float("-inf"), 0
+    return cog
+
+
+async def day_counts_bounded():
+    cog = jar()
+    with mock.patch.object(J, "MAX_DAY_COUNTS", 5), mock.patch.object(J.log, "warning"):
+        for key in ((1, 1, 10), (1, 2, 10), (1, 1, 11), (1, 1, 12), (1, 2, 12)):
+            cog._count_day(key)
+        cog._count_day((1, 1, 12))
+        cog._count_day((1, 3, 13))
+        after_new = sorted(cog.day_counts)
+        cog._count_day((1, 4, 13))
+        cog._count_day((1, 9, 9))
+        old_day_left_out = (1, 9, 9) not in cog.day_counts
+
+        class FailingDb:
+            async def jar_add_day_messages(self, rows):
+                list(rows)
+                raise mysql_errors.OperationalError(2013, "Lost connection")
+
+        cog.bot = SimpleNamespace(db=FailingDb())
+        for user in range(4, 9):
+            cog._count_day((1, user, 14))
+        try:
+            await cog._flush_days()
+        except mysql_errors.OperationalError:
+            pass
+        kept = len(cog.day_counts)
+    check(after_new == [(1, 1, 11), (1, 1, 12), (1, 2, 12), (1, 3, 13)], f"a new count past MAX_DAY_COUNTS drops the oldest day's counts ({after_new})")
+    check(old_day_left_out, "a count older than everything kept is the one left out when full")
+    check(kept <= 5, f"a failed flush puts its counts back within MAX_DAY_COUNTS ({kept})")
+
+
+async def daily_pass():
+    cog = jar()
+    paid, pruned = [], []
+
+    class Db:
+        async def jar_add_day_messages(self, rows):
+            list(rows)
+
+        async def jar_due_guilds(self, today, week):
+            return [1, 2]
+
+        async def jar_settings(self, guild_id):
+            if guild_id == 1:
+                raise mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
+            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10 ** 6, "potty_role_id": None}
+
+        async def jar_credit_day(self, guild_id, day, active, credit_for):
+            paid.append((guild_id, day))
+            return []
+
+        async def jar_prune_fines(self):
+            pruned.append(1)
+
+    guilds = {1: SimpleNamespace(id=1, get_role=lambda r: None), 2: SimpleNamespace(id=2, get_role=lambda r: None)}
+    cog.bot = SimpleNamespace(db=Db(), get_guild=guilds.get)
+    with mock.patch.object(J.log, "exception"):
+        await cog.run_daily(100)
+    check(paid == [(2, 99)] and pruned == [1], f"a server that fails is skipped, the next one is still paid and old fines are pruned ({paid}, {pruned})")
+
+    cog = jar()
+    calls = []
+
+    async def flaky_daily(today):
+        calls.append(today)
+        if len(calls) == 1:
+            raise mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
+
+    async def nothing():
+        pass
+
+    cog.run_daily, cog._flush_days = flaky_daily, nothing
+    with mock.patch.object(J.log, "exception"):
+        await J.SwearJar.upkeep.coro(cog)
+        after_failure = cog.last_daily
+        await J.SwearJar.upkeep.coro(cog)
+        after_success = cog.last_daily
+        await J.SwearJar.upkeep.coro(cog)
+    check(after_failure == float("-inf") and after_success != float("-inf") and len(calls) == 2, f"a daily pass that fails is tried again at the next upkeep, and one that worked waits DAILY_INTERVAL ({len(calls)} passes)")
+
+    cog = jar()
+    await cog.on_guild_remove(SimpleNamespace(id=1))
+    check(1 not in cog.states and 2 in cog.states, "a server the bot leaves loses its cached jar state")
+
+
+async def main():
+    await startup_retries()
+    await crawl_outages()
+    await day_counts_bounded()
+    await daily_pass()
+    print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

@@ -59,6 +59,13 @@ INDEX_WAIT_LIMIT = 120.0
 # Channels read at the same time, across all servers.
 CRAWL_CONCURRENCY = 4
 CRAWL_ATTEMPTS = 3
+# A channel whose history read keeps failing on a network error, a 429 or a Discord server error is retried with a wait that doubles from CRAWL_RETRY_SECONDS up to CRAWL_RETRY_MAX_SECONDS, and given up (marked failed, skipped on resume) only after CRAWL_GIVE_UP_SECONDS without a message read, so an internet outage of a few minutes doesn't leave channels uncounted. Any other refusal from Discord gets CRAWL_ATTEMPTS tries.
+CRAWL_RETRY_SECONDS = 5.0
+CRAWL_RETRY_MAX_SECONDS = 60.0
+CRAWL_GIVE_UP_SECONDS = 15 * 60.0
+# Start-up (opening tracking periods and resuming interrupted runs) is tried again with a wait that doubles from this up to STARTUP_RETRY_MAX_SECONDS while the database doesn't answer.
+STARTUP_RETRY_SECONDS = 5.0
+STARTUP_RETRY_MAX_SECONDS = 300.0
 CHECKPOINT_INTERVAL = 60.0
 UNLOAD_WAIT = 5.0
 # Seconds between edits of the progress message.
@@ -627,12 +634,25 @@ class AnalyzeChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        await self._startup()
+        # Spawned, so cog_unload cancels a start-up that is still waiting for the database.
+        self._spawn(self._startup())
 
     async def _startup(self) -> None:
+        """Runs start-up once per process, trying again while it fails, because a reconnect that resumes the session never fires on_ready again: a start during a database outage would otherwise never resume the interrupted runs."""
         if self._started_up:
             return
         self._started_up = True
+        wait = STARTUP_RETRY_SECONDS
+        while not self._closed:
+            try:
+                await self._start_up_once()
+                return
+            except Exception as error:
+                log.warning("AnalyzeChat start-up failed (%s: %s); trying again in %.0f s", type(error).__name__, error, wait, exc_info=wait == STARTUP_RETRY_SECONDS)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, STARTUP_RETRY_MAX_SECONDS)
+
+    async def _start_up_once(self) -> None:
         # A server with tracking on needs an open tracking period, because the crawl skips messages inside one as already counted live. Checked in bulk here at launch, starting when the bot joined, for any server that has none.
         began = time.monotonic()
         guild_starts = {
@@ -1009,7 +1029,12 @@ class AnalyzeChat(commands.Cog):
         async with self.crawl_slots:
             progress.active.add(channel.id)
             try:
-                for attempt in range(1, CRAWL_ATTEMPTS + 1):
+                attempt = 0
+                wait = CRAWL_RETRY_SECONDS
+                failing_since: Optional[float] = None
+                while True:
+                    attempt += 1
+                    started_from = before.id
                     try:
                         async for message in channel.history(limit=None, before=before):
                             # The cursor moves and the message is tallied with no await in between, so a checkpoint never sees one without the other. A retry also continues from here.
@@ -1039,12 +1064,20 @@ class AnalyzeChat(commands.Cog):
                         progress.unreadable.append(channel.id)
                         return
                     except NETWORK_ERRORS as error:
-                        log.warning("Reading channel %s failed (attempt %s/%s): %s", channel.id, attempt, CRAWL_ATTEMPTS, error)
-                        if attempt == CRAWL_ATTEMPTS:
+                        now = time.monotonic()
+                        if before.id != started_from:
+                            # Messages were read before this failure, so the clock and the wait start again.
+                            failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
+                        failing_since = now if failing_since is None else failing_since
+                        transient = not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
+                        if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if transient else attempt >= CRAWL_ATTEMPTS:
+                            log.warning("Reading channel %s failed; giving up on it after %.0f s (%s)", channel.id, now - failing_since, error)
                             outcome = "failed"
                             progress.failed.append(channel.id)
                             return
-                        await asyncio.sleep(5.0 * attempt)
+                        log.warning("Reading channel %s failed (attempt %s): %s; trying again in %.0f s", channel.id, attempt, error, wait)
+                        await asyncio.sleep(wait)
+                        wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
             finally:
                 progress.active.discard(channel.id)
                 # A cancelled task leaves outcome as None, so the channel isn't marked finished and resumes from its last checkpointed cursor.
