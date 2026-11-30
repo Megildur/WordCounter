@@ -1,4 +1,4 @@
-"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while two servers' run at once, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
+"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is between its count and its delete, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_pool_concurrency_check.py
@@ -165,11 +165,13 @@ async def fines_and_pay(mutate):
     wire = Wire(3)
     db = database(wire)
     if mutate:
-        # The mutation: every call gets a lock of its own, so nothing waits.
+        # The mutation: every call gets a server lock of its own, and the pay a flush lock of its own, so nothing waits.
         db._guild_lock = lambda guild_id: asyncio.Lock()
     hold = wire.gate("SELECT swears, amount, units FROM jar_fines")
     fine = asyncio.create_task(db.jar_record_fine(1, 2, 3, 4, swears=1, amount=5, day=100))
     await asyncio.wait_for(wire.arrived["SELECT swears, amount, units FROM jar_fines"].wait(), 2)
+    if mutate:
+        db._flush_lock = asyncio.Lock()
     pay = asyncio.create_task(db.jar_credit_day(1, 99, 3, lambda streak: 1))
     await asyncio.sleep(STEP)
     pay_started = wire.first("SELECT d.user_id") is not None
@@ -184,12 +186,41 @@ async def fines_and_pay(mutate):
     hold = wire.gate("SELECT swears, amount, units FROM jar_fines")
     fine = asyncio.create_task(db.jar_record_fine(1, 2, 3, 4, swears=1, amount=5, day=100))
     await asyncio.wait_for(wire.arrived["SELECT swears, amount, units FROM jar_fines"].wait(), 2)
-    pay = asyncio.create_task(db.jar_credit_day(2, 99, 3, lambda streak: 1))
+    # The fine also holds the flush lock, which every server's pay takes, so the other server's write here is one that takes only its own server's lock.
+    other = asyncio.create_task(db.jar_set_language(2, "polish", True))
     await asyncio.sleep(STEP)
-    other_ran = pay.done()
+    other_ran = other.done()
     hold.set()
-    await asyncio.wait_for(asyncio.gather(fine, pay), 2)
+    await asyncio.wait_for(asyncio.gather(fine, other), 2)
     return same_ok, other_ran
+
+
+async def jar_writes_against_deletion(which, mutate):
+    """A member's data deletion held between its count and its delete: a fine (or the server's daily pay) for that member must not reach the wire until the delete has run, or it writes rows the deletion has already counted past and leaves them behind."""
+    wire = Wire(3)
+    db = database(wire)
+
+    async def id_columns():
+        return {"jar_members": ["guild_id", "user_id"], "jar_days": ["guild_id", "user_id"], "swears_users": ["guild_id", "user_id"]}
+
+    db._id_columns = id_columns
+    hold = wire.gate("SELECT COUNT(*) FROM `jar_members`")
+    deleting = asyncio.create_task(db.delete_by_id(2))
+    await asyncio.wait_for(wire.arrived["SELECT COUNT(*) FROM `jar_members`"].wait(), 2)
+    if mutate:
+        # The mutation: the jar write takes a flush lock of its own, as it did before it shared the deletion's.
+        db._flush_lock = asyncio.Lock()
+    if which == "fine":
+        writing = asyncio.create_task(db.jar_record_fine(1, 2, 3, 4, swears=1, amount=5, day=100))
+        needle = "INSERT INTO jar_fines"
+    else:
+        writing = asyncio.create_task(db.jar_credit_day(1, 99, 3, lambda streak: 1))
+        needle = "SELECT d.user_id"
+    await asyncio.sleep(STEP)
+    hold.set()
+    await asyncio.wait_for(asyncio.gather(deleting, writing), 2)
+    deleted, wrote = wire.first("DELETE FROM `jar_members`", ran=True), wire.first(needle, ran=True)
+    return deleted is not None and wrote is not None and wrote > deleted, (deleted, wrote)
 
 
 async def reset_against_flush(mutate):
@@ -305,9 +336,14 @@ async def main():
         await sessions_are_per_task()
         same_ok, other_ran = await fines_and_pay(mutate=False)
         check(same_ok, "one server's daily pay waits until its fine has committed")
-        check(other_ran, "another server's daily pay runs while the fine is held")
+        check(other_ran, "another server's settings write (its own server lock only) runs while the fine is held")
         same_mutated, _ = await fines_and_pay(mutate=True)
-        check(not same_mutated, "mutation (no server lock): the daily pay reads the balances while the fine is still open, so the check bites")
+        check(not same_mutated, "mutation (no server lock, the pay without the flush lock): the daily pay reads the balances while the fine is still open, so the check bites")
+        for which in ("fine", "pay"):
+            ordered, where = await jar_writes_against_deletion(which, mutate=False)
+            check(ordered, f"a member's {which} waits for a data deletion that is between its count and its delete (flush lock), so it lands after the delete ({where})")
+            ordered, where = await jar_writes_against_deletion(which, mutate=True)
+            check(not ordered, f"mutation (the {which} without the deletion's flush lock): it lands before the delete, so the check bites ({where})")
         ordered, where = await reset_against_flush(mutate=False)
         check(ordered, f"counts a flush already took are written before the reset's delete, never after it ({where})")
         ordered, where = await reset_against_flush(mutate=True)

@@ -122,6 +122,19 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     check(lock.acquires == 1 and s.round_trips == 2, f"jar_record_fine takes 1 lock hold and 2 RTs (got {lock.acquires}, {s.round_trips})")
     check(member["balance"] == -5 and goal is not None and goal["completed_at"] == 200.0 and delta == 5 and not spam, "jar_record_fine returns member and completed goal")
 
+    # The daily pay holds the flush lock, so its writes go in one round trip after its read: 2 RTs and a commit for 30 credited members.
+    def pay_handler(sql, params):
+        if "SELECT d.user_id" in sql:
+            return Outcome(30, [(uid, 0, 1, 2) for uid in range(30)], 0)
+        return Outcome(1, [], 0)
+
+    dbp, lockp = make_db(pay_handler)
+    credited = await dbp.jar_credit_day(1, 99, 3, lambda streak: streak)
+    sp = lockp.sessions[-1]
+    batch = sp.run_many_batches[0] if sp.run_many_batches else []
+    check(sp.round_trips == 2 and sp.commits == 1 and len(batch) == 3 and batch[0][0].count("(?, ?, ?, ?, ?)") == 30 and len(batch[0][1]) == 150 and credited[0] == (0, 2),
+          f"jar_credit_day pays 30 members in 2 RTs: the read, then one multi-row upsert with processed_day and the prune ({sp.round_trips} RTs, {len(batch)} statements)")
+
     db2, lock2 = make_db(handler)
     jm = await db2.jar_member(1, 2, 0.0)
     check(lock2.acquires == 1 and lock2.sessions[-1].round_trips == 1 and jm["week_fines"] == 4 and jm["swears"] == 7,

@@ -119,7 +119,7 @@ def now_snowflake() -> int:
 
 
 class SwearJarQueries:
-    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change those rows (settings, turning the jar on or off, member resets); jar day counts and the resets that delete them also hold `_flush_lock`."""
+    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) and the resets that delete them also hold `_flush_lock`, after the server's lock."""
     async def _run_batch(self, statements: Sequence[Tuple[str, Sequence[Any]]]) -> List[sql_batch.Outcome]:
         """Runs `statements` in 1 round trip via `run_many`, or sequentially for lightweight test doubles without `run_many`."""
         if hasattr(self.db, "run_many"):
@@ -230,13 +230,13 @@ class SwearJarQueries:
             """INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE tier = VALUES(tier), removed = VALUES(removed)""",
             [(guild_id, word, tier, int(removed)) for word, tier, removed in words],
-        )])
+        )], guild=guild_id)
 
     async def jar_forget_words(self, guild_id: int, words: Iterable[str]) -> None:
-        await self._write([("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in words])])
+        await self._write([("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in words])], guild=guild_id)
 
     async def jar_reset_words(self, guild_id: int) -> None:
-        await self._write([("DELETE FROM jar_words WHERE guild_id = ?", [(guild_id,)])])
+        await self._write([("DELETE FROM jar_words WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
 
     async def jar_channel_rules(self, guild_id: int) -> Dict[int, str]:
         await self.ensure_connected()
@@ -246,13 +246,13 @@ class SwearJarQueries:
 
     async def jar_set_channel_rule(self, guild_id: int, channel_ids: Iterable[int], rule: Optional[str]) -> None:
         if rule is None:
-            await self._write([("DELETE FROM jar_channels WHERE guild_id = ? AND channel_id = ?", [(guild_id, cid) for cid in channel_ids])])
+            await self._write([("DELETE FROM jar_channels WHERE guild_id = ? AND channel_id = ?", [(guild_id, cid) for cid in channel_ids])], guild=guild_id)
             return
         await self._write([(
             """INSERT INTO jar_channels (guild_id, channel_id, rule) VALUES (?, ?, ?)
             ON DUPLICATE KEY UPDATE rule = VALUES(rule)""",
             [(guild_id, cid, rule) for cid in channel_ids],
-        )])
+        )], guild=guild_id)
 
     async def jar_member(self, guild_id: int, user_id: int, week_start: float) -> Dict[str, Any]:
         """Returns a member's jar as a dict, with zeros for anyone with no rows.
@@ -353,13 +353,13 @@ class SwearJarQueries:
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], int, bool]:
         """Atomically checks any prior fine for `message_id` and records the increase in one transaction.
 
-        `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when nothing new is owed.
+        `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. The flush lock is held too, because the fine writes the swear counts and a jar day row, so a data deletion or reset that holds it never has a fine land between its count and its delete. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when nothing new is owed.
         """
         now = time.time()
         # Everything below is one transaction and uses execute rather than _write, so the update parts can take placeholders of their own.
         member = (guild_id, user_id)
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self.db_session:
+        async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
             cursor = await self.db.execute(
                 "SELECT swears, amount, units FROM jar_fines WHERE message_id = ?",
                 (message_id,),
@@ -454,10 +454,10 @@ class SwearJarQueries:
     ) -> List[Tuple[int, int]]:
         """Pays one finished day to every member who was active and clean in it. Returns (user_id, new streak) for each.
 
-        A member counts if they sent at least `active_messages` messages that day and weren't fined. Their streak goes up by one and `credit_for(streak)` units are added to their balance. Members who didn't qualify keep their streak, because only a fine resets it. The day is also saved as processed and old jar_days rows are deleted.
+        A member counts if they sent at least `active_messages` messages that day and weren't fined. Their streak goes up by one and `credit_for(streak)` units are added to their balance. Members who didn't qualify keep their streak, because only a fine resets it. The day is also saved as processed and old jar_days rows are deleted. It holds the server's lock and then the flush lock, because it reads and deletes jar day rows, which `jar_add_day_messages`, the resets and data deletions write under the flush lock. The writes go in one round trip, since the flush lock also holds back the waiting counts.
         """
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self.db_session:
+        async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
             cursor = await self.db.execute(
                 """SELECT d.user_id, COALESCE(m.balance, 0), COALESCE(m.streak, 0), COALESCE(m.best_streak, 0)
                 FROM jar_days d LEFT JOIN jar_members m ON m.guild_id = d.guild_id AND m.user_id = d.user_id
@@ -470,15 +470,18 @@ class SwearJarQueries:
                 streak += 1
                 rows.append((guild_id, user_id, balance + credit_for(streak), streak, max(best, streak)))
                 credited.append((user_id, streak))
-            # The new totals are worked out above and saved as absolute values, because executemany can't take placeholders in the update part. The server's lock is held throughout, and every fine and member reset for the server takes it too, so nothing changes the balances in between.
-            await self.db.executemany(
-                """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE balance = VALUES(balance), streak = VALUES(streak),
-                best_streak = VALUES(best_streak)""",
-                rows,
-            )
-            await self.db.execute("UPDATE jar_settings SET processed_day = ? WHERE guild_id = ?", (day, guild_id))
-            await self.db.execute("DELETE FROM jar_days WHERE guild_id = ? AND day < ?", (guild_id, day - DAY_HISTORY_DAYS))
+            # The new totals are worked out above and saved as absolute values, because a multi-row insert can't take placeholders in the update part. The server's lock is held throughout, and every fine and member reset for the server takes it too, so nothing changes the balances in between.
+            await self._run_batch([
+                *sql_batch.many_rows(
+                    """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)
+                    ON DUPLICATE KEY UPDATE balance = VALUES(balance), streak = VALUES(streak),
+                    best_streak = VALUES(best_streak)""",
+                    rows,
+                    mark="?",
+                ),
+                ("UPDATE jar_settings SET processed_day = ? WHERE guild_id = ?", (day, guild_id)),
+                ("DELETE FROM jar_days WHERE guild_id = ? AND day < ?", (guild_id, day - DAY_HISTORY_DAYS)),
+            ])
             await self.db.commit()
         return credited
 
@@ -530,7 +533,7 @@ class SwearJarQueries:
             channel_id = VALUES(channel_id), ping = VALUES(ping), progress = 0, started_at = VALUES(started_at),
             completed_at = NULL""",
             [(guild_id, label, target, channel_id, int(ping), time.time())],
-        )])
+        )], guild=guild_id)
 
     async def jar_update_goal(self, guild_id: int, *, channel_id: Optional[int] = None, ping: Optional[bool] = None) -> None:
         statements = []
@@ -539,10 +542,10 @@ class SwearJarQueries:
         if ping is not None:
             statements.append(("UPDATE jar_goals SET ping = ? WHERE guild_id = ?", [(int(ping), guild_id)]))
         if statements:
-            await self._write(statements)
+            await self._write(statements, guild=guild_id)
 
     async def jar_end_goal(self, guild_id: int) -> None:
-        await self._write([("DELETE FROM jar_goals WHERE guild_id = ?", [(guild_id,)])])
+        await self._write([("DELETE FROM jar_goals WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
 
     async def jar_reset_members(self, guild_id: int, user_id: Optional[int] = None) -> None:
         """Deletes one member's jar data, or every member's when `user_id` is None.

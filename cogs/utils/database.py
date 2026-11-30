@@ -335,7 +335,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     Which blocks wait for which (`_guild_lock` and `_flush_lock`, always taken in that order):
     - Plain reads wait for nothing. Reads of the counter tables write the waiting counts first (`flush_activity`), so they see every message counted so far.
     - A block that reads a server's rows and writes back what it worked out from them (keywords, tracking periods, the jar's languages, fines and daily pay, an analysis run) holds that server's `_guild_lock`, so two of them for one server never interleave while other servers carry on.
-    - Every write to the counter tables (the waiting counts, a message written straight away, the jar's day counts, analysis results, resets and deletions) holds `_flush_lock`, so they never run at once and a reset or deletion is ordered against the counts.
+    - Every write to the counter tables (the waiting counts, a message written straight away, the jar's day counts, fines and daily pay, analysis results, resets and deletions) holds `_flush_lock`, so they never run at once and a reset or deletion is ordered against the counts.
 
     Methods that start with an underscore expect the caller to have a block open already, except `_write`, which opens its own.
     """
@@ -1112,7 +1112,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     async def set_analysis_run_message(self, guild_id: int, channel_id: int, message_id: int) -> None:
         await self._write([
             ("UPDATE analysis_runs SET status_channel_id = ?, status_message_id = ? WHERE guild_id = ?", [(channel_id, message_id, guild_id)])
-        ])
+        ], guild=guild_id)
 
     async def checkpoint_analysis_run(
         self,
