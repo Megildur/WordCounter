@@ -82,4 +82,6 @@ class ActivityBuffer:
             if any(name.endswith("_id") and value == target_id for name, value in zip(self.key_names[table], values)):
                 dropped += len(self.ops.pop(key))
         self.count -= dropped
+        # Dropping rows lowers the watermark too, so later additions can compact again once they reach the limit.
+        self.compacted_at = min(self.compacted_at, self.count)
         return dropped

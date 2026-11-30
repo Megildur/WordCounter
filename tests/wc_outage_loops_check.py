@@ -269,6 +269,17 @@ def compaction():
     taken = buffer.take()
     check(buffer.compacted_at == 0 and len(taken) == 101, "taking the changes starts the count over")
 
+    # Dropping rows via forget() after a full compaction must lower compacted_at so later mergeable additions can compact again instead of being dropped.
+    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
+    for i in range(100):
+        buffer.add(("counters", (1 if i < 50 else 2, 10, i)), 1)
+    check(not buffer.make_room(100) and buffer.compacted_at == 100, "100 distinct rows fill the buffer and record compacted_at")
+    buffer.forget(1)
+    for _ in range(50):
+        buffer.add(("counters", (2, 10, 50)), 1)
+    check(buffer.make_room(100) and buffer.count == 50,
+          f"after forget() frees room, new mergeable additions compact again when the limit is hit ({buffer.count} left, compacted_at={buffer.compacted_at})")
+
 
 async def queue_keeps_counts_when_full():
     db = D.WordCounterDatabase(bot=None)
