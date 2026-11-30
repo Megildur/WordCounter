@@ -46,7 +46,7 @@ def every_loop_kept_running():
     root = Path(os.getcwd())
     for path in sorted(root.rglob("*.py")):
         parts = path.relative_to(root).parts
-        if parts[0] in (".venv", "tests", ".claude", ".git") or "__pycache__" in parts:
+        if parts[0] == "tests" or "__pycache__" in parts or any(part.startswith(".") for part in parts):
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
