@@ -20,6 +20,7 @@ from asyncmy import errors as mysql_errors  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
 
 FAILS = []
 
@@ -182,7 +183,9 @@ async def daily_pass():
         pass
 
     cog.run_daily, cog._flush_days = flaky_daily, nothing
-    with mock.patch.object(J.log, "exception"):
+    # Each upkeep is a minute after the last, as the loop runs them; keep_running's wait after a database error is shorter than that.
+    minutes = iter(range(0, 600, 60))
+    with mock.patch.object(J.log, "exception"), mock.patch.object(resilience, "clock", lambda: float(next(minutes))):
         await J.SwearJar.upkeep.coro(cog)
         after_failure = cog.last_daily
         await J.SwearJar.upkeep.coro(cog)

@@ -6,6 +6,7 @@ import random
 from typing import List, Optional
 import discord
 from discord.ext import commands, tasks
+from cogs.utils import resilience
 from cogs.utils.mysql import DatabaseError
 
 log = logging.getLogger(__name__)
@@ -74,22 +75,26 @@ class Status(commands.Cog):
         return lines
 
     @tasks.loop(minutes=ROTATE_MINUTES)
+    @resilience.keep_running
     async def cycle(self) -> None:
         try:
-            try:
-                messages, words = await self.bot.db.get_global_totals()
-            except (DatabaseError, OSError) as error:
-                # With the database down the status still rotates, just without the totals lines.
+            messages, words = await self.bot.db.get_global_totals()
+        except (DatabaseError, OSError) as error:
+            # With the database down the status still rotates, just without the totals lines. An outage is counted on its tracker rather than logged at every turn.
+            if resilience.is_transient_error(error):
+                resilience.tracker("database").record_failure(error, "the status's totals")
+            else:
                 log.warning("Could not read totals for the status: %s", error)
-                messages, words = 0, 0
-            choice = random.choice([line for line in self.statuses(messages or 0, words or 0) if line != self.last])
-            self.last = choice
-            try:
-                await self.bot.change_presence(activity=discord.CustomActivity(name=choice), status=discord.Status.online)
-            except (discord.DiscordException, OSError) as error:
+            messages, words = 0, 0
+        choice = random.choice([line for line in self.statuses(messages or 0, words or 0) if line != self.last])
+        self.last = choice
+        try:
+            await self.bot.change_presence(activity=discord.CustomActivity(name=choice), status=discord.Status.online)
+        except (discord.DiscordException, OSError) as error:
+            if resilience.is_transient_error(error):
+                resilience.tracker("discord").record_failure(error, "updating the status")
+            else:
                 log.warning("Could not update presence: %s", error)
-        except Exception:
-            log.exception("Error updating presence")
 
     @cycle.before_loop
     async def before_cycle(self) -> None:

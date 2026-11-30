@@ -16,7 +16,7 @@ from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import logging
-from cogs.utils import config, sql_batch
+from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
 from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, Session, SessionPool, create_pool, running_task
@@ -250,8 +250,11 @@ MONTHLY_TABLE = "monthly_user_stats"
 MONTHLY_KEY_COLUMNS = ("guild_id", "user_id", "channel_id", "year", "month")
 # Every table `queue_activity` writes to and the names of its key columns, for the buffer's `forget`.
 ACTIVITY_KEY_NAMES: Dict[str, Tuple[str, ...]] = {**{table: keys for table, (keys, _) in COUNT_TABLES.items()}, MONTHLY_TABLE: MONTHLY_KEY_COLUMNS}
-# The most changes that may wait in memory. Past it new ones are dropped, so a database that stays down can't use up the bot's memory.
+# The most changes that may wait in memory. Reaching it merges each row's additions (ActivityBuffer.make_room); past it new ones are dropped, so a database that stays down can't use up the bot's memory.
 ACTIVITY_LIMIT = 50_000
+# While the database can't be reached, the waiting counts are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
+ACTIVITY_RETRY_SECONDS = 5.0
+ACTIVITY_RETRY_MAX_SECONDS = 60.0
 # The longest a cancelled flush waits for the commit it had already sent.
 # How long shutdown waits for an in-flight activity commit and for the database connection to close before forcing it closed.
 COMMIT_WAIT_SECONDS = 10.0
@@ -838,7 +841,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         changes, month_key, monthly = self._plan_activity(guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords)
         if not changes and not any(monthly):
             return
-        if self._activity.count >= ACTIVITY_LIMIT:
+        if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
             now = time.monotonic()
             if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:
                 self._activity_logged = now
@@ -852,15 +855,23 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
     async def _flush_regularly(self) -> None:
-        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again."""
+        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again. While the database can't be reached, the counts stay in memory and the next try waits longer each time (ACTIVITY_RETRY_SECONDS up to ACTIVITY_RETRY_MAX_SECONDS), counted on the database's outage tracker instead of logged; the first write that works saves them all."""
+        backoff = resilience.Backoff(ACTIVITY_RETRY_SECONDS, 2.0, ACTIVITY_RETRY_MAX_SECONDS)
+        wait = config.ACTIVITY_FLUSH_SECONDS
         try:
             while self._activity:
-                await asyncio.sleep(config.ACTIVITY_FLUSH_SECONDS)
+                await asyncio.sleep(wait)
                 try:
                     await self.flush_activity()
+                    wait = config.ACTIVITY_FLUSH_SECONDS
+                    backoff.reset()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
+                    if resilience.is_transient_error(error):
+                        resilience.tracker("database").record_failure(error, "saving the waiting counts")
+                        wait = backoff.next_delay()
+                        continue
                     # The changes are kept, and the next round tries again.
                     now = time.monotonic()
                     if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:

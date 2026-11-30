@@ -1,0 +1,296 @@
+"""Checks what keeps WordCounter's background work going through an outage, quietly.
+
+Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that works ends a database outage. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. The activity buffer merges each row's neighbouring additions when it is full, which writes exactly the same counts (also with subtractions and the floor of zero, over random sequences), so new counts are kept instead of dropped; it drops only when the rows alone fill it, and doesn't walk the buffer again at every message then.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_outage_loops_check.py
+"""
+import ast
+import asyncio
+import logging
+import os
+import random
+import sys
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+
+from asyncmy import errors as mysql_errors  # noqa: E402
+
+from cogs.utils import activity_buffer as AB  # noqa: E402
+from cogs.utils import config, keep_warm, resilience  # noqa: E402
+from cogs.utils import database as D  # noqa: E402
+from cogs.utils import mysql as M  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class Collect(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def every_loop_kept_running():
+    missing, total = [], 0
+    root = Path(os.getcwd())
+    for path in sorted(root.rglob("*.py")):
+        parts = path.relative_to(root).parts
+        if parts[0] in (".venv", "tests", ".claude", ".git") or "__pycache__" in parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef):
+                names = [ast.unparse(d) for d in node.decorator_list]
+                for i, name in enumerate(names):
+                    if name.startswith("tasks.loop("):
+                        total += 1
+                        if i + 1 >= len(names) or not names[i + 1].endswith("keep_running"):
+                            missing.append(f"{path.name}:{node.name}")
+    check(total >= 3 and not missing, f"every tasks.loop ({total}) has keep_running right under it ({missing or 'all'})")
+
+
+class Conn:
+    def __init__(self, answers=True):
+        self.answers = answers
+        self.closed = False
+
+    async def ping(self, reconnect=False):
+        if not self.answers:
+            raise mysql_errors.OperationalError(2013, "Lost connection")
+
+    def close(self):
+        self.closed = True
+
+
+class Pool:
+    def __init__(self, free, can_open=True):
+        self.free = list(free)
+        self.can_open = can_open
+        self.opened = 0
+        self._closing = False
+
+    @property
+    def freesize(self):
+        return len(self.free)
+
+    async def acquire(self):
+        if self.free:
+            return self.free.pop(0)
+        if not self.can_open:
+            raise mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
+        self.opened += 1
+        return Conn()
+
+    def release(self, connection):
+        if not connection.closed:
+            self.free.append(connection)
+
+
+async def run_keeper(pool, turns=3):
+    task = asyncio.ensure_future(keep_warm.keep_warm(pool, every=0.01))
+    await asyncio.sleep(0.01 * turns + 0.05)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def keep_warm_recovery():
+    resilience._trackers.clear()
+    outage = resilience.tracker("database")
+    outage.record_failure(mysql_errors.OperationalError(2003, "down"), "test")
+    await run_keeper(Pool([Conn()]))
+    check(not outage.offline, "a ping that answers ends a database outage")
+
+    outage.record_failure(mysql_errors.OperationalError(2003, "down"), "test")
+    pool = Pool([])
+    await run_keeper(pool)
+    check(not outage.offline and pool.opened == 1, f"with no idle connection, the keeper opens one to ask, and its answer ends the outage ({pool.opened} opened)")
+
+    resilience._trackers.clear()
+    outage = resilience.tracker("database")
+    outage.record_failure(mysql_errors.OperationalError(2003, "down"), "test")
+    logged = Collect()
+    keep_warm.log.addHandler(logged)
+    keep_warm.log.setLevel(logging.DEBUG)
+    try:
+        pool = Pool([Conn(answers=False)], can_open=False)
+        await run_keeper(pool, turns=5)
+    finally:
+        keep_warm.log.removeHandler(logged)
+    check(outage.offline and outage.failures >= 3 and not logged.records, f"while the database stays down each probe is counted on the outage, with nothing logged ({outage.failures} counted)")
+
+    resilience._trackers.clear()
+    pool = Pool([])
+    await run_keeper(pool)
+    check(pool.opened == 0, "with no outage, the keeper never opens a connection just to ping it")
+
+
+async def block_success_recovers():
+    class Owner:
+        pool = None
+
+        async def connect_pool(self):
+            pass
+
+    owner = Owner()
+
+    class Conn2(Conn):
+        connected = True
+
+        def cursor(self, *a, **k):
+            raise AssertionError("no statement in this block")
+
+        def get_transaction_status(self):
+            return False
+
+    class Pool2:
+        async def acquire(self):
+            return Conn2()
+
+        def release(self, connection):
+            pass
+
+    owner.pool = Pool2()
+    sessions = M.SessionPool(owner)
+    resilience._trackers.clear()
+    resilience.tracker("database").record_failure(mysql_errors.OperationalError(2013, "Lost"), "test")
+    try:
+        async with sessions:
+            raise ValueError("a block that fails")
+    except ValueError:
+        pass
+    check(resilience.tracker("database").offline, "a block that fails doesn't end the outage")
+    async with sessions:
+        pass
+    check(not resilience.tracker("database").offline, "a block that works from start to end ends a database outage")
+
+
+async def flusher_backoff():
+    resilience._trackers.clear()
+    db = D.WordCounterDatabase(bot=None)
+    db._activity.add(("counters", (1, 2, 3)), 5)
+    waits, tries = [], []
+    plan = [mysql_errors.OperationalError(2003, "down")] * 6 + [None, None]
+
+    async def flush_activity():
+        tries.append(len(tries))
+        error = plan.pop(0) if plan else None
+        if error is not None:
+            raise error
+        if len(tries) == 8:
+            db._activity.take()
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    steps = iter([5.0, 10.0, 20.0, 40.0, 60.0, 60.0])
+    logged = Collect()
+    D.log.addHandler(logged)
+    try:
+        with mock.patch.object(db, "flush_activity", flush_activity), mock.patch.object(D.asyncio, "sleep", sleep), mock.patch.object(D.resilience.Backoff, "next_delay", lambda self: next(steps)):
+            await db._flush_regularly()
+    finally:
+        D.log.removeHandler(logged)
+    normal = config.ACTIVITY_FLUSH_SECONDS
+    check(waits == [normal, 5.0, 10.0, 20.0, 40.0, 60.0, 60.0, normal], f"while the database is down the flusher waits longer each time up to a minute, then goes back to its pace ({waits})")
+    check(not [r for r in logged.records if r.levelno >= logging.WARNING] and resilience.tracker("database").failures == 6, f"those failures are counted on the outage, not logged ({len(logged.records)} lines)")
+    check(not db._activity, "the counts it kept are written by the first write that works")
+
+
+def apply(changes, start):
+    """Applies changes one by one the way the database does: a count never goes below zero."""
+    value = start
+    for change in changes:
+        if isinstance(change, int):
+            value = max(0, value + change)
+        else:
+            value = [max(0, a + b) for a, b in zip(value, change)]
+    return value
+
+
+def compaction():
+    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
+    key = ("counters", (1, 2, 3))
+    for _ in range(10):
+        buffer.add(key, 3)
+    buffer.add(key, -4)
+    buffer.add(key, 2)
+    buffer.add(key, 2)
+    month = ("monthly_user_stats", (1, 2, 3, 2026, 11))
+    for _ in range(5):
+        buffer.add(month, [10, 1, 0, 2])
+    buffer.add(month, [-3, 0, 0, 0])
+    saved = buffer.compact()
+    check(buffer.ops[key] == [30, -4, 4] and buffer.ops[month] == [[50, 5, 0, 10], [-3, 0, 0, 0]], f"neighbouring additions merge and subtractions stay where they were ({buffer.ops[key]}, {buffer.ops[month]})")
+    check(saved == 14 and buffer.count == 5, f"the count drops by what was merged ({saved} saved, {buffer.count} left)")
+
+    rng = random.Random(7)
+    wrong = 0
+    for _ in range(2000):
+        changes = [rng.choice([rng.randint(0, 5), rng.randint(-6, 5)]) for _ in range(rng.randint(1, 12))]
+        start = rng.randint(0, 6)
+        buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
+        for change in changes:
+            buffer.add(key, change)
+        buffer.compact()
+        wrong += apply(changes, start) != apply(buffer.ops[key], start)
+        months = [[rng.randint(-3, 4) if rng.random() < 0.2 else rng.randint(0, 4) for _ in range(4)] for _ in range(rng.randint(1, 8))]
+        buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
+        for change in months:
+            buffer.add(month, change)
+        buffer.compact()
+        wrong += apply(months, [2, 2, 2, 2]) != apply(buffer.ops[month], [2, 2, 2, 2])
+    check(wrong == 0, f"over 4,000 random sequences, the merged changes give exactly the counts the originals give ({wrong} differ)")
+
+    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
+    for i in range(100):
+        buffer.add(key, 1)
+    check(buffer.make_room(100) and buffer.count == 1, "a full buffer of one row's additions makes room")
+    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
+    for i in range(100):
+        buffer.add(("counters", (1, 2, i)), 1)
+    calls = []
+    real = buffer.compact
+    buffer.compact = lambda: calls.append(1) or real()
+    first = buffer.make_room(100)
+    buffer.add(("counters", (1, 2, 500)), 1)
+    second = buffer.make_room(100)
+    check(not first and not second and len(calls) == 1, f"a buffer whose rows alone fill it has no room, and isn't walked again until a tenth more arrives ({len(calls)} walks)")
+    taken = buffer.take()
+    check(buffer.compacted_at == 0 and len(taken) == 101, "taking the changes starts the count over")
+
+
+async def queue_keeps_counts_when_full():
+    db = D.WordCounterDatabase(bot=None)
+    started = []
+    with mock.patch.object(D, "ACTIVITY_LIMIT", 200), mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 2.0), mock.patch.object(db, "_flush_regularly", lambda: asyncio.sleep(0)):
+        for _ in range(500):
+            await db.queue_activity(1, 2, 3, 2026, 11, words=4, messages=1)
+    keys = {key for key in db._activity.ops if key[0] == "counters" or key[0] == "monthly_user_stats"}
+    total_messages = sum(change[1] for change in db._activity.ops.get(("monthly_user_stats", (1, 2, 3, 2026, 11)), []))
+    check(total_messages == 500 and db._activity.count < 200, f"500 messages from one member while the database is down are all kept, merged, under a limit of 200 ({total_messages} kept, {db._activity.count} changes, {len(keys)} rows)")
+
+
+async def main():
+    every_loop_kept_running()
+    await keep_warm_recovery()
+    await block_success_recovers()
+    await flusher_backoff()
+    compaction()
+    await queue_keeps_counts_when_full()
+    print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

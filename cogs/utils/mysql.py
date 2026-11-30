@@ -21,7 +21,7 @@ import asyncmy
 from asyncmy import errors
 from asyncmy.constants import CLIENT
 from asyncmy.cursors import Cursor as DriverCursor
-from cogs.utils import config, keep_warm, runtime, sql_batch
+from cogs.utils import config, keep_warm, resilience, runtime, sql_batch
 
 # Every error asyncmy raises for MySQL is one of these, so this catches any MySQL failure.
 DatabaseError = errors.MySQLError
@@ -349,6 +349,9 @@ class SessionPool:
                 else:
                     await connection.rollback()
             self._last_used[connection] = time.monotonic()
+            if kind is None:
+                # A block that worked from start to end proves the database answers, which ends an outage (one check while there is none).
+                resilience.tracker("database").record_recovery()
         except Exception:
             # A cursor close, commit or rollback that failed leaves the connection in an unknown state, so it is closed and the pool opens a fresh one. When the block already raised, closing rolls the transaction back on the server without masking the block's own error.
             _close(connection)

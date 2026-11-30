@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Optional, Set, Tuple
 import discord
 from discord.ext import commands, tasks
-from cogs.utils import cards, people
+from cogs.utils import cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
 from cogs.utils.mysql import DatabaseError
 from web.pages import command_reference
@@ -210,29 +210,26 @@ class StatsPanel(commands.Cog):
         return True
 
     @tasks.loop(minutes=UPDATE_MINUTES)
+    @resilience.keep_running
     async def updates(self) -> None:
-        # discord.py ends a loop for good on a database error, so nothing is allowed to escape this body.
-        try:
-            async with self.lock:
-                panels = await self.bot.db.stats_panels()
-                self._mutated.clear()
-            if not panels:
-                return
-            now, picture = await self._draw()
-            for panel in panels:
-                try:
-                    async with self.lock:
-                        if panel[0] in self._mutated:
-                            current = await self.bot.db.stats_panel(panel[0])
-                            if current is None:
-                                continue
-                            panel = current
-                        if not await self.refresh(panel, now, picture):
-                            break
-                except Exception:
-                    log.exception("The stats panel in channel %s failed to update", panel[1])
-        except Exception:
-            log.exception("The stats panel update failed and will run again at its next turn")
+        async with self.lock:
+            panels = await self.bot.db.stats_panels()
+            self._mutated.clear()
+        if not panels:
+            return
+        now, picture = await self._draw()
+        for panel in panels:
+            try:
+                async with self.lock:
+                    if panel[0] in self._mutated:
+                        current = await self.bot.db.stats_panel(panel[0])
+                        if current is None:
+                            continue
+                        panel = current
+                    if not await self.refresh(panel, now, picture):
+                        break
+            except Exception:
+                log.exception("The stats panel in channel %s failed to update", panel[1])
 
     @updates.before_loop
     async def before_updates(self) -> None:

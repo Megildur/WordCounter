@@ -73,7 +73,7 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import cards
+from cogs.utils import cards, resilience
 from cogs.utils.menus import SectionMenu
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, TRACKABLE_CHANNEL_TYPES, analysis_state, parse_keywords
 from cogs.utils.swear_filter import (
@@ -1245,18 +1245,15 @@ class SwearJar(commands.Cog):
             del self.spam_until[key]
 
     @tasks.loop(minutes=1)
+    @resilience.keep_running
     async def upkeep(self) -> None:
-        # Errors are logged here, because an exception that escaped would stop the loop for good.
-        try:
-            await self._flush_days()
-            now = time.time()
-            self._forget_old_spam(now)
-            # Timed on the monotonic clock, which a change of the system clock doesn't move, and only once the pass worked, so one that failed is tried again at the next minute's upkeep instead of DAILY_INTERVAL later.
-            if time.monotonic() - self.last_daily >= DAILY_INTERVAL:
-                await self.run_daily(utc_day(now))
-                self.last_daily = time.monotonic()
-        except Exception:
-            log.exception("Swear jar upkeep failed")
+        await self._flush_days()
+        now = time.time()
+        self._forget_old_spam(now)
+        # Timed on the monotonic clock, which a change of the system clock doesn't move, and only once the pass worked, so one that failed is tried again at the next minute's upkeep instead of DAILY_INTERVAL later.
+        if time.monotonic() - self.last_daily >= DAILY_INTERVAL:
+            await self.run_daily(utc_day(now))
+            self.last_daily = time.monotonic()
 
     @upkeep.before_loop
     async def _before_upkeep(self) -> None:

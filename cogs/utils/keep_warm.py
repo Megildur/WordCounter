@@ -1,10 +1,12 @@
 """Keeps the database pool's idle connections open while the bot is quiet.
 
-The host's MySQL drops a connection that has been idle for 180 seconds (its wait_timeout), and the pool replaces one idle for RECYCLE_SECONDS (mysql.py) when it hands it out, so after a quiet few minutes the next message would wait for a new connection, about four round trips to a server about 90 ms away. So every EVERY_SECONDS the connections waiting in the pool are each sent a ping, one round trip that nobody waits on, and one that doesn't answer is closed so the pool makes a fresh one when it's needed. Botzilla's Source/Utils/KeepWarm.py does the same for its pool.
+The host's MySQL drops a connection that has been idle for 180 seconds (its wait_timeout), and the pool replaces one idle for RECYCLE_SECONDS (mysql.py) when it hands it out, so after a quiet few minutes the next message would wait for a new connection, about four round trips to a server about 90 ms away. So every EVERY_SECONDS the connections waiting in the pool are each sent a ping, one round trip that nobody waits on, and one that doesn't answer is closed so the pool makes a fresh one when it's needed. During a database outage it also tells the outage tracker when the database answers again: a ping that answers ends the outage, and with no connection left to ping it opens one (`probe`), so a quiet bot still notices. Botzilla's Source/Utils/KeepWarm.py does the same for its pool.
 """
 import asyncio
 import logging
 from typing import Any, Callable, Optional
+
+from cogs.utils import resilience
 
 log = logging.getLogger(__name__)
 
@@ -54,16 +56,39 @@ async def ping_idle(pool: Any, on_answer: Optional[Callable[[Any], None]] = None
     return answered
 
 
+async def probe(pool: Any, on_answer: Optional[Callable[[Any], None]] = None) -> None:
+    """Borrows one connection, which the pool opens when none is free, and pings it; raises when the database doesn't answer. For a database in an outage whose idle connections are all gone, so there is nothing for ping_idle to ping. Botzilla's KeepWarm.probe is the same."""
+    connection = await pool.acquire()
+    try:
+        await ping(connection)
+        fresh(connection)
+        if on_answer is not None:
+            on_answer(connection)
+    except BaseException:
+        connection.close()
+        raise
+    finally:
+        pool.release(connection)
+
+
 async def keep_warm(pool: Any, every: float = EVERY_SECONDS, on_answer: Optional[Callable[[Any], None]] = None) -> None:
-    """Runs until cancelled, pinging the pool's idle connections every `every` seconds."""
+    """Runs until cancelled, pinging the pool's idle connections every `every` seconds. While the database is in an outage, a ping that answers ends it, and with no idle connection that answered, `probe` opens one to ask; a probe that fails is counted on the outage, without a traceback."""
+    outage = resilience.tracker("database")
     while True:
         await asyncio.sleep(every)
         # asyncmy's pool has no `closed`; `_closing` is set as soon as close() is called.
         if getattr(pool, "_closing", False):
             return
         try:
-            await ping_idle(pool, on_answer)
+            if await ping_idle(pool, on_answer):
+                outage.record_recovery()
+            elif outage.offline:
+                await probe(pool, on_answer)
+                outage.record_recovery()
         except asyncio.CancelledError:
             raise
-        except Exception:
-            log.debug("Could not ping the idle database connections", exc_info=True)
+        except Exception as error:
+            if resilience.is_transient_error(error):
+                outage.record_failure(error, "keeping connections open")
+            else:
+                log.debug("Could not ping the idle database connections", exc_info=True)
