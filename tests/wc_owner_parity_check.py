@@ -341,7 +341,26 @@ async def ad_posts_standalone():
         shared = Channel(34)
         H.AD_COOLDOWNS._cache.clear()
         presses = await asyncio.gather(*(run(Interaction(user_id=2, channel=shared, member=can_post), keep_turns=True) for _ in range(2)))
-        check(len(shared.posted) == 1 and sum(p.cooldown is not None for p in presses) == 1, "two /ad at the same moment in one channel post once: the turn is taken before the first await")
+        check(len(shared.posted) == 1 and sum(p.cooldown is not None for p in presses) == 1, "two /ad at the same moment in one channel post once: only one of them gets the channel's turn")
+
+        # A try still in flight after its minute is over (Discord making it wait) fails after a later post has taken the turn: giving its own turn back must not free that post's minute.
+        H.AD_COOLDOWNS._cache.clear()
+
+        def press(at):
+            return types.SimpleNamespace(channel_id=38, created_at=START + datetime.timedelta(seconds=at))
+
+        def taken(at):
+            try:
+                return H.take_ad_turn(press(at))
+            except discord.app_commands.CommandOnCooldown:
+                return None
+        slow = taken(0)
+        mid, later = taken(30), taken(61)
+        slow.give_back()
+        check(slow is not None and mid is None and later is not None and taken(62) is None,
+              "a try that fails after its minute is over doesn't give back the turn a later post took, so that post's minute stands")
+        later.give_back()
+        check(taken(63) is not None, "while a turn that failed within its own minute is given back")
 
         dm_first = await run(Interaction(user_id=2, guild=False, channel=None))
         dm_again = await run(Interaction(user_id=2, guild=False, channel=None, at=5), keep_turns=True)

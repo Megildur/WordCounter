@@ -210,8 +210,22 @@ def ad_refusal(interaction: discord.Interaction) -> Optional[Tuple[str, str]]:
     return None
 
 
-def take_ad_turn(interaction: discord.Interaction) -> app_commands.Cooldown:
-    """Takes this channel's /ad turn and returns its bucket, to `reset()` when the card doesn't go out.
+class AdTurn:
+    """A channel's /ad turn, taken by `take_ad_turn`."""
+
+    def __init__(self, bucket: app_commands.Cooldown) -> None:
+        self.bucket = bucket
+        # The start of the minute this turn opened; the next turn taken in the channel opens a new one.
+        self.window = bucket._window
+
+    def give_back(self) -> None:
+        """Frees the channel's turn when the card didn't go out, unless a later post has taken a turn since (this try failed after its minute was over), whose minute stands."""
+        if self.bucket._window == self.window:
+            self.bucket.reset()
+
+
+def take_ad_turn(interaction: discord.Interaction) -> AdTurn:
+    """Takes this channel's /ad turn, to `give_back()` when the card doesn't go out.
 
     Raises CommandOnCooldown, which Errors.py answers like any command's cooldown, while the channel's minute isn't over. Timed by when Discord made the interaction, as discord.py's cooldown decorator is.
     """
@@ -220,7 +234,7 @@ def take_ad_turn(interaction: discord.Interaction) -> app_commands.Cooldown:
     retry_after = bucket.update_rate_limit(now)
     if retry_after:
         raise app_commands.CommandOnCooldown(bucket, retry_after)
-    return bucket
+    return AdTurn(bucket)
 
 
 def picture_file(picture: Picture) -> discord.File:
@@ -386,7 +400,7 @@ class HelpCog(commands.Cog, name="Help"):
                 posted = True
             finally:
                 if not posted:
-                    turn.reset()
+                    turn.give_back()
             return
         refusal = ad_refusal(interaction)
         if refusal is not None:
@@ -411,7 +425,7 @@ class HelpCog(commands.Cog, name="Help"):
             posted = True
         finally:
             if not posted:
-                turn.reset()
+                turn.give_back()
         await interaction.followup.send(view=create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR), ephemeral=True)
 
     @commands.Cog.listener()
