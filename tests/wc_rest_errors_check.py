@@ -1,6 +1,6 @@
 """Checks that a dropped connection or a timeout from Discord's REST API is handled where a refusal is (C-WC-3).
 
-discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrapping it in HTTPException, so code that caught only HTTPException let those escape: the error reporter itself (a nested traceback on top of the one it was reporting), the replies that turn away a banned user, an expired menu or a press during start-up, the stats panel (which now stops its pass, as for a 429), and the dashboard's member lookup (which now answers the same "try again" 503). Every widened catch uses resilience.DISCORD_REST_ERRORS or NETWORK_ERRORS.
+discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrapping it in HTTPException, so a catch of HTTPException alone lets those escape. These handle them as a refusal: the error reporter itself (no nested traceback on top of the one it reports), the replies that turn away a banned user, an expired menu or a press during start-up, the stats panel (which stops its pass, as for a 429), and the dashboard's member lookup (which answers the same "try again" 503). Every widened catch uses resilience.DISCORD_REST_ERRORS or NETWORK_ERRORS.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rest_errors_check.py
@@ -122,7 +122,7 @@ def widened():
         found = text.count("DISCORD_REST_ERRORS)") + text.count("except DISCORD_REST_ERRORS")
         if found < count:
             wrong[name] = found
-    check(not wrong, f"each Discord call that only caught HTTPException now catches DISCORD_REST_ERRORS ({wrong or 'all'})")
+    check(not wrong, f"each of those Discord calls catches DISCORD_REST_ERRORS ({wrong or 'all'})")
 
 
 async def main():
