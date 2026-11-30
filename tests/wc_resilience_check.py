@@ -496,6 +496,56 @@ async def starting():
         R.sleep_or_stop = real_sleep
         await client.close()
 
+    # The bot sets its own aiodns connector in login() (main.py), so every try gets a fresh one: three failed tries in a row still end in a login, each failed try's connector is closed with its session (no leak), and every one resolves through aiodns.
+    from cogs.utils.http import make_connector
+
+    made = []
+
+    class OwnConnector(discord.Client):
+        async def login(self, token):
+            self.http.connector = make_connector(limit=0, ttl_dns_cache=300.0)
+            made.append(self.http.connector)
+            await super().login(token)
+
+    own = OwnConnector(intents=discord.Intents.none())
+    tries = 0
+
+    async def failing_thrice(route, **kwargs):
+        nonlocal tries
+        tries += 1
+        if own.http._HTTPClient__session.closed or own.http.connector.closed:
+            raise RuntimeError("Session is closed")
+        if tries <= 3:
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+        if route.path == "/users/@me":
+            return {"id": "1", "username": "bot", "discriminator": "0", "avatar": None, "bot": True}
+        return {
+            "id": "1", "name": "bot", "icon": None, "description": "",
+            "bot_public": True, "bot_require_code_grant": False, "verify_key": "0",
+            "owner": {"id": "2", "username": "owner", "discriminator": "0", "avatar": None}, "flags": 0,
+        }
+
+    own.http.request = failing_thrice
+    own_connected = []
+
+    async def own_connect(*, reconnect=True):
+        own_connected.append(reconnect)
+
+    own.connect = own_connect
+    R.sleep_or_stop = instant
+    own_err = None
+    try:
+        await R.start_with_retry(own, "fake-token", asyncio.Event(), backoff=R.Backoff(rand=lambda: 1.0))
+    except Exception as err:
+        own_err = err
+    finally:
+        R.sleep_or_stop = real_sleep
+    resolvers = {type(getattr(c, "_resolver", None)).__name__ for c in made}
+    check(own_err is None and own_connected == [True] and len(made) == 4 and all(c.closed for c in made[:3]) and not made[3].closed and resolvers == {"AsyncResolver"},
+          f"the bot's own aiodns connector survives three failed logins: one per try, the failed ones closed ({own_err}, {len(made)} made, {resolvers})")
+    await own.close()
+    check(made[-1].closed, "closing the bot closes its live aiodns connector")
+
 
 async def main():
     # Production logs at INFO (main.py); the outage-over lines are INFO.
