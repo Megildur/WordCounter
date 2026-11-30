@@ -1,0 +1,113 @@
+"""Discord's component-embed link previews for the public pages.
+
+Each page's <head> links `/embed/<page>.json` with `<link rel="discord:component-embed">`, and Discord's crawler builds the preview from that JSON: one Container with a header, screenshots and link buttons. A link tag, not an inline JSON script, keeps the site free of <script> tags under its `script-src 'none'` policy. The payloads are built once from constants when this module is imported, so serving one reads no database and can't fail while MySQL is down. The Open Graph and Twitter tags in base.html stay as the fallback Discord and other apps use when a component embed can't be shown.
+
+Discord's rules (docs.discord.com, Link Previews > Component Embeds): the JSON is one object whose `component` is a single Container (type 17) holding no other Container, at most 40 components in all and 3,000 bytes; buttons are link buttons only (style 5) with no keys beyond id, type, url, style, label, emoji and disabled; the JSON's address must be on the page's own host. tests/wc_web_link_preview_check.py checks every payload against them.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, Optional
+
+from cogs.utils.components import BRAND_COLOR
+from cogs.utils.config import SITE_URL, SUPPORT_URL
+
+# Page key to the path its JSON is served at, under /embed/.
+EMBED_PATH = "/embed/{}.json"
+# The public paths with a preview of their own. Any other page that renders (the dashboard's pages, for a signed-in person) gets the generic "dashboard" one, which names no server and no person.
+PAGE_FOR_PATH = {"/": "home", "/commands": "commands", "/terms": "terms", "/tos": "terms", "/privacy": "privacy"}
+
+
+def page_for(path: str) -> str:
+    """The preview key for a page's path: its own for a public page, "dashboard" for anything under /dashboard, and "home" for the rest."""
+    if path in PAGE_FOR_PATH:
+        return PAGE_FOR_PATH[path]
+    if path == "/dashboard" or path.startswith("/dashboard/"):
+        return "dashboard"
+    return "home"
+
+
+def embed_url(page: str) -> str:
+    return SITE_URL + EMBED_PATH.format(page)
+
+
+def _text(content: str) -> Dict[str, Any]:
+    return {"type": 10, "content": content}
+
+
+def _link(label: str, url: str) -> Dict[str, Any]:
+    return {"type": 2, "style": 5, "label": label, "url": url}
+
+
+def _header(title: str, lede: str) -> Dict[str, Any]:
+    """The top of every preview: the title and a short line, with WordCounter's icon beside them."""
+    return {
+        "type": 9,
+        "components": [_text(f"## {title}"), _text(lede)],
+        "accessory": {"type": 11, "media": {"url": f"{SITE_URL}/static/img/wordcounter-256.png"}, "description": "WordCounter, an orange pixel-art flip counter"},
+    }
+
+
+def _container(*components: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return {"component": {"type": 17, "accent_color": BRAND_COLOR.value, "components": [c for c in components if c]}}
+
+
+def _buttons(*pairs: tuple) -> Dict[str, Any]:
+    return {"type": 1, "components": [_link(label, url) for label, url in pairs]}
+
+
+ADD = ("Add to server", f"{SITE_URL}/invite")
+COMMANDS = ("Commands", f"{SITE_URL}/commands")
+DASHBOARD = ("Dashboard", f"{SITE_URL}/dashboard")
+SUPPORT = ("Support server", SUPPORT_URL)
+DIVIDER = {"type": 14, "divider": True, "spacing": 1}
+
+
+def _gallery(*shots: tuple) -> Dict[str, Any]:
+    return {"type": 12, "items": [{"media": {"url": f"{SITE_URL}/static/img/showcase/{name}"}, "description": alt} for name, alt in shots]}
+
+
+def _payloads() -> Dict[str, Dict[str, Any]]:
+    return {
+        "home": _container(
+            _header("WordCounter", "See who talks the most in your Discord server. Words, messages, attachments, emojis and your own keywords, counted for every member and channel. Free."),
+            _gallery(
+                ("leaderboard.webp", "The words leaderboard in Discord, with buttons for messages, attachments, emojis and keywords"),
+                ("member-stats.webp", "A member's stats from /stats user, channel by channel, with buttons to page through the months"),
+                ("analyze.webp", "The result of /analyze_chat whole_server, counting messages sent before WordCounter joined"),
+            ),
+            _text("- **Leaderboards** for words, messages, emojis, keywords and swears\n- **Member and channel stats** with a month-by-month history\n- **Past messages** counted from before it joined, never twice\n- **A swear jar** and a **web dashboard** for your server"),
+            DIVIDER,
+            _buttons(ADD, COMMANDS, DASHBOARD, SUPPORT),
+        ),
+        "commands": _container(
+            _header("Every WordCounter command", "What each command and right-click app does, its options, who can use it and what WordCounter needs."),
+            _text("Stats and leaderboards, keywords, settings, counting past messages and the swear jar, all in one list."),
+            DIVIDER,
+            _buttons(("Browse commands", f"{SITE_URL}/commands"), ADD, SUPPORT),
+        ),
+        "terms": _container(
+            _header("WordCounter Terms of Service", "The terms for using the WordCounter Discord bot and its website."),
+            DIVIDER,
+            _buttons(("Read the terms", f"{SITE_URL}/terms"), ("Privacy Policy", f"{SITE_URL}/privacy"), SUPPORT),
+        ),
+        "privacy": _container(
+            _header("WordCounter Privacy Policy", "What the WordCounter Discord bot and website store, why, who can see it, and how to have it deleted."),
+            DIVIDER,
+            _buttons(("Read the policy", f"{SITE_URL}/privacy"), ("Terms of Service", f"{SITE_URL}/terms"), SUPPORT),
+        ),
+        "dashboard": _container(
+            _header("WordCounter dashboard", "Log in with Discord to see your stats in every server you share with WordCounter. Anyone with Manage Server also gets that server's leaderboards, member stats, settings and swear jar."),
+            DIVIDER,
+            _buttons(("Open the dashboard", f"{SITE_URL}/dashboard"), ADD, SUPPORT),
+        ),
+    }
+
+
+PAYLOADS: Dict[str, Dict[str, Any]] = _payloads()
+# The bytes each /embed/<page>.json answers with, compact so they stay well under Discord's 3,000.
+BODIES: Dict[str, bytes] = {page: json.dumps(payload, separators=(",", ":")).encode() for page, payload in PAYLOADS.items()}
+
+
+def body(page: str) -> Optional[bytes]:
+    return BODIES.get(page)

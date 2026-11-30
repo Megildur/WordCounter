@@ -21,7 +21,7 @@ from aiohttp.http_exceptions import HttpProcessingError
 from multidict import MultiDict, MultiDictProxy
 from cogs.utils.config import BOTZILLA_URL, CLIENT_IP_HEADER, DEFAULT_CLIENT_ID, ORIGIN_SECRET, ORIGIN_SECRET_MODE, SITE_URL, SOURCE_URL, SUPPORT_EMAIL, SUPPORT_URL, TRUSTED_PROXY_CIDRS, invite_url
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
-from web import auth
+from web import auth, link_preview
 
 log = logging.getLogger("web")
 
@@ -341,7 +341,7 @@ def _alert(code: Optional[str], user: Optional[auth.User]) -> Optional[Dict[str,
 
 
 def render(request: web.Request, template: str, active_page: str = "", status: int = 200, **context: Any) -> web.Response:
-    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the `?msg=` flash message, the invite link and the page's URL."""
+    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the `?msg=` flash message, the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
     _ensure_assets()
     user = current_user(request)
     page = ENV.get_template(template).render(
@@ -350,6 +350,7 @@ def render(request: web.Request, template: str, active_page: str = "", status: i
         active_page=active_page,
         invite_url=invite_url(client_id(request.app["bot"])),
         current_url=f"{SITE_URL}{request.path}",
+        embed_url=link_preview.embed_url(link_preview.page_for(request.path)) if status < 400 else None,
         alert=_alert(request.query.get("msg"), user),
         **context,
     )
