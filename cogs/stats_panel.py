@@ -168,6 +168,9 @@ class StatsPanel(commands.Cog):
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
         if guild is None:
+            if not self.bot.is_ready():
+                # Only a connected bot's guild cache says it left: discord.py fills it from READY, where every server it is in is listed, unavailable ones too.
+                return True
             # The bot left while it was offline, so no event said so.
             await self.bot.db.delete_stats_panel(guild_id)
             return True

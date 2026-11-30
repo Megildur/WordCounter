@@ -1,6 +1,6 @@
-"""Checks that ButtonPaginator turns pages under its lock.
+"""Checks that ButtonPaginator turns pages under its lock and that the stats panel keeps its row while the bot isn't connected.
 
-A page is drawn across awaits (names, the podium) and reads `current_page` as it goes, so two Next presses close together must each draw a page whose content and number agree: the second press waits and turns from where the first left off. The month select of /stats user goes through the same lock, a paginator that defers its presses still answers each one before it waits, and the old callbacks (the page moved before the lock) are run as a mutation that must fail.
+A page is drawn across awaits (names, the podium) and reads `current_page` as it goes, so two Next presses close together must each draw a page whose content and number agree: the second press waits and turns from where the first left off. The month select of /stats user goes through the same lock, a paginator that defers its presses still answers each one before it waits, and the old callbacks (the page moved before the lock) are run as a mutation that must fail. The stats panel forgets a server only when a connected bot can't find it.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_paginator_panel_check.py
@@ -147,6 +147,7 @@ async def main():
     ok, drawn = await two_presses(mutate=True)
     check(not ok, f"mutation (the page moved before the lock): the first draw shows one page's content under another's number, so the check bites ({drawn})")
     await select_and_defer()
+    await panel_guard()
     check(not hasattr(ButtonPaginator, "create_standard_paginator"), "the unused create_standard_paginator helper is gone")
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
