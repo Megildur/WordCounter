@@ -22,7 +22,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.http import Route
-from cogs.utils import blacklist
+from cogs.utils import blacklist, resilience
 from cogs.utils.components import (
     NEUTRAL_COLOR,
     SUCCESS_COLOR,
@@ -181,6 +181,21 @@ class Tally:
             "emojis": self.emojis,
             "keywords": dict(self.keywords),
         }
+
+    def merge(self, other: Tally) -> None:
+        """Adds `other`'s counts to these, the monthly breakdown included (CrawlRun.restore)."""
+        self.messages += other.messages
+        self.words += other.words
+        self.attachments += other.attachments
+        self.emojis += other.emojis
+        for keyword, count in other.keywords.items():
+            self.keywords[keyword] += count
+        for key, month in other.monthly.items():
+            mine = self.monthly[key]
+            for index, value in enumerate(month):
+                mine[index] += value
+        for key, count in other.monthly_keywords.items():
+            self.monthly_keywords[key] += count
 
     @classmethod
     def from_totals(cls, data: Dict[str, Any]) -> Tally:
@@ -374,7 +389,7 @@ class WithoutForgotten(Mapping):
 class CrawlRun:
     """The in-memory state of one crawl, rebuilt from the saved run record when it resumes.
 
-    `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`. `cursors` maps channel_id to the oldest message read so far in channels still being read, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
+    `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`, and `restore` undoes that when the write failed before it could be saved. `cursors` maps channel_id to the oldest message read so far in channels still being read, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
     """
     def __init__(self, guild_id: int, record: Dict[str, Any], coverage: LiveCoverage, forgotten: Set[int]) -> None:
         state = json.loads(record["totals"] or "{}")
@@ -397,6 +412,9 @@ class CrawlRun:
         self.swears: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self.swear_total = int(state.get("swears", 0))
         self.swear_members: Set[int] = set(state.get("swear_members", []))
+        # What the last flush and flush_swears handed over, with the totals from before them, until `restore` puts them back.
+        self._unsaved: Optional[Tuple[Dict[int, Tally], Tally, Set[int]]] = None
+        self._unsaved_swears: Optional[Tuple[Dict[int, Dict[int, int]], int, Set[int]]] = None
 
     @property
     def counts_swears(self) -> bool:
@@ -410,6 +428,7 @@ class CrawlRun:
 
     def flush_swears(self) -> Dict[int, Dict[int, int]]:
         flushed, self.swears = self.swears, defaultdict(lambda: defaultdict(int))
+        self._unsaved_swears = (flushed, self.swear_total, set(self.swear_members))
         for user_id, channels in flushed.items():
             self.swear_total += sum(channels.values())
             self.swear_members.add(user_id)
@@ -428,9 +447,24 @@ class CrawlRun:
     def flush(self) -> Dict[int, Any]:
         """Hands over the counts not saved yet as {user_id: activity} and folds them into `totals`, so `state()` taken afterwards includes them. Members with no counted message are left out."""
         flushed, self.tallies = self.tallies, {}
+        self._unsaved = (flushed, self.totals, set(self.credited))
         self.totals = combine([self.totals, *flushed.values()])
         self.credited.update(user_id for user_id, tally in flushed.items() if tally.messages)
         return {user_id: tally.activity for user_id, tally in flushed.items() if tally.messages}
+
+    def restore(self) -> None:
+        """Undoes the last `flush` and `flush_swears` when their write failed before anything could be saved: their counts go back among the unsaved ones, added to whatever was counted since, and the totals are what they were, so the next write saves them all, once."""
+        if self._unsaved is not None:
+            flushed, totals, credited = self._unsaved
+            for user_id, tally in flushed.items():
+                self.tally(user_id).merge(tally)
+            self.totals, self.credited, self._unsaved = totals, credited, None
+        if self._unsaved_swears is not None:
+            flushed_swears, total, members = self._unsaved_swears
+            for user_id, channels in flushed_swears.items():
+                for channel_id, count in channels.items():
+                    self.swears[user_id][channel_id] += count
+            self.swear_total, self.swear_members, self._unsaved_swears = total, members, None
 
     def live_totals(self) -> Tally:
         return combine([self.totals, *self.tallies.values()])
@@ -1100,14 +1134,28 @@ class AnalyzeChat(commands.Cog):
             raise AnalysisCancelled
         results = WithoutForgotten(run.flush(), self.forgotten)
         swears = WithoutForgotten(run.flush_swears(), self.forgotten)
-        saved = await self.bot.db.checkpoint_analysis_run(
-            run.guild_id, results, dict(run.cursors), dict(run.finished), progress.read, run.state, swears,
-            should_skip=lambda: self._guild_blocked(run.guild_id),
-        )
+        try:
+            saved = await self.bot.db.checkpoint_analysis_run(
+                run.guild_id, results, dict(run.cursors), dict(run.finished), progress.read, run.state, swears,
+                should_skip=lambda: self._guild_blocked(run.guild_id),
+            )
+        except Exception as error:
+            if not resilience.is_transient_error(error):
+                raise
+            # The database can't be reached and nothing was saved (a failed COMMIT is CommitOutcomeUnknown, which isn't transient), so the counts go back into the run and the crawl reads on; the next checkpoint, CHECKPOINT_INTERVAL later, saves them with everything read since.
+            run.restore()
+            resilience.tracker("database").record_failure(error, "an /analyze_chat checkpoint")
+            return
         if not saved:
             raise AnalysisCancelled
         if run.counts_swears:
-            run.matcher = await self._load_jar_matcher(run.guild_id)
+            try:
+                run.matcher = await self._load_jar_matcher(run.guild_id)
+            except Exception as error:
+                # The checkpoint is saved; the matcher that was read before keeps counting until the next one.
+                if not resilience.is_transient_error(error):
+                    raise
+                resilience.tracker("database").record_failure(error, "reloading the swear words of an /analyze_chat run")
 
     async def _crawl(
         self,
@@ -1291,18 +1339,31 @@ class AnalyzeChat(commands.Cog):
                 await self._crawl(guild, run, scope, keywords, progress)
                 if self._guild_blocked(guild.id):
                     raise AnalysisCancelled
-                # Whatever is still unsaved goes in with the final write, which also marks the members analyzed. A swear run records the span it read as covered too, so later runs skip it.
-                results = WithoutForgotten(run.flush(), self.forgotten)
-                swear_counts = WithoutForgotten(run.flush_swears(), self.forgotten)
-                finished = await self.bot.db.finish_analysis_run(
-                    guild.id,
-                    results,
-                    # A generator, read when the write holds the flush lock, so an ID forgotten while it waited isn't marked analyzed again.
-                    (user_id for user_id in run.authors if user_id not in self.forgotten),
-                    swear_counts,
-                    run.scan_before if run.counts_swears else None,
-                    should_skip=lambda: self._guild_blocked(guild.id),
-                )
+                # Whatever is still unsaved goes in with the final write, which also marks the members analyzed. A swear run records the span it read as covered too, so later runs skip it. While the database can't be reached the counts are put back and the write is tried again after a wait that doubles from CRAWL_RETRY_SECONDS to CRAWL_RETRY_MAX_SECONDS, for as long as it takes (stopping the bot cancels the wait, and the run resumes from its last checkpoint).
+                backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
+                while True:
+                    if self._guild_blocked(guild.id):
+                        raise AnalysisCancelled
+                    results = WithoutForgotten(run.flush(), self.forgotten)
+                    swear_counts = WithoutForgotten(run.flush_swears(), self.forgotten)
+                    try:
+                        finished = await self.bot.db.finish_analysis_run(
+                            guild.id,
+                            results,
+                            # A generator, read when the write holds the flush lock, so an ID forgotten while it waited isn't marked analyzed again.
+                            (user_id for user_id in run.authors if user_id not in self.forgotten),
+                            swear_counts,
+                            run.scan_before if run.counts_swears else None,
+                            should_skip=lambda: self._guild_blocked(guild.id),
+                        )
+                        break
+                    except Exception as error:
+                        if not resilience.is_transient_error(error):
+                            raise
+                        run.restore()
+                        resilience.tracker("database").record_failure(error, "the final /analyze_chat write")
+                        progress.note = "Waiting for the database to save the results."
+                        await asyncio.sleep(backoff.next_delay())
                 if not finished:
                     raise AnalysisCancelled
 

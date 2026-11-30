@@ -271,6 +271,10 @@ TOTALS_SECONDS = 120.0
 MAX_KEPT_GUILDS = 5000
 
 
+class CommitOutcomeUnknown(Exception):
+    """An /analyze_chat write whose COMMIT failed after it may have reached the server, so whether it was saved can't be known. It isn't an outage error (resilience.is_transient_error), so the crawl doesn't write the same counts again: it stops and resumes from whatever the database holds."""
+
+
 def _keep_bounded(store: Dict[int, Any], key: int, value: Any) -> int:
     """Stores `value` as the newest entry of `store` and drops the oldest past MAX_KEPT_GUILDS. Returns how many it dropped."""
     store[key] = value
@@ -1177,31 +1181,38 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
         Counts and cursors commit together, so after a restart the crawl continues from exactly where the saved counts stop and nothing is counted twice.
 
-        Returns False, with nothing written, when the run row is gone because the server was reset or `should_skip` reports True. The crawl treats that as a cancel.
+        Returns False, with nothing written, when the run row is gone because the server was reset or `should_skip` reports True. The crawl treats that as a cancel. Any other failure before the COMMIT saved nothing and is raised as it is, so the crawl can put the counts back and save them later; a failure from the COMMIT on is raised as CommitOutcomeUnknown, because the checkpoint may then be saved already.
         """
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self._flush_lock:
-            await self._flush_held()
-            async with self.db_session:
-                if should_skip is not None and should_skip():
-                    return False
-                # Updated first on purpose. The reset deletes this row, so a rowcount of 0 means the run was cancelled and none of the writes below should happen.
-                cursor = await self.db.execute(
-                    "UPDATE analysis_runs SET messages_read = ?, totals = ? WHERE guild_id = ?",
-                    (messages_read, totals(), guild_id),
-                )
-                if cursor.rowcount == 0:
-                    return False
-                await self._write_results(guild_id, results)
-                if swears:
-                    await self._write_swear_counts(guild_id, swears)
-                await self.db.executemany(
-                    "REPLACE INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)",
-                    [(guild_id, cid, before, "reading") for cid, before in cursors.items()]
-                    + [(guild_id, cid, None, status) for cid, status in finished.items()],
-                )
-                await self.db.commit()
-                return True
+        committing = False
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    if should_skip is not None and should_skip():
+                        return False
+                    # Updated first on purpose. The reset deletes this row, so a rowcount of 0 means the run was cancelled and none of the writes below should happen.
+                    cursor = await self.db.execute(
+                        "UPDATE analysis_runs SET messages_read = ?, totals = ? WHERE guild_id = ?",
+                        (messages_read, totals(), guild_id),
+                    )
+                    if cursor.rowcount == 0:
+                        return False
+                    await self._write_results(guild_id, results)
+                    if swears:
+                        await self._write_swear_counts(guild_id, swears)
+                    await self.db.executemany(
+                        "REPLACE INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)",
+                        [(guild_id, cid, before, "reading") for cid, before in cursors.items()]
+                        + [(guild_id, cid, None, status) for cid, status in finished.items()],
+                    )
+                    committing = True
+                    await self.db.commit()
+                    return True
+        except Exception as error:
+            if committing:
+                raise CommitOutcomeUnknown("an /analyze_chat checkpoint") from error
+            raise
 
     async def finish_analysis_run(
         self,
@@ -1212,27 +1223,34 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         swear_history_before: Optional[int] = None,
         should_skip: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered."""
+        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self._flush_lock:
-            await self._flush_held()
-            async with self.db_session:
-                if should_skip is not None and should_skip():
-                    return False
-                # Deleting the run row first doubles as the cancel check, like the update in a checkpoint.
-                cursor = await self.db.execute("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,))
-                if cursor.rowcount == 0:
-                    return False
-                await self._write_results(guild_id, results)
-                await self._mark_analyzed(guild_id, user_ids)
-                if swears:
-                    await self._write_swear_counts(guild_id, swears)
-                if swear_history_before is not None:
-                    await self._cover_swear_history(guild_id, swear_history_before)
-                # analysis_runs is already deleted, so this clears the other two run tables, in one round trip.
-                await self.db.run_many([(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES[1:]])
-                await self.db.commit()
-                return True
+        committing = False
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    if should_skip is not None and should_skip():
+                        return False
+                    # Deleting the run row first doubles as the cancel check, like the update in a checkpoint.
+                    cursor = await self.db.execute("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,))
+                    if cursor.rowcount == 0:
+                        return False
+                    await self._write_results(guild_id, results)
+                    await self._mark_analyzed(guild_id, user_ids)
+                    if swears:
+                        await self._write_swear_counts(guild_id, swears)
+                    if swear_history_before is not None:
+                        await self._cover_swear_history(guild_id, swear_history_before)
+                    # analysis_runs is already deleted, so this clears the other two run tables, in one round trip.
+                    await self.db.run_many([(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES[1:]])
+                    committing = True
+                    await self.db.commit()
+                    return True
+        except Exception as error:
+            if committing:
+                raise CommitOutcomeUnknown("the final /analyze_chat write") from error
+            raise
 
     async def get_leaderboard_page(
         self, metric: str, guild_id: int, channel_id: Optional[int], limit: int, offset: int,
