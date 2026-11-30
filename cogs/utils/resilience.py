@@ -78,15 +78,13 @@ def is_transient_error(error: BaseException) -> bool:
         return error.status >= 500 or error.status == 429
     if isinstance(error, aiohttp.ClientResponseError):
         return error.status >= 500 or error.status == 429
-    if isinstance(error, aiohttp.InvalidURL):
+    if isinstance(error, (aiohttp.InvalidURL, aiohttp.ServerFingerprintMismatch, ssl.SSLCertVerificationError)):
+        # A bad URL, mismatched fingerprint or certificate that doesn't check out is a setting to fix, not a network that is down (ClientConnectorCertificateError is both ClientError and SSLCertVerificationError, so this check comes first).
         return False
     if isinstance(error, (discord.GatewayNotFound, aiohttp.ClientError)):
         return True
     if DNSError is not None and isinstance(error, DNSError):
         return True
-    if isinstance(error, ssl.SSLCertVerificationError):
-        # A certificate that doesn't check out is a setting to fix, not a network that is down.
-        return False
     if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror, socket.herror, ssl.SSLEOFError, ssl.SSLZeroReturnError, EOFError)):
         return True
     if isinstance(error, OSError):
@@ -220,6 +218,8 @@ class OutageLogFilter(logging.Filter):
     """Keeps a transient error's traceback out of the log and counts it on its tracker instead: a database error from any logger, a network error that discord.py logged, and any network error while Discord is known to be unreachable. discord.py logs a full traceback for every gateway reconnect, every loop retry and every event listener that raised, so an outage of a few hours would otherwise fill the log."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, "_outage_suppressed", False):
+            return False
         error = record.exc_info[1] if record.exc_info else None
         if error is None or not is_transient_error(error):
             return True
@@ -234,6 +234,8 @@ class OutageLogFilter(logging.Filter):
             where = record.getMessage()
         except Exception:
             where = str(record.msg)
+        # Mark the record before counting so a second handler carrying OutageLogFilter suppresses it without counting the same error twice.
+        record._outage_suppressed = True
         tracker(dependency).record_failure(error, f"{record.name}: {where}"[:200])
         return False
 
@@ -323,8 +325,10 @@ async def start_with_retry(bot: Any, token: str, stop: Optional[asyncio.Event] =
             if not is_transient_error(error):
                 raise
             tracker("discord" if dependency_of(error) == "network" else "database").record_failure(error, "logging in")
-        # The failed login's HTTP session; the next login opens a new one.
+        # The failed login's HTTP session; closing it also closes any connector it owns, so reset a closed connector to MISSING so static_login opens a fresh one on the next try.
         await bot.http.close()
+        if getattr(getattr(bot.http, "connector", None), "closed", False):
+            bot.http.connector = discord.utils.MISSING
         if await sleep_or_stop(backoff.next_delay(), stop):
             return
     tracker("discord").record_recovery()

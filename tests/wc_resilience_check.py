@@ -106,6 +106,11 @@ def classification():
         "FileNotFoundError": FileNotFoundError(errno.ENOENT, "missing"),
         "PermissionError": PermissionError(errno.EACCES, "denied"),
         "SSL certificate that doesn't check out": ssl.SSLCertVerificationError(1, "certificate verify failed"),
+        "aiohttp SSL certificate that doesn't check out": aiohttp.ClientConnectorCertificateError(
+            aiohttp.client_reqrep.ConnectionKey("discord.com", 443, True, True, None, None, None),
+            ssl.SSLCertVerificationError(1, "certificate verify failed"),
+        ),
+        "aiohttp server fingerprint mismatch": aiohttp.ServerFingerprintMismatch(b"a", b"b", "discord.com", 443),
         "ValueError": ValueError("bug"),
         "KeyError": KeyError("bug"),
         "RuntimeError": RuntimeError("bug"),
@@ -247,6 +252,21 @@ def log_filter():
     finally:
         R.log.removeHandler(lines)
     check(not collect.records and len(lines.records) == 1, f"50 discord.py reconnect tracebacks become 1 warning ({len(collect.records)} tracebacks, {len(lines.records)} lines)")
+
+    # Multiple handlers on one logger (for example a file handler and a console handler) each get the filter, and a suppressed record must still be counted once.
+    fresh()
+    two = logging.getLogger("discord.client.test_two_handlers")
+    two.propagate = False
+    first_h, second_h = Collect(), Collect()
+    two.addHandler(first_h)
+    two.addHandler(second_h)
+    R.install_outage_log_filter([first_h, second_h])
+    try:
+        raise aiohttp.ClientConnectionError("down")
+    except aiohttp.ClientError:
+        two.exception("Attempting a reconnect in %.2fs", 1.0)
+    check(not first_h.records and not second_h.records and R.tracker("network").failures == 1,
+          f"one suppressed log record across two handlers is counted once ({R.tracker('network').failures})")
 
 
 def loop_cog():
@@ -425,6 +445,56 @@ async def starting():
     bot = FakeBot([])
     await R.start_with_retry(bot, "token", stop)
     check(bot.logins == 0, "a stop that came first means no login at all")
+
+    # Against a real discord.Client whose HTTPClient owns its connector: closing http after a failed login closes that connector, so the next try must reset it to MISSING instead of crashing with RuntimeError('Session is closed').
+    fresh()
+    real_sleep = R.sleep_or_stop
+
+    async def instant(delay, stop=None):
+        return False
+
+    R.sleep_or_stop = instant
+    client = discord.Client(intents=discord.Intents.none())
+    try:
+        orig_request = client.http.request
+        calls = 0
+
+        async def flaky_request(route, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            # Confirm aiohttp didn't build a session on a closed connector (which would raise RuntimeError('Session is closed')).
+            if client.http._HTTPClient__session.closed:
+                raise RuntimeError("Session is closed")
+            if route.path == "/users/@me":
+                return {"id": "1", "username": "bot", "discriminator": "0", "avatar": None, "bot": True}
+            if route.path == "/oauth2/applications/@me":
+                return {
+                    "id": "1", "name": "bot", "icon": None, "description": "",
+                    "bot_public": True, "bot_require_code_grant": False, "verify_key": "0",
+                    "owner": {"id": "2", "username": "owner", "discriminator": "0", "avatar": None}, "flags": 0,
+                }
+            return await orig_request(route, **kwargs)
+
+        client.http.request = flaky_request
+        connected = []
+
+        async def fake_connect(*, reconnect=True):
+            connected.append(reconnect)
+
+        client.connect = fake_connect
+        try:
+            await R.start_with_retry(client, "fake-token", asyncio.Event(), backoff=R.Backoff(rand=lambda: 1.0))
+            real_retry_ok = connected == [True] and calls >= 2
+            real_retry_err = None
+        except Exception as err:
+            real_retry_ok = False
+            real_retry_err = err
+        check(real_retry_ok, f"a real discord.Client retries login after http.close() without reusing a closed connector ({real_retry_err})")
+    finally:
+        R.sleep_or_stop = real_sleep
+        await client.close()
 
 
 async def main():
