@@ -1,9 +1,10 @@
 """Error handling for slash commands, context menus, buttons, selects and modals.
 
-`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference, and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is removed first, as long as Discord and the network allow checking it. Only an administrator of one of the owner's servers sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
+`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference, and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is removed first, as long as Discord and the network allow checking it. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
 """
 
 from __future__ import annotations
+import asyncio
 import io
 import logging
 import secrets
@@ -16,6 +17,7 @@ from discord.ui import ActionRow, Container, LayoutView, Modal, Separator, TextD
 from discord.ui.view import BaseView
 from cogs.utils.components import ERROR_COLOR, NEUTRAL_COLOR, AuthorOnlyView, error_view, is_member_timed_out, make_button
 from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger("Errors")
 
@@ -59,9 +61,9 @@ class ErrorDisplayView(AuthorOnlyView):
             self.stop()
 
     async def _on_show_traceback(self, interaction: discord.Interaction) -> None:
-        if not can_see_details(interaction):
+        if not await can_see_details(interaction):
             await interaction.response.send_message(
-                view=error_view("Only an active administrator in an owner server can view tracebacks."),
+                view=error_view("Only WordCounter's owner or an active administrator in an owner server can view tracebacks."),
                 ephemeral=True,
             )
             return
@@ -73,13 +75,25 @@ class ErrorDisplayView(AuthorOnlyView):
         await interaction.response.send_message(view=TracebackView(self.traceback_str, file), file=file, ephemeral=True)
 
 
-def can_see_details(interaction: discord.Interaction) -> bool:
-    """Whether the person may see an error's exception text and traceback: an active administrator in one of the servers the owner commands exist in."""
-    return (
+# How long the owner check may wait when discord.py hasn't fetched the owner yet (a cold start), so the error reply still goes out inside Discord's 3 seconds.
+OWNER_LOOKUP_SECONDS = 1.0
+
+
+async def can_see_details(interaction: discord.Interaction) -> bool:
+    """Whether the person may see an error's exception text and traceback: an active administrator in one of the servers the owner commands exist in, or the bot's owner anywhere (as in Botzilla's Errors.py). A failed or slow owner lookup counts as no."""
+    if (
         interaction.guild_id in ALLOWED_GUILD_IDS
         and interaction.permissions.administrator
         and not is_member_timed_out(interaction.user)
-    )
+    ):
+        return True
+    if interaction.user is None:
+        return False
+    try:
+        return bool(await asyncio.wait_for(interaction.client.is_owner(interaction.user), OWNER_LOOKUP_SECONDS))
+    except Exception:
+        log.debug("Owner lookup failed while handling an error", exc_info=True)
+        return False
 
 
 def format_error_details(error: BaseException, detailed: bool = False) -> Tuple[str, str, str]:
@@ -134,7 +148,7 @@ async def drop_thinking_message(interaction: discord.Interaction) -> None:
 
 async def handle_interaction_error(interaction: discord.Interaction, error: BaseException, context_name: str = "Command") -> None:
     """Logs an interaction error with the command, user, server and channel, then shows the user an `ErrorDisplayView`. Slash commands, context menus, components and modals all end up here."""
-    detailed = can_see_details(interaction)
+    detailed = await can_see_details(interaction)
     title, description, full_traceback = format_error_details(error, detailed)
     # Written in the log and shown to the person, so the developer can find the entry for a report.
     reference = secrets.token_hex(3)
@@ -181,7 +195,7 @@ async def handle_interaction_error(interaction: discord.Interaction, error: Base
             await interaction.followup.send(view=view, ephemeral=True)
         else:
             await interaction.response.send_message(view=view, ephemeral=True)
-    except discord.HTTPException as send_error:
+    except DISCORD_REST_ERRORS as send_error:
         log.warning("Could not show the error to the user: %s", send_error)
 
 
@@ -221,6 +235,10 @@ class ErrorHandler(commands.Cog):
             Modal.on_error = self._old_modal_error
 
     async def tree_on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+        # discord.py runs a command's own error handler and then tree.on_error. The stock tree handler skips commands that handle their own errors, so this one does too, or the person would get two replies.
+        has_local_handler = getattr(interaction.command, "_has_any_error_handlers", None)
+        if has_local_handler is not None and has_local_handler():
+            return
         await handle_interaction_error(interaction, error, "slash or context command")
 
     @commands.Cog.listener()

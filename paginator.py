@@ -1,6 +1,6 @@
 """The shared paged-menu helper, `ButtonPaginator`.
 
-Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows` or `get_page_kwargs`; /help, /stats user, /leaderboard, /keyword list and the owner blacklist list all use it.
+Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows`, `get_page_kwargs` or `acknowledge_press` (for pages that take long to draw); /help, /stats user, /leaderboard, /keyword list and the owner blacklist list all use it.
 """
 
 from __future__ import annotations
@@ -94,18 +94,30 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         )
 
     async def _previous_callback(self, interaction: Interaction) -> None:
-        if self.loop:
-            self.current_page = self.max_pages - 1 if self.current_page <= 0 else self.current_page - 1
-        else:
-            self.current_page = max(0, self.current_page - 1)
-        await self.update_page(interaction)
+        await self._move(interaction, -1)
 
     async def _next_callback(self, interaction: Interaction) -> None:
-        if self.loop:
-            self.current_page = 0 if self.current_page >= self.max_pages - 1 else self.current_page + 1
-        else:
-            self.current_page = min(self.max_pages - 1, self.current_page + 1)
-        await self.update_page(interaction)
+        await self._move(interaction, 1)
+
+    async def _move(self, interaction: Interaction, step: int) -> None:
+        """Turns one page from the page shown, under the page lock: a page is drawn across awaits (names, the podium) and reads `current_page` as it goes, so a press that came in meanwhile waits and then turns from where the last one left off."""
+        await self.acknowledge_press(interaction)
+        async with self._update_lock:
+            if self.loop:
+                self.current_page = (self.current_page + step) % self.max_pages
+            else:
+                self.current_page = max(0, min(self.max_pages - 1, self.current_page + step))
+            await self._apply_page(interaction)
+
+    async def go_to(self, interaction: Interaction, page: int) -> None:
+        """Shows `page` (a month picked in a select, for example) under the page lock, like the Previous and Next buttons."""
+        await self.acknowledge_press(interaction)
+        async with self._update_lock:
+            self.current_page = max(0, min(self.max_pages - 1, page))
+            await self._apply_page(interaction)
+
+    async def acknowledge_press(self, interaction: Interaction) -> None:
+        """Answers a press before it waits for the page lock. Here it does nothing, because the edit itself answers the press; a paginator whose pages take longer than Discord's 3 seconds to draw defers here."""
 
     async def _indicator_callback(self, interaction: Interaction) -> None:
         await interaction.response.defer()
@@ -234,6 +246,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
                     pass
 
     async def update_page(self, interaction: Interaction) -> None:
+        await self.acknowledge_press(interaction)
         async with self._update_lock:
             await self._apply_page(interaction)
 
@@ -265,15 +278,3 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             raise TypeError(f"Expected Interaction or Messageable, got {obj.__class__.__name__}")
 
         return self.message
-
-    @classmethod
-    def create_standard_paginator(
-        cls,
-        pages: Sequence[PageT_co],
-        *,
-        author_id: Optional[int] = None,
-        timeout: Optional[float] = 180.0,
-        per_page: int = 1,
-        loop: bool = False,
-    ) -> ButtonPaginator:
-        return cls(pages, author_id=author_id, timeout=timeout, per_page=per_page, loop=loop)

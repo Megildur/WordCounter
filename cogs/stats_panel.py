@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from typing import Optional, Set, Tuple
 import discord
 from discord.ext import commands, tasks
-from cogs.utils import cards, people
+from cogs.utils import cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
 from cogs.utils.mysql import DatabaseError
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 from web.pages import command_reference
 
 log = logging.getLogger(__name__)
@@ -154,7 +155,7 @@ class StatsPanel(commands.Cog):
             await channel.get_partial_message(message_id).delete()
         except discord.NotFound:
             pass
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             log.debug("Could not delete the stats panel message %s", message_id, exc_info=True)
 
     @staticmethod
@@ -164,10 +165,13 @@ class StatsPanel(commands.Cog):
         return str(headers.get("Retry-After", "not sent"))
 
     async def refresh(self, panel: Tuple[int, int, int], now: Figures, picture: bytes) -> bool:
-        """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429, so the pass stops instead of asking again."""
+        """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again."""
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
         if guild is None:
+            if not self.bot.is_ready():
+                # Only a connected bot's guild cache says it left: discord.py fills it from READY, where every server it is in is listed, unavailable ones too.
+                return True
             # The bot left while it was offline, so no event said so.
             await self.bot.db.delete_stats_panel(guild_id)
             return True
@@ -189,6 +193,10 @@ class StatsPanel(commands.Cog):
         except discord.HTTPException as error:
             log.warning("Could not update the stats panel in channel %s (status %s, Retry-After: %s)", channel_id, error.status, self._retry_after(error), exc_info=True)
             return error.status != 429
+        except resilience.NETWORK_ERRORS as error:
+            # Discord can't be reached, so the other panels would fail too: this pass stops and the next one tries again.
+            resilience.tracker("network").record_failure(error, "updating a stats panel")
+            return False
         missing = missing_in(channel)
         if missing:
             log.warning("Can't post the stats panel in channel %s: it needs %s", channel_id, ", ".join(missing))
@@ -198,6 +206,9 @@ class StatsPanel(commands.Cog):
         except discord.HTTPException as error:
             log.warning("Could not post the stats panel in channel %s (status %s, Retry-After: %s)", channel_id, error.status, self._retry_after(error), exc_info=True)
             return error.status != 429
+        except resilience.NETWORK_ERRORS as error:
+            resilience.tracker("network").record_failure(error, "posting a stats panel")
+            return False
         try:
             await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
         except Exception:
@@ -207,29 +218,26 @@ class StatsPanel(commands.Cog):
         return True
 
     @tasks.loop(minutes=UPDATE_MINUTES)
+    @resilience.keep_running
     async def updates(self) -> None:
-        # discord.py ends a loop for good on a database error, so nothing is allowed to escape this body.
-        try:
-            async with self.lock:
-                panels = await self.bot.db.stats_panels()
-                self._mutated.clear()
-            if not panels:
-                return
-            now, picture = await self._draw()
-            for panel in panels:
-                try:
-                    async with self.lock:
-                        if panel[0] in self._mutated:
-                            current = await self.bot.db.stats_panel(panel[0])
-                            if current is None:
-                                continue
-                            panel = current
-                        if not await self.refresh(panel, now, picture):
-                            break
-                except Exception:
-                    log.exception("The stats panel in channel %s failed to update", panel[1])
-        except Exception:
-            log.exception("The stats panel update failed and will run again at its next turn")
+        async with self.lock:
+            panels = await self.bot.db.stats_panels()
+            self._mutated.clear()
+        if not panels:
+            return
+        now, picture = await self._draw()
+        for panel in panels:
+            try:
+                async with self.lock:
+                    if panel[0] in self._mutated:
+                        current = await self.bot.db.stats_panel(panel[0])
+                        if current is None:
+                            continue
+                        panel = current
+                    if not await self.refresh(panel, now, picture):
+                        break
+            except Exception:
+                log.exception("The stats panel in channel %s failed to update", panel[1])
 
     @updates.before_loop
     async def before_updates(self) -> None:

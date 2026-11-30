@@ -21,7 +21,7 @@ from aiohttp.http_exceptions import HttpProcessingError
 from multidict import MultiDict, MultiDictProxy
 from cogs.utils.config import BOTZILLA_URL, CLIENT_IP_HEADER, DEFAULT_CLIENT_ID, ORIGIN_SECRET, ORIGIN_SECRET_MODE, SITE_URL, SOURCE_URL, SUPPORT_EMAIL, SUPPORT_URL, TRUSTED_PROXY_CIDRS, invite_url
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
-from web import auth
+from web import auth, link_preview
 
 log = logging.getLogger("web")
 
@@ -121,6 +121,14 @@ class Banned(web.HTTPForbidden):
 
 class Refused(web.HTTPForbidden):
     """Raised for a 403 that has nothing to do with a ban, such as a form sent from another site. Its text is shown to the person."""
+
+
+class Unavailable(Exception):
+    """Raised by `site_middleware` for a page that acts for someone whose valid session couldn't be checked because the database didn't answer. It becomes a 503 that keeps the cookie, instead of a redirect to log in again (which would loop through Discord, whose login also needs the database)."""
+
+
+# The private pages that answer 503 while a signed-in person's session can't be checked. Logging out still works then: it reads the cookie and deletes it whatever the database says.
+SESSION_NEEDED_PATHS = ("/dashboard", "/login", "/callback")
 
 
 class RateLimit:
@@ -333,7 +341,7 @@ def _alert(code: Optional[str], user: Optional[auth.User]) -> Optional[Dict[str,
 
 
 def render(request: web.Request, template: str, active_page: str = "", status: int = 200, **context: Any) -> web.Response:
-    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the `?msg=` flash message, the invite link and the page's URL."""
+    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the `?msg=` flash message, the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
     _ensure_assets()
     user = current_user(request)
     page = ENV.get_template(template).render(
@@ -342,6 +350,7 @@ def render(request: web.Request, template: str, active_page: str = "", status: i
         active_page=active_page,
         invite_url=invite_url(client_id(request.app["bot"])),
         current_url=f"{SITE_URL}{request.path}",
+        embed_url=link_preview.embed_url(link_preview.page_for(request.path)) if status < 400 else None,
         alert=_alert(request.query.get("msg"), user),
         **context,
     )
@@ -536,8 +545,8 @@ def _tell_about_proxy(request: web.Request) -> None:
 
 
 def limit_by_address(request: web.Request) -> None:
-    """Raises HTTPTooManyRequests when this visitor has asked for too many pages lately. Does nothing for static files, and for a visitor whose address can't be trusted."""
-    if request.path.startswith("/static/"):
+    """Raises HTTPTooManyRequests when this visitor has asked for too many pages lately. Does nothing for static files, `/health`, and a visitor whose address can't be trusted."""
+    if request.path.startswith("/static/") or request.path == "/health":
         return
     address = client_address(request)
     if address is None:
@@ -659,11 +668,15 @@ def origin_allowed(request: web.Request) -> bool:
     return ORIGIN_SECRET_MODE != "enforce"
 
 
+async def _session_unchecked(request: web.Request) -> web.StreamResponse:
+    raise Unavailable()
+
+
 @web.middleware
 async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     if not origin_allowed(request):
         return web.Response(status=403, text="Forbidden", headers={"Cache-Control": "no-store", **SECURITY_HEADERS})
-    if _old_address(request):
+    if _old_address(request) and request.path != "/health":
         return web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}", **SECURITY_HEADERS})
     try:
         limit_by_address(request)
@@ -676,7 +689,9 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         return response
     if is_private(request.path):
         # These pages act for the signed-in person, so their session has to still exist (it is ended by logging out, by "sign out everywhere", by a data deletion and by a ban). It is kept in memory for a little while, so this isn't a database read on every click.
-        request["user"], request["session_ended"] = await auth.check_session(request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE))
+        request["user"], request["session_ended"], unchecked = await auth.check_session(request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE))
+        if unchecked and _under(request.path, *SESSION_NEEDED_PATHS):
+            handler = _session_unchecked
     # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
     try:
         response = await handler(request)
@@ -692,6 +707,11 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     except web.HTTPTooManyRequests as slow:
         response = error_page(request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again.")
         response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
+    except Unavailable:
+        # The cookie is still good, so the header shows the person signed in; nothing on this page acts for them.
+        request["user"] = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
+        response = error_page(request, 503, "Try again in a moment", "WordCounter's database didn't answer, so we couldn't check your sign-in. You're still signed in: refresh the page in a moment.")
+        response.headers["Retry-After"] = "30"
     except web.HTTPServiceUnavailable:
         response = error_page(request, 503, "Try again in a moment", "Discord didn't answer in time, so we couldn't check your server access. Try refreshing the page.")
     except web.HTTPRedirection as moved:
@@ -730,13 +750,13 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             response.headers.setdefault("Cache-Control", f"public, max-age={STATIC_MAX_AGE}")
         else:
             response.headers.setdefault("Cache-Control", "no-cache")
-        # A part of a file (Range) is sent as it is: compressing it would make its Content-Range wrong.
-        if request.path.endswith(".css") and "Range" not in request.headers and (isinstance(response, web.FileResponse) or response.status == 200):
+        # A part of a file (Range) is sent as it is: compressing it would make its Content-Range wrong. An answer to HEAD has no body, and aiohttp asserts (dropping the connection) when one is compressed.
+        if request.path.endswith(".css") and "Range" not in request.headers and request.method != "HEAD" and (isinstance(response, web.FileResponse) or response.status == 200):
             response.enable_compression()
     elif isinstance(response, web.Response) and response.content_type in ("text/html", "text/plain", "application/xml"):
         response.headers.setdefault("Cache-Control", "private, no-cache")
-        # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles).
-        if not (private or authenticated or is_error):
+        # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles), nor one with no body (an answer to HEAD), which aiohttp can't compress.
+        if not (private or authenticated or is_error) and request.method != "HEAD" and response.body is not None:
             response.enable_compression()
     for name, value in SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)

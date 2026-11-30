@@ -3,6 +3,7 @@
 from __future__ import annotations
 import hashlib
 import logging
+import math
 import os
 from logging.handlers import TimedRotatingFileHandler
 from typing import List, Optional
@@ -38,13 +39,30 @@ MYSQL_USER = _env("MYSQL_USER")
 # The password is read as it is, without trimming.
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DB = _env("MYSQL_DB", "wordcounter")
-# The database file from before MySQL, which sqlite_import copies over the first time the bot starts with it.
-SQLITE_PATH = "Data/WordCounter.db"
-# How long, in seconds, a message's counts wait in memory so they can be written together with others'. 0 writes every message at once, as before.
-try:
-    ACTIVITY_FLUSH_SECONDS = max(0.0, float(_env("ACTIVITY_FLUSH_SECONDS", "2")))
-except ValueError:
-    ACTIVITY_FLUSH_SECONDS = 2.0
+def _parse_pool_max(raw: str) -> int:
+    """Clamps MYSQL_POOL_MAX to 1..15, falling back to 8 when unset or not a plain integer."""
+    try:
+        return min(15, max(1, int(raw)))
+    except ValueError:
+        return 8
+
+
+# The most MySQL connections open at once, so that many database blocks can run side by side: 8 if it isn't set, and never below 1 or above 15.
+MYSQL_POOL_MAX = _parse_pool_max(_env("MYSQL_POOL_MAX"))
+# TLS for the MySQL connections: disabled (the default), required, verify_ca or verify_identity (runtime.build_ssl_context), with MYSQL_SSL_CA the CA file the last two check the server's certificate against (the system's CAs when it is empty).
+MYSQL_SSL_MODE = _env("MYSQL_SSL_MODE", "disabled").lower()
+MYSQL_SSL_CA = _env("MYSQL_SSL_CA")
+def _parse_flush_seconds(raw: str) -> float:
+    """Reads ACTIVITY_FLUSH_SECONDS: a negative number counts as 0, and anything that isn't a finite number (`inf`, `nan`, text) falls back to 2."""
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return 2.0
+    return max(0.0, seconds) if math.isfinite(seconds) else 2.0
+
+
+# How long, in seconds, a message's counts wait in memory so they can be written together with others'. 0 writes every message at once.
+ACTIVITY_FLUSH_SECONDS = _parse_flush_seconds(_env("ACTIVITY_FLUSH_SECONDS", "2"))
 # A secret that a Cloudflare request-header rule adds to every request as `X-Origin-Secret`, so the website can tell the requests that came through the owner's Cloudflare from anyone who reaches the server's address directly. Empty turns the check off. When ORIGIN_SECRET is set, ORIGIN_SECRET_MODE defaults to `enforce` (requests without the secret get a bare 403); set `ORIGIN_SECRET_MODE=log` explicitly while testing a new rule.
 ORIGIN_SECRET = _env("ORIGIN_SECRET")
 ORIGIN_SECRET_MODE = "log" if _env("ORIGIN_SECRET_MODE").lower() == "log" else "enforce"

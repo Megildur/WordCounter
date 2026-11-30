@@ -1,6 +1,6 @@
 """Entry point: `python main.py` sets up logging, builds the bot and loads every extension.
 
-The website in `web/` is one of the extensions and serves from the same process. The database connects in `setup_hook`, before the bot receives any events. Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
+The website in `web/` is one of the extensions and serves from the same process; it loads first, so /health answers while the start waits. The database then connects in `setup_hook`, before the bot receives any events, and a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
 """
 
 import os
@@ -18,14 +18,13 @@ import logging
 import logging.handlers
 import queue
 import sys
-from typing import Any, Set
-import aiohttp
+from typing import Any, Optional, Set
 import discord
 from discord.ext import commands
-from cogs.utils import blacklist, expired, nettrace, people, startup
+from cogs.utils import blacklist, expired, nettrace, people, resilience, runtime, startup
 from cogs.utils.config import API_TOKEN, daily_log_handler
-from cogs.utils.database import NotMigrated, WordCounterDatabase
-from cogs.utils.http import close_session
+from cogs.utils.database import WordCounterDatabase
+from cogs.utils.http import close_session, make_connector
 
 # Print as UTF-8 so non-ASCII text in log lines, like emoji in server names, can't raise on a console with a legacy code page.
 for stream in (sys.stdout, sys.stderr):
@@ -39,7 +38,7 @@ file_handler.setLevel(logging.INFO)
 console_handler = logging.StreamHandler(sys.stdout)
 console_handler.setFormatter(formatter)
 console_handler.setLevel(logging.INFO)
-# Everything, discord.py included, logs through a queue on the root logger so slow disk or console writes never block the event loop. bot.run is given log_handler=None below so discord.py doesn't add its own.
+# Everything, discord.py included, logs through a queue on the root logger so slow disk or console writes never block the event loop. runtime.run_bot, like bot.run with log_handler=None, leaves logging as it is set up here.
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
 root_logger.handlers.clear()
@@ -58,6 +57,7 @@ SLOW_EXTENSION_SECONDS = 0.5
 # How long discord.py's HTTP session remembers the address it looked up for discord.com. Its default is 10 seconds, so a press after a quiet minute waited for a new lookup before its first answer could leave, and lookups on this host fail or take seconds now and then.
 DNS_CACHE_SECONDS = 300.0
 
+COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
 # The extensions loaded before the cogs: the ones at the repo root, `web` (the website) and the timing log lines in cogs/utils.
 CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands", "web", "cogs.utils.timing")
 
@@ -65,8 +65,8 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 class MyBot(commands.Bot):
     """The bot. Nobody is pinged by default, so a message that must ping passes its own `allowed_mentions`."""
     def __init__(self) -> None:
-        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping message content, members (for stats/dashboard) and presences (for the home-page developer card).
-        intents = discord.Intents(guilds=True, members=True, messages=True, message_content=True, presences=True)
+        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping server messages and their content (nothing reads DMs), members (for stats/dashboard) and presences (for the home-page developer card).
+        intents = discord.Intents(guilds=True, members=True, guild_messages=True, message_content=True, presences=True)
         super().__init__(
             command_prefix="!wc", intents=intents, allowed_mentions=discord.AllowedMentions.none(), http_trace=nettrace.trace_config(),
         )
@@ -77,6 +77,10 @@ class MyBot(commands.Bot):
         self.blacklisted: Set[int] = set()
         self._told_ready = False
         self._shutting_down = False
+        # Set by runtime.run_bot when SIGTERM or SIGINT asks the bot to stop, which ends a start-up wait for the database.
+        self.stopping: Optional[asyncio.Event] = None
+        # Whether setup_hook has wrapped the interaction parser; it runs again when a failed login is retried.
+        self._installed = False
 
     def dispatch(self, event_name: str, /, *args: Any, **kwargs: Any) -> None:
         """Drops an event that involves a banned user or server before any cog sees it. Cogs with `acts_on_blacklisted` still get a banned user's events, see `blacklist.screen`."""
@@ -85,12 +89,14 @@ class MyBot(commands.Bot):
 
     async def login(self, token: str) -> None:
         # discord.py makes its HTTP session when it logs in, from this connector, so it is set here, where an event loop is running.
-        # limit=0 is what discord.py uses when it makes the connector itself: no cap on open connections.
-        self.http.connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=DNS_CACHE_SECONDS)
+        # limit=0 is what discord.py uses when it makes the connector itself: no cap on open connections. Lookups go through aiodns unless DNS_RESOLVER=threaded (http.make_connector).
+        self.http.connector = make_connector(limit=0, ttl_dns_cache=DNS_CACHE_SECONDS)
         await super().login(token)
 
     async def _load(self, extension: str) -> float:
-        """Loads one extension and returns how long it took, logging the ones that took a while."""
+        """Loads one extension and returns how long it took, logging the ones that took a while. One already loaded (setup_hook run again after a retried login) is skipped."""
+        if extension in self.extensions:
+            return 0.0
         began = time.monotonic()
         await self.load_extension(extension)
         took = time.monotonic() - began
@@ -98,31 +104,71 @@ class MyBot(commands.Bot):
             log.info("Start-up: loading %s took %.1f s", extension, took)
         return took
 
+    def _reached_discord(self) -> None:
+        # A gateway session that starts or resumes means Discord, and so the internet, answers again.
+        resilience.tracker("discord").record_recovery()
+        resilience.tracker("network").record_recovery()
+
+    async def on_resumed(self) -> None:
+        self._reached_discord()
+
     async def on_ready(self) -> None:
+        self._reached_discord()
         # Fires again after a reconnect that starts a new session, so only the first one is a start-up.
         if self._told_ready:
             return
         self._told_ready = True
         log.info("Start-up: ready %.1f s after launch, with %d servers and %s unique users in memory", time.monotonic() - LAUNCHED, len(self.guilds), f"{people.unique_users(self)[0]:,}")
 
+    async def _connect_database(self) -> None:
+        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait."""
+        backoff = resilience.Backoff()
+        outage = resilience.tracker("database")
+        self.db.waiting_at_start = True
+        try:
+            while True:
+                try:
+                    await self.db.connect()
+                    self.blacklisted.update(await self.db.blacklisted_ids())
+                    break
+                except Exception as error:
+                    if not resilience.is_transient_error(error):
+                        raise
+                    outage.record_failure(error, "start-up")
+                if await resilience.sleep_or_stop(backoff.next_delay(), self.stopping):
+                    raise asyncio.CancelledError
+        finally:
+            self.db.waiting_at_start = False
+        outage.record_recovery()
+
     async def setup_hook(self) -> None:
-        began = time.monotonic()
-        await self.db.connect()
-        connected = time.monotonic()
-        log.info("Start-up: the database connected and its tables were checked in %.1f s", connected - began)
-        self.blacklisted.update(await self.db.blacklisted_ids())
-        # Each install wraps the interaction parser, so startup, installed last, runs first: nobody gets through before the bot is ready, then banned users are turned away, then a press on a menu nobody listens for any more is answered as expired.
-        expired.install(self)
-        blacklist.install(self)
-        startup.install(self)
+        # discord.py runs this inside login(), and resilience.start_with_retry runs login() again after one that failed for a network reason, so every step is safe to repeat: loaded extensions are skipped, the database connects once and the installs happen once.
+        resilience.install_outage_log_filter()
 
         def handle_async_exception(loop: asyncio.AbstractEventLoop, context: dict) -> None:
             error = context.get("exception")
+            if isinstance(error, OSError) and "shielded future" in (context.get("message") or ""):
+                # aiohttp finishes looking up an address even after the request gave up (a timeout), so a host DNS or network blip lands here with nobody waiting for it. The caller already handled the failure; it's not a bug in WordCounter.
+                log.warning("A network request that had already given up failed afterwards: %s: %s", type(error).__name__, error)
+                return
             task = context.get("task") or context.get("future")
             detail = f" ({task!r})" if task is not None else ""
             log.error("Unhandled background error: %s%s", context.get("message") or error, detail, exc_info=error)
 
         asyncio.get_running_loop().set_exception_handler(handle_async_exception)
+
+        # The website first, so /health answers (503, "starting") during a start that waits for the database or Discord.
+        web_took = await self._load("web")
+        began = time.monotonic()
+        await self._connect_database()
+        connected = time.monotonic()
+        log.info("Start-up: the database connected and its tables were checked in %.1f s", connected - began)
+        if not self._installed:
+            # Each install wraps the interaction parser, so startup, installed last, runs first: nobody gets through before the bot is ready, then banned users are turned away, then a press on a menu nobody listens for any more is answered as expired.
+            expired.install(self)
+            blacklist.install(self)
+            startup.install(self)
+            self._installed = True
 
         # The default for every command is server installs and server use only. A command can override it, like /help does.
         self.tree.allowed_installs = discord.app_commands.AppInstallationType(guild=True, user=False)
@@ -130,11 +176,11 @@ class MyBot(commands.Bot):
         loading = time.monotonic()
         for extension in CORE_EXTENSIONS:
             await self._load(extension)
-        # Every .py file in cogs/ is loaded as a cog, so a new cog only needs a `setup` function. Folders such as utils/ are skipped because only names ending in .py are loaded.
-        for filename in sorted(os.listdir("cogs")):
+        # Every .py file in cogs/ (next to this file, whatever the working directory) is loaded as a cog, so a new cog only needs a `setup` function. Folders such as utils/ are skipped because only names ending in .py are loaded. The folder is listed in a worker thread, as every disk read is.
+        for filename in sorted(await asyncio.to_thread(os.listdir, COGS_DIR)):
             if filename.endswith(".py"):
                 await self._load(f"cogs.{filename[:-3]}")
-        log.info("Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s)", time.monotonic() - LAUNCHED, connected - began, time.monotonic() - loading)
+        log.info("Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s)", time.monotonic() - LAUNCHED, connected - began, web_took + time.monotonic() - loading)
 
     async def close(self) -> None:
         if self._shutting_down:
@@ -162,8 +208,4 @@ bot = MyBot()
 if __name__ == "__main__":
     if not API_TOKEN:
         sys.exit("API_TOKEN is missing. Add it to your .env file.")
-    try:
-        bot.run(API_TOKEN, log_handler=None)
-    except NotMigrated as error:
-        # The SQLite copy didn't finish, so exit with its message instead of running on half-copied data.
-        sys.exit(str(error))
+    runtime.run_bot(bot, API_TOKEN)

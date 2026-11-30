@@ -4,7 +4,6 @@
 """
 
 from __future__ import annotations
-import asyncio
 import datetime
 import io
 import json
@@ -171,7 +170,7 @@ def _holding(raw: Any, entry: IdList, target_id: int) -> List[str]:
 
 class StoredDataQueries:
     async def _schema_columns(self) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
-        """Returns ({table: integer _id columns}, {table: all columns in ordinal order}) for the database. The caller must hold db_lock."""
+        """Returns ({table: integer _id columns}, {table: all columns in ordinal order}) for the database. The caller must have a block open."""
         cursor = await self.db.execute(
             """SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"""
@@ -188,12 +187,12 @@ class StoredDataQueries:
         return id_cols, all_cols
 
     async def _id_columns(self) -> Dict[str, List[str]]:
-        """Returns {table: its integer columns whose names end in _id} for the whole database. The caller must hold db_lock."""
+        """Returns {table: its integer columns whose names end in _id} for the whole database. The caller must have a block open."""
         id_cols, _ = await self._schema_columns()
         return id_cols
 
     async def _listing_rows(self, entry: IdList, target_id: int, id_columns: List[str]) -> List[Tuple[Any, ...]]:
-        """The rows of an ID_LISTS table that list the id, as the key columns followed by the JSON column. The LIKE only narrows the search, because it also finds an id that merely contains these digits, so every row is checked with `_holding`. A row the integer search already found (a server's own run) is left out, so it counts once. The caller must hold db_lock."""
+        """The rows of an ID_LISTS table that list the id, as the key columns followed by the JSON column. The LIKE only narrows the search, because it also finds an id that merely contains these digits, so every row is checked with `_holding`. A row the integer search already found (a server's own run) is left out, so it counts once. The caller must have a block open."""
         picks = ", ".join(f"`{column}`" for column in (*entry.keys, entry.column))
         # A NULL integer column would turn the whole condition into NULL and hide the row, hence the COALESCE. The percent signs are in the argument, because the session doubles any in the SQL text.
         found_already = " OR ".join(f"`{column}` = ?" for column in id_columns)
@@ -207,7 +206,9 @@ class StoredDataQueries:
         """Returns every table that holds `target_id` in any `_id` column, or in a list of ID_LISTS, for a user id or a server id, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory."""
         await self.ensure_connected()
         tables: List[Table] = []
-        async with self.db_lock:
+        # The waiting counts are written first, so they are found too.
+        await self.flush_activity()
+        async with self.db_session:
             id_columns, all_columns = await self._schema_columns()
             # One round trip counts every table and says which columns held the id; when `rows=True`, only tables with hits are fetched in a second batch.
             names = list(id_columns)
@@ -257,7 +258,7 @@ class StoredDataQueries:
         return Found(target_id, tables, has_rows=rows)
 
     async def _take_out(self, entry: IdList, target_id: int, id_columns: List[str]) -> int:
-        """Takes the id out of every list of an ID_LISTS table that holds it and keeps the rows, which belong to a server. Everything else in the JSON stays as it was. Returns how many rows changed. The write names the JSON as it was read, so a row changed in between isn't overwritten, which the held lock already prevents. The caller must hold db_lock."""
+        """Takes the id out of every list of an ID_LISTS table that holds it and keeps the rows, which belong to a server. Everything else in the JSON stays as it was. Returns how many rows changed. The write names the JSON as it was read, so a row another connection changed in between isn't overwritten (it is then left as it is and not counted). The caller must have a block open."""
         changed = 0
         where = " AND ".join(f"`{key}` = ?" for key in entry.keys)
         for *keys, raw in await self._listing_rows(entry, target_id, id_columns):
@@ -272,11 +273,17 @@ class StoredDataQueries:
         return changed
 
     async def delete_by_id(self, target_id: int) -> Deleted:
-        """Deletes every row find_by_id would return, except the rows of ID_LISTS, which stay and only lose the id from their lists. The blacklist table is not touched."""
+        """Deletes every row find_by_id would return, except the rows of ID_LISTS, which stay and only lose the id from their lists. The blacklist table is not touched.
+
+        It holds the id's own lock (a server's is the one its read-then-write blocks take) and then `_flush_lock`, so no write to the counter tables runs meanwhile, and the id's waiting counts are dropped under it before the delete, so none of them land after it.
+        """
         deleted = Deleted()
         try:
             await self.ensure_connected()
-            async with self.db_lock:
+            async with self._guild_lock(target_id), self._flush_lock, self.db_session:
+                forget_activity = getattr(self, "forget_activity", None)
+                if forget_activity is not None:
+                    forget_activity(target_id)
                 id_columns = await self._id_columns()
                 names = list(id_columns)
                 # Count first in 1 RT, then DELETE in 1 RT only on tables that actually hold `target_id`.
@@ -318,13 +325,13 @@ class StoredDataQueries:
     async def blacklisted_ids(self) -> Set[int]:
         """Returns every banned user and server id, which main.py loads into bot.blacklisted at startup."""
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT target_id FROM blacklist")
             return {row[0] for row in await cursor.fetchall()}
 
     async def blacklist_entry(self, target_id: int) -> Optional[BlacklistEntry]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute(
                 "SELECT target_id, kind, reason, added_by, added_at FROM blacklist WHERE target_id = ?", (target_id,)
             )
@@ -333,7 +340,7 @@ class StoredDataQueries:
 
     async def blacklist_entries(self) -> List[BlacklistEntry]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute(
                 "SELECT target_id, kind, reason, added_by, added_at FROM blacklist ORDER BY added_at DESC"
             )
@@ -355,7 +362,7 @@ class StoredDataQueries:
     async def remove_from_blacklist(self, target_id: int) -> bool:
         """Lifts a ban. Returns True if the id was on the list."""
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("DELETE FROM blacklist WHERE target_id = ?", (target_id,))
             await self.db.commit()
             return cursor.rowcount > 0

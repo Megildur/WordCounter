@@ -139,19 +139,19 @@ def read_session(token: Optional[str]) -> Optional[User]:
     return data
 
 
-async def check_session(db: Any, token: Optional[str]) -> Tuple[Optional[User], bool]:
-    """Returns (the user, whether the session is known to be over). The user is the one in a session cookie that is valid and whose session still exists, or None. A session that has ended gives (None, True), so the browser's cookie can be cleared. A database that can't be read gives (None, False): nobody is let in on a guess, and nobody's cookie is thrown away over a blip."""
+async def check_session(db: Any, token: Optional[str]) -> Tuple[Optional[User], bool, bool]:
+    """Returns (the user, whether the session is known to be over, whether it couldn't be checked). The user is the one in a session cookie that is valid and whose session still exists, or None. A session that has ended gives (None, True, False), so the browser's cookie can be cleared. A valid cookie whose session the database can't be asked about gives (None, False, True): nobody is let in on a guess, nobody's cookie is thrown away over a blip, and the page can say the database is down instead of sending a signed-in person to log in again. Without a valid cookie the database isn't asked."""
     user = read_session(token)
     if user is None:
-        return None, False
+        return None, False, False
     try:
         owner = await db.web_session_user(session_hash(user["sid"]))
     except Exception as error:
         log.warning("Couldn't check a login session: %s", error)
-        return None, False
+        return None, False, True
     if owner == int(user["id"]):
-        return user, False
-    return None, True
+        return user, False, False
+    return None, True, False
 
 
 def csrf_token(user: User) -> str:

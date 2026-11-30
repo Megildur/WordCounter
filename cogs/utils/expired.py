@@ -9,6 +9,7 @@ import logging
 from typing import Any, Optional, Set
 import discord
 from cogs.utils.components import NEUTRAL_COLOR, create_v2_view
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ def _check_works(state: Any) -> bool:
 async def _answer(interaction: discord.Interaction) -> None:
     try:
         await interaction.response.send_message(view=expired_view(), ephemeral=True)
-    except discord.HTTPException as error:
+    except DISCORD_REST_ERRORS as error:
         log.debug("Could not tell someone their menu expired: %s", error)
 
 

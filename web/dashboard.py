@@ -16,6 +16,7 @@ import discord
 from aiohttp import web
 from cogs.utils import components
 from cogs.utils.config import guild_invite_url
+from cogs.utils.resilience import NETWORK_ERRORS
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
 from cogs.utils.server_settings import LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
 from web import auth
@@ -29,7 +30,7 @@ MEMBER_PAGES = {"/dashboard/{guild_id}"}
 
 PAGE_SIZE = 25
 KEYWORD_TOP = 10
-# Every dashboard page reads the database, whose one connection everything shares, so a signed-in person gets 90 requests per 30 seconds, much more than clicking around needs.
+# Every dashboard page reads the database, whose few pooled connections everything shares, so a signed-in person gets 90 requests per 30 seconds, much more than clicking around needs.
 REQUESTS = RateLimit(90, 30.0)
 LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
 
@@ -112,6 +113,10 @@ async def find_member(guild: discord.Guild, user_id: int) -> Optional[discord.Me
             _asked.move_to_end(key)
         except discord.HTTPException as error:
             log.warning("Discord didn't answer a server member lookup (status %s)", error.status)
+            raise web.HTTPServiceUnavailable() from error
+        except NETWORK_ERRORS as error:
+            # discord.py raises a dropped connection or a timeout as it is; the visitor gets the same "try again" page.
+            log.warning("Discord couldn't be reached for a server member lookup (%s)", type(error).__name__)
             raise web.HTTPServiceUnavailable() from error
     return member
 
@@ -502,8 +507,11 @@ async def members(request: web.Request) -> web.Response:
     active_ids = {m.id for m in guild.members}
 
     if showing_former:
-        words = dict(await db.get_leaderboard("words", guild.id, None))
-        messages = dict(await db.get_leaderboard("messages", guild.id, None))
+        if hasattr(db, "get_member_totals"):
+            words, messages = await db.get_member_totals(guild.id)
+        else:
+            words = dict(await db.get_leaderboard("words", guild.id, None))
+            messages = dict(await db.get_leaderboard("messages", guild.id, None))
         former_ids = [uid for uid in words.keys() | messages.keys() if uid not in active_ids]
         entries = []
         for uid in former_ids:
@@ -628,7 +636,7 @@ async def member_action(request: web.Request) -> web.Response:
             await db.allow_reanalysis(guild.id, member_id)
             result = "reanalysis_ready"
         elif result is None and action == "reset_jar":
-            # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for db_lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
+            # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
             cog = request.app["bot"].get_cog("SwearJar")
             if cog is not None:
                 cog.forget_member(guild.id, member_id)
@@ -727,7 +735,7 @@ async def settings_action(request: web.Request) -> web.Response:
                 counts, jar, _ = WIPES[what]
                 cog = request.app["bot"].get_cog("SwearJar") if jar else None
                 if cog is not None:
-                    # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for db_lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
+                    # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                     cog.forget(guild.id)
                 await db.reset_entire_server(guild.id, counts=counts, jar=jar)
                 if cog is not None:

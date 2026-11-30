@@ -22,7 +22,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.http import Route
-from cogs.utils import blacklist
+from cogs.utils import blacklist, resilience
 from cogs.utils.components import (
     NEUTRAL_COLOR,
     SUCCESS_COLOR,
@@ -43,6 +43,7 @@ from cogs.utils.components import (
 from cogs.utils.counting import MessageStats
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +60,13 @@ INDEX_WAIT_LIMIT = 120.0
 # Channels read at the same time, across all servers.
 CRAWL_CONCURRENCY = 4
 CRAWL_ATTEMPTS = 3
+# A channel whose history read keeps failing on a network error, a 429 or a Discord server error is retried with a wait that doubles from CRAWL_RETRY_SECONDS up to CRAWL_RETRY_MAX_SECONDS, and given up (marked failed, skipped on resume) only after CRAWL_GIVE_UP_SECONDS without a message read, so an internet outage of a few minutes doesn't leave channels uncounted. Any other refusal from Discord gets CRAWL_ATTEMPTS tries.
+CRAWL_RETRY_SECONDS = 5.0
+CRAWL_RETRY_MAX_SECONDS = 60.0
+CRAWL_GIVE_UP_SECONDS = 15 * 60.0
+# Start-up (opening tracking periods and resuming interrupted runs) is tried again with a wait that doubles from this up to STARTUP_RETRY_MAX_SECONDS while the database doesn't answer.
+STARTUP_RETRY_SECONDS = 5.0
+STARTUP_RETRY_MAX_SECONDS = 300.0
 CHECKPOINT_INTERVAL = 60.0
 UNLOAD_WAIT = 5.0
 # Seconds between edits of the progress message.
@@ -174,6 +182,21 @@ class Tally:
             "emojis": self.emojis,
             "keywords": dict(self.keywords),
         }
+
+    def merge(self, other: Tally) -> None:
+        """Adds `other`'s counts to these, the monthly breakdown included (CrawlRun.restore)."""
+        self.messages += other.messages
+        self.words += other.words
+        self.attachments += other.attachments
+        self.emojis += other.emojis
+        for keyword, count in other.keywords.items():
+            self.keywords[keyword] += count
+        for key, month in other.monthly.items():
+            mine = self.monthly[key]
+            for index, value in enumerate(month):
+                mine[index] += value
+        for key, count in other.monthly_keywords.items():
+            self.monthly_keywords[key] += count
 
     @classmethod
     def from_totals(cls, data: Dict[str, Any]) -> Tally:
@@ -303,7 +326,7 @@ class ChannelScope:
         if channel_id not in self.thread_parents and self.guild.get_channel_or_thread(channel_id) is None:
             try:
                 channel = await self.guild.fetch_channel(channel_id)
-            except discord.HTTPException:
+            except DISCORD_REST_ERRORS:
                 channel = None
             if isinstance(channel, discord.Thread):
                 self.thread_parents[channel_id] = channel.parent_id
@@ -337,20 +360,20 @@ class StatusMessage:
             try:
                 await self.message.edit(view=view)
                 return
-            except discord.HTTPException as exc:
+            except DISCORD_REST_ERRORS as exc:
                 error = exc
         if self.interaction is not None:
             try:
                 await self.interaction.edit_original_response(view=view)
                 return
-            except discord.HTTPException as exc:
+            except DISCORD_REST_ERRORS as exc:
                 error = exc
         if error is not None:
             log.warning("Could not update analysis status message: %s", error)
 
 
 class WithoutForgotten(Mapping):
-    """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it has the database lock. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
+    """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it holds the flush lock, which a deletion holds too. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
     def __init__(self, counts: Mapping[int, Any], forgotten: Set[int]) -> None:
         self.counts, self.forgotten = counts, forgotten
 
@@ -367,7 +390,7 @@ class WithoutForgotten(Mapping):
 class CrawlRun:
     """The in-memory state of one crawl, rebuilt from the saved run record when it resumes.
 
-    `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`. `cursors` maps channel_id to the oldest message read so far in channels still being read, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
+    `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`, and `restore` undoes that when the write failed before it could be saved. `cursors` maps channel_id to the oldest message read so far in channels still being read, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
     """
     def __init__(self, guild_id: int, record: Dict[str, Any], coverage: LiveCoverage, forgotten: Set[int]) -> None:
         state = json.loads(record["totals"] or "{}")
@@ -390,6 +413,9 @@ class CrawlRun:
         self.swears: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self.swear_total = int(state.get("swears", 0))
         self.swear_members: Set[int] = set(state.get("swear_members", []))
+        # What the last flush and flush_swears handed over, with the totals from before them, until `restore` puts them back.
+        self._unsaved: Optional[Tuple[Dict[int, Tally], Tally, Set[int]]] = None
+        self._unsaved_swears: Optional[Tuple[Dict[int, Dict[int, int]], int, Set[int]]] = None
 
     @property
     def counts_swears(self) -> bool:
@@ -403,6 +429,7 @@ class CrawlRun:
 
     def flush_swears(self) -> Dict[int, Dict[int, int]]:
         flushed, self.swears = self.swears, defaultdict(lambda: defaultdict(int))
+        self._unsaved_swears = (flushed, self.swear_total, set(self.swear_members))
         for user_id, channels in flushed.items():
             self.swear_total += sum(channels.values())
             self.swear_members.add(user_id)
@@ -421,9 +448,24 @@ class CrawlRun:
     def flush(self) -> Dict[int, Any]:
         """Hands over the counts not saved yet as {user_id: activity} and folds them into `totals`, so `state()` taken afterwards includes them. Members with no counted message are left out."""
         flushed, self.tallies = self.tallies, {}
+        self._unsaved = (flushed, self.totals, set(self.credited))
         self.totals = combine([self.totals, *flushed.values()])
         self.credited.update(user_id for user_id, tally in flushed.items() if tally.messages)
         return {user_id: tally.activity for user_id, tally in flushed.items() if tally.messages}
+
+    def restore(self) -> None:
+        """Undoes the last `flush` and `flush_swears` when their write failed before anything could be saved: their counts go back among the unsaved ones, added to whatever was counted since, and the totals are what they were, so the next write saves them all, once."""
+        if self._unsaved is not None:
+            flushed, totals, credited = self._unsaved
+            for user_id, tally in flushed.items():
+                self.tally(user_id).merge(tally)
+            self.totals, self.credited, self._unsaved = totals, credited, None
+        if self._unsaved_swears is not None:
+            flushed_swears, total, members = self._unsaved_swears
+            for user_id, channels in flushed_swears.items():
+                for channel_id, count in channels.items():
+                    self.swears[user_id][channel_id] += count
+            self.swear_total, self.swear_members, self._unsaved_swears = total, members, None
 
     def live_totals(self) -> Tally:
         return combine([self.totals, *self.tallies.values()])
@@ -627,12 +669,25 @@ class AnalyzeChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        await self._startup()
+        # Spawned, so cog_unload cancels a start-up that is still waiting for the database.
+        self._spawn(self._startup())
 
     async def _startup(self) -> None:
+        """Runs start-up once per process, trying again while it fails, because a reconnect that resumes the session never fires on_ready again: a start during a database outage would otherwise never resume the interrupted runs."""
         if self._started_up:
             return
         self._started_up = True
+        wait = STARTUP_RETRY_SECONDS
+        while not self._closed:
+            try:
+                await self._start_up_once()
+                return
+            except Exception as error:
+                log.warning("AnalyzeChat start-up failed (%s: %s); trying again in %.0f s", type(error).__name__, error, wait, exc_info=wait == STARTUP_RETRY_SECONDS)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, STARTUP_RETRY_MAX_SECONDS)
+
+    async def _start_up_once(self) -> None:
         # A server with tracking on needs an open tracking period, because the crawl skips messages inside one as already counted live. Checked in bulk here at launch, starting when the bot joined, for any server that has none.
         began = time.monotonic()
         guild_starts = {
@@ -671,7 +726,7 @@ class AnalyzeChat(commands.Cog):
         return guild_id in self.running_guilds or await self.bot.db.has_analysis_run(guild_id)
 
     def forget(self, target_id: int) -> None:
-        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. The owner data commands call it before deleting stored data. A write that already took its counts and is waiting for the database lock checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and the owner commands call this again after it, in case the run was resumed in between from the row as it was before."""
+        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. The owner data commands call it before deleting stored data. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and the owner commands call this again after it, in case the run was resumed in between from the row as it was before."""
         if self.running_guilds:
             self.forgotten.add(target_id)
 
@@ -975,7 +1030,7 @@ class AnalyzeChat(commands.Cog):
         threads: Dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
         try:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
-        except discord.HTTPException as error:
+        except DISCORD_REST_ERRORS as error:
             log.warning("Could not list active threads in guild %s: %s", guild.id, error)
 
         for parent in parents:
@@ -987,7 +1042,7 @@ class AnalyzeChat(commands.Cog):
                 try:
                     async for thread in parent.archived_threads(limit=None, **options):
                         threads[thread.id] = thread
-                except discord.HTTPException as error:
+                except DISCORD_REST_ERRORS as error:
                     log.warning("Could not list archived threads in channel %s: %s", parent.id, error)
 
         targets.extend(thread for thread in threads.values() if scope.check(thread)[0] and can_read(thread, me))
@@ -1009,7 +1064,12 @@ class AnalyzeChat(commands.Cog):
         async with self.crawl_slots:
             progress.active.add(channel.id)
             try:
-                for attempt in range(1, CRAWL_ATTEMPTS + 1):
+                attempt = 0
+                wait = CRAWL_RETRY_SECONDS
+                failing_since: Optional[float] = None
+                while True:
+                    attempt += 1
+                    started_from = before.id
                     try:
                         async for message in channel.history(limit=None, before=before):
                             # The cursor moves and the message is tallied with no await in between, so a checkpoint never sees one without the other. A retry also continues from here.
@@ -1039,12 +1099,20 @@ class AnalyzeChat(commands.Cog):
                         progress.unreadable.append(channel.id)
                         return
                     except NETWORK_ERRORS as error:
-                        log.warning("Reading channel %s failed (attempt %s/%s): %s", channel.id, attempt, CRAWL_ATTEMPTS, error)
-                        if attempt == CRAWL_ATTEMPTS:
+                        now = time.monotonic()
+                        if before.id != started_from:
+                            # Messages were read before this failure, so the clock and the wait start again.
+                            failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
+                        failing_since = now if failing_since is None else failing_since
+                        transient = not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
+                        if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if transient else attempt >= CRAWL_ATTEMPTS:
+                            log.warning("Reading channel %s failed; giving up on it after %.0f s (%s)", channel.id, now - failing_since, error)
                             outcome = "failed"
                             progress.failed.append(channel.id)
                             return
-                        await asyncio.sleep(5.0 * attempt)
+                        log.warning("Reading channel %s failed (attempt %s): %s; trying again in %.0f s", channel.id, attempt, error, wait)
+                        await asyncio.sleep(wait)
+                        wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
             finally:
                 progress.active.discard(channel.id)
                 # A cancelled task leaves outcome as None, so the channel isn't marked finished and resumes from its last checkpointed cursor.
@@ -1067,14 +1135,28 @@ class AnalyzeChat(commands.Cog):
             raise AnalysisCancelled
         results = WithoutForgotten(run.flush(), self.forgotten)
         swears = WithoutForgotten(run.flush_swears(), self.forgotten)
-        saved = await self.bot.db.checkpoint_analysis_run(
-            run.guild_id, results, dict(run.cursors), dict(run.finished), progress.read, run.state, swears,
-            should_skip=lambda: self._guild_blocked(run.guild_id),
-        )
+        try:
+            saved = await self.bot.db.checkpoint_analysis_run(
+                run.guild_id, results, dict(run.cursors), dict(run.finished), progress.read, run.state, swears,
+                should_skip=lambda: self._guild_blocked(run.guild_id),
+            )
+        except Exception as error:
+            if not resilience.is_transient_error(error):
+                raise
+            # The database can't be reached and nothing was saved (a failed COMMIT is CommitOutcomeUnknown, which isn't transient), so the counts go back into the run and the crawl reads on; the next checkpoint, CHECKPOINT_INTERVAL later, saves them with everything read since.
+            run.restore()
+            resilience.tracker("database").record_failure(error, "an /analyze_chat checkpoint")
+            return
         if not saved:
             raise AnalysisCancelled
         if run.counts_swears:
-            run.matcher = await self._load_jar_matcher(run.guild_id)
+            try:
+                run.matcher = await self._load_jar_matcher(run.guild_id)
+            except Exception as error:
+                # The checkpoint is saved; the matcher that was read before keeps counting until the next one.
+                if not resilience.is_transient_error(error):
+                    raise
+                resilience.tracker("database").record_failure(error, "reloading the swear words of an /analyze_chat run")
 
     async def _crawl(
         self,
@@ -1258,18 +1340,31 @@ class AnalyzeChat(commands.Cog):
                 await self._crawl(guild, run, scope, keywords, progress)
                 if self._guild_blocked(guild.id):
                     raise AnalysisCancelled
-                # Whatever is still unsaved goes in with the final write, which also marks the members analyzed. A swear run records the span it read as covered too, so later runs skip it.
-                results = WithoutForgotten(run.flush(), self.forgotten)
-                swear_counts = WithoutForgotten(run.flush_swears(), self.forgotten)
-                finished = await self.bot.db.finish_analysis_run(
-                    guild.id,
-                    results,
-                    # A generator, read when the write has the database lock, so an ID forgotten while it waited isn't marked analyzed again.
-                    (user_id for user_id in run.authors if user_id not in self.forgotten),
-                    swear_counts,
-                    run.scan_before if run.counts_swears else None,
-                    should_skip=lambda: self._guild_blocked(guild.id),
-                )
+                # Whatever is still unsaved goes in with the final write, which also marks the members analyzed. A swear run records the span it read as covered too, so later runs skip it. While the database can't be reached the counts are put back and the write is tried again after a wait that doubles from CRAWL_RETRY_SECONDS to CRAWL_RETRY_MAX_SECONDS, for as long as it takes (stopping the bot cancels the wait, and the run resumes from its last checkpoint).
+                backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
+                while True:
+                    if self._guild_blocked(guild.id):
+                        raise AnalysisCancelled
+                    results = WithoutForgotten(run.flush(), self.forgotten)
+                    swear_counts = WithoutForgotten(run.flush_swears(), self.forgotten)
+                    try:
+                        finished = await self.bot.db.finish_analysis_run(
+                            guild.id,
+                            results,
+                            # A generator, read when the write holds the flush lock, so an ID forgotten while it waited isn't marked analyzed again.
+                            (user_id for user_id in run.authors if user_id not in self.forgotten),
+                            swear_counts,
+                            run.scan_before if run.counts_swears else None,
+                            should_skip=lambda: self._guild_blocked(guild.id),
+                        )
+                        break
+                    except Exception as error:
+                        if not resilience.is_transient_error(error):
+                            raise
+                        run.restore()
+                        resilience.tracker("database").record_failure(error, "the final /analyze_chat write")
+                        progress.note = "Waiting for the database to save the results."
+                        await asyncio.sleep(backoff.next_delay())
                 if not finished:
                     raise AnalysisCancelled
 
@@ -1351,7 +1446,7 @@ class AnalyzeChat(commands.Cog):
             if target.id in self.forgotten or self._guild_blocked(guild.id):
                 await status.show(error_view(f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."))
                 return
-            # Both are read when the write has the database lock, so an ID forgotten while it waited is left out.
+            # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
                 guild.id,
                 WithoutForgotten({target.id: tally.activity} if tally.messages else {}, self.forgotten),

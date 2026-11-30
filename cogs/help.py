@@ -1,6 +1,6 @@
-"""The /help guide, the /advertisement poster and the welcome message sent when the bot joins a server.
+"""The /help guide, the /ad poster and the welcome message sent when the bot joins a server.
 
-All three are Components v2 with a pixel-art banner from `assets/` attached as a file. The guide's text lives in `HELP_PAGES` and is shown with the shared paginator, with the link buttons on every page. Nothing here touches the database.
+All three are Components v2 with a pixel-art banner from `assets/` attached as a file. The guide's text lives in `HELP_PAGES` and is shown with the shared paginator, with the link buttons on every page. In a server WordCounter is in, /ad's card is a message WordCounter posts in the channel itself, for anyone who could post it there; elsewhere it is the user's own reply. Nothing here touches the database.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, can_attach, create_v2_container, make_button
+from cogs.utils.components import ATTACH_FILES_NEEDED, BRAND_COLOR, SUCCESS_COLOR, can_attach, create_v2_container, create_v2_view, error_view, is_member_timed_out, make_button
 from cogs.utils.config import BOTZILLA_URL, PRIVACY_URL, SITE_URL, SUPPORT_EMAIL, SUPPORT_URL, TERMS_URL, invite_url
 from cogs.utils.jar import SPAM_NOTE
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
@@ -24,6 +24,16 @@ ASSETS = Path(__file__).resolve().parent.parent / "assets"
 GAME_URL = f"{BOTZILLA_URL}/game"
 NO_PINGS = discord.AllowedMentions.none()
 WELCOME_NEEDS = ("view_channel", "send_messages", "embed_links", "attach_files")
+# Seconds between two /ad posts in one channel, the same in Botzilla's /ad, so nobody can flood a channel with WordCounter's posts.
+AD_COOLDOWN = 60
+AD_DETAILS = (
+    "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. "
+    "In a server WordCounter is in, WordCounter posts the card in the channel itself, without the \"used /ad\" line, and tells only you that it's up. You need Send Messages (Send Messages in Threads in a thread) and Attach Files in that channel yourself, so nobody can use it to post where they couldn't, and a timed-out member can't use it. "
+    "In a DM, a group DM or a server that only has your user-installed WordCounter, it can't post on its own, so the card is your reply to the command and Discord shows who posted it. "
+    "It can be posted once a minute in each channel, and a try that's refused or doesn't go out doesn't count. Nobody is pinged."
+)
+# Each channel's /ad turn. It is taken by hand once every check has passed (a cooldown decorator runs before them), so a refused or failed try doesn't use up the channel's minute; reading the mapping drops every channel whose minute is over, so it only holds channels used in the last minute.
+AD_COOLDOWNS = commands.CooldownMapping.from_cooldown(1, AD_COOLDOWN, lambda interaction: interaction.channel_id)
 
 # (file in assets/, filename it is attached under, alt text).
 Picture = Tuple[str, str, str]
@@ -149,7 +159,7 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
         "About WordCounter",
         "Everything is grouped by month and channel, for live tracking and past messages alike.",
         [
-            ("/advertisement", "Post a card about WordCounter with invite links."),
+            ("/ad", "Post a card about WordCounter with invite links."),
             ("Website", f"See your stats in every server you share with WordCounter, and manage settings for servers you run: {SITE_URL}"),
             ("Your data", f"WordCounter stores counts, not message text. [Privacy Policy]({PRIVACY_URL}) · [Terms]({TERMS_URL})"),
             (
@@ -177,6 +187,54 @@ def preload_banners() -> None:
     """Loads help, welcome and advertisement banner bytes into memory at startup."""
     for name, _, _ in (HELP_BANNER, WELCOME_BANNER, AD_POSTER):
         _load_banner_bytes(name)
+
+
+def ad_refusal(interaction: discord.Interaction) -> Optional[Tuple[str, str]]:
+    """Why /ad can't post its card in this server channel, as (title, text), or None when it can.
+
+    WordCounter posts the card itself, so the invoker must be able to post it there too (Send Messages, or Send Messages in Threads in a thread, and Attach Files for the poster): a timed-out or read-only member can't use /ad to get past the channel's lock. Then WordCounter needs View Channel and the same send permission. Both are read from the permissions Discord sends with the interaction, channel overrides included.
+    """
+    in_thread = isinstance(interaction.channel, discord.Thread)
+    send_attr, send_label = ("send_messages_in_threads", "Send Messages in Threads") if in_thread else ("send_messages", "Send Messages")
+    if is_member_timed_out(interaction.user):
+        return "Can't post the card here", "You're timed out, so you can't post the card."
+    member = interaction.permissions
+    if not getattr(member, "administrator", False):
+        lacking = [label for attr, label in ((send_attr, send_label), ("attach_files", "Attach Files")) if not getattr(member, attr, False)]
+        if lacking:
+            return "Can't post the card here", f"You need **{' and '.join(lacking)}** in this channel to post the card."
+    bot = interaction.app_permissions
+    missing = [label for attr, label in (("view_channel", "View Channel"), (send_attr, send_label)) if not getattr(bot, attr, False)]
+    if missing:
+        return "Missing permission", f"WordCounter needs **{' and '.join(missing)}** in this channel to post the card."
+    return None
+
+
+class AdTurn:
+    """A channel's /ad turn, taken by `take_ad_turn`."""
+
+    def __init__(self, bucket: app_commands.Cooldown) -> None:
+        self.bucket = bucket
+        # The start of the minute this turn opened; the next turn taken in the channel opens a new one.
+        self.window = bucket._window
+
+    def give_back(self) -> None:
+        """Frees the channel's turn when the card didn't go out, unless a later post has taken a turn since (this try failed after its minute was over), whose minute stands."""
+        if self.bucket._window == self.window:
+            self.bucket.reset()
+
+
+def take_ad_turn(interaction: discord.Interaction) -> AdTurn:
+    """Takes this channel's /ad turn, to `give_back()` when the card doesn't go out.
+
+    Raises CommandOnCooldown, which Errors.py answers like any command's cooldown, while the channel's minute isn't over. Timed by when Discord made the interaction, as discord.py's cooldown decorator is.
+    """
+    now = interaction.created_at.timestamp()
+    bucket = AD_COOLDOWNS.get_bucket(interaction, now)
+    retry_after = bucket.update_rate_limit(now)
+    if retry_after:
+        raise app_commands.CommandOnCooldown(bucket, retry_after)
+    return AdTurn(bucket)
 
 
 def picture_file(picture: Picture) -> discord.File:
@@ -297,7 +355,7 @@ class HelpCog(commands.Cog, name="Help"):
         extras={
             "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with for everyone and for server staff. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately. When WordCounter joins a server, it posts a welcome with the same banner in the server's system channel, or the first channel where it can attach a picture, pointing staff to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
             "bot_perms": (
-                "Attach Files, for the banner"
+                "Attach Files, for the banner (a private reply is tried without it)"
             ),
         },
     )
@@ -305,31 +363,75 @@ class HelpCog(commands.Cog, name="Help"):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(ephemeral="Only show the help menu to you (default: no)")
     async def help_command(self, interaction: discord.Interaction, ephemeral: bool = False) -> None:
-        # can_attach answers the interaction itself when it fails, so it runs before the first reply is sent. Nothing is deferred, so the reply can be private.
-        if not await can_attach(interaction, "Can't show the help here"):
+        # can_attach answers the interaction itself when it fails, so it runs before the first reply is sent. Nothing is deferred, so the reply can be private. A private reply isn't checked first: it is tried, and only Discord refusing it (403) gets the same explanation, so a channel where WordCounter can't post files doesn't turn away a guide only the user sees.
+        if not ephemeral and not await can_attach(interaction, "Can't show the help here"):
             return
-        await help_paginator(self.bot, interaction.user.id).start(
-            interaction, ephemeral=ephemeral, file=picture_file(HELP_BANNER), allowed_mentions=NO_PINGS,
-        )
+        try:
+            await help_paginator(self.bot, interaction.user.id).start(
+                interaction, ephemeral=ephemeral, file=picture_file(HELP_BANNER), allowed_mentions=NO_PINGS,
+            )
+        except discord.Forbidden:
+            if not ephemeral or interaction.response.is_done():
+                raise
+            await interaction.response.send_message(view=error_view(ATTACH_FILES_NEEDED, title="Can't show the help here"), ephemeral=True)
 
     @app_commands.command(
-        name="advertisement",
+        name="ad",
         description="Post a card about WordCounter with invite links",
         extras={
-            "details": "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. It's your reply to the command, so Discord shows who posted it. Nobody is pinged.",
+            "details": AD_DETAILS,
+            "user_perms": (
+                "In a server WordCounter is in: Send Messages (Send Messages in Threads in a thread) and Attach Files in the channel, since WordCounter posts the card there for you"
+            ),
             "bot_perms": (
-                "Attach Files, for the poster"
+                "Attach Files, for the poster; in a server it's in, also View Channel and Send Messages (Send Messages in Threads in a thread), since it posts the card itself"
             ),
         },
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    async def advertisement_command(self, interaction: discord.Interaction) -> None:
+    async def ad_command(self, interaction: discord.Interaction) -> None:
         if not await can_attach(interaction, "Can't post the card here"):
             return
-        await interaction.response.send_message(
-            view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
-        )
+        channel = interaction.channel
+        # Only a server WordCounter is really in has a channel it can post in on its own (a user-installed command in another server gets a stand-in guild); in a DM, a group DM or such a server the card is the user's own reply, which Discord's own rules govern.
+        if not (self.bot.get_guild(interaction.guild_id or 0) is not None and isinstance(channel, discord.abc.Messageable)):
+            turn = take_ad_turn(interaction)
+            posted = False
+            try:
+                await interaction.response.send_message(
+                    view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS,
+                )
+                posted = True
+            finally:
+                if not posted:
+                    turn.give_back()
+            return
+        refusal = ad_refusal(interaction)
+        if refusal is not None:
+            await interaction.response.send_message(view=error_view(refusal[1], title=refusal[0]), ephemeral=True)
+            return
+        turn = take_ad_turn(interaction)
+        posted = False
+        try:
+            # Deferred privately so the only answer the invoker sees is the private confirmation, never a "used /ad" reply.
+            await interaction.response.defer(ephemeral=True)
+            try:
+                await channel.send(view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS)
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    view=error_view("WordCounter doesn't have permission to post in this channel.", title="Missing permission"), ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                log.warning("Could not post the ad in %s", interaction.channel_id, exc_info=True)
+                await interaction.followup.send(view=error_view("Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"), ephemeral=True)
+                return
+            posted = True
+        finally:
+            if not posted:
+                turn.give_back()
+        await interaction.followup.send(view=create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR), ephemeral=True)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:

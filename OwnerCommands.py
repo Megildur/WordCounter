@@ -1,15 +1,16 @@
 """The /owner commands, registered only in the servers listed in `ALLOWED_GUILD_IDS`.
 
-Syncing or clearing the slash command tree, loading and reloading extensions, the data commands (delete_data, export_data, kept_data, blacklist), and the live stats panel (stats_panel, which hands its work to cogs/stats_panel.py). The data commands find everything stored about a Discord user or server through `cogs/utils/stored_data.py`, and ban through `cogs/utils/blacklist.py`. Every command checks for the Administrator permission itself, on top of the group's Administrator default, because only members of the servers in `ALLOWED_GUILDS` can see the group at all.
+Syncing or clearing the slash command tree, loading and reloading extensions (all four answer privately), the data commands (delete_data, export_data, kept_data, blacklist; export_data is private unless `public`), and the live stats panel (stats_panel, which hands its work to cogs/stats_panel.py). The data commands find everything stored about a Discord user or server through `cogs/utils/stored_data.py`, and ban through `cogs/utils/blacklist.py`. Every command checks for the Administrator permission itself, on top of the group's Administrator default, because only members of the servers in `ALLOWED_GUILDS` can see the group at all.
 """
 
 from __future__ import annotations
 import asyncio
 import io
 import logging
-import os
+import time
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Tuple
+from pathlib import Path
+from typing import List, Literal, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -29,7 +30,14 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 Kind = Literal["User", "Server"]
 NO_PINGS = discord.AllowedMentions.none()
 LISTED_TABLES = 40
+# A page of the blacklist holds at most this many bans and this many characters of them, because a reason can be 500 characters long and Discord takes 4,000 characters of text in one message, the heading included (Botzilla's /owner blacklist pages the same way).
 BLACKLIST_PAGE = 10
+BLACKLIST_CHARACTERS = 3500
+# The cogs folder, found from this file so the bot can be started from any working directory.
+COGS_DIR = Path(__file__).resolve().parent / "cogs"
+# Autocomplete asks on every keystroke, so the cogs on disk are listed (in a worker thread) at most this often for it; /owner ext and /owner cogs list them afresh.
+EXTENSION_CACHE_SECONDS = 30.0
+_extension_cache: Tuple[float, List[str]] = (0.0, [])
 BAD_ID = "That isn't a Discord ID. Turn on Developer Mode in Discord's settings, then right-click the user or server and pick Copy ID."
 
 
@@ -185,11 +193,11 @@ class DataConfirmView(AuthorOnlyView):
             self.bot.blacklisted.add(self.target.id)
         # Counts that are only in memory, waiting for the next batch, can't be reached by the database delete, so they are dropped first.
         self.bot.db.forget_activity(self.target.id)
-        # The swear jar also keeps counts in memory before it saves them, which the database delete can't reach, so it is told to forget this ID, before the delete and again after it: a day-count write that starts after the first call leaves the ID out, one already waiting for the database lock is ahead of the delete, which removes what it wrote, and the second call drops counts that came in meanwhile.
+        # The swear jar also keeps counts in memory before it saves them, which the database delete can't reach, so it is told to forget this ID, before the delete and again after it: a day-count write that starts after the first call leaves the ID out, one already waiting for the database's flush lock is ahead of the delete, which takes that lock too and removes what it wrote, and the second call drops counts that came in meanwhile.
         jar = self.bot.get_cog("SwearJar")
         if jar is not None:
             jar.forget(self.target.id)
-        # A running /analyze_chat keeps counts in memory too, until its next checkpoint, and would save them (and mark the member analyzed) after the delete. It is told before the delete and checks again when its own write gets the database lock. It is told again after the delete, like the jar, because a run that was interrupted and resumed while the delete was working read the saved row before the ID was taken out of it.
+        # A running /analyze_chat keeps counts in memory too, until its next checkpoint, and would save them (and mark the member analyzed) after the delete. It is told before the delete and checks again when its own write gets the database's flush lock, which the delete holds too. It is told again after the delete, like the jar, because a run that was interrupted and resumed while the delete was working read the saved row before the ID was taken out of it.
         analysis = self.bot.get_cog("AnalyzeChat")
         if analysis is not None:
             analysis.forget(self.target.id)
@@ -225,6 +233,33 @@ class DataConfirmView(AuthorOnlyView):
             log.debug("Could not disable a timed-out confirm panel: %s", error)
 
 
+def _cog_files() -> List[str]:
+    return sorted(f"cogs.{path.stem}" for path in COGS_DIR.glob("*.py"))
+
+
+async def cog_extensions(*, fresh: bool = False) -> List[str]:
+    """The cogs in the cogs folder as extension names, listed in a worker thread. Without `fresh`, a listing made in the last EXTENSION_CACHE_SECONDS is reused."""
+    global _extension_cache
+    listed_at, names = _extension_cache
+    if fresh or not listed_at or time.monotonic() - listed_at > EXTENSION_CACHE_SECONDS:
+        names = await asyncio.to_thread(_cog_files)
+        _extension_cache = (time.monotonic(), names)
+    return list(names)
+
+
+def blacklist_pages(lines: List[str]) -> List[List[str]]:
+    """The blacklist's lines in pages of at most BLACKLIST_PAGE lines and BLACKLIST_CHARACTERS characters (one line longer than that still gets a page of its own)."""
+    chunks: List[List[str]] = [[]]
+    size = 0
+    for line in lines:
+        if chunks[-1] and (len(chunks[-1]) == BLACKLIST_PAGE or size + len(line) > BLACKLIST_CHARACTERS):
+            chunks.append([])
+            size = 0
+        chunks[-1].append(line)
+        size += len(line) + 1
+    return chunks
+
+
 def code_list(names: List[str], limit: int = 1500) -> str:
     """Joins names as inline code, cut at `limit` characters on a comma and ended with an ellipsis, so a long list still fits in a message."""
     text = ", ".join(f"`{name}`" for name in names)
@@ -238,41 +273,44 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    def all_extensions(self) -> List[str]:
-        # "cogs" is relative to the working directory, so the bot has to be started from the repository root.
-        found = {f"cogs.{name[:-3]}" for name in os.listdir("cogs") if name.endswith(".py")}
+    async def all_extensions(self, *, fresh: bool = False) -> List[str]:
+        """Every extension /owner ext and /owner cogs may name: the cogs on disk (see cog_extensions), the core ones and whatever is loaded."""
+        found = set(await cog_extensions(fresh=fresh))
         return sorted(found | set(CORE_EXTENSIONS) | set(self.bot.extensions))
 
     @app_commands.command(name="sync", description="Sync slash commands")
     async def sync(self, interaction: discord.Interaction, sync_type: Literal["Global", "Guild"]) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer()
+        # Private, like every /owner command: the command list and any error stay with the person who ran it.
+        await interaction.response.defer(ephemeral=True)
         # After the defer this first follow-up becomes the original response, which is what edit_original_response changes below.
         await interaction.followup.send(
-            view=create_v2_view(f"Syncing commands ({sync_type})", "This can take a few seconds.", color=WARNING_COLOR)
+            view=create_v2_view(f"Syncing commands ({sync_type})", "This can take a few seconds.", color=WARNING_COLOR), ephemeral=True,
         )
         try:
             if sync_type == "Global":
                 synced = await self.bot.tree.sync()
                 target = "globally"
             else:
+                # Each allowed server gets its own copy of the server commands, so the counts add up across them.
                 synced = []
                 for guild in ALLOWED_GUILDS:
-                    synced = await self.bot.tree.sync(guild=guild)
+                    synced.extend(await self.bot.tree.sync(guild=guild))
                 target = f"to {len(ALLOWED_GUILDS)} allowed server(s)"
         except discord.HTTPException as error:
-            log.warning("Command sync failed: %s", error)
+            log.warning("Command sync (%s) failed", sync_type, exc_info=error)
             await interaction.edit_original_response(
-                view=create_v2_view("Sync failed", f"```{str(error)[:1000]}```", color=ERROR_COLOR)
+                view=create_v2_view("Sync failed", f"Discord didn't accept the sync (HTTP {error.status}). The details are in the log.", color=ERROR_COLOR)
             )
             return
 
-        log.info("Synced %s commands %s: %s", len(synced), target, ", ".join(c.name for c in synced))
+        names = sorted({c.name for c in synced})
+        log.info("Synced %s commands %s: %s", len(synced), target, ", ".join(names))
         await interaction.edit_original_response(
             view=create_v2_view(
                 "Commands synced",
-                f"Synced **{len(synced)}** command(s) {target}.\n\n{code_list([c.name for c in synced]) or 'No commands found.'}",
+                f"Synced **{len(synced)}** command(s) {target}.\n\n{code_list(names) or 'No commands found.'}",
                 color=SUCCESS_COLOR,
             )
         )
@@ -281,7 +319,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def sync_clear(self, interaction: discord.Interaction, clear_type: Literal["Global", "Guild"]) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         # clear_commands only empties the bot's local command tree. Discord keeps its copy until a sync is run.
         if clear_type == "Global":
             removed = len(self.bot.tree.get_commands())
@@ -298,27 +336,30 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
                 f"Removed **{removed}** command(s) {target} from the local command tree. Nothing changes on Discord until you sync, and syncing right now would push an empty tree (including `/owner`).",
                 footer="Reload cogs (/owner ext reload) or restart the bot before running /owner sync or !wcquicksync",
                 color=SUCCESS_COLOR,
-            )
+            ),
+            ephemeral=True,
         )
 
     @app_commands.command(name="ext", description="Load, unload or reload an extension")
     async def ext(self, interaction: discord.Interaction, action: Literal["load", "unload", "reload"], extension: str) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer()
-        if action == "unload" and extension == "OwnerCommands":
+        await interaction.response.defer(ephemeral=True)
+        if action == "unload" and extension.strip().lower() == __name__.lower():
             await interaction.followup.send(
                 view=create_v2_view(
                     "Couldn't unload `OwnerCommands`",
                     "Unloading `OwnerCommands` would turn off `/owner` commands until the bot restarts. Use `reload` instead.",
                     color=ERROR_COLOR,
-                )
+                ),
+                ephemeral=True,
             )
             return
         # A name is imported as a module when it is loaded, so only a cog on disk or one that is already loaded is accepted.
-        if extension not in self.all_extensions():
+        if extension not in await self.all_extensions(fresh=True):
             await interaction.followup.send(
-                view=create_v2_view(f"Couldn't {action} an extension", f"No extension is named {code_span(extension[:100])}. Pick one from the list that shows as you type.", color=ERROR_COLOR)
+                view=create_v2_view(f"Couldn't {action} an extension", f"No extension is named {code_span(extension[:100])}. Pick one from the list that shows as you type.", color=ERROR_COLOR),
+                ephemeral=True,
             )
             return
         handlers = {
@@ -344,7 +385,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             view = create_v2_view(f"Couldn't {action} `{extension}`", problem, color=ERROR_COLOR)
         else:
             view = create_v2_view(f"{action.capitalize()}ed `{extension}`", "Done.", color=WARNING_COLOR if action == "unload" else SUCCESS_COLOR)
-        await interaction.followup.send(view=view)
+        await interaction.followup.send(view=view, ephemeral=True)
 
     @ext.autocomplete("extension")
     async def ext_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
@@ -359,7 +400,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         # Discord shows at most 25 autocomplete choices.
         return [
             app_commands.Choice(name=name, value=name)
-            for name in self.all_extensions()
+            for name in await self.all_extensions()
             if current.lower() in name.lower()
         ][:25]
 
@@ -367,9 +408,9 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def cogs(self, interaction: discord.Interaction) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True)
         results = {"Reloaded": [], "Loaded": [], "Failed": []}
-        extensions = self.all_extensions()
+        extensions = await self.all_extensions(fresh=True)
         for name in extensions:
             try:
                 if name in self.bot.extensions:
@@ -389,7 +430,8 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
                 body or "Nothing to do.",
                 footer=f"Processed {len(extensions)} extension(s)",
                 color=ERROR_COLOR if results["Failed"] else SUCCESS_COLOR,
-            )
+            ),
+            ephemeral=True,
         )
 
 
@@ -470,28 +512,34 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         await interaction.followup.send(view=view, ephemeral=True)
         view.interaction = interaction
 
-    @app_commands.command(name="export_data", description="Post a text file of everything WordCounter stores about a user or server")
-    @app_commands.describe(kind="Whether the ID is a user's or a server's", target_id="The user's or server's ID")
+    @app_commands.command(name="export_data", description="Export a text file of everything WordCounter stores about a user or server")
+    @app_commands.describe(
+        kind="Whether the ID is a user's or a server's",
+        target_id="The user's or server's ID",
+        public="Post the file publicly in this channel instead of a private reply",
+    )
     @app_commands.rename(target_id="id")
-    async def export_data(self, interaction: discord.Interaction, kind: Kind, target_id: str) -> None:
+    async def export_data(self, interaction: discord.Interaction, kind: Kind, target_id: str, public: bool = False) -> None:
         if not await self._admin_only(interaction):
             return
-        if not interaction.app_permissions.attach_files:
+        # Only a public post needs the channel's Attach Files; a private reply carries its file either way.
+        if public and not interaction.app_permissions.attach_files:
             await interaction.response.send_message(
                 view=error_view("WordCounter needs **Attach Files** in this channel to post the export.", title="Missing permission"),
                 ephemeral=True,
             )
             return
-        # The export is public, and looking the ID up can ask Discord for the user, so defer first and send the problems privately with `private_followup`.
-        await interaction.response.defer()
+        # Looking the ID up can ask Discord for the user, so defer first; after a public defer the problems still go out privately with `private_followup`.
+        ephemeral = not public
+        await interaction.response.defer(ephemeral=ephemeral)
         target, problem = await self._target(kind, target_id)
         if target is None:
-            await private_followup(interaction, error_view(problem, title="Can't use that ID"))
+            await private_followup(interaction, error_view(problem, title="Can't use that ID"), public_defer=public)
             return
         found = await self.bot.db.find_by_id(target.id, rows=True)
         if found.empty:
             view = create_v2_view("Nothing stored", f"WordCounter has nothing stored about {target.label}.", color=NEUTRAL_COLOR)
-            await interaction.followup.send(view=view, allowed_mentions=NO_PINGS)
+            await interaction.followup.send(view=view, allowed_mentions=NO_PINGS, ephemeral=ephemeral)
             return
         heading = f"Everything WordCounter stores about {target.plain}"
         stem = f"wordcounter-{target.what}-{target.id}"
@@ -499,7 +547,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         packed = await asyncio.to_thread(lambda: stored_data.pack(stored_data.report(found, heading), stem))
         if packed is None:
             view = create_v2_view("Too big to upload", "Even zipped, the export is larger than Discord lets WordCounter upload.", color=ERROR_COLOR)
-            await interaction.followup.send(view=view, allowed_mentions=NO_PINGS)
+            await interaction.followup.send(view=view, allowed_mentions=NO_PINGS, ephemeral=ephemeral)
             return
         filename, data = packed
         summary = stored_data.summary(found)
@@ -512,7 +560,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             accent_colour=BRAND_COLOR,
         ))
         view.stop()
-        await interaction.followup.send(view=view, file=discord.File(io.BytesIO(data), filename=filename), allowed_mentions=NO_PINGS)
+        await interaction.followup.send(view=view, file=discord.File(io.BytesIO(data), filename=filename), allowed_mentions=NO_PINGS, ephemeral=ephemeral)
         log.info("Exported the data of a %s: %s", target.what, summary)
 
     @app_commands.command(name="kept_data", description="Post what WordCounter keeps after a deletion, quoting the Privacy Policy and the GDPR")
@@ -601,7 +649,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target_id is None:
             await interaction.response.send_message(view=error_view(BAD_ID, title="Can't use that ID"), ephemeral=True)
             return
-        # The look-up and the write wait for the database lock, which can take longer than the 3 seconds Discord gives for a reply, so defer first.
+        # The look-up and the write wait for the database (the delete also waits for any count being written), which can take longer than the 3 seconds Discord gives for a reply, so defer first.
         await interaction.response.defer(ephemeral=True)
         entry = await self.bot.db.blacklist_entry(target_id)
         if entry is None:
@@ -643,8 +691,8 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             lines.append(line)
         count = "1 user or server can't" if len(entries) == 1 else f"{len(entries):,} users and servers can't"
         pages = [
-            create_v2_container("Blacklist", f"{count} use WordCounter.\n\n" + "\n".join(lines[start:start + BLACKLIST_PAGE]), color=BRAND_COLOR)
-            for start in range(0, len(lines), BLACKLIST_PAGE)
+            create_v2_container("Blacklist", f"{count} use WordCounter.\n\n" + "\n".join(chunk), color=BRAND_COLOR)
+            for chunk in blacklist_pages(lines)
         ]
         await ButtonPaginator(pages, author_id=interaction.user.id).start(interaction, ephemeral=True)
 

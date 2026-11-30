@@ -1,0 +1,190 @@
+"""Verify WordCounter Discord UI/API polish: paginator/menu lifecycle, leaderboard channels, Errors logging, and copy."""
+
+from __future__ import annotations
+import asyncio
+import inspect
+import logging
+import pathlib
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+import discord
+from discord import app_commands
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import Errors  # noqa: E402
+import OwnerCommands  # noqa: E402
+from paginator import ButtonPaginator  # noqa: E402
+from cogs.utils.menus import SectionMenu  # noqa: E402
+from cogs.counter import Counter, UserStatsPaginator  # noqa: E402
+from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator  # noqa: E402
+from cogs.swear_jar import JarSettingsView  # noqa: E402
+
+
+class _SampleMenu(SectionMenu):
+    sections = (("main", "Main", "Main"), ("extra", "Extra", "Extra"))
+    title = "Sample menu"
+    closed_hint = "Reopen to edit."
+
+    def _populate_main_tab(self, container: discord.ui.Container) -> None:
+        container.add_item(discord.ui.ActionRow(discord.ui.UserSelect(placeholder="Pick a user")))
+
+    def _populate_extra_tab(self, container: discord.ui.Container) -> None:
+        container.add_item(discord.ui.TextDisplay("Extra"))
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _fake_interaction(guild_id=123, user_id=456, done=False):
+    inter = MagicMock(spec=discord.Interaction)
+    inter.guild_id = guild_id
+    inter.guild = SimpleNamespace(id=guild_id, name="Test Guild") if guild_id else None
+    inter.channel_id = 789
+    inter.channel = SimpleNamespace(name="general")
+    inter.user = SimpleNamespace(id=user_id, display_name="Tester", __str__=lambda s: "Tester")
+    inter.app_permissions = SimpleNamespace(attach_files=True)
+    inter.command = SimpleNamespace(name="testcmd")
+    inter.data = {}
+    inter.response = SimpleNamespace(
+        is_done=lambda: done,
+        send_message=AsyncMock(),
+        defer=AsyncMock(),
+        edit_message=AsyncMock(),
+    )
+    inter.followup = SimpleNamespace(send=AsyncMock())
+    inter.original_response = AsyncMock()
+    inter.delete_original_response = AsyncMock()
+    inter.edit_original_response = AsyncMock()
+    return inter
+
+
+async def run_checks() -> None:
+    # 1. ButtonPaginator.on_timeout disables all select types and non-link buttons
+    select = discord.ui.UserSelect(placeholder="Pick user")
+    pag = ButtonPaginator(["Page 1", "Page 2"], author_id=1)
+    pag.extra_rows = lambda: [discord.ui.ActionRow(select)]  # type: ignore[method-assign]
+    await pag.get_page_kwargs("Page 1")
+    edited_views = []
+    pag.message = SimpleNamespace(edit=AsyncMock(side_effect=lambda view: edited_views.append(view)))
+    await pag.on_timeout()
+    assert select.disabled is True
+    assert len(edited_views) == 1
+
+    # 2. Single-page ButtonPaginator skips original_response()
+    single = ButtonPaginator(["Only page"], author_id=1)
+    inter1 = _fake_interaction(done=False)
+    await single.start(inter1)
+    assert single.is_finished()
+    inter1.response.send_message.assert_awaited_once()
+    inter1.original_response.assert_not_called()
+
+    # 3. SectionMenu._on_close_menu edits directly (no delete_original_response) and on_timeout disables selects
+    guild = SimpleNamespace(id=1, name="G", icon=None, get_channel=lambda cid: None)
+    menu = _SampleMenu(SimpleNamespace(), guild, author_id=1, denied_message="No")
+    menu.build_ui()
+    menu.message = SimpleNamespace(edit=AsyncMock())
+    await menu.on_timeout()
+    menu.message_check = True
+    selects = [c for c in menu.walk_children() if isinstance(c, discord.ui.UserSelect)]
+    assert selects and all(s.disabled for s in selects)
+
+    menu2 = _SampleMenu(SimpleNamespace(), guild, author_id=1, denied_message="No")
+    menu2.build_ui()
+    inter_close = _fake_interaction(done=False)
+    await menu2._on_close_menu(inter_close)
+    assert menu2.is_finished()
+    inter_close.delete_original_response.assert_not_called()
+    inter_close.response.edit_message.assert_awaited_once()
+
+    # 4. /leaderboard channel annotation includes TextChannel, ForumChannel, VoiceChannel and description mentions swears
+    lb_cmd = Counter_Cmds.leaderboard
+    assert "swears" in lb_cmd.description.lower()
+    assert len(lb_cmd.description) <= 100
+    ann = inspect.get_annotations(lb_cmd.callback, eval_str=True)["channel"]
+    ann_args = getattr(ann, "__args__", ())
+    assert set(ann_args) >= {discord.TextChannel, discord.ForumChannel, discord.VoiceChannel}, ann_args
+    ch_types = set(lb_cmd._params["channel"].channel_types)
+    assert ch_types >= {discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.forum, discord.ChannelType.voice}, ch_types
+
+    # 5. Channel monthly history capped at 24 and UserStatsPaginator channels capped at 20
+    rows_30 = [(2026 - (i // 12), 12 - (i % 12), 100, 10, 1, 2) for i in range(30)]
+    fake_bot = SimpleNamespace(db=SimpleNamespace(
+        get_channel_monthly_breakdown=AsyncMock(return_value=rows_30),
+        get_leaderboard=AsyncMock(return_value=[]),
+    ))
+    lb = LeaderboardPaginator(fake_bot, guild, 1, SimpleNamespace(id=55, mention="<#55>"))
+    await lb.load("words")
+    assert len(lb.history) == 1
+    assert "…and 6 more month(s)" in lb.history[0][1]
+
+    months = [{"year": 2026, "month": 11, "words": 500, "messages": 10, "attachments": 0, "emojis": 0, "channels": {
+        100 + i: {"words": 100 - i, "messages": 1, "attachments": 0, "emojis": 0} for i in range(25)
+    }}]
+    member = SimpleNamespace(id=1, mention="<@1>", display_name="User")
+    usp = UserStatsPaginator(guild, member, 1, (500, 10, 0, 0, []), months)
+    page_container = usp.format_page(months[0])
+    rendered = "\n".join(c.content for c in page_container.children if isinstance(c, discord.ui.TextDisplay))
+    assert "…and 5 more channel(s)" in rendered
+
+    # 6. counter.py errors are ephemeral & /stats user details says Newer and Older
+    assert "Newer and Older" in Counter.user_stats_slash.extras["details"]
+    assert "Previous and Next" not in Counter.user_stats_slash.extras["details"]
+    cog = Counter.__new__(Counter)
+    cog.bot = SimpleNamespace(db=SimpleNamespace(has_tracking_enabled=AsyncMock(return_value=False)))
+    inter_dm = _fake_interaction(guild_id=None)
+    await cog.message_word_count(inter_dm, SimpleNamespace(author=SimpleNamespace(bot=False)))
+    assert inter_dm.response.send_message.call_args.kwargs.get("ephemeral") is True
+    inter_off = _fake_interaction(guild_id=123)
+    await cog.message_word_count(inter_off, SimpleNamespace(author=SimpleNamespace(bot=False)))
+    inter_off.delete_original_response.assert_awaited_once()
+    assert inter_off.followup.send.call_args.kwargs.get("ephemeral") is True
+
+    # 7. JarSettingsView category label in remove select
+    cat = MagicMock(spec=discord.CategoryChannel)
+    cat.name = "General"
+    jar_guild = SimpleNamespace(id=1, name="G", icon=None, get_channel=lambda cid: cat if cid == 50 else None)
+    jar_view = JarSettingsView(SimpleNamespace(bot=SimpleNamespace(db=None), invalidate=lambda g: None), jar_guild, 1)
+    jar_view.settings = {"skip_age_restricted": False}
+    jar_view.rules = {50: "include"}
+    c = discord.ui.Container()
+    jar_view._populate_channels_tab(c)
+    select_opts = [opt.label for row in c.children if isinstance(row, discord.ui.ActionRow) for child in row.children if isinstance(child, discord.ui.Select) for opt in child.options]
+    assert "General (category)" in select_opts, select_opts
+
+    # 8. Errors.py logs MissingPermissions/CheckFailure/CommandOnCooldown at INFO without traceback, stops static ErrorDisplayView
+    static_err = Errors.ErrorDisplayView("Title", "Desc", traceback_str="", author_id=1)
+    assert static_err.is_finished()
+    assert OwnerCommands.kept_view(SimpleNamespace(label="user"), None).is_finished()
+
+    handler = _CaptureHandler()
+    Errors.log.addHandler(handler)
+    old_level = Errors.log.level
+    Errors.log.setLevel(logging.INFO)
+    try:
+        for err in (
+            app_commands.MissingPermissions(["manage_guild"]),
+            app_commands.CommandOnCooldown(app_commands.Cooldown(1, 5.0), 2.5),
+            app_commands.CheckFailure("nope"),
+        ):
+            await Errors.handle_interaction_error(_fake_interaction(), err)
+        assert len(handler.records) == 3
+        assert all(r.levelno == logging.INFO for r in handler.records)
+        assert all("Traceback" not in r.getMessage() for r in handler.records)
+    finally:
+        Errors.log.removeHandler(handler)
+        Errors.log.setLevel(old_level)
+
+    print("wc_ui_parity_check: 8/8 checks passed")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_checks())

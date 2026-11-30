@@ -13,6 +13,7 @@ import time
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 import weakref
 import discord
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ async def _fetch_name(client: discord.Client, user_id: int) -> None:
             user = await client.fetch_user(user_id)
     except discord.NotFound:
         name = FORMER_MEMBER
-    except discord.HTTPException:
+    except DISCORD_REST_ERRORS:
         # Not cached, so a temporary Discord error is tried again on the next call.
         return
     else:
@@ -182,7 +183,7 @@ async def private_followup(interaction: discord.Interaction, view: discord.ui.La
     if public_defer:
         try:
             await interaction.delete_original_response()
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             pass
     await interaction.followup.send(view=view, ephemeral=True)
 

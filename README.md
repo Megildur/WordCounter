@@ -13,8 +13,8 @@
     <img src="https://img.shields.io/badge/Website-wordcounter.dev-1D335B?style=for-the-badge" alt="Website" />
   </a>
   &nbsp;
-  <a href="https://github.com/Megildur/WordCounter/releases/tag/v4.2.1">
-    <img src="https://img.shields.io/badge/Release-v4.2.1-8C96AC?style=for-the-badge" alt="Release v4.2.1" />
+  <a href="https://github.com/Megildur/WordCounter/releases/tag/v4.3.0">
+    <img src="https://img.shields.io/badge/Release-v4.3.0-8C96AC?style=for-the-badge" alt="Release v4.3.0" />
   </a>
 </p>
 
@@ -42,9 +42,9 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
   - WordCounter records when tracking is turned on and off, so messages already counted live are skipped and nothing is counted twice. Gaps when tracking was off are filled in, and messages wiped by a reset are counted again.
   - `single_user` uses Discord's message search to find one member's messages, usually in a few minutes. If search isn't available for the server, it reads channel history instead.
   - `whole_server` reads every tracked channel, voice chat and thread (active and archived) once, 100 messages per request, and credits each message to its author. Channels the bot can't read are listed at the end so you know what was left out.
-  - Channel reads save a checkpoint every minute. If the bot restarts mid-run, it picks up where it stopped on its own.
+  - Channel reads save a checkpoint every minute. If the bot restarts mid-run, it picks up where it stopped on its own. A checkpoint or the final save that can't reach the database keeps its counts and tries again (the next checkpoint, or after a wait growing to a minute), so a database outage doesn't stop the run or lose what it read.
   - Each member is analyzed once. To redo it, **Allow re-analysis** in `/settings` clears that member's counts first, so the next run rebuilds their full history without counting anything twice.
-- **Website** ([wordcounter.dev](https://wordcounter.dev)). Log in with Discord to see your own stats in every server you share with WordCounter. In servers where you have Manage Server, you also get the leaderboards, every member's stats, the same settings and resets as `/settings`, and the swear jar's settings. The dashboard also lists the servers you manage that don't have WordCounter yet, each with a button to add it.
+- **Website** ([wordcounter.dev](https://wordcounter.dev)). Log in with Discord to see your own stats in every server you share with WordCounter. In servers where you have Manage Server, you also get the leaderboards, every member's stats, the same settings and resets as `/settings`, and the swear jar's settings. The dashboard also lists the servers you manage that don't have WordCounter yet, each with a button to add it. A link to the site shared in Discord shows screenshots and buttons to add WordCounter, see the commands, open the dashboard or join the support server.
 - **Settings** (`/settings`). Track the whole server with an ignore list, or only the channels and categories you pick. Manage keywords, and reset all counts for a member, a channel or both, or reset the whole server: its stats and settings, its swear jar, or both, after you pick which.
 - **A hello when it joins.** WordCounter posts a short welcome with its banner in the server's system channel (or the first channel where it can attach a picture): how to turn counting on, `/help`, and Botzilla and its game from the same lab. Nobody is pinged.
 - **Swear jar** (`/swearjar`). Off until an admin turns it on in `/swearjar settings`. Every swear costs, and debt is only paid back by not swearing:
@@ -60,8 +60,8 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 
 | Command | Who can use it | What it does |
 | :--- | :--- | :--- |
-| `/help [ephemeral]` | Everyone | A guide to every command, opening on a pixel-art banner, with invite links. Needs Attach Files where it's used. |
-| `/advertisement` | Everyone | Posts a card about WordCounter with its pixel-art poster and invite links. Needs Attach Files where it's used. |
+| `/help [ephemeral]` | Everyone | A guide to every command, opening on a pixel-art banner, with invite links. Needs Attach Files where it's used (a private one is tried without it). |
+| `/ad` | Everyone who can post in the channel | Posts a card about WordCounter with its pixel-art poster and invite links. In a server WordCounter is in, WordCounter posts it in the channel itself (no "used /ad" line) and confirms privately; the user needs Send Messages (Send Messages in Threads in a thread) and Attach Files there, and timed-out members are refused. In DMs, group DMs and servers with only the user install, it is the user's own reply. Once a minute per channel; a refused or failed try doesn't count. WordCounter needs Attach Files, and in its servers View Channel and Send Messages. |
 | `/leaderboard [channel]` | Everyone | Leaderboards for words, messages, attachments, emojis, keywords and swears, with the top three on a pixel-art podium. Needs Attach Files. |
 | `/stats user [member]` | Everyone | Your stats card, or a member's (their words on WordCounter's flip counter), totals and monthly and per-channel history. Needs Attach Files. |
 | `/keyword list` | Everyone | The keywords this server tracks. |
@@ -74,7 +74,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 | `/swearjar goal` | Everyone | What the swear jar is saving up for. |
 | `/swearjar settings` | Manage Server | Turn the swear jar on, and set fines, words, channels, roles and a goal. |
 | `/owner delete_data <User/Server> <id>` | Administrator | Find everything stored under a user's or server's ID in every table, and delete it once you confirm. |
-| `/owner export_data <User/Server> <id>` | Administrator | Post a text file in the channel with every row stored under the ID, table by table. |
+| `/owner export_data <User/Server> <id> [public]` | Administrator | A text file with every row stored under the ID, table by table, sent only to you, or posted in the channel with `public`. |
 | `/owner stats_panel [channel] [remove]` | Administrator | Post WordCounter's live stats in a channel, or move the panel there if this server already has one. The panel is a pixel-art card with the numbers on it and the same numbers in text under it: servers, unique users (each person once, bots never counted, the same count the home page shows), slash commands, words and messages counted, latency and how long WordCounter has been up since it last started. It is edited every 5 minutes, posted again if its message is deleted, and forgotten if its channel is deleted (one deleted while WordCounter was offline is noticed once it's back) or WordCounter leaves the server. Use either `channel` or `remove`, not both. With no options it says where the panel is, and `remove` deletes it. |
 | `/owner kept_data <User/Server> <id>` | Administrator | After a deletion, post in the channel what WordCounter still keeps under the ID (a ban from WordCounter) and why, quoting the Privacy Policy's "What we keep after a deletion request" and the GDPR articles it relies on. Refuses until everything a deletion removes is gone. |
 | `/owner blacklist <Add/Remove/List> [kind] [id] [reason]` | Administrator | Ban a user or server from WordCounter, lift a ban, or list them. A banned user's messages aren't counted, and their commands, buttons and dashboard answer that they're banned. In servers where the swear jar removes swearing, it still removes theirs, without a fine. Adding a ban deletes their data once you confirm. |
@@ -87,7 +87,7 @@ Right-click menus:
 ## Self-hosting
 
 ### Requirements
-- Python 3.10 or newer
+- Python 3.12 or newer (the host runs 3.14)
 - A MySQL 8 (or MariaDB 10.5+) database for WordCounter, separate from Botzilla's
 - A [Discord application](https://discord.com/developers/applications) with the **Message Content**, **Server Members**, and **Presence** intents turned on (Presence is used for the home-page developer card)
 
@@ -131,6 +131,7 @@ Right-click menus:
    ```
    - `API_TOKEN`: your bot token.
    - `BOT_SERVER`: support server invite shown in help and error messages.
+   - `DEVELOPER_INVITE_URL`: optional, the invite on the home page's developer card. It is `https://discord.gg/2X4fUapJ` if it isn't set.
    - `SUPPORT_EMAIL`: optional, the support address shown next to it on the website, in help and in error messages. It is `support@wordcounter.dev` if it isn't set.
    - `BOT_WEBHOOK_URL`: optional webhook that gets a message when the bot joins or leaves a server.
    - `ALLOWED_GUILDS`: servers where the `/owner` commands (administrators only) are available.
@@ -138,19 +139,26 @@ Right-click menus:
    - `WEB_PORT`: the port the website listens on. If it isn't set, `SERVER_PORT` is used, then `8080`. `WEB_HOST` defaults to `0.0.0.0`.
    - `DISCORD_CLIENT_SECRET`: from **OAuth2** in the Developer Portal. Without it the website still runs, but logging in is turned off.
    - `SESSION_SECRET` and `SESSION_SECRET_PREVIOUS`: `SESSION_SECRET` (at least 32 random characters) signs login cookies, CSRF tokens and OAuth states via isolated HMAC subkeys. Set `SESSION_SECRET_PREVIOUS` to the old value while rotating keys so active sessions stay valid without logging people out.
-   - `ACTIVITY_FLUSH_SECONDS`: how long the counts from new messages wait in memory so they are written to the database together, `2` if it isn't set. `0` writes every message at once. A crash or a kill can lose the counts from the last few seconds.
+   - `ACTIVITY_FLUSH_SECONDS`: how long the counts from new messages wait in memory so they are written to the database together, `2` if it isn't set or isn't a finite number. `0` writes every message at once. A crash or a kill can lose the counts from the last few seconds. While the database can't be reached they stay in memory and are tried again after a wait that grows to a minute; up to 50,000 changes are kept, with each row's additions merged into one when that fills up, so an outage of hours normally loses no count.
    - `CLIENT_IP_HEADER` and `TRUSTED_PROXY_CIDRS`: optional, turning on limiting requests for each visitor's address. Give `CLIENT_IP_HEADER` `cloudflare` behind Cloudflare: it reads `CF-Connecting-IP` on connections from Cloudflare's published address ranges or carrying a verified enforcing `X-Origin-Secret` (for NATted origins), and otherwise limits nothing by address, because the connecting address can be one shared by every visitor. Give it `peer` if nothing stands in front of the website, or a custom header name paired with `TRUSTED_PROXY_CIDRS` (comma-separated trusted proxy CIDRs). Without `CLIENT_IP_HEADER` nothing is limited by address.
    - `ORIGIN_SECRET` and `ORIGIN_SECRET_MODE`: optional, for a website behind Cloudflare whose server address can also be reached directly. Add a Cloudflare request-header rule (Rules > Transform Rules > Modify Request Header) that sets `X-Origin-Secret` to a long random value on every request to your domain, and give the same value to `ORIGIN_SECRET`. When `ORIGIN_SECRET` is set, `ORIGIN_SECRET_MODE` defaults to `enforce` (requests without the secret get a bare 403). Set `ORIGIN_SECRET_MODE=log` explicitly while testing a new rule; switching to `enforce` before the rule exists takes the website down for everyone. The start-up log says which state is in force (off, logging or enforcing), and while enforcing it notes the first few refusals and then how many were refused, at most every 10 minutes.
    - `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DB`: the MySQL database WordCounter keeps everything in (the same names Botzilla uses). Give it its own database; WordCounter creates its tables on first start. `MYSQL_PORT` defaults to 3306 and `MYSQL_DB` to `wordcounter`.
+   - `MYSQL_POOL_MAX`: optional, the most MySQL connections open at once, so that many database reads and writes can run side by side: `8` if it isn't set, and kept between `1` and `15`. Each one counts against the database user's connection limit on the host.
+   - `MYSQL_SSL_MODE` and `MYSQL_SSL_CA`: optional TLS for the database connections. `MYSQL_SSL_MODE` is `disabled` if it isn't set (no TLS); `required` encrypts without checking the server's certificate (for a self-signed one), `verify_ca` also checks it against `MYSQL_SSL_CA` (a CA file; the system's CAs when it is empty) and `verify_identity` also checks the host name. With a TLS mode a server that has no TLS is refused at connect, and the start checks the first connection is encrypted; any other value stops the start. The Wispbyte MariaDB (11.1.6) reports `have_ssl=DISABLED`, so leave it `disabled` there until TLS is turned on on the database host.
+   - `DNS_RESOLVER`: optional. Address lookups for Discord and the website's outgoing requests go through aiodns, without a thread each; `threaded` uses aiohttp's thread-pool lookups instead (also used, with a warning, if aiodns can't start).
+   - `UVLOOP`: optional. On Linux the bot runs on uvloop's faster event loop; `0` keeps asyncio's own. Windows always uses asyncio's own, because uvloop has no Windows build. Stopping the bot with SIGTERM or SIGINT closes it as cleanly as Ctrl+C, also in the middle of a wait for the internet or the database.
 
-5. Moving from SQLite: WordCounter used to keep its data in `Data/WordCounter.db`. The first time it starts on MySQL with that file in place, it copies every table into MySQL, checks each one's row count and records that it's done, then starts. If anything doesn't copy, it stops with the reason instead of starting on half the data; restart it to try again (rows are replaced, never counted twice).
-
-6. Run the bot:
+5. Run the bot:
    ```bash
    python main.py
    ```
+   A start while the host has no internet or the database is down doesn't fail: the website comes up first, then the database and the Discord login are each tried again with a wait that doubles from 2 s up to 60 s (with jitter), for as long as it takes, and the bot carries on by itself once they answer. A wrong `API_TOKEN`, privileged intents that aren't turned on, a refused database login, a missing database or a wrong setting still stop the start at once. While WordCounter runs, an outage of the database, Discord or the network is one warning in the log, a summary every five minutes while it lasts and one line when it's over (`cogs/utils/resilience.py`), instead of a traceback for every message, reconnect and loop run; errors that aren't an outage are logged in full as before. New messages keep being counted during a database outage, from the last tracking settings, keywords and swear jar settings read before it, and their counts are saved once the database is back.
 
-7. Invite the bot to a server in `ALLOWED_GUILDS`. In the Developer Portal, under **OAuth2 > URL Generator**, pick the `bot` and `applications.commands` scopes and these permissions (integer `277295131712`):
+   An uptime monitor can poll `GET /health` on the website: it answers `200` with `{"status": "ok", "discord": "ready", "database": "ok"}` when the bot is connected to Discord and the database answers, and `503` with `"degraded"` (and `"starting"` or `"error"` for the part that isn't) otherwise. It is never cached, names nothing else, and asks the database at most once every 5 seconds however often it is polled. Poll it at `BASE_URL`, because a request to another address is redirected there and, with `ORIGIN_SECRET` enforcing, one that doesn't come through Cloudflare is refused.
+
+   A link to a public page shared in Discord unfolds into a component-embed preview: each page's `<head>` links `/embed/<page>.json` (`web/link_preview.py`), which holds the page's header, link buttons (to add the bot, the commands, the dashboard and the support server, `BOT_SERVER`) and, on the home page, screenshots. The JSON is built from `BASE_URL` when the bot starts, so it reads no database and still answers during an outage. The Open Graph and Twitter tags stay on every page for other apps, and for Discord when a preview can't be shown. Discord keeps a preview for about 30 minutes, so check a change by pasting the link with a new query string (`?v=2`).
+
+6. Invite the bot to a server in `ALLOWED_GUILDS`. In the Developer Portal, under **OAuth2 > URL Generator**, pick the `bot` and `applications.commands` scopes and these permissions (integer `277295131712`):
    - View Channels, Read Message History, Send Messages, Send Messages in Threads, Connect (for reading tracked voice channel chats in `/analyze_chat`)
    - Embed Links, Attach Files, Add Reactions, Use Slash Commands
    - Manage Messages (swear jar delete mode), Manage Roles (swear jar roles), Mention Everyone (swear jar goal pings)
@@ -161,17 +169,24 @@ Right-click menus:
 
    `/analyze_chat whole_server` can read private archived threads only if the bot has **Manage Threads** or was added to those threads.
 
-8. Set up website logins. In the Developer Portal, under **OAuth2 > Redirects**, add `BASE_URL` followed by `/callback`, for example:
+7. Set up website logins. In the Developer Portal, under **OAuth2 > Redirects**, add `BASE_URL` followed by `/callback`, for example:
    ```text
    https://wordcounter.dev/callback
    ```
    The website starts with the bot and asks Discord who you are and which servers you are in (the `identify` and `guilds` scopes). The server list is only used to show the servers you manage on the dashboard, and is kept in memory for an hour.
 
-9. Sync slash commands. In a server listed in `ALLOWED_GUILDS`, send:
+8. Sync slash commands. In a server listed in `ALLOWED_GUILDS`, send:
    ```text
    !wcquicksync
    ```
    then run `/owner sync sync_type:Guild` (or `Global` to publish everywhere).
+
+### Tests
+The offline checks are in `tests/` and need no `.env`, network or database. Run them all from the repo root:
+```bash
+python tests/run_all.py
+```
+It prints each failing check and the totals, and exits with an error if any failed. GitHub Actions (`.github/workflows/ci.yml`) runs them on Python 3.14 for every push to `development` or `main` and every pull request, after installing `requirements.txt` and compiling the code.
 
 ## Support
 

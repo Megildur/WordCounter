@@ -6,7 +6,7 @@
 from __future__ import annotations
 import asyncio
 import calendar
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -570,7 +570,7 @@ class SettingsMenuView(SectionMenu):
                 return
             swear_jar = self.bot.get_cog("SwearJar") if jar else None
             if swear_jar is not None:
-                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for db_lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
+                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                 swear_jar.forget(self.guild.id)
             await self.bot.db.reset_entire_server(self.guild.id, counts=counts, jar=jar)
             if swear_jar is not None:
@@ -657,12 +657,10 @@ class LeaderboardPaginator(ButtonPaginator):
             kwargs["files"] = [cards.picture_file(self.podium, cards.PODIUM_FILE)]
         return kwargs
 
-    async def update_page(self, interaction: discord.Interaction) -> None:
+    async def acknowledge_press(self, interaction: discord.Interaction) -> None:
         # Name lookups and the podium can run past 3 seconds, so answer the click first and edit the message afterwards.
         if not interaction.response.is_done():
             await acknowledge(interaction, "a leaderboard button press")
-        async with self._update_lock:
-            await self._apply_page(interaction)
 
     async def format_page(self, chunk: List) -> discord.ui.Container:
         where = self.channel.mention if self.channel else "this server"

@@ -73,7 +73,7 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import cards
+from cogs.utils import cards, resilience
 from cogs.utils.menus import SectionMenu
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, TRACKABLE_CHANNEL_TYPES, analysis_state, parse_keywords
 from cogs.utils.swear_filter import (
@@ -86,6 +86,7 @@ from cogs.utils.swear_filter import (
 )
 from cogs.utils.swear_store import DAY_HISTORY_DAYS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 from paginator import ButtonPaginator
 
 log = logging.getLogger(__name__)
@@ -96,10 +97,12 @@ SPAM_EMOJI = "🚫"
 NOTICE_SECONDS = 5
 # Seconds a server's cached JarState is reused before it is rebuilt from the database.
 STATE_TTL = 300.0
-# How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database lock leaves the ID out.
+# How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database's flush lock leaves the ID out.
 FORGET_SECONDS = 60.0
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0
+# The most (server, member, day) message counts kept in memory while they can't be saved (the database is down). Past it the oldest day's counts are dropped first, with a warning, so a long outage can't take the bot's memory.
+MAX_DAY_COUNTS = 50_000
 WORDS_PER_PAGE = 60
 # Offload swear matching to a worker thread when a message is long enough to tie up the event loop.
 OFFLOAD_LENGTH = 1000
@@ -258,12 +261,10 @@ class JarTopPaginator(ButtonPaginator):
     def extra_rows(self) -> List[discord.ui.ActionRow]:
         return tab_rows(TOP_TABS, self.kind, self._switch_to)
 
-    async def update_page(self, interaction: discord.Interaction) -> None:
+    async def acknowledge_press(self, interaction: discord.Interaction) -> None:
         # Reading the ranking and the names can take longer than the 3 seconds Discord gives a press, so it is answered first and the message is edited afterwards.
         if not interaction.response.is_done():
             await acknowledge(interaction, "a swear jar leaderboard press")
-        async with self._update_lock:
-            await self._apply_page(interaction)
 
     def _switch_to(self, kind: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
@@ -886,7 +887,7 @@ class JarSettingsView(SectionMenu):
             if running:
                 self._done(ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
             elif member_only and self.reset_user_id is not None:
-                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for db_lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
+                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                 if jar is not None:
                     jar.forget_member(self.guild.id, self.reset_user_id)
                 await self.bot.db.jar_reset_members(self.guild.id, self.reset_user_id)
@@ -925,7 +926,8 @@ class SwearJar(commands.Cog):
         self._forgotten: Dict[int, float] = {}
         # (guild_id, user_id) pairs whose jar was just reset for that member in one server, with the monotonic time their refusal ends.
         self._forgotten_pairs: Dict[Tuple[int, int], float] = {}
-        self.last_daily = 0.0
+        # When the daily pass last finished (time.monotonic()); -inf, so the first upkeep runs it.
+        self.last_daily = float("-inf")
         self._pruned_day = 0
         # The Swear Jar message menu is added to the command tree here and removed again in cog_unload.
         self.fine_menu = app_commands.ContextMenu(
@@ -952,6 +954,11 @@ class SwearJar(commands.Cog):
         except Exception:
             log.exception("Could not flush swear jar day counts on unload")
 
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        # A server the bot left keeps no cached state; its unsaved day counts still go in with the next flush.
+        self.invalidate(guild.id)
+
     def invalidate(self, guild_id: int) -> None:
         """Drops a server's cached state so the next message rebuilds it from the database. Called after settings change, including from the dashboard."""
         self.states.pop(guild_id, None)
@@ -959,7 +966,7 @@ class SwearJar(commands.Cog):
         self._building.pop(guild_id, None)
 
     def forget(self, target_id: int) -> None:
-        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the owner data commands call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database lock ahead of the delete (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
+        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the owner data commands call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
         self.invalidate(target_id)
         for store in (self.recent, self.spam_until, self.day_counts):
             for key in [key for key in store if target_id in key]:
@@ -987,10 +994,14 @@ class SwearJar(commands.Cog):
         return guild_id in self._forgotten or user_id in self._forgotten or (guild_id, user_id) in self._forgotten_pairs
 
     async def state(self, guild_id: int) -> JarState:
-        """Returns the server's JarState, reused for STATE_TTL seconds and built once for every message that asks while it is built. With the jar off the state has no matcher, which tells the listeners to stop early."""
+        """Returns the server's JarState, reused for STATE_TTL seconds and built once for every message that asks while it is built. With the jar off the state has no matcher, which tells the listeners to stop early. While the database can't be reached, the expired state is used instead (resilience.kept_while_down), so swears are still filtered and counted."""
         state = self.states.get(guild_id)
         if state is not None and time.monotonic() - state.loaded_at < STATE_TTL:
             return state
+        return await resilience.kept_while_down(lambda: self._shared_build(guild_id), state, "a server's swear jar settings")
+
+    async def _shared_build(self, guild_id: int) -> JarState:
+        """Builds the server's state once for everyone who asks while it is built."""
         building = self._building.get(guild_id)
         if building is None:
             building = asyncio.ensure_future(self._build_state(guild_id))
@@ -1064,7 +1075,7 @@ class SwearJar(commands.Cog):
             return
         # Every message that gets this far counts toward the member's active day, whether or not it is fined.
         if not self._is_forgotten(message.guild.id, message.author.id):
-            self.day_counts[(message.guild.id, message.author.id, utc_day(message.created_at.timestamp()))] += 1
+            self._count_day((message.guild.id, message.author.id, utc_day(message.created_at.timestamp())))
         tiers = await _find_swears(state.matcher, message.content)
         if tiers:
             await self._fine(message, channel_id, state, tiers)
@@ -1107,7 +1118,7 @@ class SwearJar(commands.Cog):
         if not amount:
             return
         key = (message.guild.id, message.author.id)
-        # Prior-fine dedup and delta calculation run inside db_lock, so concurrent edits can't double-charge.
+        # Prior-fine dedup and delta calculation run under the server's database lock, so concurrent edits can't double-charge.
         member, reached, added_amount, spam = await self.bot.db.jar_record_fine(
             message.guild.id,
             message.author.id,
@@ -1140,11 +1151,11 @@ class SwearJar(commands.Cog):
         """Deletes a message and posts a short notice. Returns False if the message couldn't be deleted."""
         try:
             await message.delete()
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             return False
         # The notice names the author but pings nobody, and deletes itself after NOTICE_SECONDS.
         notice = create_v2_view("Message removed", description, color=WARNING_COLOR)
-        with contextlib.suppress(discord.HTTPException):
+        with contextlib.suppress(DISCORD_REST_ERRORS):
             await message.channel.send(view=notice, delete_after=NOTICE_SECONDS, allowed_mentions=discord.AllowedMentions.none())
         return True
 
@@ -1201,13 +1212,26 @@ class SwearJar(commands.Cog):
         with contextlib.suppress(discord.HTTPException):
             await channel.send(view=view, allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False))
 
+    def _count_day(self, key: Tuple[int, int, int], n: int = 1) -> None:
+        """Adds `n` messages to a (guild, user, day) count, keeping at most MAX_DAY_COUNTS of them."""
+        if key not in self.day_counts and len(self.day_counts) >= MAX_DAY_COUNTS:
+            oldest = min(day for _, _, day in self.day_counts)
+            if key[2] <= oldest:
+                # Everything kept is from this day or a later one, so this count is the one left out.
+                return
+            dropped = [k for k in self.day_counts if k[2] == oldest]
+            for k in dropped:
+                del self.day_counts[k]
+            log.warning("Swear jar day counts couldn't be saved and reached %d; dropped the %d from UTC day %d", MAX_DAY_COUNTS, len(dropped), oldest)
+        self.day_counts[key] += n
+
     async def _flush_days(self) -> None:
         if not self.day_counts:
             return
         # Swap in a new dict before the write, so messages that arrive during it are counted in the new one.
         counts, self.day_counts = self.day_counts, defaultdict(int)
         try:
-            # The rows are read as the write starts, and `_write` queues for the database lock with no await in between, so an ID forgotten before this is left out and a reset that forgets it afterwards deletes after this write.
+            # The rows are read as the write starts, and `_write` queues for the database's flush lock with no await in between, so an ID forgotten before this is left out and a reset that forgets it afterwards (it takes the flush lock too) deletes after this write.
             await self.bot.db.jar_add_day_messages(
                 (guild_id, user_id, day, n) for (guild_id, user_id, day), n in counts.items() if not self._is_forgotten(guild_id, user_id)
             )
@@ -1215,7 +1239,7 @@ class SwearJar(commands.Cog):
             # The counts go back, so a failed write (or a cancel while the bot stops) doesn't lose a minute of messages. They are saved with the next flush. If the connection dies around the commit itself they may be saved twice, and for a day count that only means a day can reach its ACTIVE_DAY_MESSAGES a message early, which is better than losing them.
             for key, n in counts.items():
                 if not self._is_forgotten(key[0], key[1]):
-                    self.day_counts[key] += n
+                    self._count_day(key, n)
             raise
 
     def _forget_old_spam(self, now: float) -> None:
@@ -1226,17 +1250,15 @@ class SwearJar(commands.Cog):
             del self.spam_until[key]
 
     @tasks.loop(minutes=1)
+    @resilience.keep_running
     async def upkeep(self) -> None:
-        # Errors are logged here, because an exception that escaped would stop the loop for good.
-        try:
-            await self._flush_days()
-            now = time.time()
-            self._forget_old_spam(now)
-            if now - self.last_daily >= DAILY_INTERVAL:
-                self.last_daily = now
-                await self.run_daily(utc_day(now))
-        except Exception:
-            log.exception("Swear jar upkeep failed")
+        await self._flush_days()
+        now = time.time()
+        self._forget_old_spam(now)
+        # Timed on the monotonic clock, which a change of the system clock doesn't move, and only once the pass worked, so one that failed is tried again at the next minute's upkeep instead of DAILY_INTERVAL later.
+        if time.monotonic() - self.last_daily >= DAILY_INTERVAL:
+            await self.run_daily(utc_day(now))
+            self.last_daily = time.monotonic()
 
     @upkeep.before_loop
     async def _before_upkeep(self) -> None:
@@ -1246,7 +1268,7 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. Old jar_fines rows are pruned at the end.
+        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned at the end however the servers went.
         """
         db = self.bot.db
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
@@ -1257,20 +1279,28 @@ class SwearJar(commands.Cog):
             guild = self.bot.get_guild(guild_id)
             if guild is None:
                 continue
-            settings = await db.jar_settings(guild_id)
-            # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days.
-            for day in range(max(settings["processed_day"] + 1, today - DAY_HISTORY_DAYS), today):
-                credited = await db.jar_credit_day(guild_id, day, ACTIVE_DAY_MESSAGES, credit_for)
-                # Anyone credited with a streak of CLEAN_ROLE_STREAK days or more gets the clean streak role.
-                clean = [guild.get_member(uid) for uid, streak in credited if streak >= CLEAN_ROLE_STREAK]
-                await self._set_role(guild, settings["clean_role_id"], add=[member for member in clean if member])
-            if settings["rotated_week"] < week:
-                await self._rotate_potty_role(guild, settings, today)
-                # Saved even when no role is set, so each new week is only looked at once.
-                await db.jar_update(guild_id, rotated_week=week)
+            try:
+                await self._run_daily_for(guild, today, week)
+            except Exception:
+                log.exception("Swear jar daily pass failed in guild %s", guild_id)
         if self._pruned_day != today:
             await db.jar_prune_fines()
             self._pruned_day = today
+
+    async def _run_daily_for(self, guild: discord.Guild, today: int, week: int) -> None:
+        """One server's part of `run_daily`: its finished days, then the Potty Mouth role."""
+        db = self.bot.db
+        settings = await db.jar_settings(guild.id)
+        # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days.
+        for day in range(max(settings["processed_day"] + 1, today - DAY_HISTORY_DAYS), today):
+            credited = await db.jar_credit_day(guild.id, day, ACTIVE_DAY_MESSAGES, credit_for)
+            # Anyone credited with a streak of CLEAN_ROLE_STREAK days or more gets the clean streak role.
+            clean = [guild.get_member(uid) for uid, streak in credited if streak >= CLEAN_ROLE_STREAK]
+            await self._set_role(guild, settings["clean_role_id"], add=[member for member in clean if member])
+        if settings["rotated_week"] < week:
+            await self._rotate_potty_role(guild, settings, today)
+            # Saved even when no role is set, so each new week is only looked at once.
+            await db.jar_update(guild.id, rotated_week=week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: Dict[str, Any], today: int) -> None:
         """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, nobody holds it."""

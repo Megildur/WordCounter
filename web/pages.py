@@ -1,6 +1,6 @@
 """The public pages and the Discord login routes.
 
-The home page, command reference, terms, privacy policy, invite and support redirects, robots.txt and sitemap.xml, plus /login, /callback and /logout. The command reference is built live from the bot's command tree, so it always matches the commands the bot has.
+The home page, command reference, terms, privacy policy, invite and support redirects, the Discord link-preview JSON (/embed/<page>.json), robots.txt and sitemap.xml, plus /login, /callback and /logout. The command reference is built live from the bot's command tree, so it always matches the commands the bot has.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from cogs.utils import people
 from cogs.utils.config import DISCORD_CLIENT_SECRET, SITE_URL, SUPPORT_URL, invite_url
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.stored_data import KEPT_POLICY
-from web import auth
+from web import auth, link_preview
 from web.core import SECURE_COOKIES, Refused, client_id, current_user, post_form, redirect, render, sent_from_other_site
 from web.developer import developer_profile
 
@@ -47,7 +47,7 @@ MODULES = {
     "analyze_chat": "Past messages",
     "swearjar": "Swear jar",
     "help": "About WordCounter",
-    "advertisement": "About WordCounter",
+    "ad": "About WordCounter",
 }
 APP_MODULES = {"Message Word Count": "Stats", "User Stats": "Stats", "Swear Jar": "Swear jar"}
 
@@ -208,6 +208,15 @@ async def invite(request: web.Request) -> web.Response:
 @routes.get("/support")
 async def support(request: web.Request) -> web.Response:
     return redirect(SUPPORT_URL)
+
+
+@routes.get("/embed/{page:[a-z]+}.json")
+async def link_preview_json(request: web.Request) -> web.Response:
+    # Built at import from constants (web/link_preview.py), so it answers the same for everyone and reads no database. Discord keeps a preview about 30 minutes, so an hour here costs nothing.
+    data = link_preview.body(request.match_info["page"])
+    if data is None:
+        raise web.HTTPNotFound()
+    return web.Response(body=data, content_type="application/json", charset="utf-8", headers={"Cache-Control": "public, max-age=3600", "X-Robots-Tag": "noindex"})
 
 
 @routes.get("/robots.txt")

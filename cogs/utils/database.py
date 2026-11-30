@@ -2,25 +2,25 @@
 
 This file holds the schema, the counter upserts, tracking periods, resets and the analysis run tables that `/analyze_chat` checkpoints into. The swear jar and the owner data tools add their own methods through `SwearJarQueries` (swear_store.py) and `StoredDataQueries` (stored_data.py).
 
-The connection and `?` placeholder handling live in mysql.py, and the one-time copy of the old SQLite file in sqlite_import.py.
+The connection and `?` placeholder handling live in mysql.py.
 """
 
 from __future__ import annotations
 import asyncio
-import os
+import contextlib
+import contextvars
 import re
 import time
+import weakref
 from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import logging
-from pathlib import Path
-from cogs.utils import config, sql_batch
+from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
-from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, SessionLock, create_pool
+from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, Session, SessionPool, create_pool, running_task
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
-from cogs.utils.sqlite_import import copy_sqlite
 from cogs.utils.stats_panel_store import STATS_PANEL_SCHEMA, StatsPanelQueries
 from cogs.utils.swear_store import JAR_DEFAULTS, JAR_SCHEMA, JAR_TABLES, SWEAR_COUNT_TABLES, SwearCounts, SwearJarQueries
 from cogs.utils.web_sessions import WEB_SESSION_SCHEMA, WebSessionQueries
@@ -250,8 +250,11 @@ MONTHLY_TABLE = "monthly_user_stats"
 MONTHLY_KEY_COLUMNS = ("guild_id", "user_id", "channel_id", "year", "month")
 # Every table `queue_activity` writes to and the names of its key columns, for the buffer's `forget`.
 ACTIVITY_KEY_NAMES: Dict[str, Tuple[str, ...]] = {**{table: keys for table, (keys, _) in COUNT_TABLES.items()}, MONTHLY_TABLE: MONTHLY_KEY_COLUMNS}
-# The most changes that may wait in memory. Past it new ones are dropped, so a database that stays down can't use up the bot's memory.
+# The most changes that may wait in memory. Reaching it merges each row's additions (ActivityBuffer.make_room); past it new ones are dropped, so a database that stays down can't use up the bot's memory.
 ACTIVITY_LIMIT = 50_000
+# While the database can't be reached, the waiting counts are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
+ACTIVITY_RETRY_SECONDS = 5.0
+ACTIVITY_RETRY_MAX_SECONDS = 60.0
 # The longest a cancelled flush waits for the commit it had already sent.
 # How long shutdown waits for an in-flight activity commit and for the database connection to close before forcing it closed.
 COMMIT_WAIT_SECONDS = 10.0
@@ -259,13 +262,34 @@ POOL_CLOSE_SECONDS = 5.0
 # A change that couldn't be saved is logged at most this often.
 ACTIVITY_LOG_SECONDS = 60.0
 
-# The db_meta row that records the SQLite copy as done.
 # The table a CREATE TABLE IF NOT EXISTS statement makes. A statement that doesn't match is always run.
 CREATED_TABLE = re.compile(r"^\s*CREATE TABLE IF NOT EXISTS\s+`?(\w+)`?", re.IGNORECASE)
-SQLITE_IMPORT = "sqlite_import"
 # How long the tracking settings and keywords of a server stay in memory, and how long the totals do.
 KEPT_SECONDS = 60.0
 TOTALS_SECONDS = 120.0
+# The most servers whose tracking settings, keywords and change counts are kept at once; the one used longest ago goes first, so a bot in many servers never grows them without end.
+MAX_KEPT_GUILDS = 5000
+
+
+class CommitOutcomeUnknown(Exception):
+    """An /analyze_chat write whose COMMIT failed after it may have reached the server, so whether it was saved can't be known. It isn't an outage error (resilience.is_transient_error), so the crawl doesn't write the same counts again: it stops and resumes from whatever the database holds."""
+
+
+def _keep_bounded(store: Dict[int, Any], key: int, value: Any) -> int:
+    """Stores `value` as the newest entry of `store` and drops the oldest past MAX_KEPT_GUILDS. Returns how many it dropped."""
+    store[key] = value
+    if isinstance(store, OrderedDict):
+        store.move_to_end(key)
+    dropped = 0
+    while len(store) > MAX_KEPT_GUILDS:
+        store.pop(next(iter(store)))
+        dropped += 1
+    return dropped
+
+
+def _touch(store: Dict[int, Any], key: int) -> None:
+    if isinstance(store, OrderedDict):
+        store.move_to_end(key)
 # Columns added after their table first shipped, as (table, column, definition). They are in CREATE TABLE too, and `create_tables` adds them to databases made before them.
 ADDED_COLUMNS = (
     ("monthly_user_stats", "emojis", "BIGINT NOT NULL DEFAULT 0"),
@@ -297,11 +321,6 @@ def _is_duplicate_index(error: Exception) -> bool:
     return bool(args and args[0] == 1061)
 
 
-class NotMigrated(RuntimeError):
-    """Raised at start-up when copying the old SQLite file into MySQL didn't finish. main.py exits with its message."""
-    pass
-
-
 class _Planned:
     """Stands in for a session while a batch is planned: each statement is kept in order, an executemany as one multi-row statement where it can be, to be sent together (`Session.run_many`)."""
 
@@ -315,23 +334,68 @@ class _Planned:
         self.statements.extend(sql_batch.many_rows(sql, list(rows), mark="?"))
 
 
+# One member's totals in a server, as `get_user_full_stats` returns them: words, messages, attachments, emojis, then (keyword, count) pairs. Each takes (guild_id, user_id).
+USER_TOTALS_SQL = (
+    "SELECT count FROM server WHERE guild_id = ? AND user_id = ?",
+    "SELECT messages FROM message_user WHERE guild_id = ? AND user_id = ?",
+    "SELECT count FROM attachments_users WHERE guild_id = ? AND user_id = ?",
+    "SELECT count FROM emojis_users WHERE guild_id = ? AND user_id = ?",
+    "SELECT keyword, count FROM keyword_user WHERE guild_id = ? AND user_id = ? AND count > 0",
+)
+# One member's monthly rows and monthly keyword rows, which `_build_monthly_breakdown` puts together. Each takes (guild_id, user_id).
+USER_MONTHS_SQL = (
+    """
+    SELECT year, month, channel_id, words, messages, attachments, emojis
+    FROM monthly_user_stats
+    WHERE guild_id = ? AND user_id = ?
+    ORDER BY year DESC, month DESC, words DESC
+    """,
+    """
+    SELECT year, month, channel_id, keyword, count
+    FROM monthly_user_keywords
+    WHERE guild_id = ? AND user_id = ? AND count > 0
+    """,
+)
+
+
+def _user_totals(outcomes: Sequence[sql_batch.Outcome]) -> Tuple[int, int, int, int, List[Tuple[str, int]]]:
+    """The answers to USER_TOTALS_SQL as (words, messages, attachments, emojis, keywords), with 0 for a member with no row."""
+    words, messages, attachments, emojis = (out.rows[0][0] if out.rows and out.rows[0][0] is not None else 0 for out in outcomes[:4])
+    return words, messages, attachments, emojis, outcomes[4].rows
+
+
 class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries):
     """The bot's database, available as `bot.db`.
 
-    `self.db` is the open `Session` and exists only inside `async with self.db_lock:`, which commits when the block ends. Public methods that read or write open their own block, so they can't be called from inside one: the lock is not re-entrant and the task would wait on itself.
+    `self.db` is the open `Session` of the current task and exists only inside `async with self.db_session:`, which borrows a pool connection and commits when the block ends. Blocks of different tasks run side by side on their own connections. Public methods that read or write open their own block, so they can't be called from inside one: SessionPool refuses a second block in the same task.
 
-    Methods that start with an underscore expect the caller to hold the lock already, except `_write`, which takes it.
+    Which blocks wait for which (`_guild_lock` and `_flush_lock`, always taken in that order):
+    - Plain reads wait for nothing. Reads of the counter tables write the waiting counts first (`flush_activity`), so they see every message counted so far.
+    - A block that reads a server's rows and writes back what it worked out from them (keywords, tracking periods, the jar's languages, fines and daily pay, an analysis run) holds that server's `_guild_lock`, so two of them for one server never interleave while other servers carry on.
+    - Every write to the counter tables (the waiting counts, a message written straight away, the jar's day counts, fines and daily pay, analysis results, resets and deletions) holds `_flush_lock`, so they never run at once and a reset or deletion is ordered against the counts.
+
+    Methods that start with an underscore expect the caller to have a block open already, except `_write`, which opens its own.
     """
     def __init__(self, bot) -> None:
         self.pool = None
-        self.db = None
-        self.db_lock = SessionLock(self)
+        # The current task's open block, as (task, session); `db` reads it. SessionPool sets it as a block opens and resets it by its token as the block ends.
+        self.session_var: contextvars.ContextVar[Optional[Tuple[Optional[asyncio.Task], Session]]] = contextvars.ContextVar("wc_db_session", default=None)
+        self.db_session = SessionPool(self)
+        # Opening the pool is done once even when several blocks ask for it at the same moment.
+        self._connect_lock = asyncio.Lock()
+        # Set while main.py's start-up waits for the database, so a website request meanwhile fails at once (ensure_connected) instead of waiting with it.
+        self.waiting_at_start = False
+        # Writes to the counter tables, one at a time (see the class docstring). It is taken after a server's lock, never before.
+        self._flush_lock = asyncio.Lock()
+        # One lock per server, alive while it is held or waited for (never pruned by `locked()`, which is also false between a release and the next waiter running).
+        self._guild_locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = weakref.WeakValueDictionary()
         self.bot = bot
-        # What every message needs and almost never changes, per server: (time read, watched IDs, ignored IDs) and (time read, keywords). They last KEPT_SECONDS at most, so a change made some way `forget_kept` didn't see still shows up soon.
-        self._config_kept: Dict[int, Tuple[float, Set[int], Set[int]]] = {}
-        self._keywords_kept: Dict[int, Tuple[float, List[str]]] = {}
+        # What every message needs and almost never changes, per server: (time read, watched IDs, ignored IDs) and (time read, keywords). They last KEPT_SECONDS at most, so a change made some way `forget_kept` didn't see still shows up soon, and each keeps MAX_KEPT_GUILDS servers at most.
+        self._config_kept: "OrderedDict[int, Tuple[float, Set[int], Set[int]]]" = OrderedDict()
+        self._keywords_kept: "OrderedDict[int, Tuple[float, List[str]]]" = OrderedDict()
+        # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
-        self._guild_epochs: Dict[int, int] = defaultdict(int)
+        self._guild_epochs: "OrderedDict[int, int]" = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: Dict[Tuple[str, int], Tuple[Tuple[int, int], "asyncio.Future[Any]"]] = {}
         # The totals every status line and home page view asks for, which sum whole tables, and the lock that makes callers share one read.
@@ -348,19 +412,40 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self._web_epoch = 0
         self._web_servers: Dict[int, Tuple[float, List[Dict[str, Any]], Optional[asyncio.TimerHandle]]] = {}
 
+    @property
+    def db(self) -> Optional[Session]:
+        """The session of the block the current task has open, or None outside one. A task started from inside a block copies the context but is a different task, so it gets None, never its parent's session."""
+        held = self.session_var.get()
+        return held[1] if held is not None and held[0] is running_task() else None
+
+    @db.setter
+    def db(self, session: Optional[Session]) -> None:
+        # Only tests stand in for a block this way; SessionPool sets session_var itself, with a token it resets.
+        self.session_var.set(None if session is None else (running_task(), session))
+
+    def _guild_lock(self, guild_id: int) -> asyncio.Lock:
+        """The lock that runs one server's read-then-write blocks one at a time. Take it before `_flush_lock`, never after."""
+        lock = self._guild_locks.get(guild_id)
+        if lock is None:
+            lock = self._guild_locks[guild_id] = asyncio.Lock()
+        return lock
+
     async def connect_pool(self) -> None:
-        if self.pool is None:
-            self.pool = await create_pool()
-        if self._keeper is None or self._keeper.done():
-            self._keeper = asyncio.get_running_loop().create_task(keep_warm(self.db_lock))
+        async with self._connect_lock:
+            if self.pool is None:
+                self.pool = await create_pool()
+            if self._keeper is None or self._keeper.done():
+                self._keeper = asyncio.get_running_loop().create_task(keep_warm(self.pool, on_answer=self.db_session.mark_used))
 
     async def connect(self) -> None:
         await self.connect_pool()
         await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they take `db_lock`."""
+        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), it raises ConnectionError at once instead of waiting with it."""
         if self.pool is None:
+            if self.waiting_at_start:
+                raise ConnectionError("the database isn't connected yet")
             await self.connect()
 
     async def close(self) -> None:
@@ -392,7 +477,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: Optional[int] = None) -> None:
-        """Drops what is kept in memory of the tracking settings and keywords, for one server or all of them. `SessionLock` calls it when a block that wrote to those tables ends, however it ends and whichever method wrote. A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
+        """Drops what is kept in memory of the tracking settings and keywords, for one server or all of them. `SessionPool` calls it when a block that wrote to those tables ends, however it ends and whichever method wrote. A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
@@ -400,8 +485,10 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             return
         guild_epochs = getattr(self, "_guild_epochs", None)
         if guild_epochs is None:
-            guild_epochs = self._guild_epochs = defaultdict(int)
-        guild_epochs[guild_id] += 1
+            guild_epochs = self._guild_epochs = OrderedDict()
+        if _keep_bounded(guild_epochs, guild_id, guild_epochs.get(guild_id, 0) + 1):
+            # A dropped server's count reads as 0 again, which a read that began before its last change could match; moving the shared count on makes every read in flight miss instead.
+            self._kept_epoch += 1
         self._config_kept.pop(guild_id, None)
         self._keywords_kept.pop(guild_id, None)
 
@@ -423,7 +510,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return added
 
     async def create_tables(self) -> None:
-        async with self.db_lock:
+        async with self.db_session:
             # CREATE TABLE IF NOT EXISTS does nothing to a table that is there, but each statement is still a round trip, and 33 of them held the lock for 7 seconds at every start. One run_many round trip against information_schema.COLUMNS and STATISTICS lists existing tables, columns, and indexes, so existing tables need zero DDL statements and newly created tables already include ADDED_COLUMNS and ADDED_INDEXES.
             columns_out, indexes_out = await self.db.run_many([
                 ("SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()", ()),
@@ -444,25 +531,12 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
             await self._ensure_indexes(existing, present_indexes)
 
-    async def sqlite_imported(self) -> bool:
-        async with self.db_lock:
-            return bool(await self._fetch_value("SELECT COUNT(*) FROM db_meta WHERE name = ?", (SQLITE_IMPORT,)))
-
-    async def mark_sqlite_imported(self, note: str) -> None:
-        await self._write([("REPLACE INTO db_meta (name, value) VALUES (?, ?)", [(SQLITE_IMPORT, note)])])
-
     async def initialize_database(self) -> None:
-        """Creates the tables, then copies the old SQLite file once, if it exists and db_meta doesn't already record a copy. A failed copy raises NotMigrated, which stops the bot from starting."""
+        """Creates the tables and adds the columns and indexes that older databases lack."""
         await self.create_tables()
-        if os.path.isfile(config.SQLITE_PATH) and not await self.sqlite_imported():
-            log.info("Copying %s into MySQL before starting", config.SQLITE_PATH)
-            result = await copy_sqlite(self, Path(config.SQLITE_PATH))
-            if not result.ok:
-                raise NotMigrated(result.problem())
-            log.info("Copied %s rows from %s into MySQL", f"{sum(result.copied.values()):,}", config.SQLITE_PATH)
 
     async def _fetch_value(self, sql: str, params: Sequence[Any]) -> int:
-        """Returns the first column of the first row, or 0 when there is no row or the value is NULL (a SUM over no rows). Call it inside `db_lock`."""
+        """Returns the first column of the first row, or 0 when there is no row or the value is NULL (a SUM over no rows). Call it inside a block."""
         cursor = await self.db.execute(sql, params)
         row = await cursor.fetchone()
         return row[0] if row and row[0] is not None else 0
@@ -472,20 +546,33 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         statements: Statements,
         sync_tracking_for: Optional[int] = None,
         kept_guild: Optional[int] = None,
+        guild: Optional[int] = None,
+        drain: bool = False,
     ) -> None:
-        """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It takes `db_lock` itself, so don't call it from inside a lock block. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction."""
+        """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction.
+
+        The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for statements that write or delete counter or jar day rows, so they are ordered against the counts.
+        """
         planned = _Planned()
         for sql, rows in statements:
             await planned.executemany(sql, list(rows))
         await self.ensure_connected()
-        async with self.db_lock:
-            if kept_guild is not None and hasattr(self.db, "kept_scope"):
-                self.db.kept_scope = kept_guild
-            if planned.statements:
-                await self.db.run_many(planned.statements)
-            if sync_tracking_for is not None:
-                await self._sync_tracking_period(sync_tracking_for)
-            await self.db.commit()
+        guild_id = next((value for value in (guild, sync_tracking_for, kept_guild) if value is not None), None)
+        async with contextlib.AsyncExitStack() as held:
+            # No await that can suspend comes before these locks are asked for, so a write is queued for them in the order it was called (`jar_add_day_messages` depends on it).
+            if guild_id is not None:
+                await held.enter_async_context(self._guild_lock(guild_id))
+            if drain:
+                await held.enter_async_context(self._flush_lock)
+                await self._flush_held()
+            async with self.db_session:
+                if kept_guild is not None and hasattr(self.db, "kept_scope"):
+                    self.db.kept_scope = kept_guild
+                if planned.statements:
+                    await self.db.run_many(planned.statements)
+                if sync_tracking_for is not None:
+                    await self._sync_tracking_period(sync_tracking_for)
+                await self.db.commit()
 
     async def _sync_tracking_period(self, guild_id: int) -> None:
         """Keeps tracking_periods in step with `channels`: a period opens when the first channel is switched on and closes when the last one is switched off."""
@@ -509,7 +596,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     async def ensure_tracking_period(self, guild_id: int, started: int) -> None:
         """Opens a period starting at the snowflake `started` when the server has tracking on but no open period. Start-up passes the time the bot joined."""
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             enabled = await self._fetch_value("SELECT COUNT(*) FROM channels WHERE guild_id = ?", (guild_id,))
             is_open = await self._fetch_value(
                 "SELECT COUNT(*) FROM tracking_periods WHERE guild_id = ? AND ended IS NULL", (guild_id,)
@@ -526,7 +613,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if not guild_starts:
             return
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute(
                 "SELECT DISTINCT c.guild_id FROM channels c LEFT JOIN tracking_periods tp ON tp.guild_id = c.guild_id AND tp.ended IS NULL WHERE tp.guild_id IS NULL"
             )
@@ -541,7 +628,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     async def get_count_history(self, guild_id: int) -> Tuple[List[Tuple[int, Optional[int]]], Dict[Tuple[int, int], int]]:
         """Returns the server's tracking periods as (started, ended) and its reset markers as {(user_id, channel_id): reset_at}, with 0 meaning all users or all channels. The analysis skips messages inside a period unless a reset marker says their counts were wiped."""
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             period_rows, reset_rows = await self.db.run_many([
                 ("SELECT started, ended FROM tracking_periods WHERE guild_id = ?", (guild_id,)),
                 ("SELECT user_id, channel_id, reset_at FROM count_resets WHERE guild_id = ?", (guild_id,)),
@@ -551,9 +638,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return periods, resets
 
     async def get_member_coverage(self, guild_id: int, user_id: int) -> Tuple[List[Tuple[int, Optional[int]]], Dict[Tuple[int, int], int], bool, Optional[int]]:
-        """Returns what decides whether one member's old message was ever counted: the server's tracking periods and reset markers (as `get_count_history`), whether the member was analyzed, and when (None for a member analyzed before the time was kept). One lock hold, so an edit or delete asks once."""
+        """Returns what decides whether one member's old message was ever counted: the server's tracking periods and reset markers (as `get_count_history`), whether the member was analyzed, and when (None for a member analyzed before the time was kept). One round trip, so an edit or delete asks once."""
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             period_rows, reset_rows, analyzed = await self.db.run_many([
                 ("SELECT started, ended FROM tracking_periods WHERE guild_id = ?", (guild_id,)),
                 ("SELECT user_id, channel_id, reset_at FROM count_resets WHERE guild_id = ?", (guild_id,)),
@@ -565,7 +652,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return periods, resets, row is not None, row[0] if row else None
 
     async def _read_once(self, what: str, guild_id: int, load: Callable[[Tuple[int, int]], Awaitable[Any]]) -> Any:
-        """Runs `load(epoch)` once for everyone who asks for `what` of a server while it runs. Without this, every message that arrives while an expired value is read again starts a read of its own, each waiting for the database lock. A caller joins a read only when nothing was committed since it began (the same epoch), so nobody gets rows from before a change they could already see, and a caller that is cancelled doesn't cancel the read for the others."""
+        """Runs `load(epoch)` once for everyone who asks for `what` of a server while it runs. Without this, every message that arrives while an expired value is read again starts a read of its own, each borrowing a connection. A caller joins a read only when nothing was committed since it began (the same epoch), so nobody gets rows from before a change they could already see, and a caller that is cancelled doesn't cancel the read for the others."""
         epoch = self._epoch_for(guild_id)
         key = (what, guild_id)
         flight = self._kept_reads.get(key)
@@ -585,16 +672,20 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return await asyncio.shield(flight[1])
 
     async def get_guild_tracking_config(self, guild_id: int) -> Tuple[Set[int], Set[int]]:
-        """Returns (watched IDs, ignored IDs), as copies. Either set can hold categories as well as channels, and 1 in the watched set means the entire server. Every message asks, so the answer is kept for KEPT_SECONDS and dropped when a change to the tables is committed, and callers that ask while it is read again share that read."""
+        """Returns (watched IDs, ignored IDs), as copies. Either set can hold categories as well as channels, and 1 in the watched set means the entire server. Every message asks, so the answer is kept for KEPT_SECONDS and dropped when a change to the tables is committed, and callers that ask while it is read again share that read. While the database can't be reached, an expired copy is used instead (resilience.kept_while_down), so messages are still counted into the waiting counts."""
         kept = self._config_kept.get(guild_id)
         if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
+            _touch(self._config_kept, guild_id)
             return set(kept[1]), set(kept[2])
-        watched_ids, ignored_ids = await self._read_once("config", guild_id, lambda epoch: self._read_tracking_config(guild_id, epoch))
+        stale = (kept[1], kept[2]) if kept is not None else None
+        watched_ids, ignored_ids = await resilience.kept_while_down(
+            lambda: self._read_once("config", guild_id, lambda epoch: self._read_tracking_config(guild_id, epoch)), stale, "a server's tracking settings",
+        )
         return set(watched_ids), set(ignored_ids)
 
     async def _read_tracking_config(self, guild_id: int, epoch: Tuple[int, int]) -> Tuple[Set[int], Set[int]]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             watched, ignored = await self.db.run_many([
                 ("SELECT channel_id FROM channels WHERE guild_id = ?", (guild_id,)),
                 ("SELECT channel_id FROM `ignore` WHERE guild_id = ?", (guild_id,)),
@@ -603,7 +694,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         ignored_ids = {row[0] for row in ignored.rows}
         # Only kept when nothing was committed to these tables since the read began.
         if epoch == self._epoch_for(guild_id):
-            self._config_kept[guild_id] = (time.monotonic(), set(watched_ids), set(ignored_ids))
+            _keep_bounded(self._config_kept, guild_id, (time.monotonic(), set(watched_ids), set(ignored_ids)))
         return watched_ids, ignored_ids
 
     async def has_tracking_enabled(self, guild_id: int) -> bool:
@@ -727,12 +818,14 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if not changes and not any(monthly):
             return
         await self.ensure_connected()
-        async with self.db_lock:
-            for table, key, delta in changes:
-                await self._apply_change(self.db, table, key, delta)
-            if any(monthly):
-                await self._apply_change(self.db, MONTHLY_TABLE, month_key, monthly)
-            await self.db.commit()
+        async with self._flush_lock:
+            await self._flush_held()
+            async with self.db_session:
+                for table, key, delta in changes:
+                    await self._apply_change(self.db, table, key, delta)
+                if any(monthly):
+                    await self._apply_change(self.db, MONTHLY_TABLE, month_key, monthly)
+                await self.db.commit()
 
     async def queue_activity(
         self,
@@ -755,7 +848,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         changes, month_key, monthly = self._plan_activity(guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords)
         if not changes and not any(monthly):
             return
-        if self._activity.count >= ACTIVITY_LIMIT:
+        if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
             now = time.monotonic()
             if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:
                 self._activity_logged = now
@@ -769,15 +862,23 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
     async def _flush_regularly(self) -> None:
-        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again."""
+        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again. While the database can't be reached, the counts stay in memory and the next try waits longer each time (ACTIVITY_RETRY_SECONDS up to ACTIVITY_RETRY_MAX_SECONDS), counted on the database's outage tracker instead of logged; the first write that works saves them all."""
+        backoff = resilience.Backoff(ACTIVITY_RETRY_SECONDS, 2.0, ACTIVITY_RETRY_MAX_SECONDS)
+        wait = config.ACTIVITY_FLUSH_SECONDS
         try:
             while self._activity:
-                await asyncio.sleep(config.ACTIVITY_FLUSH_SECONDS)
+                await asyncio.sleep(wait)
                 try:
                     await self.flush_activity()
+                    wait = config.ACTIVITY_FLUSH_SECONDS
+                    backoff.reset()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
+                    if resilience.is_transient_error(error):
+                        resilience.tracker("database").record_failure(error, "saving the waiting counts")
+                        wait = backoff.next_delay()
+                        continue
                     # The changes are kept, and the next round tries again.
                     now = time.monotonic()
                     if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:
@@ -788,15 +889,22 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 self._flusher = None
 
     async def flush_activity(self) -> None:
-        """Writes the waiting counts now. Taking `db_lock` is enough: every block writes them first (see `flush_before_block`)."""
+        """Writes the waiting counts now, under `_flush_lock`. Reads of the counter tables call it first, so they see every message counted so far; it costs nothing when nothing is waiting."""
         if not self._activity:
             return
         await self.ensure_connected()
-        async with self.db_lock:
-            pass
+        async with self._flush_lock:
+            await self._flush_held()
 
-    async def flush_before_block(self, session) -> None:
-        """Called by `SessionLock` with the new session before any block runs, so counts that were waiting are in the database before something reads, resets or deletes. They are committed on their own, so a block that fails afterwards can't roll them back. If they can't be written the block doesn't run, because running it first would put it ahead of changes that happened before it."""
+    async def _flush_held(self) -> None:
+        """Writes the waiting counts in a block of their own. The caller holds `_flush_lock`, so no other write to the counter tables runs meanwhile: a reset or deletion that holds it writes them first, so counts that were waiting go in before it, as they happened."""
+        if not self._activity:
+            return
+        async with self.db_session:
+            await self.flush_into(self.db)
+
+    async def flush_into(self, session) -> None:
+        """Writes what is waiting into `session` and commits it on its own, so a block that fails afterwards can't roll it back. If it can't be written the error is raised, and a reset or deletion waiting on it doesn't run, because running it first would put it ahead of changes that happened before it."""
         if not self._activity:
             return
         taken = self._activity.take()
@@ -806,15 +914,17 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             committing = True
             await self._commit_batch(session)
         except BaseException as error:
-            await self._rollback(session)
+            if not committing and (not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION)):
+                # A lost connection, or a task that was cancelled: nothing is wrong with the counts, so put them back before any rollback await that could itself be cancelled.
+                self._activity.restore(taken)
+            if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
+                await self._rollback(session)
             if committing:
                 # Whether the server had already committed when this failed can't be known, and putting the batch back could count it twice. Writing each message on its own never wrote one twice either, so it is dropped and said so.
                 if isinstance(error, Exception):
                     log.error("Waiting counts may not have been saved: the commit failed and its outcome isn't known, so they are not written again: %s", _error_summary(error))
                 raise
             if not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
-                # A lost connection, or a task that was cancelled: nothing is wrong with the counts, so they all wait for the next try.
-                self._activity.restore(taken)
                 raise
             # The database refused something in the batch (a value out of range, or a mistake in the code). Holding the whole batch back would make every database block fail until the bot restarts, so the rows are written one at a time and only the one that is refused is dropped.
             await self._write_activity_by_row(session, taken)
@@ -850,10 +960,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
     @staticmethod
     async def _rollback(session) -> None:
+        """Rolls back the batch. A rollback that fails (asyncmy raises on an error or out-of-sync reply without closing the socket) leaves the half-written batch possibly still open, so the connection is closed: the server then discards it, and the row-by-row retry fails on the closed connection and keeps the counts waiting instead of committing the rest of the batch along with its first row."""
         try:
             await session.connection.rollback()
         except Exception:
-            pass
+            sql_batch.close_connection(session)
 
     async def _write_activity_by_row(self, session, taken: Taken) -> None:
         rows = list(taken.items())
@@ -864,15 +975,18 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 committing = True
                 await self._commit_batch(session)
             except BaseException as error:
-                await self._rollback(session)
                 if committing:
-                    # As in flush_before_block: the rows after this one wait, this one isn't written twice.
+                    # As in flush_into: the rows after this one wait, this one isn't written twice.
                     self._activity.restore(dict(rows[position + 1:]))
+                elif not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
+                    self._activity.restore(dict(rows[position:]))
+                if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
+                    await self._rollback(session)
+                if committing:
                     if isinstance(error, Exception):
                         log.error("Waiting counts for one row of %s may not have been saved: the commit failed and its outcome isn't known, so it is not written again: %s", key[0], _error_summary(error))
                     raise
                 if not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
-                    self._activity.restore(dict(rows[position:]))
                     raise
                 # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
                 log.warning("Waiting counts for one row of %s were refused by the database and dropped: %s", key[0], _error_summary(error))
@@ -917,7 +1031,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return self._activity.forget(target_id)
 
     async def _write_results(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
-        """Adds analysis results, a `UserActivity` per user, to the counter tables. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller holds `db_lock` and commits."""
+        """Adds analysis results, a `UserActivity` per user, to the counter tables. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""
         rows: Dict[str, List[Tuple[Any, ...]]] = defaultdict(list)
         monthly_rows: List[Tuple[int, ...]] = []
 
@@ -977,15 +1091,17 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         analyzed_user_ids: Iterable[int],
         should_skip: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Saves a finished search for one member, and marks them analyzed, in one transaction. Returns False without writing if `should_skip` reports True once the lock is held."""
+        """Saves a finished search for one member, and marks them analyzed, in one transaction. Returns False without writing if `should_skip` reports True once the server's lock and the flush lock are held (a reset or a deletion holds them too)."""
         await self.ensure_connected()
-        async with self.db_lock:
-            if should_skip is not None and should_skip():
-                return False
-            await self._write_results(guild_id, results)
-            await self._mark_analyzed(guild_id, analyzed_user_ids)
-            await self.db.commit()
-            return True
+        async with self._guild_lock(guild_id), self._flush_lock:
+            await self._flush_held()
+            async with self.db_session:
+                if should_skip is not None and should_skip():
+                    return False
+                await self._write_results(guild_id, results)
+                await self._mark_analyzed(guild_id, analyzed_user_ids)
+                await self.db.commit()
+                return True
 
     async def start_analysis_run(
         self,
@@ -998,14 +1114,16 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     ) -> None:
         """Records a new run so it can resume after a restart, replacing any earlier run for the server. `kind` is member, server or swears, `cutoff` is the snowflake the crawl reads back from, and `user_ids` are the members to mark analyzed when it finishes."""
         await self.ensure_connected()
-        async with self.db_lock:
-            for table in ANALYSIS_RUN_TABLES:
-                await self.db.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
-            await self.db.execute(
-                """INSERT INTO analysis_runs (guild_id, kind, cutoff, status_channel_id, status_message_id, started_at, totals)
-                VALUES (?, ?, ?, ?, ?, ?, '{}')""",
-                (guild_id, kind, cutoff, status_channel_id, status_message_id, time.time()),
-            )
+        async with self._guild_lock(guild_id), self.db_session:
+            # The earlier run's rows go and the new run row is written in one round trip.
+            await self.db.run_many([
+                *((f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES),
+                (
+                    """INSERT INTO analysis_runs (guild_id, kind, cutoff, status_channel_id, status_message_id, started_at, totals)
+                    VALUES (?, ?, ?, ?, ?, ?, '{}')""",
+                    (guild_id, kind, cutoff, status_channel_id, status_message_id, time.time()),
+                ),
+            ])
             await self.db.executemany(
                 "INSERT IGNORE INTO analysis_run_members (guild_id, user_id) VALUES (?, ?)",
                 [(guild_id, user_id) for user_id in user_ids],
@@ -1015,7 +1133,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     async def get_analysis_run(self, guild_id: int) -> Optional[Dict[str, Any]]:
         """Returns the saved run for a server, or None. It has kind, cutoff, status_channel_id, status_message_id, started_at, messages_read and `totals` (still the raw JSON string), plus `members` (a set of user IDs) and `channels` ({channel_id: (before_id, status)})."""
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             # The run and its members and channels in one round trip (the last two are empty when there is no run).
             run, member_rows, channel_rows = await self.db.run_many([
                 ("""SELECT kind, cutoff, status_channel_id, status_message_id, started_at, messages_read, totals
@@ -1033,20 +1151,20 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
     async def has_analysis_run(self, guild_id: int) -> bool:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT 1 FROM analysis_runs WHERE guild_id = ?", (guild_id,))
             return await cursor.fetchone() is not None
 
     async def list_analysis_runs(self) -> List[int]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT guild_id FROM analysis_runs")
             return [row[0] for row in await cursor.fetchall()]
 
     async def set_analysis_run_message(self, guild_id: int, channel_id: int, message_id: int) -> None:
         await self._write([
             ("UPDATE analysis_runs SET status_channel_id = ?, status_message_id = ? WHERE guild_id = ?", [(channel_id, message_id, guild_id)])
-        ])
+        ], guild=guild_id)
 
     async def checkpoint_analysis_run(
         self,
@@ -1059,33 +1177,42 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         swears: Optional[SwearCounts] = None,
         should_skip: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the database lock is held, like the lazy `results` and `swears`, so the owner deleting a member's data while this write waited can't have the ID saved again. `cursors` maps channel_id to the oldest message read so far and `finished` maps channel_id to its final status.
+        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the server's lock and the flush lock are held, like the lazy `results` and `swears`, so the owner deleting a member's data (which holds the flush lock) while this write waited can't have the ID saved again. `cursors` maps channel_id to the oldest message read so far and `finished` maps channel_id to its final status.
 
         Counts and cursors commit together, so after a restart the crawl continues from exactly where the saved counts stop and nothing is counted twice.
 
-        Returns False, with nothing written, when the run row is gone because the server was reset or `should_skip` reports True. The crawl treats that as a cancel.
+        Returns False, with nothing written, when the run row is gone because the server was reset or `should_skip` reports True. The crawl treats that as a cancel. Any other failure before the COMMIT saved nothing and is raised as it is, so the crawl can put the counts back and save them later; a failure from the COMMIT on is raised as CommitOutcomeUnknown, because the checkpoint may then be saved already.
         """
         await self.ensure_connected()
-        async with self.db_lock:
-            if should_skip is not None and should_skip():
-                return False
-            # Updated first on purpose. The reset deletes this row, so a rowcount of 0 means the run was cancelled and none of the writes below should happen.
-            cursor = await self.db.execute(
-                "UPDATE analysis_runs SET messages_read = ?, totals = ? WHERE guild_id = ?",
-                (messages_read, totals(), guild_id),
-            )
-            if cursor.rowcount == 0:
-                return False
-            await self._write_results(guild_id, results)
-            if swears:
-                await self._write_swear_counts(guild_id, swears)
-            await self.db.executemany(
-                "REPLACE INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)",
-                [(guild_id, cid, before, "reading") for cid, before in cursors.items()]
-                + [(guild_id, cid, None, status) for cid, status in finished.items()],
-            )
-            await self.db.commit()
-            return True
+        committing = False
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    if should_skip is not None and should_skip():
+                        return False
+                    # Updated first on purpose. The reset deletes this row, so a rowcount of 0 means the run was cancelled and none of the writes below should happen.
+                    cursor = await self.db.execute(
+                        "UPDATE analysis_runs SET messages_read = ?, totals = ? WHERE guild_id = ?",
+                        (messages_read, totals(), guild_id),
+                    )
+                    if cursor.rowcount == 0:
+                        return False
+                    await self._write_results(guild_id, results)
+                    if swears:
+                        await self._write_swear_counts(guild_id, swears)
+                    await self.db.executemany(
+                        "REPLACE INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)",
+                        [(guild_id, cid, before, "reading") for cid, before in cursors.items()]
+                        + [(guild_id, cid, None, status) for cid, status in finished.items()],
+                    )
+                    committing = True
+                    await self.db.commit()
+                    return True
+        except Exception as error:
+            if committing:
+                raise CommitOutcomeUnknown("an /analyze_chat checkpoint") from error
+            raise
 
     async def finish_analysis_run(
         self,
@@ -1096,26 +1223,34 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         swear_history_before: Optional[int] = None,
         should_skip: Optional[Callable[[], bool]] = None,
     ) -> bool:
-        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered."""
+        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
         await self.ensure_connected()
-        async with self.db_lock:
-            if should_skip is not None and should_skip():
-                return False
-            # Deleting the run row first doubles as the cancel check, like the update in a checkpoint.
-            cursor = await self.db.execute("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,))
-            if cursor.rowcount == 0:
-                return False
-            await self._write_results(guild_id, results)
-            await self._mark_analyzed(guild_id, user_ids)
-            if swears:
-                await self._write_swear_counts(guild_id, swears)
-            if swear_history_before is not None:
-                await self._cover_swear_history(guild_id, swear_history_before)
-            # analysis_runs is already deleted, so this clears the other two run tables.
-            for table in ANALYSIS_RUN_TABLES[1:]:
-                await self.db.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
-            await self.db.commit()
-            return True
+        committing = False
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    if should_skip is not None and should_skip():
+                        return False
+                    # Deleting the run row first doubles as the cancel check, like the update in a checkpoint.
+                    cursor = await self.db.execute("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,))
+                    if cursor.rowcount == 0:
+                        return False
+                    await self._write_results(guild_id, results)
+                    await self._mark_analyzed(guild_id, user_ids)
+                    if swears:
+                        await self._write_swear_counts(guild_id, swears)
+                    if swear_history_before is not None:
+                        await self._cover_swear_history(guild_id, swear_history_before)
+                    # analysis_runs is already deleted, so this clears the other two run tables, in one round trip.
+                    await self.db.run_many([(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES[1:]])
+                    committing = True
+                    await self.db.commit()
+                    return True
+        except Exception as error:
+            if committing:
+                raise CommitOutcomeUnknown("the final /analyze_chat write") from error
+            raise
 
     async def get_leaderboard_page(
         self, metric: str, guild_id: int, channel_id: Optional[int], limit: int, offset: int,
@@ -1123,7 +1258,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Returns (page_rows, total_ranked) for one metric in one round trip using SQL LIMIT/OFFSET. Each page is its own query, so equal counts are ordered by user ID too: without it MySQL may order ties differently each time, and a member could show on two pages or on none. For words and messages in one channel that order is the channel index read backwards (InnoDB ends it with the primary key's user_id); the other tables have no count index and sort, as they did before."""
         channel_table, user_table = LEADERBOARD_TABLES[metric]
         await self.ensure_connected()
-        async with self.db_lock:
+        await self.flush_activity()
+        async with self.db_session:
             if channel_id is None:
                 column = COUNT_TABLES[user_table][1]
                 count_sql = f"SELECT COUNT(*) FROM {user_table} WHERE guild_id = ? AND {column} > 0"
@@ -1148,10 +1284,25 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         marks = ", ".join(["?"] * len(ids))
         params = (guild_id, *ids)
         await self.ensure_connected()
-        async with self.db_lock:
+        await self.flush_activity()
+        async with self.db_session:
             words_out, msg_out = await self.db.run_many([
                 (f"SELECT user_id, count FROM server WHERE guild_id = ? AND user_id IN ({marks})", params),
                 (f"SELECT user_id, messages FROM message_user WHERE guild_id = ? AND user_id IN ({marks})", params),
+            ])
+        return (
+            {int(uid): int(count) for uid, count in words_out.rows},
+            {int(uid): int(msgs) for uid, msgs in msg_out.rows},
+        )
+
+    async def get_member_totals(self, guild_id: int) -> Tuple[Dict[int, int], Dict[int, int]]:
+        """Returns ({user_id: words}, {user_id: messages}) for everyone with a count above 0 in the server, in one round trip: the dashboard's former members list needs both for everyone."""
+        await self.ensure_connected()
+        await self.flush_activity()
+        async with self.db_session:
+            words_out, msg_out = await self.db.run_many([
+                ("SELECT user_id, count FROM server WHERE guild_id = ? AND count > 0", (guild_id,)),
+                ("SELECT user_id, messages FROM message_user WHERE guild_id = ? AND messages > 0", (guild_id,)),
             ])
         return (
             {int(uid): int(count) for uid, count in words_out.rows},
@@ -1162,7 +1313,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Returns [(user_id, count)] with the biggest first, for the whole server or for one channel. Members with a count of 0 are left out. `metric` must be a key of LEADERBOARD_TABLES."""
         channel_table, user_table = LEADERBOARD_TABLES[metric]
         await self.ensure_connected()
-        async with self.db_lock:
+        await self.flush_activity()
+        async with self.db_session:
             # The table and column names in these f-strings come from LEADERBOARD_TABLES and COUNT_TABLES, never from user input.
             if channel_id is None:
                 column = COUNT_TABLES[user_table][1]
@@ -1181,7 +1333,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     async def get_keyword_leaders(self, guild_id: int, channel_id: Optional[int] = None) -> List[Tuple[str, List[Tuple[int, int]]]]:
         """Returns [(keyword, [(user_id, count), ...])] sorted by keyword, with each member list biggest first. Covers the whole server or one channel."""
         await self.ensure_connected()
-        async with self.db_lock:
+        await self.flush_activity()
+        async with self.db_session:
             if channel_id is None:
                 cursor = await self.db.execute(
                     "SELECT keyword, user_id, count FROM keyword_user WHERE guild_id = ? AND count > 0",
@@ -1202,7 +1355,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         ]
 
     async def get_global_totals(self) -> Tuple[int, int]:
-        """Returns (messages, words) counted across every server, in that order. The status line and the home page use it. Both sums read a whole table while the lock is held, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one."""
+        """Returns (messages, words) counted across every server, in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one."""
         kept = self._totals_kept
         if kept is not None and time.monotonic() - kept[0] < TOTALS_SECONDS:
             return kept[1]
@@ -1212,7 +1365,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 return kept[1]
             try:
                 await self.ensure_connected()
-                async with self.db_lock:
+                await self.flush_activity()
+                async with self.db_session:
                     messages_out, words_out = await self.db.run_many([
                         ("SELECT SUM(messages) FROM message_user", ()),
                         ("SELECT SUM(count) FROM server", ()),
@@ -1228,19 +1382,23 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             return messages, words
 
     async def get_keywords(self, guild_id: int) -> List[str]:
-        """Returns the server's keywords, sorted, as a copy. Every message asks, so they are kept, and read again once, like the tracking settings are."""
+        """Returns the server's keywords, sorted, as a copy. Every message asks, so they are kept, read again once and used past their time while the database can't be reached, like the tracking settings are."""
         kept = self._keywords_kept.get(guild_id)
         if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
+            _touch(self._keywords_kept, guild_id)
             return list(kept[1])
-        return list(await self._read_once("keywords", guild_id, lambda epoch: self._read_keywords(guild_id, epoch)))
+        stale = kept[1] if kept is not None else None
+        return list(await resilience.kept_while_down(
+            lambda: self._read_once("keywords", guild_id, lambda epoch: self._read_keywords(guild_id, epoch)), stale, "a server's keywords",
+        ))
 
     async def _read_keywords(self, guild_id: int, epoch: Tuple[int, int]) -> List[str]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT keyword FROM keyword WHERE guild_id = ? ORDER BY keyword ASC", (guild_id,))
             keywords = [row[0] for row in await cursor.fetchall()]
         if epoch == self._epoch_for(guild_id):
-            self._keywords_kept[guild_id] = (time.monotonic(), list(keywords))
+            _keep_bounded(self._keywords_kept, guild_id, (time.monotonic(), list(keywords)))
         return keywords
 
     async def add_keywords(self, guild_id: int, keywords: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -1248,7 +1406,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await self.ensure_connected()
         added: List[str] = []
         skipped: List[str] = []
-        async with self.db_lock:
+        async with self._guild_lock(guild_id), self.db_session:
             if hasattr(self.db, "kept_scope"):
                 self.db.kept_scope = guild_id
             cursor = await self.db.execute("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,))
@@ -1294,26 +1452,29 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Returns (words, messages, attachments, emojis, [(keyword, count)]). A member with no rows gets zeros and an empty list."""
         await self.ensure_connected()
         params = (guild_id, user_id)
-        async with self.db_lock:
-            words_out, msg_out, att_out, emoji_out, kw_out = await self.db.run_many([
-                ("SELECT count FROM server WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT messages FROM message_user WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT count FROM attachments_users WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT count FROM emojis_users WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT keyword, count FROM keyword_user WHERE guild_id = ? AND user_id = ? AND count > 0", params),
-            ])
-        words = words_out.rows[0][0] if words_out.rows and words_out.rows[0][0] is not None else 0
-        messages = msg_out.rows[0][0] if msg_out.rows and msg_out.rows[0][0] is not None else 0
-        attachments = att_out.rows[0][0] if att_out.rows and att_out.rows[0][0] is not None else 0
-        emojis = emoji_out.rows[0][0] if emoji_out.rows and emoji_out.rows[0][0] is not None else 0
-        return words, messages, attachments, emojis, kw_out.rows
+        await self.flush_activity()
+        async with self.db_session:
+            outcomes = await self.db.run_many([(sql, params) for sql in USER_TOTALS_SQL])
+        return _user_totals(outcomes)
+
+    async def get_user_stats_with_monthly(self, guild_id: int, user_id: int) -> Tuple[Tuple[int, int, int, int, List[Tuple[str, int]]], List[Dict[str, Any]]]:
+        """Returns what `get_user_full_stats` and `get_user_monthly_breakdown` return, together, after one write of the waiting counts and in one round trip: /stats user shows both."""
+        await self.ensure_connected()
+        params = (guild_id, user_id)
+        await self.flush_activity()
+        async with self.db_session:
+            outcomes = await self.db.run_many([(sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL)])
+        return _user_totals(outcomes), self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
 
     async def reset_counts(self, guild_id: int, user_id: Optional[int] = None, channel_id: Optional[int] = None) -> None:
         """Clears counts for the whole server, one member, one channel, or one member in one channel, and records a reset marker. Settings, the keyword list and the analyzed flags are kept."""
         await self.ensure_connected()
-        async with self.db_lock:
-            await self._clear_counts(guild_id, user_id, channel_id)
-            await self.db.commit()
+        # The counts that were waiting are written first, under the same flush lock as the clear, so none of them can land after it and bring cleared rows back.
+        async with self._guild_lock(guild_id), self._flush_lock:
+            await self._flush_held()
+            async with self.db_session:
+                await self._clear_counts(guild_id, user_id, channel_id)
+                await self.db.commit()
 
     async def allow_reanalysis(self, guild_id: int, user_id: Optional[int] = None) -> None:
         """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again."""
@@ -1322,9 +1483,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,))]
         else:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))]
-        async with self.db_lock:
-            await self._clear_counts(guild_id, user_id, None, extra_statements=extra)
-            await self.db.commit()
+        async with self._guild_lock(guild_id), self._flush_lock:
+            await self._flush_held()
+            async with self.db_session:
+                await self._clear_counts(guild_id, user_id, None, extra_statements=extra)
+                await self.db.commit()
 
     async def _clear_counts(
         self,
@@ -1334,7 +1497,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         *,
         extra_statements: Sequence[Tuple[str, Sequence[Any]]] = (),
     ) -> None:
-        """Deletes counts for the given scope and writes the reset marker. The caller holds `db_lock` and commits."""
+        """Deletes counts for the given scope and writes the reset marker. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
         reset_stmt = (
             """INSERT INTO count_resets (guild_id, user_id, channel_id, reset_at) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE reset_at = VALUES(reset_at)""",
@@ -1401,11 +1564,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         for table in ANALYSIS_RUN_TABLES[1:]:
             statements.append((f"DELETE FROM `{table}` WHERE guild_id IN (SELECT guild_id FROM analysis_runs WHERE guild_id = ?{kind})", [(guild_id,)]))
         statements.append((f"DELETE FROM analysis_runs WHERE guild_id = ?{kind}", [(guild_id,)]))
-        await self._write(statements, kept_guild=guild_id if counts else None)
+        await self._write(statements, kept_guild=guild_id if counts else None, guild=guild_id, drain=True)
 
     async def is_user_analyzed(self, guild_id: int, user_id: int) -> bool:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute(
                 "SELECT 1 FROM analyzed_users WHERE user_id = ? AND guild_id = ?",
                 (user_id, guild_id),
@@ -1414,27 +1577,16 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
     async def get_analyzed_users(self, guild_id: int) -> Set[int]:
         await self.ensure_connected()
-        async with self.db_lock:
+        async with self.db_session:
             cursor = await self.db.execute("SELECT user_id FROM analyzed_users WHERE guild_id = ?", (guild_id,))
             return {row[0] for row in await cursor.fetchall()}
 
     async def get_user_monthly_breakdown(self, guild_id: int, user_id: int) -> List[Dict[str, Any]]:
         """Returns one dict per month that has stats, newest first. Each has year, month, words, messages, attachments, emojis, `keywords` ({keyword: count}) and `channels` ({channel_id: the same counts and keywords}). Keyword rows for a month with no stats row are dropped."""
         await self.ensure_connected()
-        async with self.db_lock:
-            stats, keywords = await self.db.run_many([
-                ("""
-                SELECT year, month, channel_id, words, messages, attachments, emojis
-                FROM monthly_user_stats
-                WHERE guild_id = ? AND user_id = ?
-                ORDER BY year DESC, month DESC, words DESC
-                """, (guild_id, user_id)),
-                ("""
-                SELECT year, month, channel_id, keyword, count
-                FROM monthly_user_keywords
-                WHERE guild_id = ? AND user_id = ? AND count > 0
-                """, (guild_id, user_id)),
-            ])
+        await self.flush_activity()
+        async with self.db_session:
+            stats, keywords = await self.db.run_many([(sql, (guild_id, user_id)) for sql in USER_MONTHS_SQL])
         return self._build_monthly_breakdown(stats.rows, keywords.rows)
 
     @staticmethod
@@ -1488,26 +1640,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         include_tracking: bool = False,
         include_analyzed: bool = False,
     ) -> Dict[str, Any]:
-        """Reads all member stats, monthly breakdown, swear jar summary, and optional tracking/analyzed flags in one lock hold and one round trip."""
+        """Reads all member stats, monthly breakdown, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written."""
         await self.ensure_connected()
         params = (guild_id, user_id)
         statements: List[Tuple[str, Sequence[Any]]] = [
-            ("SELECT count FROM server WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT messages FROM message_user WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT count FROM attachments_users WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT count FROM emojis_users WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT keyword, count FROM keyword_user WHERE guild_id = ? AND user_id = ? AND count > 0", params),
-            ("""
-            SELECT year, month, channel_id, words, messages, attachments, emojis
-            FROM monthly_user_stats
-            WHERE guild_id = ? AND user_id = ?
-            ORDER BY year DESC, month DESC, words DESC
-            """, params),
-            ("""
-            SELECT year, month, channel_id, keyword, count
-            FROM monthly_user_keywords
-            WHERE guild_id = ? AND user_id = ? AND count > 0
-            """, params),
+            *((sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL)),
             (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)),
             ("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?", params),
             ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", params),
@@ -1518,17 +1655,14 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if include_analyzed:
             statements.append(("SELECT 1 FROM analyzed_users WHERE user_id = ? AND guild_id = ? LIMIT 1", (user_id, guild_id)))
 
-        async with self.db_lock:
+        await self.flush_activity()
+        async with self.db_session:
             outcomes = await self.db.run_many(statements)
 
         def _val(out) -> int:
             return out.rows[0][0] if out.rows and out.rows[0][0] is not None else 0
 
-        words = _val(outcomes[0])
-        messages = _val(outcomes[1])
-        attachments = _val(outcomes[2])
-        emojis = _val(outcomes[3])
-        keywords = outcomes[4].rows
+        full_stats = _user_totals(outcomes)
         months = self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
 
         jar_settings_rows = outcomes[7].rows
@@ -1556,7 +1690,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if include_analyzed:
             analyzed = bool(outcomes[idx].rows)
         return {
-            "full_stats": (words, messages, attachments, emojis, keywords),
+            "full_stats": full_stats,
             "months": months,
             "jar_settings": jar_settings,
             "jar_member": jar_member,
@@ -1567,7 +1701,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     async def get_channel_monthly_breakdown(self, guild_id: int, channel_id: int) -> List[Tuple[int, int, int, int, int, int]]:
         """Returns (year, month, words, messages, attachments, emojis) per month, summed over every member, newest first."""
         await self.ensure_connected()
-        async with self.db_lock:
+        await self.flush_activity()
+        async with self.db_session:
             cursor = await self.db.execute(
                 """
                 SELECT year, month, SUM(words), SUM(messages), SUM(attachments), SUM(emojis)
