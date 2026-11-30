@@ -5,6 +5,7 @@
 - `OutageTracker`, one per dependency from `tracker(name)`, turns a run of failures into a few log lines: one warning when the outage starts, a summary every SUMMARY_SECONDS while failures go on, and one line when it is over.
 - `OutageLogFilter` sits on the root log handler and hands a transient error's traceback to its tracker instead of the log: a database error from anywhere, anything discord.py logs (its gateway reconnects, its loop retries and an event listener that raised), and a network error from anywhere while Discord is known to be unreachable. Every other error, and every bug, is logged as before.
 - `keep_running` goes under every `@tasks.loop`, so a failed run never ends the loop, and `start_with_retry` logs in and connects, waiting and trying again while Discord can't be reached.
+- `kept_while_down` answers from an older kept copy while the database can't be reached, for the settings every message reads (WordCounter only: Botzilla keeps those in memory without expiry, so it never has to read them during an outage).
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import random
 import socket
 import ssl
 import time
-from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterable, List, Optional, TypeVar
 
 import aiohttp
 import discord
@@ -28,6 +29,7 @@ except ImportError:
     DNSError = None
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # A wrong token or privileged intents the Developer Portal hasn't turned on: waiting never fixes these, so the run ends at once.
 FATAL_LOGIN_ERRORS = (discord.LoginFailure, discord.PrivilegedIntentsRequired)
@@ -239,6 +241,20 @@ def install_outage_log_filter(handlers: Optional[Iterable[logging.Handler]] = No
     for handler in logging.getLogger().handlers if handlers is None else handlers:
         if not any(type(existing).__name__ == "OutageLogFilter" for existing in handler.filters):
             handler.addFilter(OutageLogFilter())
+
+
+async def kept_while_down(read: Callable[[], Awaitable[T]], kept: Optional[T], where: str, dependency: str = "database") -> T:
+    """Returns `await read()`, or `kept` (an older copy of the same thing) when the read can't reach `dependency`: at once while that is known to be in an outage, and when the read fails with a transient error, which is counted on the outage. Without a kept copy the read's error is raised as before. For settings every message reads, so an outage doesn't stop every message from being counted: the copy is at most as old as the outage, and the first read after it reads afresh."""
+    outage = tracker(dependency)
+    if kept is not None and outage.offline:
+        return kept
+    try:
+        return await read()
+    except Exception as error:
+        if kept is None or not is_transient_error(error):
+            raise
+        outage.record_failure(error, where)
+        return kept
 
 
 class _LoopState:

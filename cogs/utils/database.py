@@ -668,12 +668,15 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return await asyncio.shield(flight[1])
 
     async def get_guild_tracking_config(self, guild_id: int) -> Tuple[Set[int], Set[int]]:
-        """Returns (watched IDs, ignored IDs), as copies. Either set can hold categories as well as channels, and 1 in the watched set means the entire server. Every message asks, so the answer is kept for KEPT_SECONDS and dropped when a change to the tables is committed, and callers that ask while it is read again share that read."""
+        """Returns (watched IDs, ignored IDs), as copies. Either set can hold categories as well as channels, and 1 in the watched set means the entire server. Every message asks, so the answer is kept for KEPT_SECONDS and dropped when a change to the tables is committed, and callers that ask while it is read again share that read. While the database can't be reached, an expired copy is used instead (resilience.kept_while_down), so messages are still counted into the waiting counts."""
         kept = self._config_kept.get(guild_id)
         if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
             _touch(self._config_kept, guild_id)
             return set(kept[1]), set(kept[2])
-        watched_ids, ignored_ids = await self._read_once("config", guild_id, lambda epoch: self._read_tracking_config(guild_id, epoch))
+        stale = (kept[1], kept[2]) if kept is not None else None
+        watched_ids, ignored_ids = await resilience.kept_while_down(
+            lambda: self._read_once("config", guild_id, lambda epoch: self._read_tracking_config(guild_id, epoch)), stale, "a server's tracking settings",
+        )
         return set(watched_ids), set(ignored_ids)
 
     async def _read_tracking_config(self, guild_id: int, epoch: Tuple[int, int]) -> Tuple[Set[int], Set[int]]:
@@ -1361,12 +1364,15 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             return messages, words
 
     async def get_keywords(self, guild_id: int) -> List[str]:
-        """Returns the server's keywords, sorted, as a copy. Every message asks, so they are kept, and read again once, like the tracking settings are."""
+        """Returns the server's keywords, sorted, as a copy. Every message asks, so they are kept, read again once and used past their time while the database can't be reached, like the tracking settings are."""
         kept = self._keywords_kept.get(guild_id)
         if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
             _touch(self._keywords_kept, guild_id)
             return list(kept[1])
-        return list(await self._read_once("keywords", guild_id, lambda epoch: self._read_keywords(guild_id, epoch)))
+        stale = kept[1] if kept is not None else None
+        return list(await resilience.kept_while_down(
+            lambda: self._read_once("keywords", guild_id, lambda epoch: self._read_keywords(guild_id, epoch)), stale, "a server's keywords",
+        ))
 
     async def _read_keywords(self, guild_id: int, epoch: Tuple[int, int]) -> List[str]:
         await self.ensure_connected()

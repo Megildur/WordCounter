@@ -993,10 +993,14 @@ class SwearJar(commands.Cog):
         return guild_id in self._forgotten or user_id in self._forgotten or (guild_id, user_id) in self._forgotten_pairs
 
     async def state(self, guild_id: int) -> JarState:
-        """Returns the server's JarState, reused for STATE_TTL seconds and built once for every message that asks while it is built. With the jar off the state has no matcher, which tells the listeners to stop early."""
+        """Returns the server's JarState, reused for STATE_TTL seconds and built once for every message that asks while it is built. With the jar off the state has no matcher, which tells the listeners to stop early. While the database can't be reached, the expired state is used instead (resilience.kept_while_down), so swears are still filtered and counted."""
         state = self.states.get(guild_id)
         if state is not None and time.monotonic() - state.loaded_at < STATE_TTL:
             return state
+        return await resilience.kept_while_down(lambda: self._shared_build(guild_id), state, "a server's swear jar settings")
+
+    async def _shared_build(self, guild_id: int) -> JarState:
+        """Builds the server's state once for everyone who asks while it is built."""
         building = self._building.get(guild_id)
         if building is None:
             building = asyncio.ensure_future(self._build_state(guild_id))
