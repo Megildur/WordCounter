@@ -1259,6 +1259,20 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             {int(uid): int(msgs) for uid, msgs in msg_out.rows},
         )
 
+    async def get_member_totals(self, guild_id: int) -> Tuple[Dict[int, int], Dict[int, int]]:
+        """Returns ({user_id: words}, {user_id: messages}) for everyone with a count above 0 in the server, in one round trip: the dashboard's former members list needs both for everyone."""
+        await self.ensure_connected()
+        await self.flush_activity()
+        async with self.db_session:
+            words_out, msg_out = await self.db.run_many([
+                ("SELECT user_id, count FROM server WHERE guild_id = ? AND count > 0", (guild_id,)),
+                ("SELECT user_id, messages FROM message_user WHERE guild_id = ? AND messages > 0", (guild_id,)),
+            ])
+        return (
+            {int(uid): int(count) for uid, count in words_out.rows},
+            {int(uid): int(msgs) for uid, msgs in msg_out.rows},
+        )
+
     async def get_leaderboard(self, metric: str, guild_id: int, channel_id: Optional[int] = None) -> List[Tuple[int, int]]:
         """Returns [(user_id, count)] with the biggest first, for the whole server or for one channel. Members with a count of 0 are left out. `metric` must be a key of LEADERBOARD_TABLES."""
         channel_table, user_table = LEADERBOARD_TABLES[metric]

@@ -288,6 +288,13 @@ async def test_database_batching() -> None:
         await cog._send_user_stats(press, member)
     check(calls == ["both"] and started == [[]], f"/stats user makes one stats read, the combined one ({calls})")
 
+    # 5c. the dashboard's former members: everyone's words and messages in 1 RT
+    db, lock = make_db(lambda sql, p: Outcome(1, [(7, 30)] if "FROM server" in sql else [(7, 4), (8, 1)], 0))
+    db.flush_activity = counted_flush
+    words_by, messages_by = await db.get_member_totals(1)
+    check(lock.sessions[-1].round_trips == 1 and words_by == {7: 30} and messages_by == {7: 4, 8: 1},
+          f"get_member_totals reads words and messages for the whole server in 1 RT ({lock.sessions[-1].round_trips})")
+
     db, lock = make_db(lambda sql, p: Outcome(1, [(100,)], 0))
     totals = await db.get_global_totals()
     check(lock.sessions[-1].round_trips == 1 and totals == (100, 100),

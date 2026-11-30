@@ -502,8 +502,11 @@ async def members(request: web.Request) -> web.Response:
     active_ids = {m.id for m in guild.members}
 
     if showing_former:
-        words = dict(await db.get_leaderboard("words", guild.id, None))
-        messages = dict(await db.get_leaderboard("messages", guild.id, None))
+        if hasattr(db, "get_member_totals"):
+            words, messages = await db.get_member_totals(guild.id)
+        else:
+            words = dict(await db.get_leaderboard("words", guild.id, None))
+            messages = dict(await db.get_leaderboard("messages", guild.id, None))
         former_ids = [uid for uid in words.keys() | messages.keys() if uid not in active_ids]
         entries = []
         for uid in former_ids:
