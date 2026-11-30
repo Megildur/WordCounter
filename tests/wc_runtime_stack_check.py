@@ -9,6 +9,7 @@ import os
 import pathlib
 import ssl
 import sys
+import time
 import types
 from unittest import mock
 
@@ -74,8 +75,14 @@ def runs():
         async def __aexit__(self, *exc):
             calls["closed"] = True
 
-        async def start(self, token):
+        def is_closed(self):
+            return False
+
+        async def login(self, token):
             calls["token"] = token
+
+        async def connect(self, *, reconnect):
+            calls["connected"] = reconnect
 
     def fake_run(coro, loop_factory=None):
         calls["factory"] = loop_factory
@@ -89,7 +96,7 @@ def runs():
     calls.clear()
     with mock.patch.object(runtime, "loop_factory", lambda: None):
         runtime.run_bot(Bot(), "token")
-    check(calls == {"entered": True, "token": "token", "closed": True}, f"run_bot starts the bot inside `async with bot`, which closes it ({calls})")
+    check(calls == {"entered": True, "token": "token", "connected": True, "closed": True}, f"run_bot logs in and connects (reconnect on) inside `async with bot`, which closes it ({calls})")
     for error in (KeyboardInterrupt, asyncio.CancelledError):
         def raising(coro, loop_factory=None, error=error):
             coro.close()
@@ -102,7 +109,8 @@ def runs():
                 quiet = False
         check(quiet, f"{error.__name__} out of the run ends it quietly")
     source = inspect.getsource(runtime.run_bot)
-    check('sys.platform != "win32"' in source and "add_signal_handler(signal.SIGTERM, _stop)" in source, "off Windows, SIGTERM cancels the run once, which closes the bot through `async with bot`")
+    check('sys.platform != "win32"' in source and "add_signal_handler(signal.SIGTERM, _stop)" in source and "add_signal_handler(signal.SIGINT, _stop)" in source, "off Windows, SIGTERM and SIGINT cancel the run once, which closes the bot through `async with bot`")
+    check("resilience.start_with_retry(bot, token, stop)" in source, "the run logs in through start_with_retry, with the stop event the signals set")
 
     # Simulate Linux SIGTERM firing twice: once during start() and again while close() is awaiting cleanup.
     handlers = {}
@@ -112,7 +120,10 @@ def runs():
         async def __aenter__(self):
             return self
 
-        async def start(self, token):
+        def is_closed(self):
+            return False
+
+        async def login(self, token):
             await asyncio.sleep(0)
             handlers[runtime.signal.SIGTERM]()
             await asyncio.sleep(10)
@@ -140,6 +151,43 @@ def runs():
     with mock.patch.object(runtime, "loop_factory", lambda: None), mock.patch.object(runtime.sys, "platform", "linux"), mock.patch.object(runtime.asyncio, "run", linux_run):
         runtime.run_bot(GracefulBot(), "token")
     check(state["closed"] and not state["cancelled_in_close"], f"a second SIGTERM during shutdown does not cancel bot.close() ({state})")
+
+    # A start that can't reach Discord waits between logins; SIGTERM or SIGINT in that wait ends the run at once and closes the bot.
+    for signame in ("SIGTERM", "SIGINT"):
+        handlers.clear()
+        offline = {"logins": 0, "closed": False, "stopping": None}
+
+        class OfflineBot:
+            stopping = None
+
+            async def __aenter__(self):
+                return self
+
+            def is_closed(self):
+                return False
+
+            async def login(self, token):
+                offline["logins"] += 1
+                if offline["logins"] == 1:
+                    asyncio.get_running_loop().call_later(0.05, handlers[getattr(runtime.signal, signame)])
+                raise aiohttp.ClientConnectionError("Cannot connect to host discord.com")
+
+            @property
+            def http(self):
+                class Http:
+                    async def close(self):
+                        pass
+                return Http()
+
+            async def __aexit__(self, *exc):
+                offline["closed"] = True
+                offline["stopping"] = self.stopping.is_set()
+
+        began = time.monotonic()
+        with mock.patch.object(runtime, "loop_factory", lambda: None), mock.patch.object(runtime.sys, "platform", "linux"), mock.patch.object(runtime.asyncio, "run", linux_run), mock.patch.object(runtime.resilience.Backoff, "next_delay", lambda self: 30.0):
+            runtime.run_bot(OfflineBot(), "token")
+        took = time.monotonic() - began
+        check(offline["closed"] and offline["stopping"] and offline["logins"] == 1 and took < 5.0, f"{signame} during a 30 s wait between logins ends the run at once and closes the bot ({took:.2f} s, {offline})")
     check(
         config._parse_pool_max("") == 8
         and config._parse_pool_max("--5") == 8
@@ -249,7 +297,7 @@ async def tls_pools():
             try:
                 got = await M.create_pool()
                 error = None
-            except ConnectionError as raised:
+            except RuntimeError as raised:
                 got, error = None, raised
         check(isinstance(given.get("ssl"), ssl.SSLContext), "a TLS mode passes its context to every connection the pool opens")
         if cipher:

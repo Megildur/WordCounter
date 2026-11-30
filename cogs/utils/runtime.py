@@ -1,6 +1,6 @@
 """How the bot's process runs: the event loop it runs on, the run itself, and the TLS settings for the MySQL connections. Botzilla's Source/Utils/Runtime.py does the same jobs under the same names.
 
-`run_bot` is what `discord.Client.run` does with `log_handler=None` (logging stays as main.py set it up), except that it runs on uvloop's event loop where uvloop is installed (Linux, unless UVLOOP=0) and that SIGTERM closes the bot as cleanly as Ctrl+C does. It never calls `uvloop.install()`, which Python 3.14 deprecates along with event loop policies; the loop is passed to `asyncio.run` as its `loop_factory`.
+`run_bot` is what `discord.Client.run` does with `log_handler=None` (logging stays as main.py set it up), except that it runs on uvloop's event loop where uvloop is installed (Linux, unless UVLOOP=0), that a login that can't reach Discord is tried again (resilience.start_with_retry), and that SIGTERM and SIGINT stop the bot cleanly, even in the middle of a wait for the internet or the database. It never calls `uvloop.install()`, which Python 3.14 deprecates along with event loop policies; the loop is passed to `asyncio.run` as its `loop_factory`.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ import signal
 import ssl
 import sys
 from typing import Any, Callable, Optional
+
+from cogs.utils import resilience
 
 log = logging.getLogger(__name__)
 
@@ -30,24 +32,25 @@ def loop_factory(platform: Optional[str] = None) -> Optional[Callable[[], asynci
 
 
 def run_bot(bot: Any, token: str) -> None:
-    """Starts the bot and runs it until it is closed, on the loop `loop_factory` picks. Ctrl+C ends it quietly once `async with bot` has closed it, as discord.Client.run does, and SIGTERM (what a host sends to stop a process) cancels the run the same way, so the bot closes and saves what it holds in memory instead of dying mid-write."""
+    """Starts the bot and runs it until it is closed, on the loop `loop_factory` picks. The login is tried again while Discord can't be reached, and a wrong token ends the run (resilience.start_with_retry). Off Windows, SIGTERM (what a host sends to stop a process) and SIGINT (Ctrl+C, or a panel's stop) set `bot.stopping` and cancel the run, so a start that is waiting for the internet or the database stops at once and `async with bot` closes the bot, saving what it holds in memory instead of dying mid-write. On Windows, Ctrl+C ends it the same way through KeyboardInterrupt."""
     factory = loop_factory()
 
     async def runner() -> None:
+        stop = bot.stopping = asyncio.Event()
         if sys.platform != "win32":
             main = asyncio.current_task()
-            stopping = False
 
             def _stop() -> None:
-                # A second SIGTERM while `async with bot` is closing must not cancel the final flush or pool drain.
-                nonlocal stopping
-                if not stopping:
-                    stopping = True
+                # Only the first signal acts: a second one while `async with bot` is closing must not cancel the final flush or pool drain.
+                if not stop.is_set():
+                    stop.set()
                     main.cancel()
 
-            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, _stop)
+            loop = asyncio.get_running_loop()
+            loop.add_signal_handler(signal.SIGTERM, _stop)
+            loop.add_signal_handler(signal.SIGINT, _stop)
         async with bot:
-            await bot.start(token)
+            await resilience.start_with_retry(bot, token, stop)
 
     log.info("Start-up: running on %s", "uvloop" if factory is not None else "asyncio's own event loop")
     try:
@@ -87,5 +90,6 @@ async def require_tls(connection: Any) -> None:
     if isinstance(cipher, (bytes, bytearray)):
         cipher = cipher.decode()
     if not cipher:
-        raise ConnectionError("MYSQL_SSL_MODE asks for TLS, but the MySQL connection isn't encrypted")
+        # RuntimeError, not ConnectionError, which would read as a network that is down and be tried again forever.
+        raise RuntimeError("MYSQL_SSL_MODE asks for TLS, but the MySQL connection isn't encrypted")
     log.info("Start-up: the database connection is encrypted (%s)", cipher)

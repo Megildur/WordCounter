@@ -106,6 +106,10 @@ def _took(seconds: float) -> str:
     return f"{seconds:.0f} s" if seconds < 120 else f"{seconds / 60:.0f} min"
 
 
+def _failures(count: int) -> str:
+    return "1 failure" if count == 1 else f"{count:,} failures"
+
+
 class Backoff:
     """The waits between tries: the first is up to `base` seconds, each one after up to `factor` times longer, never more than `cap`. Each wait is a random point between half of that and all of it (jitter), so many tries that failed together don't all try again together. `reset()` starts over after a try worked."""
 
@@ -176,7 +180,7 @@ class OutageTracker:
         self.failures += 1
         if now - self._summary_at >= self.summary_every:
             self._summary_at = now
-            self._log.warning("Outage: %s still can't be reached after %s (%d failures; the latest: %s)", self.label, _took(now - self.started_at), self.failures, self.last_error)
+            self._log.warning("Outage: %s still can't be reached after %s (%s; the latest: %s)", self.label, _took(now - self.started_at), _failures(self.failures), self.last_error)
         return False
 
     def record_recovery(self) -> bool:
@@ -187,7 +191,7 @@ class OutageTracker:
         return True
 
     def _end(self, how: str) -> None:
-        self._log.info("Outage over: %s is back after %s, %s (%d failures counted)", self.label, _took(clock() - self.started_at), how, self.failures)
+        self._log.info("Outage over: %s is back after %s, %s (%s counted)", self.label, _took(clock() - self.started_at), how, _failures(self.failures))
         self._offline = False
         self.failures = 0
 

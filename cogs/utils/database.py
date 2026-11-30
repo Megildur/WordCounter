@@ -376,6 +376,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self.db_session = SessionPool(self)
         # Opening the pool is done once even when several blocks ask for it at the same moment.
         self._connect_lock = asyncio.Lock()
+        # Set while main.py's start-up waits for the database, so a website request meanwhile fails at once (ensure_connected) instead of waiting with it.
+        self.waiting_at_start = False
         # Writes to the counter tables, one at a time (see the class docstring). It is taken after a server's lock, never before.
         self._flush_lock = asyncio.Lock()
         # One lock per server, alive while it is held or waited for (never pruned by `locked()`, which is also false between a release and the next waiter running).
@@ -433,8 +435,10 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block."""
+        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), it raises ConnectionError at once instead of waiting with it."""
         if self.pool is None:
+            if self.waiting_at_start:
+                raise ConnectionError("the database isn't connected yet")
             await self.connect()
 
     async def close(self) -> None:
