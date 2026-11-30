@@ -123,6 +123,14 @@ class Refused(web.HTTPForbidden):
     """Raised for a 403 that has nothing to do with a ban, such as a form sent from another site. Its text is shown to the person."""
 
 
+class Unavailable(Exception):
+    """Raised by `site_middleware` for a page that acts for someone whose valid session couldn't be checked because the database didn't answer. It becomes a 503 that keeps the cookie, instead of a redirect to log in again (which would loop through Discord, whose login also needs the database)."""
+
+
+# The private pages that answer 503 while a signed-in person's session can't be checked. Logging out still works then: it reads the cookie and deletes it whatever the database says.
+SESSION_NEEDED_PATHS = ("/dashboard", "/login", "/callback")
+
+
 class RateLimit:
     """Allows `limit` requests per `window` seconds for each key, using bounded LRU eviction so memory stays capped without failing open under key floods."""
     def __init__(self, limit: int, window: float, max_keys: int = 20_000) -> None:
@@ -659,6 +667,10 @@ def origin_allowed(request: web.Request) -> bool:
     return ORIGIN_SECRET_MODE != "enforce"
 
 
+async def _session_unchecked(request: web.Request) -> web.StreamResponse:
+    raise Unavailable()
+
+
 @web.middleware
 async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     if not origin_allowed(request):
@@ -676,7 +688,9 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         return response
     if is_private(request.path):
         # These pages act for the signed-in person, so their session has to still exist (it is ended by logging out, by "sign out everywhere", by a data deletion and by a ban). It is kept in memory for a little while, so this isn't a database read on every click.
-        request["user"], request["session_ended"] = await auth.check_session(request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE))
+        request["user"], request["session_ended"], unchecked = await auth.check_session(request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE))
+        if unchecked and _under(request.path, *SESSION_NEEDED_PATHS):
+            handler = _session_unchecked
     # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
     try:
         response = await handler(request)
@@ -692,6 +706,11 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     except web.HTTPTooManyRequests as slow:
         response = error_page(request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again.")
         response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
+    except Unavailable:
+        # The cookie is still good, so the header shows the person signed in; nothing on this page acts for them.
+        request["user"] = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
+        response = error_page(request, 503, "Try again in a moment", "WordCounter's database didn't answer, so we couldn't check your sign-in. You're still signed in: refresh the page in a moment.")
+        response.headers["Retry-After"] = "30"
     except web.HTTPServiceUnavailable:
         response = error_page(request, 503, "Try again in a moment", "Discord didn't answer in time, so we couldn't check your server access. Try refreshing the page.")
     except web.HTTPRedirection as moved:

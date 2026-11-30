@@ -1,4 +1,4 @@
-r"""Checks for WordCounter web site_middleware: safe 500 handling, MultiDict redirect headers, HEAD answers never compressed, and Cancellation propagation.
+r"""Checks for WordCounter web site_middleware: safe 500 handling, MultiDict redirect headers, HEAD answers never compressed, a 503 that keeps the cookie when the database can't check a session, and Cancellation propagation.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_middleware_check.py
@@ -118,6 +118,27 @@ async def main() -> None:
             check(status == 200 and encoding is None, f"HEAD {path} answers 200 uncompressed ({status}, {encoding})")
             resp = await client.get(path, headers={"Accept-Encoding": "gzip"})
             check(resp.status == 200 and resp.headers.get("Content-Encoding") == "gzip", f"GET {path} is still compressed ({resp.status}, {resp.headers.get('Content-Encoding')})")
+
+    # 4c. The database is down: a signed-in person's private page is a 503 that keeps the cookie, never a redirect to log in again (which would loop through Discord); without a cookie the database isn't asked
+    from asyncmy import errors as mysql_errors
+
+    down = make_bot()
+    down.db.web_session_user = mock.AsyncMock(side_effect=mysql_errors.OperationalError(2003, "Can't connect to MySQL server"))
+    async with TestClient(TestServer(wc_web.create_app(down))) as client3:
+        for path in ("/dashboard", "/dashboard/123", "/login"):
+            resp = await client3.get(path, headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
+            body = await resp.text()
+            cookies = resp.headers.getall("Set-Cookie", [])
+            check(resp.status == 503 and "Location" not in resp.headers and not any(c.startswith(f"{auth.SESSION_COOKIE}=") for c in cookies),
+                  f"{path} with a valid cookie while the database is down is a 503 that keeps the cookie ({resp.status}, {resp.headers.get('Location')})")
+            check("database didn" in body and resp.headers.get("Retry-After") == "30" and resp.headers.get("Cache-Control") == "no-store",
+                  f"{path}'s 503 says the database didn't answer, with Retry-After and no-store")
+            check(resp.headers.get("Content-Security-Policy") == core.SECURITY_HEADERS["Content-Security-Policy"] and "<script" not in body,
+                  f"{path}'s 503 keeps the zero-JS CSP (script-src 'none') and has no script")
+        asked = down.db.web_session_user.await_count
+        resp = await client3.get("/dashboard", allow_redirects=False)
+        check(resp.status == 302 and resp.headers.get("Location", "").startswith("/login") and down.db.web_session_user.await_count == asked,
+              f"/dashboard without a cookie still goes to /login and the database isn't asked ({resp.status})")
 
     # 5. asyncio.CancelledError propagates instead of being swallowed into a 500
     fake_req = types.SimpleNamespace(
