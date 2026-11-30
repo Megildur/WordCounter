@@ -258,12 +258,10 @@ class JarTopPaginator(ButtonPaginator):
     def extra_rows(self) -> List[discord.ui.ActionRow]:
         return tab_rows(TOP_TABS, self.kind, self._switch_to)
 
-    async def update_page(self, interaction: discord.Interaction) -> None:
+    async def acknowledge_press(self, interaction: discord.Interaction) -> None:
         # Reading the ranking and the names can take longer than the 3 seconds Discord gives a press, so it is answered first and the message is edited afterwards.
         if not interaction.response.is_done():
             await acknowledge(interaction, "a swear jar leaderboard press")
-        async with self._update_lock:
-            await self._apply_page(interaction)
 
     def _switch_to(self, kind: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:

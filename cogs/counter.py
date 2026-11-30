@@ -113,8 +113,7 @@ class UserStatsPaginator(ButtonPaginator):
             )
 
         async def on_select(interaction: discord.Interaction) -> None:
-            self.current_page = int(select.values[0])
-            await self.update_page(interaction)
+            await self.go_to(interaction, int(select.values[0]))
 
         select.callback = on_select
         return [discord.ui.ActionRow(select)]

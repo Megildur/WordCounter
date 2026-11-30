@@ -657,12 +657,10 @@ class LeaderboardPaginator(ButtonPaginator):
             kwargs["files"] = [cards.picture_file(self.podium, cards.PODIUM_FILE)]
         return kwargs
 
-    async def update_page(self, interaction: discord.Interaction) -> None:
+    async def acknowledge_press(self, interaction: discord.Interaction) -> None:
         # Name lookups and the podium can run past 3 seconds, so answer the click first and edit the message afterwards.
         if not interaction.response.is_done():
             await acknowledge(interaction, "a leaderboard button press")
-        async with self._update_lock:
-            await self._apply_page(interaction)
 
     async def format_page(self, chunk: List) -> discord.ui.Container:
         where = self.channel.mention if self.channel else "this server"
