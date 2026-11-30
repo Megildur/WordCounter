@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, SUCCESS_COLOR, can_attach, create_v2_container, create_v2_view, error_view, is_member_timed_out, make_button
+from cogs.utils.components import ATTACH_FILES_NEEDED, BRAND_COLOR, SUCCESS_COLOR, can_attach, create_v2_container, create_v2_view, error_view, is_member_timed_out, make_button
 from cogs.utils.config import BOTZILLA_URL, PRIVACY_URL, SITE_URL, SUPPORT_EMAIL, SUPPORT_URL, TERMS_URL, invite_url
 from cogs.utils.jar import SPAM_NOTE
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
@@ -355,7 +355,7 @@ class HelpCog(commands.Cog, name="Help"):
         extras={
             "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with for everyone and for server staff. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately. When WordCounter joins a server, it posts a welcome with the same banner in the server's system channel, or the first channel where it can attach a picture, pointing staff to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
             "bot_perms": (
-                "Attach Files, for the banner"
+                "Attach Files, for the banner (a private reply is tried without it)"
             ),
         },
     )
@@ -363,12 +363,17 @@ class HelpCog(commands.Cog, name="Help"):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.describe(ephemeral="Only show the help menu to you (default: no)")
     async def help_command(self, interaction: discord.Interaction, ephemeral: bool = False) -> None:
-        # can_attach answers the interaction itself when it fails, so it runs before the first reply is sent. Nothing is deferred, so the reply can be private.
-        if not await can_attach(interaction, "Can't show the help here"):
+        # can_attach answers the interaction itself when it fails, so it runs before the first reply is sent. Nothing is deferred, so the reply can be private. A private reply isn't checked first: it is tried, and only Discord refusing it (403) gets the same explanation, so a channel where WordCounter can't post files doesn't turn away a guide only the user sees.
+        if not ephemeral and not await can_attach(interaction, "Can't show the help here"):
             return
-        await help_paginator(self.bot, interaction.user.id).start(
-            interaction, ephemeral=ephemeral, file=picture_file(HELP_BANNER), allowed_mentions=NO_PINGS,
-        )
+        try:
+            await help_paginator(self.bot, interaction.user.id).start(
+                interaction, ephemeral=ephemeral, file=picture_file(HELP_BANNER), allowed_mentions=NO_PINGS,
+            )
+        except discord.Forbidden:
+            if not ephemeral or interaction.response.is_done():
+                raise
+            await interaction.response.send_message(view=error_view(ATTACH_FILES_NEEDED, title="Can't show the help here"), ephemeral=True)
 
     @app_commands.command(
         name="ad",

@@ -388,7 +388,45 @@ async def ad_posts_standalone():
     check(H.HelpCog.ad_command.name == "ad" and H.HelpCog.ad_command.extras["details"] == H.AD_DETAILS, "the command is named /ad and its details are the AD_DETAILS text")
 
 
+async def help_without_attach_files():
+    """/help without Attach Files: a private one is tried and sent with its banner, one Discord refuses (403) gets the Attach Files explanation privately, and a public one is turned away before anything is sent."""
+
+    class Press(Interaction):
+        def __init__(self, refuse=False, **kw):
+            super().__init__(**kw)
+            self.refuse = refuse
+
+        async def _send_message(self, **kw):
+            if self.refuse and kw.get("file") is not None:
+                raise discord.Forbidden(types.SimpleNamespace(status=403, reason="Forbidden"), {"code": 50013, "message": "Missing Permissions"})
+            self.messages.append(kw)
+
+        async def original_response(self):
+            return None
+
+    cog = H.HelpCog(types.SimpleNamespace(user=types.SimpleNamespace(id=99), application_id=99))
+    # The paginator sends to anything that is a discord.Interaction, so the stand-in press counts as one here.
+    stand_in = mock.patch.object(discord, "Interaction", (discord.Interaction, Press))
+    stand_in.start()
+    sent = Press(attach=False)
+    await H.HelpCog.help_command.callback(cog, sent, ephemeral=True)
+    first = sent.messages[0] if sent.messages else {}
+    check(len(sent.messages) == 1 and first.get("ephemeral") is True and first.get("file") is not None, f"a private /help without Attach Files is sent with its banner ({[sorted(m) for m in sent.messages]})")
+
+    refused = Press(refuse=True, attach=False)
+    await H.HelpCog.help_command.callback(cog, refused, ephemeral=True)
+    reply = refused.messages[0] if refused.messages else {}
+    check(len(refused.messages) == 1 and reply.get("ephemeral") is True and reply.get("file") is None and "Attach Files" in texts(reply["view"]), "a private /help that Discord refuses gets the Attach Files explanation privately")
+
+    public = Press(attach=False)
+    await H.HelpCog.help_command.callback(cog, public, ephemeral=False)
+    answer = public.messages[0] if public.messages else {}
+    stand_in.stop()
+    check(len(public.messages) == 1 and answer.get("file") is None and "Attach Files" in texts(answer["view"]), "a public /help without Attach Files is turned away before anything is sent")
+
+
 async def main():
+    await help_without_attach_files()
     await owner_commands_are_private()
     await extensions_listed_off_the_loop()
     await export_is_private_by_default()
