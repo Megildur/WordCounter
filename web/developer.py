@@ -1,6 +1,6 @@
 """The developer's profile card on the home page.
 
-Fetches the developer's Discord user, cached for an hour, and reads their status and activity from a server the bot shares with them. It falls back to fixed text and a local avatar when Discord has nothing.
+Fetches the developer's Discord user, cached for an hour (a failed fetch is tried again after a minute), and reads their status and activity from a server the bot shares with them. It falls back to fixed text and a local avatar when Discord has nothing.
 """
 
 from __future__ import annotations
@@ -15,25 +15,31 @@ FALLBACK_AVATAR = "/static/img/developer.webp"
 DEFAULT_STATUS = "Creator of WordCounter and Botzilla. Building custom Discord bots."
 STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "Do not disturb", "offline": "Offline"}
 PROFILE_TTL = 60 * 60
+# How soon a fetch that failed or found nobody is tried again, so a start during a Discord outage doesn't leave the card on its fallback for an hour.
+FAILURE_TTL = 60
 FETCH_TIMEOUT = 3
 
-# The last fetched user and the monotonic time of the last attempt. -inf means never, so the first page view fetches.
-_cache: Dict[str, Any] = {"user": None, "at": float("-inf")}
+# The last fetched user, the monotonic time of the last attempt (-inf means never, so the first page view fetches) and whether that attempt found the user.
+_cache: Dict[str, Any] = {"user": None, "at": float("-inf"), "found": False}
 
 
 async def _profile_user(bot) -> Optional[discord.User]:
-    """Returns the developer's Discord user, fetched at most once per PROFILE_TTL, or None until a fetch has worked.
+    """Returns the developer's Discord user, fetched at most once per PROFILE_TTL after a fetch that worked and once per FAILURE_TTL after one that didn't, or None until a fetch has worked (a failed fetch keeps the user found before).
 
     The time is stamped before the fetch, so a slow or failing Discord isn't tried again on every page view. The fetch gets FETCH_TIMEOUT seconds, so the home page never waits long.
     """
     fetch_user = getattr(bot, "fetch_user", None)
-    if fetch_user is None or time.monotonic() - _cache["at"] < PROFILE_TTL:
+    wait = PROFILE_TTL if _cache["found"] else FAILURE_TTL
+    if fetch_user is None or time.monotonic() - _cache["at"] < wait:
         return _cache["user"]
     _cache["at"] = time.monotonic()
+    _cache["found"] = False
     try:
-        _cache["user"] = await asyncio.wait_for(fetch_user(DEVELOPER_ID), FETCH_TIMEOUT)
+        user = await asyncio.wait_for(fetch_user(DEVELOPER_ID), FETCH_TIMEOUT)
     except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientError, OSError):
-        pass
+        user = None
+    if user is not None:
+        _cache["user"], _cache["found"] = user, True
     return _cache["user"]
 
 
