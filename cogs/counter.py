@@ -185,7 +185,7 @@ class Counter(commands.Cog):
         if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE))
             return
-        overall = await self.bot.db.get_user_full_stats(interaction.guild_id, user.id)
+        overall, months = await self.bot.db.get_user_stats_with_monthly(interaction.guild_id, user.id)
         if not any(overall):
             await private_followup(
                 interaction,
@@ -193,7 +193,6 @@ class Counter(commands.Cog):
             )
             return
 
-        months = await self.bot.db.get_user_monthly_breakdown(interaction.guild_id, user.id)
         words, messages, attachments, emojis, _ = overall
         # Pillow drawing blocks, so it runs in a thread to keep the bot's event loop free.
         picture = await asyncio.to_thread(

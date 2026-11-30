@@ -327,6 +327,36 @@ class _Planned:
         self.statements.extend(sql_batch.many_rows(sql, list(rows), mark="?"))
 
 
+# One member's totals in a server, as `get_user_full_stats` returns them: words, messages, attachments, emojis, then (keyword, count) pairs. Each takes (guild_id, user_id).
+USER_TOTALS_SQL = (
+    "SELECT count FROM server WHERE guild_id = ? AND user_id = ?",
+    "SELECT messages FROM message_user WHERE guild_id = ? AND user_id = ?",
+    "SELECT count FROM attachments_users WHERE guild_id = ? AND user_id = ?",
+    "SELECT count FROM emojis_users WHERE guild_id = ? AND user_id = ?",
+    "SELECT keyword, count FROM keyword_user WHERE guild_id = ? AND user_id = ? AND count > 0",
+)
+# One member's monthly rows and monthly keyword rows, which `_build_monthly_breakdown` puts together. Each takes (guild_id, user_id).
+USER_MONTHS_SQL = (
+    """
+    SELECT year, month, channel_id, words, messages, attachments, emojis
+    FROM monthly_user_stats
+    WHERE guild_id = ? AND user_id = ?
+    ORDER BY year DESC, month DESC, words DESC
+    """,
+    """
+    SELECT year, month, channel_id, keyword, count
+    FROM monthly_user_keywords
+    WHERE guild_id = ? AND user_id = ? AND count > 0
+    """,
+)
+
+
+def _user_totals(outcomes: Sequence[sql_batch.Outcome]) -> Tuple[int, int, int, int, List[Tuple[str, int]]]:
+    """The answers to USER_TOTALS_SQL as (words, messages, attachments, emojis, keywords), with 0 for a member with no row."""
+    words, messages, attachments, emojis = (out.rows[0][0] if out.rows and out.rows[0][0] is not None else 0 for out in outcomes[:4])
+    return words, messages, attachments, emojis, outcomes[4].rows
+
+
 class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries):
     """The bot's database, available as `bot.db`.
 
@@ -1371,18 +1401,17 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         params = (guild_id, user_id)
         await self.flush_activity()
         async with self.db_session:
-            words_out, msg_out, att_out, emoji_out, kw_out = await self.db.run_many([
-                ("SELECT count FROM server WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT messages FROM message_user WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT count FROM attachments_users WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT count FROM emojis_users WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT keyword, count FROM keyword_user WHERE guild_id = ? AND user_id = ? AND count > 0", params),
-            ])
-        words = words_out.rows[0][0] if words_out.rows and words_out.rows[0][0] is not None else 0
-        messages = msg_out.rows[0][0] if msg_out.rows and msg_out.rows[0][0] is not None else 0
-        attachments = att_out.rows[0][0] if att_out.rows and att_out.rows[0][0] is not None else 0
-        emojis = emoji_out.rows[0][0] if emoji_out.rows and emoji_out.rows[0][0] is not None else 0
-        return words, messages, attachments, emojis, kw_out.rows
+            outcomes = await self.db.run_many([(sql, params) for sql in USER_TOTALS_SQL])
+        return _user_totals(outcomes)
+
+    async def get_user_stats_with_monthly(self, guild_id: int, user_id: int) -> Tuple[Tuple[int, int, int, int, List[Tuple[str, int]]], List[Dict[str, Any]]]:
+        """Returns what `get_user_full_stats` and `get_user_monthly_breakdown` return, together, after one write of the waiting counts and in one round trip: /stats user shows both."""
+        await self.ensure_connected()
+        params = (guild_id, user_id)
+        await self.flush_activity()
+        async with self.db_session:
+            outcomes = await self.db.run_many([(sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL)])
+        return _user_totals(outcomes), self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
 
     async def reset_counts(self, guild_id: int, user_id: Optional[int] = None, channel_id: Optional[int] = None) -> None:
         """Clears counts for the whole server, one member, one channel, or one member in one channel, and records a reset marker. Settings, the keyword list and the analyzed flags are kept."""
@@ -1504,19 +1533,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await self.ensure_connected()
         await self.flush_activity()
         async with self.db_session:
-            stats, keywords = await self.db.run_many([
-                ("""
-                SELECT year, month, channel_id, words, messages, attachments, emojis
-                FROM monthly_user_stats
-                WHERE guild_id = ? AND user_id = ?
-                ORDER BY year DESC, month DESC, words DESC
-                """, (guild_id, user_id)),
-                ("""
-                SELECT year, month, channel_id, keyword, count
-                FROM monthly_user_keywords
-                WHERE guild_id = ? AND user_id = ? AND count > 0
-                """, (guild_id, user_id)),
-            ])
+            stats, keywords = await self.db.run_many([(sql, (guild_id, user_id)) for sql in USER_MONTHS_SQL])
         return self._build_monthly_breakdown(stats.rows, keywords.rows)
 
     @staticmethod
@@ -1574,22 +1591,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await self.ensure_connected()
         params = (guild_id, user_id)
         statements: List[Tuple[str, Sequence[Any]]] = [
-            ("SELECT count FROM server WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT messages FROM message_user WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT count FROM attachments_users WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT count FROM emojis_users WHERE guild_id = ? AND user_id = ?", params),
-            ("SELECT keyword, count FROM keyword_user WHERE guild_id = ? AND user_id = ? AND count > 0", params),
-            ("""
-            SELECT year, month, channel_id, words, messages, attachments, emojis
-            FROM monthly_user_stats
-            WHERE guild_id = ? AND user_id = ?
-            ORDER BY year DESC, month DESC, words DESC
-            """, params),
-            ("""
-            SELECT year, month, channel_id, keyword, count
-            FROM monthly_user_keywords
-            WHERE guild_id = ? AND user_id = ? AND count > 0
-            """, params),
+            *((sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL)),
             (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)),
             ("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?", params),
             ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", params),
@@ -1607,11 +1609,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         def _val(out) -> int:
             return out.rows[0][0] if out.rows and out.rows[0][0] is not None else 0
 
-        words = _val(outcomes[0])
-        messages = _val(outcomes[1])
-        attachments = _val(outcomes[2])
-        emojis = _val(outcomes[3])
-        keywords = outcomes[4].rows
+        full_stats = _user_totals(outcomes)
         months = self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
 
         jar_settings_rows = outcomes[7].rows
@@ -1639,7 +1637,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if include_analyzed:
             analyzed = bool(outcomes[idx].rows)
         return {
-            "full_stats": (words, messages, attachments, emojis, keywords),
+            "full_stats": full_stats,
             "months": months,
             "jar_settings": jar_settings,
             "jar_member": jar_member,

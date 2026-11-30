@@ -4,6 +4,7 @@ import decimal
 import os
 import sys
 import types
+from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 from cogs import swear_jar as J
@@ -222,6 +223,70 @@ async def test_database_batching() -> None:
     res = await db.get_user_full_stats(1, 2)
     check(lock.sessions[-1].round_trips == 1 and res == (42, 42, 42, 42, [("hi", 3)]),
           f"get_user_full_stats runs in 1 RT ({lock.sessions[-1].round_trips})")
+
+    # 5b. /stats user: the totals and the months after one flush, in 1 RT, the same answers as the two reads it replaces
+    def user_handler(sql, params):
+        if "FROM keyword_user" in sql:
+            return Outcome(1, [("hi", 3)], 0)
+        if "FROM monthly_user_stats" in sql:
+            return Outcome(1, [(2026, 11, 55, 40, 4, 1, 0), (2026, 10, 55, 2, 1, 0, 0)], 0)
+        if "FROM monthly_user_keywords" in sql:
+            return Outcome(1, [(2026, 11, 55, "hi", 3)], 0)
+        return Outcome(1, [(42,)], 0)
+
+    db, lock = make_db(user_handler)
+    flushes = []
+
+    async def counted_flush():
+        flushes.append(1)
+
+    db.flush_activity = counted_flush
+    both = await db.get_user_stats_with_monthly(1, 2)
+    one_trip = lock.sessions[-1].round_trips
+    apart = (await db.get_user_full_stats(1, 2), await db.get_user_monthly_breakdown(1, 2))
+    check(one_trip == 1 and len(flushes) == 3 and both == apart and both[1][0]["keywords"] == {"hi": 3},
+          f"get_user_stats_with_monthly reads totals and months in 1 RT after 1 flush, matching the separate reads ({one_trip} RTs)")
+
+    from cogs import counter as C
+    calls = []
+
+    class StatsDb:
+        async def has_tracking_enabled(self, guild_id):
+            return True
+
+        async def get_user_stats_with_monthly(self, guild_id, user_id):
+            calls.append("both")
+            return (5, 1, 0, 0, []), []
+
+        async def get_user_full_stats(self, guild_id, user_id):
+            calls.append("totals")
+            return (5, 1, 0, 0, [])
+
+        async def get_user_monthly_breakdown(self, guild_id, user_id):
+            calls.append("months")
+            return []
+
+    started = []
+
+    async def fake_start(self, interaction, **kwargs):
+        started.append(self.months)
+
+    async def deferred(**kwargs):
+        pass
+
+    async def fake_avatar(*args):
+        return None
+
+    press = types.SimpleNamespace(
+        guild_id=1, guild=types.SimpleNamespace(name="Lab"), user=types.SimpleNamespace(id=2),
+        app_permissions=types.SimpleNamespace(attach_files=True), response=types.SimpleNamespace(defer=deferred),
+    )
+    member = types.SimpleNamespace(id=2, bot=False, display_name="Ann")
+    cog = C.Counter.__new__(C.Counter)
+    cog.bot = types.SimpleNamespace(db=StatsDb())
+    with mock.patch.object(C.UserStatsPaginator, "start", fake_start), mock.patch.object(C.cards, "avatar", fake_avatar), mock.patch.object(C.cards, "stats_card", lambda *a: b""), mock.patch.object(C.cards, "picture_file", lambda *a: None):
+        await cog._send_user_stats(press, member)
+    check(calls == ["both"] and started == [[]], f"/stats user makes one stats read, the combined one ({calls})")
 
     db, lock = make_db(lambda sql, p: Outcome(1, [(100,)], 0))
     totals = await db.get_global_totals()
