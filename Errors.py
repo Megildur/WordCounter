@@ -17,6 +17,7 @@ from discord.ui import ActionRow, Container, LayoutView, Modal, Separator, TextD
 from discord.ui.view import BaseView
 from cogs.utils.components import ERROR_COLOR, NEUTRAL_COLOR, AuthorOnlyView, error_view, is_member_timed_out, make_button
 from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger("Errors")
 
@@ -194,7 +195,7 @@ async def handle_interaction_error(interaction: discord.Interaction, error: Base
             await interaction.followup.send(view=view, ephemeral=True)
         else:
             await interaction.response.send_message(view=view, ephemeral=True)
-    except discord.HTTPException as send_error:
+    except DISCORD_REST_ERRORS as send_error:
         log.warning("Could not show the error to the user: %s", send_error)
 
 

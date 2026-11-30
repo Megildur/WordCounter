@@ -9,6 +9,7 @@ from discord.ext import commands
 from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, safe_name
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 
 async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
@@ -17,7 +18,7 @@ async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
     if owner is None and guild.owner_id:
         try:
             owner = await bot.fetch_user(guild.owner_id)
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             return "Unknown"
     return (owner.global_name or owner.name) if owner else "Unknown"
 

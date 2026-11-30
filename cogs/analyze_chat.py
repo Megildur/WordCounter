@@ -43,6 +43,7 @@ from cogs.utils.components import (
 from cogs.utils.counting import MessageStats
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -325,7 +326,7 @@ class ChannelScope:
         if channel_id not in self.thread_parents and self.guild.get_channel_or_thread(channel_id) is None:
             try:
                 channel = await self.guild.fetch_channel(channel_id)
-            except discord.HTTPException:
+            except DISCORD_REST_ERRORS:
                 channel = None
             if isinstance(channel, discord.Thread):
                 self.thread_parents[channel_id] = channel.parent_id
@@ -359,13 +360,13 @@ class StatusMessage:
             try:
                 await self.message.edit(view=view)
                 return
-            except discord.HTTPException as exc:
+            except DISCORD_REST_ERRORS as exc:
                 error = exc
         if self.interaction is not None:
             try:
                 await self.interaction.edit_original_response(view=view)
                 return
-            except discord.HTTPException as exc:
+            except DISCORD_REST_ERRORS as exc:
                 error = exc
         if error is not None:
             log.warning("Could not update analysis status message: %s", error)
@@ -1029,7 +1030,7 @@ class AnalyzeChat(commands.Cog):
         threads: Dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
         try:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
-        except discord.HTTPException as error:
+        except DISCORD_REST_ERRORS as error:
             log.warning("Could not list active threads in guild %s: %s", guild.id, error)
 
         for parent in parents:
@@ -1041,7 +1042,7 @@ class AnalyzeChat(commands.Cog):
                 try:
                     async for thread in parent.archived_threads(limit=None, **options):
                         threads[thread.id] = thread
-                except discord.HTTPException as error:
+                except DISCORD_REST_ERRORS as error:
                     log.warning("Could not list archived threads in channel %s: %s", parent.id, error)
 
         targets.extend(thread for thread in threads.values() if scope.check(thread)[0] and can_read(thread, me))

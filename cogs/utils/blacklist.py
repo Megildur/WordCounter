@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterator, Optional, Sequence, Set, Tuple
 import discord
 from cogs.utils.components import ERROR_COLOR, create_v2_view
 from cogs.utils.config import SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -131,7 +132,7 @@ async def _refuse(interaction: discord.Interaction, kind: str) -> None:
             await interaction.response.autocomplete([])
         else:
             await interaction.response.send_message(view=banned_view(kind), ephemeral=True)
-    except discord.HTTPException as error:
+    except DISCORD_REST_ERRORS as error:
         log.debug("Could not answer a blacklisted interaction: %s", error)
 
 

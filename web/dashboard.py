@@ -16,6 +16,7 @@ import discord
 from aiohttp import web
 from cogs.utils import components
 from cogs.utils.config import guild_invite_url
+from cogs.utils.resilience import NETWORK_ERRORS
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
 from cogs.utils.server_settings import LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
 from web import auth
@@ -112,6 +113,10 @@ async def find_member(guild: discord.Guild, user_id: int) -> Optional[discord.Me
             _asked.move_to_end(key)
         except discord.HTTPException as error:
             log.warning("Discord didn't answer a server member lookup (status %s)", error.status)
+            raise web.HTTPServiceUnavailable() from error
+        except NETWORK_ERRORS as error:
+            # discord.py raises a dropped connection or a timeout as it is; the visitor gets the same "try again" page.
+            log.warning("Discord couldn't be reached for a server member lookup (%s)", type(error).__name__)
             raise web.HTTPServiceUnavailable() from error
     return member
 

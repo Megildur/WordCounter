@@ -9,6 +9,7 @@ import logging
 from typing import Set
 import discord
 from cogs.utils.components import WARNING_COLOR, create_v2_view
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +32,7 @@ async def _answer(interaction: discord.Interaction) -> None:
             await interaction.response.autocomplete([])
         else:
             await interaction.response.send_message(view=starting_up_view(), ephemeral=True)
-    except discord.HTTPException as error:
+    except DISCORD_REST_ERRORS as error:
         log.debug("Could not answer an interaction during startup: %s", error)
 
 

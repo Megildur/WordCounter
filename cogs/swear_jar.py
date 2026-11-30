@@ -86,6 +86,7 @@ from cogs.utils.swear_filter import (
 )
 from cogs.utils.swear_store import DAY_HISTORY_DAYS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 from paginator import ButtonPaginator
 
 log = logging.getLogger(__name__)
@@ -1150,11 +1151,11 @@ class SwearJar(commands.Cog):
         """Deletes a message and posts a short notice. Returns False if the message couldn't be deleted."""
         try:
             await message.delete()
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             return False
         # The notice names the author but pings nobody, and deletes itself after NOTICE_SECONDS.
         notice = create_v2_view("Message removed", description, color=WARNING_COLOR)
-        with contextlib.suppress(discord.HTTPException):
+        with contextlib.suppress(DISCORD_REST_ERRORS):
             await message.channel.send(view=notice, delete_after=NOTICE_SECONDS, allowed_mentions=discord.AllowedMentions.none())
         return True
 

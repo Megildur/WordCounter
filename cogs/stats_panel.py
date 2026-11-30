@@ -15,6 +15,7 @@ from discord.ext import commands, tasks
 from cogs.utils import cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
 from cogs.utils.mysql import DatabaseError
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 from web.pages import command_reference
 
 log = logging.getLogger(__name__)
@@ -154,7 +155,7 @@ class StatsPanel(commands.Cog):
             await channel.get_partial_message(message_id).delete()
         except discord.NotFound:
             pass
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             log.debug("Could not delete the stats panel message %s", message_id, exc_info=True)
 
     @staticmethod
@@ -164,7 +165,7 @@ class StatsPanel(commands.Cog):
         return str(headers.get("Retry-After", "not sent"))
 
     async def refresh(self, panel: Tuple[int, int, int], now: Figures, picture: bytes) -> bool:
-        """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429, so the pass stops instead of asking again."""
+        """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again."""
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
         if guild is None:
@@ -192,6 +193,10 @@ class StatsPanel(commands.Cog):
         except discord.HTTPException as error:
             log.warning("Could not update the stats panel in channel %s (status %s, Retry-After: %s)", channel_id, error.status, self._retry_after(error), exc_info=True)
             return error.status != 429
+        except resilience.NETWORK_ERRORS as error:
+            # Discord can't be reached, so the other panels would fail too: this pass stops and the next one tries again.
+            resilience.tracker("network").record_failure(error, "updating a stats panel")
+            return False
         missing = missing_in(channel)
         if missing:
             log.warning("Can't post the stats panel in channel %s: it needs %s", channel_id, ", ".join(missing))
@@ -201,6 +206,9 @@ class StatsPanel(commands.Cog):
         except discord.HTTPException as error:
             log.warning("Could not post the stats panel in channel %s (status %s, Retry-After: %s)", channel_id, error.status, self._retry_after(error), exc_info=True)
             return error.status != 429
+        except resilience.NETWORK_ERRORS as error:
+            resilience.tracker("network").record_failure(error, "posting a stats panel")
+            return False
         try:
             await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
         except Exception:
