@@ -1,6 +1,6 @@
 """Checks cogs/utils/resilience.py, the outage helpers WordCounter and Botzilla share by name.
 
-Which errors count as an outage (a lost connection, a timeout, a database that went away, a 5xx) and which are bugs or settings that must fail at once (a wrong token, a refused database login, SQL mistakes, disk errors); the waits between tries (doubling, capped, jittered, and cut short by the stop event); the tracker's three kinds of log line (one warning when an outage starts, a summary every five minutes, one line when it ends, and the end by itself after a quiet spell); the log filter (which tracebacks it keeps out of the log and which it lets through); `keep_running` on a real discord.py loop; and `start_with_retry` (a login retried while Discord can't be reached, a wrong token raised at once, a stop that ends the waiting).
+Which errors count as an outage (a lost connection, a timeout, a database that went away, a 5xx) and which are bugs or settings that must fail at once (a wrong token, a refused database login, a database TLS handshake that can't succeed, found under asyncmy's 2003 through __cause__ or __context__, SQL mistakes, disk errors), with real asyncmy handshakes against a loopback fake server (a wrong CA, a host name the certificate wasn't issued for and a server without TLS end the start, a connection cut mid-handshake is waited on); the waits between tries (doubling, capped, jittered, and cut short by the stop event); the tracker's three kinds of log line (one warning when an outage starts, a summary every five minutes, one line when it ends, and the end by itself after a quiet spell); the log filter (which tracebacks it keeps out of the log and which it lets through); `keep_running` on a real discord.py loop; and `start_with_retry` (a login retried while Discord can't be reached, a wrong token raised at once, a stop that ends the waiting).
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_resilience_check.py
@@ -9,9 +9,14 @@ import asyncio
 import errno
 import logging
 import os
+import shutil
 import socket
 import ssl
+import struct
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 from types import SimpleNamespace
 
@@ -19,10 +24,12 @@ sys.path.insert(0, os.getcwd())
 
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
+import asyncmy  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 
 from cogs.utils import resilience as R  # noqa: E402
+from cogs.utils import runtime as RT  # noqa: E402
 
 FAILS = []
 
@@ -126,6 +133,188 @@ def classification():
     check(R.dependency_of(aiohttp.ClientConnectionError()) == "network" and R.dependency_of(http_error(503)) == "network", "any other error belongs to the network")
     check(R.DISCORD_REST_ERRORS == (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError), "DISCORD_REST_ERRORS is what a Discord REST call can raise, raw network errors included")
     check(R.FATAL_LOGIN_ERRORS == (discord.LoginFailure, discord.PrivilegedIntentsRequired), "FATAL_LOGIN_ERRORS is a wrong token and intents that aren't allowed")
+
+
+def tls_chains():
+    """asyncmy reports a failed TLS handshake as OperationalError 2003 (can't connect) with the ssl error under it, as its __cause__ or only its __context__; a handshake that can't succeed must end the start, and a connection cut mid-handshake must still be waited on."""
+    def under(error, *chain, link="__cause__"):
+        current = error
+        for inner in chain:
+            setattr(current, link, inner)
+            current = inner
+        return error
+
+    verify = ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get local issuer certificate")
+    mismatch = ssl.SSLCertVerificationError(1, "certificate verify failed: IP address mismatch")
+    wrong_version = ssl.SSLError(1, "wrong version number")
+    eof = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+    zero = ssl.SSLZeroReturnError(6, "TLS/SSL connection has been closed")
+    gone = lambda: mysql_errors.OperationalError(2003, "Can't connect to MySQL server")  # noqa: E731
+    fatal = {
+        "2003 caused by a certificate from a CA that isn't trusted": under(gone(), verify),
+        "2003 caused by a certificate for another host name": under(gone(), mismatch),
+        "2003 caused by a server without TLS (wrong version number)": under(gone(), wrong_version),
+        "2003 with the wrong CA only as its context": under(gone(), ssl.SSLCertVerificationError(1, "x"), link="__context__"),
+        "2003 with a server without TLS only as its context": under(gone(), ssl.SSLError(1, "wrong version number"), link="__context__"),
+        "2003 caused by an OSError caused by a bad certificate": under(gone(), OSError("handshake"), ssl.SSLCertVerificationError(1, "x")),
+    }
+    transient = {
+        "2003 caused by an EOF in the handshake": under(gone(), eof),
+        "2003 caused by a TLS close in the handshake": under(gone(), zero),
+        "2003 with an EOF only as its context": under(gone(), ssl.SSLEOFError(8, "x"), link="__context__"),
+        "2003 caused by a refused connection": under(gone(), ConnectionRefusedError(errno.ECONNREFUSED, "refused")),
+        "2013 caused by an EOF": under(mysql_errors.OperationalError(2013, "Lost connection"), ssl.SSLEOFError(8, "x")),
+    }
+    wrong = [name for name, error in fatal.items() if R.is_transient_error(error)]
+    check(not wrong, f"{len(fatal)} database TLS handshakes that can't succeed end the start, found through __cause__ or __context__ ({wrong or 'none'})")
+    wrong = [name for name, error in transient.items() if not R.is_transient_error(error)]
+    check(not wrong, f"{len(transient)} handshakes cut short and connections refused are still waited on ({wrong or 'all'})")
+    # A chain that loops back on itself (an error that became its own context) must end, found or not.
+    a, b = gone(), OSError("loop")
+    a.__context__, b.__context__ = b, a
+    check(R.is_transient_error(a) and not R.tls_setting_error(a), "a chain that loops without a TLS error ends, and the 2003 is still waited on")
+    c, d = gone(), ssl.SSLCertVerificationError(1, "x")
+    c.__context__, d.__context__ = d, c
+    check(not R.is_transient_error(c) and R.tls_setting_error(c), "a chain that loops through a bad certificate ends, and the 2003 ends the start")
+    check(R.tls_setting_error(verify) and R.tls_setting_error(wrong_version) and not R.tls_setting_error(eof) and not R.tls_setting_error(zero), "tls_setting_error counts a bad certificate and a non-TLS answer, not an EOF or a TLS close")
+
+
+def openssl_command():
+    """The openssl command, for the fake server's throwaway certificates (the standard library can't make keys): on PATH, as on CI's Ubuntu, or the one Git for Windows ships."""
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for base in {os.environ.get("ProgramFiles", ""), os.environ.get("ProgramW6432", ""), r"C:\Program Files"}:
+        for sub in (r"Git\usr\bin\openssl.exe", r"Git\mingw64\bin\openssl.exe"):
+            path = os.path.join(base, sub)
+            if base and os.path.exists(path):
+                return path
+    return None
+
+
+def make_certificate(openssl, folder, name, san):
+    """A throwaway self-signed P-384 certificate and its key, valid for a day, for one fake server."""
+    cert, key = os.path.join(folder, name + ".pem"), os.path.join(folder, name + "-key.pem")
+    subprocess.run([openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=" + name, "-addext", "subjectAltName=" + san, "-addext", "basicConstraints=critical,CA:TRUE"], check=True, capture_output=True)
+    return cert, key
+
+
+class FakeTlsServer:
+    """A loopback MySQL server with just enough of the protocol for asyncmy's TLS upgrade. It sends its greeting, reads the client's SSL request and the start of its TLS handshake, then does one of three things: `tls` finishes the handshake with `cert` and refuses the login (1045), `plain` answers in plain text as a server without TLS does, and `eof` closes the connection mid-handshake."""
+
+    CAPS = 0x00000200 | 0x00008000 | 0x00080000 | 0x00000008  # PROTOCOL_41, SECURE_CONNECTION, PLUGIN_AUTH, CONNECT_WITH_DB
+
+    def __init__(self, behaviour, cert=None, key=None):
+        self.behaviour, self.cert, self.key = behaviour, cert, key
+        self.handshakes = []
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @staticmethod
+    def _packet(seq, body):
+        return struct.pack("<I", len(body))[:3] + bytes([seq]) + body
+
+    @staticmethod
+    def _read_packet(conn):
+        head = b""
+        while len(head) < 4:
+            head += conn.recv(4 - len(head))
+        size = head[0] | head[1] << 8 | head[2] << 16
+        body = b""
+        while len(body) < size:
+            body += conn.recv(size - len(body))
+        return body
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        conn.settimeout(10)
+        try:
+            caps = self.CAPS | (0 if self.behaviour == "plain" else 0x00000800)  # CLIENT_SSL, which a server without TLS leaves out
+            salt = b"abcdefghijklmnopqrst"
+            greeting = (b"\x0a" + b"11.1.6-fake\0" + struct.pack("<I", 7) + salt[:8] + b"\0" + struct.pack("<H", caps & 0xFFFF) + b"\x2d"
+                        + struct.pack("<H", 2) + struct.pack("<H", caps >> 16) + bytes([21]) + b"\0" * 10 + salt[8:] + b"\0" + b"mysql_native_password\0")
+            conn.sendall(self._packet(0, greeting))
+            self._read_packet(conn)  # the client's SSL request
+            if self.behaviour == "tls":
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                context.load_cert_chain(self.cert, self.key)
+                secure = context.wrap_socket(conn, server_side=True)
+                self.handshakes.append(secure.version())
+                self._read_packet(secure)  # the login
+                secure.sendall(self._packet(3, b"\xff" + struct.pack("<H", 1045) + b"#28000Access denied (fake server)"))
+                secure.close()
+                return
+            conn.recv(4096)  # the start of the client's TLS handshake, read as a real server reads it
+            if self.behaviour == "plain":
+                conn.sendall(self._packet(2, b"\xff" + struct.pack("<H", 1043) + b"#08S01Bad handshake"))
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.listener.close()
+
+
+def tls_handshakes():
+    """Real asyncmy TLS handshakes, with Runtime.build_ssl_context's contexts, against FakeTlsServer: the errors asyncmy raises for a wrong CA, a host name the certificate wasn't issued for and a server without TLS end the start, a connection cut mid-handshake is waited on, and a good certificate gets through to the login. They run on a selector loop, as on Linux, because Windows' default ProactorEventLoop can't run asyncmy's TLS upgrade at all (WinError 87, see the README)."""
+    openssl = openssl_command()
+    check(openssl is not None, "the openssl command is there to make the fake server's certificates")
+    if openssl is None:
+        return
+
+    async def attempt(server, mode, ca, host="127.0.0.1"):
+        try:
+            conn = await asyncio.wait_for(asyncmy.connect(host=host, port=server.port, user="u", password="p", database="d", ssl=RT.build_ssl_context(mode, ca), connect_timeout=5), 15)
+        except Exception as error:
+            return error
+        conn.close()
+        return None
+
+    def described(error):
+        inner = (error.__cause__ or error.__context__) if error is not None else None
+        return f"{type(error).__name__}{tuple(error.args)[:1] if error is not None else ''} from {type(inner).__name__}"
+
+    with tempfile.TemporaryDirectory() as folder:
+        cert, key = make_certificate(openssl, folder, "fake-db", "IP:127.0.0.1")
+        other, _ = make_certificate(openssl, folder, "other-ca", "DNS:other.test")
+        named, named_key = make_certificate(openssl, folder, "named-db", "DNS:db.example.test")
+        servers = {"tls": FakeTlsServer("tls", cert, key), "named": FakeTlsServer("tls", named, named_key), "plain": FakeTlsServer("plain"), "eof": FakeTlsServer("eof")}
+
+        async def run():
+            return {
+                "good": await attempt(servers["tls"], "verify_identity", cert),
+                "wrong CA": await attempt(servers["tls"], "verify_ca", other),
+                "host name": await attempt(servers["named"], "verify_identity", named),
+                "no TLS": await attempt(servers["plain"], "required", ""),
+                "EOF": await attempt(servers["eof"], "required", ""),
+            }
+
+        try:
+            got = asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop)
+        finally:
+            for server in servers.values():
+                server.close()
+
+    good = got["good"]
+    check(servers["tls"].handshakes and isinstance(good, mysql_errors.OperationalError) and good.args[0] == 1045,
+          f"verify_identity with the right CA and the IP in the certificate gets through TLS ({servers['tls'].handshakes}) to the login ({described(good)})")
+    for name, what in (("wrong CA", "a certificate from a CA that isn't trusted"), ("host name", "a certificate for another host name"), ("no TLS", "a server without TLS")):
+        error = got[name]
+        check(isinstance(error, mysql_errors.OperationalError) and error.args[0] == 2003 and R.tls_setting_error(error) and not R.is_transient_error(error),
+              f"{what} fails as asyncmy's 2003 with the ssl error under it, and ends the start ({described(error)})")
+    error = got["EOF"]
+    check(isinstance(error, Exception) and R.is_transient_error(error) and not R.tls_setting_error(error), f"a connection cut mid-handshake is still waited on ({described(error)})")
 
 
 async def waits():
@@ -552,6 +741,8 @@ async def main():
     R.log.setLevel(logging.INFO)
     logging.getLogger(__name__).setLevel(logging.INFO)
     classification()
+    tls_chains()
+    await asyncio.to_thread(tls_handshakes)
     await waits()
     tracker_lines()
     log_filter()

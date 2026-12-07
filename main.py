@@ -121,7 +121,7 @@ class MyBot(commands.Bot):
         log.info("Start-up: ready %.1f s after launch, with %d servers and %s unique users in memory", time.monotonic() - LAUNCHED, len(self.guilds), f"{people.unique_users(self)[0]:,}")
 
     async def _connect_database(self) -> None:
-        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait."""
+        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait."""
         backoff = resilience.Backoff()
         outage = resilience.tracker("database")
         self.db.waiting_at_start = True
