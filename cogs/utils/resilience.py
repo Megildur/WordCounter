@@ -1,6 +1,6 @@
 """What WordCounter does when the host loses its internet or the database stops answering. Botzilla's Source/Utils/Resilience.py does the same jobs under the same names.
 
-- `is_transient_error` says whether waiting can fix an error (a lost connection, a timeout, a database that went away), as opposed to a bug or a wrong setting, and `dependency_of` names what couldn't be reached: "database" for MySQL and "network" for the rest. "discord" is the gateway and the login, which `start_with_retry` and the log filter name themselves.
+- `is_transient_error` says whether waiting can fix an error (a lost connection, a timeout, a database that went away), as opposed to a bug or a wrong setting (`tls_setting_error` finds a database TLS handshake that can't succeed under the 2003 asyncmy wraps it in), and `dependency_of` names what couldn't be reached: "database" for MySQL and "network" for the rest. "discord" is the gateway and the login, which `start_with_retry` and the log filter name themselves.
 - `Backoff` is the wait between tries: doubling from `base` up to `cap`, each wait a random point in the top half, so tries from many places don't all land at once. `sleep_or_stop` waits it out unless the bot is stopping.
 - `OutageTracker`, one per dependency from `tracker(name)`, turns a run of failures into a few log lines: one warning when the outage starts, a summary every SUMMARY_SECONDS while failures go on, and one line when it is over.
 - `OutageLogFilter` sits on the root log handler and hands a transient error's traceback to its tracker instead of the log: a database error from anywhere, anything discord.py logs (its gateway reconnects, its loop retries and an event listener that raised), and a network error from anywhere while Discord is known to be unreachable. Every other error, and every bug, is logged as before.
@@ -62,8 +62,26 @@ GATEWAY_RECONNECT = "Attempting a reconnect in"
 clock: Callable[[], float] = time.monotonic
 
 
+def tls_setting_error(error: BaseException) -> bool:
+    """Whether a TLS handshake that no wait can fix is anywhere in `error`'s chain: a certificate that doesn't check out (ssl.SSLCertVerificationError, for a wrong CA or a host name it wasn't issued for) or any other ssl.SSLError, such as a server that answers without TLS. ssl.SSLEOFError and ssl.SSLZeroReturnError are a connection cut in the middle of the handshake, which a later try can get past, so they don't count. Both `__cause__` and `__context__` are followed, each error once, so a chain that loops back on itself ends."""
+    seen = set()
+    pending: List[Optional[BaseException]] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(current, ssl.SSLError) and not isinstance(current, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+            return True
+        pending.append(current.__cause__)
+        pending.append(current.__context__)
+    return False
+
+
 def is_transient_error(error: BaseException) -> bool:
-    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a mistake in SQL and every other bug are not."""
+    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a database TLS handshake that can't succeed (a certificate that doesn't check out or a server without TLS, which asyncmy reports as 2003, can't connect), a mistake in SQL and every other bug are not."""
     if not isinstance(error, Exception) or isinstance(error, FATAL_LOGIN_ERRORS):
         return False
     if isinstance(error, mysql_errors.InterfaceError):
@@ -71,7 +89,8 @@ def is_transient_error(error: BaseException) -> bool:
         return True
     if isinstance(error, mysql_errors.MySQLError):
         code = error.args[0] if error.args and isinstance(error.args[0], int) else None
-        return code in DATABASE_GONE_CODES
+        # asyncmy wraps every failed TLS handshake in 2003 with the ssl error underneath, so without this a MYSQL_SSL_MODE the server can't meet would be waited on forever as an outage.
+        return code in DATABASE_GONE_CODES and not tls_setting_error(error)
     if isinstance(error, discord.ConnectionClosed):
         return error.code in GATEWAY_RETRY_CODES
     if isinstance(error, discord.HTTPException):
