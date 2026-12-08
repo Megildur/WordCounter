@@ -159,6 +159,24 @@ async def own_messages():
         check(await counter._context(message(555)) is not None, "another bot's message still reaches the counting rules")
 
 
+async def private_reasons():
+    """Every lookup that answers privately because of command channels says why: none throws the reason away, and the shared helper sends it."""
+    import re
+    from cogs.utils.components import explain_private
+    for path in ("cogs/count.py", "cogs/counter.py", "cogs/counter_cmds.py", "cogs/keyword.py"):
+        source = open(path, encoding="utf-8").read()
+        callers = re.findall(r"(\w+), (\w+) = await reply_privately", source)
+        dropped = [why for _, why in callers if why == "_"]
+        check(callers and not dropped and all(source.count(why) >= 2 for _, why in callers), f"{path}: every reply_privately reason is shown ({len(callers)} callers)")
+    inter = interaction()
+    await explain_private(inter, "Answered privately: this server keeps WordCounter's public answers in <#9>.")
+    sent = inter.followup.send.call_args.kwargs
+    check(sent.get("ephemeral") is True and "<#9>" in text_of(sent["view"].children[0]), "the reason goes privately to the person who asked")
+    quiet = interaction()
+    await explain_private(quiet, "")
+    check(not quiet.followup.send.called, "and nothing is sent without one")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -166,6 +184,7 @@ async def main():
     await alert_totals()
     await keyword_adds()
     await own_messages()
+    await private_reasons()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

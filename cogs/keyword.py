@@ -7,7 +7,7 @@ from __future__ import annotations
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, SERVER_ONLY_MESSAGE, code_span, create_v2_container, error_view, private_followup, reply_privately
+from cogs.utils.components import BRAND_COLOR, SERVER_ONLY_MESSAGE, code_span, create_v2_container, error_view, explain_private, private_followup, reply_privately
 from cogs.utils.rules import rule_badges
 from paginator import ButtonPaginator
 
@@ -31,7 +31,7 @@ class Keyword(commands.Cog):
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
-        hidden, _ = await reply_privately(self.bot, interaction)
+        hidden, why = await reply_privately(self.bot, interaction)
         # Deferring first keeps the database read inside Discord's 3 second window.
         await interaction.response.defer(ephemeral=hidden)
         rules = (await self.bot.db.get_rules(interaction.guild_id)).keywords
@@ -54,6 +54,7 @@ class Keyword(commands.Cog):
             for start in range(0, len(rules), KEYWORDS_PER_PAGE)
         ]
         await ButtonPaginator(pages, author_id=interaction.user.id).start(interaction)
+        await explain_private(interaction, why)
 
 
 async def setup(bot: commands.Bot) -> None:

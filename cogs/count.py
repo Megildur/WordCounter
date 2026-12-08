@@ -15,6 +15,7 @@ from discord.ext import commands
 
 from cogs.utils import lookup
 from cogs.utils.components import (
+    explain_private,
     BRAND_COLOR,
     SERVER_ONLY_MESSAGE,
     SUCCESS_COLOR,
@@ -385,7 +386,7 @@ class Menus:
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
-        hidden, _ = await reply_privately(bot, interaction)
+        hidden, why = await reply_privately(bot, interaction)
         await interaction.response.defer(ephemeral=hidden)
         if not await bot.db.has_tracking_enabled(interaction.guild.id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
@@ -394,6 +395,7 @@ class Menus:
         view = KeywordCountsView(bot, interaction.guild, interaction.user.id, member, effective_channel(interaction.guild, interaction.channel), settings.utc_offset, settings.default_timeframe)
         await view.load()
         view.message = await interaction.followup.send(view=view, wait=True)
+        await explain_private(interaction, why)
 
 
 class Count(commands.Cog):

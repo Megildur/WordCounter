@@ -12,6 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from cogs.utils.components import (
+    explain_private,
     BRAND_COLOR,
     SERVER_ONLY_MESSAGE,
     TRACKING_OFF_MESSAGE,
@@ -161,7 +162,7 @@ class Counter(commands.Cog):
         if not await can_attach(interaction, "Can't show the stats card here"):
             return
 
-        hidden, _ = await reply_privately(self.bot, interaction, private)
+        hidden, why = await reply_privately(self.bot, interaction, private)
         # A slash command must answer within 3 seconds and the database reads and card drawing below can take longer, so defer before any of them.
         await interaction.response.defer(ephemeral=hidden)
         if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
@@ -185,6 +186,7 @@ class Counter(commands.Cog):
         await UserStatsPaginator(interaction.guild, user, interaction.user.id, overall, months).start(
             interaction, file=cards.picture_file(picture, cards.STATS_FILE),
         )
+        await explain_private(interaction, why)
 
     async def user_stats(self, interaction: discord.Interaction, user: discord.Member) -> None:
         await self._send_user_stats(interaction, user)

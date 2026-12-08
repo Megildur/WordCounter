@@ -552,6 +552,16 @@ async def reply_privately(bot: Any, interaction: discord.Interaction, private: O
     return (settings.private_replies if private is None else private), ""
 
 
+async def explain_private(interaction: discord.Interaction, why: str) -> None:
+    """Sends `why` (from reply_privately) as a short private line after an answer whose own layout has no room for it, so the person knows why only they can see it. Nothing is sent when there is no reason."""
+    if not why:
+        return
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.TextDisplay(f"-# {why}"))
+    view.stop()
+    await interaction.followup.send(view=view, ephemeral=True)
+
+
 def format_channel_or_category(guild: discord.Guild, target_id: int) -> str:
     if target_id == 1:
         return "**Entire server**"

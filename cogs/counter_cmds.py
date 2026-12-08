@@ -11,6 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.utils.components import (
+    explain_private,
     BRAND_COLOR,
     SERVER_ONLY_MESSAGE,
     SUCCESS_COLOR,
@@ -847,7 +848,7 @@ class Counter_Cmds(commands.Cog):
         # can_attach answers the interaction itself when it fails, so it comes before the defer.
         if not await can_attach(interaction, "Can't show the leaderboard here"):
             return
-        hidden, _ = await reply_privately(self.bot, interaction, private)
+        hidden, why = await reply_privately(self.bot, interaction, private)
         # The tracking check, loading the rankings and drawing the podium can take longer than the 3 seconds a slash command gets, so defer before any of them.
         await interaction.response.defer(ephemeral=hidden)
         if not await self.bot.db.has_tracking_enabled(interaction.guild.id):
@@ -860,6 +861,7 @@ class Counter_Cmds(commands.Cog):
         )
         await paginator.load(metric or "words")
         await paginator.start(interaction)
+        await explain_private(interaction, why)
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Counter_Cmds(bot))
