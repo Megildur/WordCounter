@@ -141,12 +141,31 @@ async def keyword_adds():
     check(not total.refused and total.total == 10 and total.servers == 5, f"a global keyword count adds up every server's spelling ({total.total} from {total.servers})")
 
 
+async def own_messages():
+    """With bots counted, other bots' messages count and WordCounter's own never do."""
+    from cogs.counter import Counter
+    db, conn = make_db()
+    conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", (GUILD_ID,))
+    await db.save_settings(GUILD_ID, {"count_bots": True})
+    counter = Counter.__new__(Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None)
+    channel = SimpleNamespace(id=5, category_id=None)
+
+    def message(author_id):
+        return SimpleNamespace(guild=guild, channel=channel, is_system=lambda: False, author=SimpleNamespace(id=author_id, bot=True))
+    with patch("cogs.counter.place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)):
+        check(await counter._context(message(999)) is None, "WordCounter never counts its own messages")
+        check(await counter._context(message(555)) is not None, "another bot's message still reaches the counting rules")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
     await concurrent_saves()
     await alert_totals()
     await keyword_adds()
+    await own_messages()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

@@ -204,11 +204,13 @@ class Counter(commands.Cog):
         await self._send_user_stats(interaction, user or interaction.user, private)
 
     async def _context(self, message: discord.Message) -> Optional[Tuple[ServerRules, Place]]:
-        """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, tracking off).
+        """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, WordCounter's own message, tracking off).
 
-        Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out, so the live numbers and the analysed ones agree; bots and webhooks only when the server counts them. For a message in a thread the counts go under the thread's parent channel. Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
+        Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel. Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
         """
         if message.guild is None or message.is_system():
+            return None
+        if self.bot.user is not None and message.author.id == self.bot.user.id:
             return None
         watched, ignored = await self.bot.db.get_guild_tracking_config(message.guild.id)
         if not watched:
