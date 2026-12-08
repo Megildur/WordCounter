@@ -113,6 +113,24 @@ async def alert_totals():
     other = db.counts_version(2)
     db.note_counts_cleared()
     check(db.counts_version(2) != other, "a data deletion (every server) changes every server's version")
+    # Posting a keyword alert inside a thread checks send_messages_in_threads rather than send_messages.
+    class FakeThread(discord.Thread):
+        def __init__(self, can_thread, can_text):
+            self.send = AsyncMock()
+            self._perms = SimpleNamespace(add_reactions=False, send_messages=can_text, send_messages_in_threads=can_thread)
+
+        def permissions_for(self, _me):
+            return self._perms
+
+    alert_rule = R.replace(rule, alert_mode="every", alert_cooldown=0)
+    ok_thread = FakeThread(can_thread=True, can_text=False)
+    msg = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None), channel=ok_thread, author=SimpleNamespace(mention="<@7>"))
+    await alerts._alert(msg, alert_rule, 1)
+    check(ok_thread.send.called, "keyword alert posts in a thread when send_messages_in_threads is allowed even if send_messages is off")
+    no_thread = FakeThread(can_thread=False, can_text=True)
+    msg_no = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None), channel=no_thread, author=SimpleNamespace(mention="<@7>"))
+    await alerts._alert(msg_no, alert_rule, 1)
+    check(not no_thread.send.called, "keyword alert skips a thread when send_messages_in_threads is denied even if send_messages is on")
 
 
 async def keyword_adds():
