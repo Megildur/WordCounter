@@ -55,7 +55,7 @@ async def test_on_message_edit_early_return() -> None:
             calls["rules"] += 1
             return ServerRules()
 
-    bot = types.SimpleNamespace(db=FakeDB(), blacklisted=set(), tree=types.SimpleNamespace(add_command=lambda *a, **k: None))
+    bot = types.SimpleNamespace(db=FakeDB(), user=types.SimpleNamespace(id=999), blacklisted=set(), tree=types.SimpleNamespace(add_command=lambda *a, **k: None))
     cog = C.Counter(bot)
 
     async def fake_apply(*args, **kwargs):
