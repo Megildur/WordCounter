@@ -221,6 +221,66 @@ def long_keywords():
     check(C.resolve_metric(rules, "kw:bruh") == "kw:bruh" and C.resolve_metric(rules, "BRUH") == "kw:bruh", "short keywords resolve as before")
 
 
+def labels(menu):
+    found = {}
+
+    def walk(item):
+        label = getattr(item, "label", None) or getattr(item, "placeholder", None)
+        if label:
+            found[label] = item
+        for child in getattr(item, "children", []):
+            walk(child)
+    for top in menu.children:
+        walk(top)
+    return found
+
+
+async def keyword_picker_pages():
+    """/settings can open the rule of every keyword, past the first 25 and over 100 characters, a page at a time."""
+    from cogs.counter_cmds import SettingsMenuView
+    from cogs.utils.components import TEXT_BUDGET
+    db, _ = make_db()
+    long_one = "z" * 150
+    await db.add_keywords(GUILD_ID, [f"word{n:02d}" for n in range(60)] + [long_one])
+    guild = SimpleNamespace(id=GUILD_ID, name="G", icon=None, get_channel=lambda cid: None, roles=[], text_channels=[])
+    menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1)
+    await menu.load_state()
+    menu.active_tab = "keywords"
+    menu.build_ui()
+    found = labels(menu)
+    check("Keywords 1–25 of 61" in found and found["Previous keywords"].disabled and not found["Next keywords"].disabled, "61 keywords: the first page of 25, with Next")
+    await found["Next keywords"].callback(interaction())
+    await found_next(menu, "Keywords 26–50 of 61", "word25")
+    found = labels(menu)
+    await found["Next keywords"].callback(interaction())
+    found = labels(menu)
+    options = [o.value for o in found["Change how a keyword is counted"].options]
+    check("Keywords 51–61 of 61" in found and found["Next keywords"].disabled and options[-1] == long_one[:100], "the last page holds the long keyword, cut to 100 characters")
+    remove = [o.value for o in found["Remove keywords"].options]
+    check(remove == [f"word{n:02d}" for n in range(50, 60)], "the remove select shows the same page (without the keyword too long to remove there)")
+    pick = interaction()
+    pick.data = {"values": [long_one[:100]]}
+    await found["Change how a keyword is counted"].callback(pick)
+    check(menu.active_tab == "keyword" and menu.keyword_name == long_one, "picking the cut value opens the 150-character keyword's rule")
+    top = menu.children[0]
+    count = sum(1 for _ in _walk(top))
+    check(count <= 40 and len(text_of(top)) <= TEXT_BUDGET, f"the long keyword's page fits ({count} components)")
+
+
+def _walk(item):
+    yield item
+    for child in getattr(item, "children", []):
+        yield from _walk(child)
+
+
+async def found_next(menu, label, first):
+    found = labels(menu)
+    options = [o.value for o in found["Change how a keyword is counted"].options]
+    check(label in found and options[0] == first and len(options) == 25, f"Next shows {label}")
+    menu.active_tab = "keywords"
+    menu.build_ui()
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -232,6 +292,7 @@ async def main():
     dates()
     await web_rechecks()
     long_keywords()
+    await keyword_picker_pages()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

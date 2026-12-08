@@ -338,8 +338,9 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
         if self.keywords:
-            # At most 25 options, and a label or value is cut at 100 characters, so a longer keyword is left out: its cut-off value would match nothing when removed. Edit list and Remove all handle those and the rest.
-            options = [discord.SelectOption(label=kw, value=kw) for kw in self.keywords if len(kw) <= 100][:25]
+            # The same page of keywords as the rule picker (25 at a time). A label or value is cut at 100 characters, so a longer keyword is left out here: its cut-off value would match nothing when removed. Edit list and Remove all handle those.
+            start, end = self.keyword_window()
+            options = [discord.SelectOption(label=kw, value=kw) for kw in self.keywords[start:end] if len(kw) <= 100]
             if options:
                 remove_select = discord.ui.Select(
                     placeholder="Remove keywords", options=options, min_values=1, max_values=len(options)
@@ -349,6 +350,9 @@ class SettingsMenuView(RulesPages, SectionMenu):
             picker = self.keyword_picker()
             if picker is not None:
                 container.add_item(picker)
+            pages = self.keyword_pages()
+            if pages is not None:
+                container.add_item(pages)
 
         container.add_item(
             discord.ui.ActionRow(

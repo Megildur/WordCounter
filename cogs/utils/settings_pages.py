@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 from dataclasses import replace
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import discord
 
@@ -24,6 +24,8 @@ PAGE_SETTINGS: Dict[str, Sequence[str]] = {
     "display": ("private_replies", "include_left", "show_global", "contribute_global"),
 }
 # The parts of one keyword's page.
+# How many keywords a select lists at once (Discord's limit for a select's options).
+KEYWORDS_PER_SELECT = 25
 KEYWORD_PAGES = {"match": "Matching", "channels": "Channels", "people": "People", "alerts": "Alerts"}
 PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
 
@@ -85,6 +87,8 @@ class RulesPages:
     # The defaults until `load_state` reads the server's own, so a menu drawn before its first load still shows.
     rules: ServerRules = ServerRules()
     keyword_name: Optional[str] = None
+    # The first keyword of the page the keyword selects show (KEYWORDS_PER_SELECT at a time).
+    keyword_offset: int = 0
     keyword_page: str = "match"
     # A channel or people mode picked before its list, waiting for the list to be saved with it.
     waiting_mode: Optional[Dict[str, str]] = None
@@ -254,15 +258,43 @@ class RulesPages:
 
         return callback
 
+    def keyword_window(self) -> Tuple[int, int]:
+        """The page of keywords the selects show, as (start, end) indexes, moved back to the first page when the list got shorter."""
+        if self.keyword_offset >= len(self.rules.keywords):
+            self.keyword_offset = 0
+        return self.keyword_offset, self.keyword_offset + KEYWORDS_PER_SELECT
+
+    def keyword_pages(self) -> Optional[discord.ui.ActionRow]:
+        """Previous and Next for the keyword selects, when the server has more keywords than one select holds."""
+        total = len(self.rules.keywords)
+        if total <= KEYWORDS_PER_SELECT:
+            return None
+        start, end = self.keyword_window()
+
+        def move(offset: int):
+            async def callback(interaction: discord.Interaction) -> None:
+                self.keyword_offset = offset
+                self.status_banner = None
+                await self.refresh_and_edit(interaction)
+            return callback
+        return discord.ui.ActionRow(
+            make_button("Previous keywords", discord.ButtonStyle.secondary, move(max(0, start - KEYWORDS_PER_SELECT)), disabled=start == 0),
+            make_button(f"Keywords {start + 1}–{min(end, total)} of {total}", discord.ButtonStyle.secondary, move(start), disabled=True),
+            make_button("Next keywords", discord.ButtonStyle.secondary, move(end), disabled=end >= total),
+        )
+
     def keyword_picker(self) -> Optional[discord.ui.ActionRow]:
-        """A select of the keywords whose rule can be opened (Discord allows 25 options of up to 100 characters)."""
-        options = [discord.SelectOption(label=rule.keyword, value=rule.keyword, description=", ".join(badges)[:100] or "Default rule") for rule, badges in ((r, _badges(r)) for r in self.rules.keywords) if len(rule.keyword) <= 100][:25]
+        """A select of the keywords on the current page whose rule can be opened. Discord allows 25 options and 100 characters a value, so a longer keyword's value is cut and stands for the one keyword it starts."""
+        start, end = self.keyword_window()
+        options = [discord.SelectOption(label=rule.keyword[:100], value=rule.keyword[:100], description=", ".join(_badges(rule))[:100] or "Default rule") for rule in self.rules.keywords[start:end]]
         if not options:
             return None
         select = discord.ui.Select(placeholder="Change how a keyword is counted", options=options)
 
         async def on_pick(interaction: discord.Interaction) -> None:
-            self.keyword_name = interaction.data["values"][0]
+            picked = interaction.data["values"][0]
+            started = [rule.keyword for rule in self.rules.keywords if rule.keyword[:100] == picked]
+            self.keyword_name = started[0] if len(started) == 1 else picked
             self.keyword_page = "match"
             self.waiting_mode = None
             self.active_tab = "keyword"
