@@ -255,6 +255,8 @@ RULE_TABLES = ("guild_settings", "count_ignored_roles", "count_ignored_users", "
 # How many days of daily counts are kept; older ones are pruned, since months and all time are kept in their own tables.
 DAILY_KEEP_DAYS = 120
 DAILY_TABLES = ("daily_counts", "daily_keywords")
+# The servers whose counts go into the global numbers: all but those that turned the `contribute_global` setting off.
+SHARING_SERVERS = "guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE name = 'contribute_global' AND value = '0')"
 # A keyword's lists, deleted with it.
 KEYWORD_RULE_TABLES = ("keyword_scope", "keyword_roles", "keyword_users")
 
@@ -1430,7 +1432,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         ]
 
     async def get_global_totals(self) -> Tuple[int, int]:
-        """Returns (messages, words) counted across every server, in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one."""
+        """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one."""
         kept = self._totals_kept
         if kept is not None and time.monotonic() - kept[0] < TOTALS_SECONDS:
             return kept[1]
@@ -1443,8 +1445,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 await self.flush_activity()
                 async with self.db_session:
                     messages_out, words_out = await self.db.run_many([
-                        ("SELECT SUM(messages) FROM message_user", ()),
-                        ("SELECT SUM(count) FROM server", ()),
+                        (f"SELECT SUM(messages) FROM message_user WHERE {SHARING_SERVERS}", ()),
+                        (f"SELECT SUM(count) FROM server WHERE {SHARING_SERVERS}", ()),
                     ])
                 messages = messages_out.rows[0][0] if messages_out.rows and messages_out.rows[0][0] is not None else 0
                 words = words_out.rows[0][0] if words_out.rows and words_out.rows[0][0] is not None else 0

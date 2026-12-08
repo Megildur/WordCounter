@@ -533,6 +533,25 @@ def author_of(user: Union[discord.Member, discord.User, discord.abc.User], webho
     return Author(user.id, frozenset(role.id for role in roles), bool(getattr(user, "bot", False)), webhook)
 
 
+async def reply_privately(bot: Any, interaction: discord.Interaction, private: Optional[bool] = None) -> Tuple[bool, str]:
+    """Decides whether a lookup answers only the person who asked, and returns (private, why) where `why` is a line to show when it was made private for them.
+
+    The person's own choice wins, then the server's `private_replies` setting. When the server picked command channels and this isn't one of them (or a thread or channel inside one), the answer is always private and `why` points to them; members with Manage Server are never confined. When the rules can't be read, the person's choice or a public answer is used, so a database outage never stops a lookup.
+    """
+    if interaction.guild is None:
+        return bool(private), ""
+    try:
+        settings = (await bot.db.get_rules(interaction.guild.id)).settings
+    except Exception:
+        return bool(private), ""
+    if settings.command_channels and not getattr(getattr(interaction.user, "guild_permissions", None), "manage_guild", False):
+        _, related = channel_family(interaction.guild, interaction.channel) if interaction.channel is not None else (0, set())
+        if not related & settings.command_channels:
+            places = ", ".join(f"<#{channel_id}>" for channel_id in sorted(settings.command_channels)[:5])
+            return True, f"Answered privately: this server keeps WordCounter's public answers in {places}."
+    return (settings.private_replies if private is None else private), ""
+
+
 def format_channel_or_category(guild: discord.Guild, target_id: int) -> str:
     if target_id == 1:
         return "**Entire server**"

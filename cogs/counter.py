@@ -24,6 +24,7 @@ from cogs.utils.components import (
     keyword_summary,
     place_of,
     private_followup,
+    reply_privately,
     safe_name,
 )
 from cogs.analyze_chat import LiveCoverage
@@ -179,7 +180,7 @@ class Counter(commands.Cog):
             )
         )
 
-    async def _send_user_stats(self, interaction: discord.Interaction, user: discord.Member) -> None:
+    async def _send_user_stats(self, interaction: discord.Interaction, user: discord.Member, private: Optional[bool] = None) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
@@ -190,16 +191,18 @@ class Counter(commands.Cog):
         if not await can_attach(interaction, "Can't show the stats card here"):
             return
 
+        hidden, _ = await reply_privately(self.bot, interaction, private)
         # A slash command must answer within 3 seconds and the database reads and card drawing below can take longer, so defer before any of them.
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=hidden)
         if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
-            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE))
+            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
         overall, months = await self.bot.db.get_user_stats_with_monthly(interaction.guild_id, user.id)
         if not any(overall):
             await private_followup(
                 interaction,
                 error_view(f"{'You have' if user.id == interaction.user.id else user.mention + ' has'} no recorded activity in this server yet."),
+                public_defer=not hidden,
             )
             return
 
@@ -220,15 +223,15 @@ class Counter(commands.Cog):
         name="user",
         description="Show detailed statistics for a user",
         extras={
-            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. It works once tracking is on in /settings.",
+            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
             "bot_perms": (
                 "Attach Files, for the stats card"
             ),
         },
     )
-    @app_commands.describe(user="The member to show statistics for (you, if left out)")
-    async def user_stats_slash(self, interaction: discord.Interaction, user: Optional[discord.Member] = None) -> None:
-        await self._send_user_stats(interaction, user or interaction.user)
+    @app_commands.describe(user="The member to show statistics for (you, if left out)", private="Only you see the stats")
+    async def user_stats_slash(self, interaction: discord.Interaction, user: Optional[discord.Member] = None, private: Optional[bool] = None) -> None:
+        await self._send_user_stats(interaction, user or interaction.user, private)
 
     async def _context(self, message: discord.Message) -> Optional[Tuple[ServerRules, Place]]:
         """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, tracking off).

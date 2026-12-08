@@ -74,17 +74,21 @@ AD_FEATURES = (
 HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
     (
         "Stats and leaderboards",
-        "See who talks the most, overall or in one channel.",
+        "Any number WordCounter keeps, for the whole server, a channel or a member.",
         [
             (
-                "/leaderboard [channel]",
-                "Rankings for words, messages, attachments, emojis, keywords and swears. Pick a channel to see its top members and a month-by-month history.",
+                "/count what [channel] [member] [timeframe]",
+                "One lookup for anything: words, messages, attachments, emojis or a keyword, in a channel, a category or the whole server, for one member or everyone, today, this week, this month or all time. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
+            ),
+            (
+                "/leaderboard [channel] [metric] [timeframe]",
+                "Rankings for words, messages, attachments, emojis, keywords and swears. Pick a channel or a whole category, and a time frame like the last 7 days. A single channel also shows its month-by-month history.",
             ),
             (
                 "/stats user [member]",
                 "Your totals, or a member's, with a month-by-month and channel-by-channel breakdown.",
             ),
-            ("/keyword list", "The keywords this server tracks."),
+            ("/keyword list", "The keywords this server tracks, and what is special about how each one is counted."),
             (
                 "Right-click menus",
                 "Right-click a message, then Apps > Message Word Count.\n"

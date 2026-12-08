@@ -40,6 +40,7 @@ APP_PLACES = {AppCommandType.user: "Right-click a member", AppCommandType.messag
 
 # Which group on /commands a command is listed under, by its top-level name. A command that isn't here lands under "Other", so a new command needs an entry.
 MODULES = {
+    "count": "Stats",
     "leaderboard": "Stats",
     "stats": "Stats",
     "keyword": "Keywords",

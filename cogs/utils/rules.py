@@ -483,3 +483,33 @@ def day_number(moment: Any, utc_offset: int = 0) -> int:
     from datetime import timedelta
     local = moment + timedelta(minutes=utc_offset)
     return local.year * 10000 + local.month * 100 + local.day
+
+
+def rule_badges(rule: KeywordRule) -> List[str]:
+    """Short plain words for what is different about a keyword's rule (nothing for the default), for lists of keywords."""
+    badges: List[str] = []
+    if rule.match_mode == "contains":
+        badges.append("inside words too")
+    elif rule.match_mode == "wildcard":
+        badges.append("pattern")
+    if rule.case_sensitive:
+        badges.append("exact case")
+    if rule.once_per_message:
+        badges.append("once per message")
+    if rule.channel_mode == "everywhere":
+        badges.append("every channel")
+    elif rule.channel_mode == "only":
+        badges.append(f"only {len(rule.channels)} channel(s)")
+    elif rule.channel_mode == "exclude":
+        badges.append(f"not in {len(rule.channels)} channel(s)")
+    if rule.people_mode == "only":
+        badges.append("only some people")
+    elif rule.people_mode == "ignore":
+        badges.append("ignores some people")
+    if rule.alert_mode == "milestone":
+        badges.append(f"milestone every {rule.alert_step:,}")
+    elif rule.alert_mode == "every":
+        badges.append("replies")
+    if rule.alert_reaction:
+        badges.append(f"reacts {rule.alert_reaction}")
+    return badges

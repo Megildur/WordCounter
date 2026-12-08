@@ -37,7 +37,8 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 - **Live tracking.** Every message in a tracked channel is counted as it's sent, and counts are corrected when a message that was counted is edited or deleted. A message from before tracking, from a gap while it was off, or from before a reset changes the counts only if `/analyze_chat` counted it, because its counts were never in the totals (after a reset, only if the analysis ran after it).
 - **Monthly history.** Everything is grouped by month and channel, both for live tracking and for past messages.
 - **Member stats** (`/stats user`). Totals at the top, then a month-by-month view you can page through, with a per-channel breakdown.
-- **Leaderboards** (`/leaderboard [channel]`). Switch between words, messages, attachments, emojis, keywords and swears. Pick a channel to see its top members and monthly history.
+- **Count lookups** (`/count`). One command for any number: words, messages, attachments, emojis or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates, as a total or the top members or channels. Buttons switch the place and menus the time frame and ranking. Global numbers (every server that shares them) only show when asked for, and a keyword's only once five servers count it.
+- **Leaderboards** (`/leaderboard [channel] [metric] [timeframe]`). Switch between words, messages, attachments, emojis, keywords and swears. Pick a channel (with its monthly history) or a whole category, and a time frame.
 - **Past messages** (`/analyze_chat`). Counts messages that weren't counted live:
   - WordCounter records when tracking is turned on and off, so messages already counted live are skipped and nothing is counted twice. Gaps when tracking was off are filled in, and messages wiped by a reset are counted again.
   - `single_user` uses Discord's message search to find one member's messages, usually in a few minutes. If search isn't available for the server, it reads channel history instead.
@@ -62,9 +63,10 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 | :--- | :--- | :--- |
 | `/help [ephemeral]` | Everyone | A guide to every command, opening on a pixel-art banner, with invite links. Needs Attach Files where it's used (a private one is tried without it). |
 | `/ad` | Everyone who can post in the channel | Posts a card about WordCounter with its pixel-art poster and invite links. In a server WordCounter is in, WordCounter posts it in the channel itself (no "used /ad" line) and confirms privately; the user needs Send Messages (Send Messages in Threads in a thread) and Attach Files there, and timed-out members are refused. In DMs, group DMs and servers with only the user install, it is the user's own reply. Once a minute per channel; a refused or failed try doesn't count. WordCounter needs Attach Files, and in its servers View Channel and Send Messages. |
-| `/leaderboard [channel]` | Everyone | Leaderboards for words, messages, attachments, emojis, keywords and swears, with the top three on a pixel-art podium. Needs Attach Files. |
-| `/stats user [member]` | Everyone | Your stats card, or a member's (their words on WordCounter's flip counter), totals and monthly and per-channel history. Needs Attach Files. |
-| `/keyword list` | Everyone | The keywords this server tracks. |
+| `/count what [channel] [member] [timeframe] [from] [to] [show] [scope] [private]` | Everyone | Any count WordCounter keeps, for a channel, category, member or the whole server, over any time frame, as a total or a ranking. |
+| `/leaderboard [channel] [metric] [timeframe] [private]` | Everyone | Leaderboards for words, messages, attachments, emojis, keywords and swears, with the top three on a pixel-art podium. A channel or a category, and a time frame. Needs Attach Files. |
+| `/stats user [member] [private]` | Everyone | Your stats card, or a member's (their words on WordCounter's flip counter), totals and monthly and per-channel history. Needs Attach Files. |
+| `/keyword list` | Everyone | The keywords this server tracks, with how each is counted. |
 | `/settings` | Manage Server | Tracking mode, channels, keywords and data resets. |
 | `/analyze_chat single_user <member>` | Manage Server | Counts one member's past messages. |
 | `/analyze_chat whole_server` | Manage Server | Counts past messages for every member not analyzed yet. |
