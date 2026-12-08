@@ -780,6 +780,7 @@ class Counter_Cmds(commands.Cog):
             "user_perms": (
                 "Manage Server"
             ),
+            "bot_perms": "Send Messages in the alert channel for a keyword's milestone posts and replies, and Add Reactions for a keyword's reaction",
         },
     )
     @app_commands.default_permissions(manage_guild=True)
