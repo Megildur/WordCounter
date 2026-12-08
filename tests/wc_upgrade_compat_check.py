@@ -256,6 +256,23 @@ async def after_any_command(db, conn):
     await note_after(3, 34, fails=True)
     check(not saved(3, 34), "a follow-up that couldn't be sent saves nothing")
     check(await note_after(3, 34) and saved(3, 34), "so the next command brings it, and then it is saved")
+    # Non-HTTP failures (such as a timeout or dropped connection) and unanswered interactions also exit cleanly, save nothing, and release the in-flight key.
+    net_inter = SimpleNamespace(
+        guild=SimpleNamespace(id=3), guild_id=3,
+        user=SimpleNamespace(id=340, is_timed_out=lambda: False, guild_permissions=SimpleNamespace(manage_guild=True)),
+        response=SimpleNamespace(is_done=lambda: True),
+        followup=SimpleNamespace(send=AsyncMock(side_effect=TimeoutError("timed out"))),
+    )
+    await cog.on_app_command_completion(net_inter, SimpleNamespace(qualified_name="count"))
+    check(not saved(3, 340) and (3, 340) not in cog.update_note_sending, "a network/timeout error on follow-up saves nothing and releases the in-flight key")
+    unanswered = SimpleNamespace(
+        guild=SimpleNamespace(id=3), guild_id=3,
+        user=SimpleNamespace(id=341, is_timed_out=lambda: False, guild_permissions=SimpleNamespace(manage_guild=True)),
+        response=SimpleNamespace(is_done=lambda: False),
+        followup=SimpleNamespace(send=AsyncMock()),
+    )
+    await cog.on_app_command_completion(unanswered, SimpleNamespace(qualified_name="count"))
+    check(not unanswered.followup.send.called and not saved(3, 341) and (3, 341) not in cog.update_note_sending, "an unanswered interaction skips follow-up cleanly without marking seen")
     # A restart: a new cog and a database layer that remembers nothing, reading the same tables.
     db._notice_seen.clear()
     cog = Counter_Cmds(SimpleNamespace(db=db))

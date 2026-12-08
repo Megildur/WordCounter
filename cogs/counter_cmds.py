@@ -845,9 +845,12 @@ class Counter_Cmds(commands.Cog):
             except Exception:
                 return
             if command.qualified_name != "settings":
+                response = getattr(interaction, "response", None)
+                if response is not None and not response.is_done():
+                    return
                 try:
                     await interaction.followup.send(view=UpdateNoteView(self.bot), ephemeral=True)
-                except discord.HTTPException:
+                except Exception:
                     # A command answered with a form, or whose answer expired, can't take a follow-up; the member gets the note after their next command instead.
                     return
             try:
