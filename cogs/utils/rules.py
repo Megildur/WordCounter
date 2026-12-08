@@ -74,7 +74,7 @@ SETTINGS: Tuple[Setting, ...] = (
     Setting("follow_deletes", "bool", True, "Follow deletes", "When a message is deleted, its counts are taken back out.", "edits"),
     Setting("private_replies", "bool", False, "Private replies", "Lookups answer only the person who asked. Anyone can still share by turning `private` off on a command.", "display", counting=False),
     Setting("default_timeframe", "choice", "all", "Default time frame", "The time frame a lookup uses when nobody picks one.", "display", counting=False, choices=tuple(TIMEFRAMES.items())),
-    Setting("utc_offset", "int", 0, "Time zone (minutes from UTC)", "Where your day starts and ends, for Today and the daily counts. For example 60 for Central Europe in winter, -300 for New York.", "display", counting=False, low=-720, high=840),
+    Setting("utc_offset", "int", 0, "Time zone", "Where your day starts and ends, for Today and the daily counts, as hours from UTC: UTC+1 for Central Europe in winter, UTC-5 for New York.", "display", counting=False, low=-720, high=840),
     Setting("include_left", "bool", True, "Show members who left", "Leaderboards and lookups still list members who left the server, by name.", "display", counting=False),
     Setting("show_global", "bool", False, "Offer global numbers", "Lookups show a Global button with the same count across every server that shares its numbers. Off, global numbers appear only when someone asks for them.", "global", counting=False),
     Setting("contribute_global", "bool", True, "Share this server's numbers", "Add this server's counts to the global numbers (WordCounter's totals and global lookups). Only totals are shared, never names, and a word needs at least five servers before its global count is shown.", "global", counting=False),

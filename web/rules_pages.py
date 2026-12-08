@@ -1,0 +1,485 @@
+"""The dashboard's counting-rule pages: What's counted, Who & where and Replies & display (`/rules/{page}`), the keyword rules (`/keywords`), the quick setups (`/presets`), the count lookup (`/count`) and every setting as JSON (`/api/settings`).
+
+They read and save through the same database calls as /settings in Discord (`get_rules`, `save_settings`, `save_keyword_rule`, `apply_preset`), so a change made in one shows in the other at once. `dashboard_guard` has already checked, before any handler here runs, that the person may manage the server (Manage Server, checked live) and, for a POST, its CSRF token. A POST answers the dashboard's script with JSON (each problem next to its field, `json_answer` in web/core.py for the rest) and a browser without the script with a redirect, or with the page again holding what was typed and what was wrong.
+"""
+
+from __future__ import annotations
+import re
+from dataclasses import replace
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import quote, urlencode
+
+import discord
+from aiohttp import web
+
+from cogs.utils import lookup
+from cogs.utils.rules import (
+    ALERT_COOLDOWN_RANGE, ALERT_MODES, ALERT_STEP_RANGE, CHANNEL_MODES, GROUPS, MATCH_MODES, MAX_RULE_TARGETS, PEOPLE_MODES, PRESETS,
+    SETTING_BY_NAME, SETTINGS, TIMEFRAMES, GuildRules, KeywordRule, ServerRules, format_utc_offset, rule_badges, setting_value, validate_keyword_rule,
+)
+from cogs.utils.server_settings import parse_keywords
+from web.core import post_form, redirect, render, wants_json
+from web.dashboard import channel_groups, channel_label, guild_context, member_access, person, valid_channel, whole_number
+
+routes = web.RouteTableDef()
+
+# Each settings page: its title, the setting groups it shows (rules.GROUPS), its introduction, and the lists it edits.
+PAGES: Dict[str, Tuple[str, Tuple[str, ...], str, Tuple[str, ...]]] = {
+    "counted": ("What's counted", ("counted", "words"), "Turn each kind of count on or off, and choose what counts as a word. A change counts from now on; what was already counted stays.", ()),
+    "who": ("Who & where", ("where", "who", "edits"), "Which messages count at all, before any keyword's own rule.", ("ignored_roles", "ignored_users")),
+    "display": ("Replies & display", ("display", "global"), "How lookups answer, where, and what they show. Counting isn't affected.", ("command_channels",)),
+}
+# The time zones offered, every quarter hour from UTC-12 to UTC+14.
+UTC_OFFSETS = tuple(range(SETTING_BY_NAME["utc_offset"].low, SETTING_BY_NAME["utc_offset"].high + 1, 15))
+# The most members a lookup page lists.
+COUNT_ROWS = 50
+ALERT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.voice)
+MENTION = re.compile(r"^<@!?(\d{15,20})>$")
+
+
+def on_off(value: Any) -> str:
+    return "On" if value else "Off"
+
+
+def shown(name: str, value: Any) -> str:
+    """A setting's value as the pages write it."""
+    setting = SETTING_BY_NAME[name]
+    if setting.kind == "bool":
+        return on_off(value)
+    if name == "utc_offset":
+        return format_utc_offset(value)
+    if setting.kind == "choice":
+        return dict(setting.choices).get(value, str(value))
+    return str(value) if value != "" else "none"
+
+
+def setting_fields(settings: GuildRules, group: str, typed=None, errors: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """The fields of one settings group for the template, holding what was typed when the form comes back with a problem."""
+    fields = []
+    for setting in SETTINGS:
+        if setting.group != group:
+            continue
+        value = getattr(settings, setting.name)
+        if typed is not None:
+            value = setting.name in typed if setting.kind == "bool" else typed.get(setting.name, value)
+        choices: Sequence[Tuple[Any, str]] = setting.choices
+        kind = setting.kind
+        if setting.name == "utc_offset":
+            kind = "choice"
+            try:
+                minutes_now = int(value)
+            except (TypeError, ValueError):
+                minutes_now = 0
+            # A saved offset off the quarter hours (set by an older version or by hand) stays listed so saving doesn't change it.
+            offsets = sorted({*UTC_OFFSETS, minutes_now}) if setting.low <= minutes_now <= setting.high else UTC_OFFSETS
+            choices = tuple((str(minutes), format_utc_offset(minutes)) for minutes in offsets)
+            value = str(value)
+        fields.append({
+            "name": setting.name, "kind": kind, "label": setting.label, "help": setting.help, "value": value,
+            "choices": choices, "low": setting.low, "high": setting.high, "max_length": setting.max_length,
+            "error": (errors or {}).get(setting.name),
+        })
+    return fields
+
+
+def find_people(guild: discord.Guild, text: str) -> Tuple[List[int], List[str]]:
+    """Reads members typed as user IDs, mentions or usernames, separated by commas, spaces or new lines. Returns (their ids, what couldn't be found). An ID is taken as it is, so someone who has left can still be listed."""
+    found: List[int] = []
+    unknown: List[str] = []
+    for token in re.split(r"[,\s]+", text or ""):
+        token = token.strip()
+        if not token:
+            continue
+        mention = MENTION.match(token)
+        digits = mention.group(1) if mention else token
+        if digits.isdigit() and 15 <= len(digits) <= 20:
+            found.append(int(digits))
+            continue
+        member = guild.get_member_named(token.lstrip("@"))
+        if member is None:
+            unknown.append(token[:40])
+        else:
+            found.append(member.id)
+    return list(dict.fromkeys(found)), unknown
+
+
+def role_options(guild: discord.Guild, picked: Iterable[int]) -> List[Dict[str, Any]]:
+    """The server's roles, highest first and without @everyone, ticked when picked."""
+    chosen = set(picked)
+    roles = sorted((role for role in guild.roles if not role.is_default()), key=lambda role: role.position, reverse=True)
+    return [{"id": role.id, "label": f"@{role.name}", "checked": role.id in chosen} for role in roles]
+
+
+def people_options(guild: discord.Guild, picked: Iterable[int], bot: Any) -> List[Dict[str, Any]]:
+    return [{"id": user_id, "label": person(guild, user_id, bot)["name"], "checked": True} for user_id in sorted(picked)]
+
+
+def channel_options(guild: discord.Guild, picked: Iterable[int], include_categories: bool) -> List[Dict[str, Any]]:
+    """`channel_groups` with each option ticked when picked, and a picked channel that no longer exists kept at the end so it can be unticked."""
+    chosen = set(picked)
+    groups = channel_groups(guild, include_categories=include_categories)
+    listed = set()
+    for group in groups:
+        for option in group["options"]:
+            option["checked"] = option["id"] in chosen
+            listed.add(option["id"])
+    missing = sorted(chosen - listed)
+    if missing:
+        groups.append({"label": "No longer in the server", "options": [{"id": cid, "label": channel_label(guild, cid), "checked": True} for cid in missing]})
+    return groups
+
+
+def picked_roles(guild: discord.Guild, form, field: str, errors: Dict[str, str]) -> List[int]:
+    ids = [whole_number(value) for value in form.getall(field, [])]
+    roles = [role_id for role_id in ids if role_id and guild.get_role(role_id) is not None]
+    if len(roles) != len(ids):
+        errors[field] = "One of those roles isn't in the server any more. Refresh the page and pick again."
+    elif len(roles) > MAX_RULE_TARGETS:
+        errors[field] = f"Pick at most {MAX_RULE_TARGETS} roles."
+    return roles
+
+
+def picked_people(guild: discord.Guild, form, kept_field: str, added_field: str, errors: Dict[str, str]) -> List[int]:
+    kept = [user_id for user_id in (whole_number(value) for value in form.getall(kept_field, [])) if user_id]
+    added, unknown = find_people(guild, str(form.get(added_field, ""))[:2000])
+    people = list(dict.fromkeys([*kept, *added]))
+    if unknown:
+        errors[added_field] = f"Couldn't find {', '.join(unknown[:5])}. Use their user ID, a mention or their exact username."
+    elif len(people) > MAX_RULE_TARGETS:
+        errors[added_field] = f"Pick at most {MAX_RULE_TARGETS} members."
+    return people
+
+
+def picked_channels(guild: discord.Guild, form, field: str, include_categories: bool, errors: Dict[str, str], known: Iterable[int] = ()) -> List[int]:
+    """The channels ticked, each checked to be in this server. One already saved that has since been deleted may stay ticked (`known`), so saving doesn't fail over it."""
+    allowed = set(known)
+    ids = [whole_number(value) for value in form.getall(field, [])]
+    channels = [cid for cid in ids if cid and (valid_channel(guild, cid, include_categories) or cid in allowed)]
+    if len(channels) != len(ids):
+        errors[field] = "One of those channels isn't in the server any more. Refresh the page and pick again."
+    elif len(channels) > MAX_RULE_TARGETS:
+        errors[field] = f"Pick at most {MAX_RULE_TARGETS} channels."
+    return channels
+
+
+def problem(request: web.Request, errors: Dict[str, str], show_again) -> web.Response:
+    """Answers a form that had problems: JSON with each problem by its field for the dashboard's script, otherwise the page again (`show_again(notice)`) with what was typed."""
+    general = errors.get("_")
+    message = general or ("Check the highlighted setting." if len(errors) == 1 else "Check the highlighted settings.")
+    if wants_json(request):
+        return web.json_response({"ok": False, "message": message, "errors": {k: v for k, v in errors.items() if k != "_"}, "location": None, "navigate": False}, status=422)
+    return show_again({"type": "error", "message": message})
+
+
+def done(guild_id: int, path: str, code: str, anchor: str = "", **query: Any) -> web.Response:
+    """The redirect after a save, with the `?msg=` code. `json_answer` turns it into JSON for the script."""
+    params = urlencode({**{key: value for key, value in query.items() if value not in (None, "")}, "msg": code}, quote_via=quote)
+    return redirect(f"/dashboard/{guild_id}/{path}?{params}{'#' + anchor if anchor else ''}")
+
+
+# What's counted, Who & where, Replies & display.
+
+def rules_page(request: web.Request, guild: discord.Guild, rules: ServerRules, page: str, typed=None, errors=None, notice=None, status: int = 200) -> web.Response:
+    title, groups, intro, lists = PAGES[page]
+    settings = rules.settings
+    bot = request.app["bot"]
+    typed_ids = (lambda field: [whole_number(v) for v in typed.getall(field, [])]) if typed is not None else None
+    context: Dict[str, Any] = {
+        "page": page, "title": title, "intro": intro, "errors": errors or {},
+        "groups": [{"key": group, "title": GROUPS[group], "fields": setting_fields(settings, group, typed, errors)} for group in groups],
+    }
+    if "ignored_roles" in lists:
+        context["roles"] = role_options(guild, typed_ids("ignored_role") if typed_ids else settings.ignored_roles)
+        context["people"] = people_options(guild, (typed_ids("ignored_user") if typed_ids else settings.ignored_users), bot)
+        context["people_typed"] = typed.get("add_users", "") if typed is not None else ""
+    if "command_channels" in lists:
+        context["channels"] = channel_options(guild, typed_ids("command_channel") if typed_ids else settings.command_channels, include_categories=False)
+    return render(request, "server_rules.html", "dashboard", status=status, notice=notice, **context, **guild_context(guild, True, page))
+
+
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|display}")
+async def rules_get(request: web.Request) -> web.Response:
+    guild, _, _ = await member_access(request)
+    rules = await request.app["bot"].db.get_rules(guild.id)
+    return rules_page(request, guild, rules, request.match_info["page"])
+
+
+@routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|display}")
+async def rules_post(request: web.Request) -> web.Response:
+    guild, _, _ = await member_access(request)
+    page = request.match_info["page"]
+    db = request.app["bot"].db
+    form = await post_form(request)
+    rules = await db.get_rules(guild.id)
+    _, groups, _, lists = PAGES[page]
+    changes: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    for setting in SETTINGS:
+        if setting.group not in groups:
+            continue
+        raw = ("1" if setting.name in form else "0") if setting.kind == "bool" else form.get(setting.name, "")
+        try:
+            changes[setting.name] = setting_value(setting, raw)
+        except ValueError as error:
+            errors[setting.name] = str(error)
+    saved_lists: Dict[str, List[int]] = {}
+    if "ignored_roles" in lists:
+        saved_lists["ignored_roles"] = picked_roles(guild, form, "ignored_role", errors)
+        saved_lists["ignored_users"] = picked_people(guild, form, "ignored_user", "add_users", errors)
+    if "command_channels" in lists:
+        saved_lists["command_channels"] = picked_channels(guild, form, "command_channel", False, errors, known=rules.settings.command_channels)
+    if not errors:
+        try:
+            await db.save_settings(guild.id, changes, **saved_lists)
+        except ValueError as error:
+            errors["_"] = str(error)
+    if errors:
+        return problem(request, errors, lambda notice: rules_page(request, guild, rules, page, typed=form, errors=errors, notice=notice, status=400))
+    return done(guild.id, f"rules/{page}", "counting_saved")
+
+
+# Keyword rules.
+
+def keyword_url(guild_id: int, keyword: Optional[str]) -> str:
+    return f"/dashboard/{guild_id}/keywords" + (f"?{urlencode({'keyword': keyword}, quote_via=quote)}#rule" if keyword else "")
+
+
+def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule, typed=None) -> Dict[str, Any]:
+    """The rule builder's fields for one keyword, holding what was typed when the form comes back with a problem."""
+    bot = request.app["bot"]
+    if typed is not None:
+        def ids(field: str) -> List[int]:
+            return [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]
+        rule = replace(
+            rule, match_mode=typed.get("match_mode", rule.match_mode), case_sensitive="case_sensitive" in typed, once_per_message="once_per_message" in typed,
+            channel_mode=typed.get("channel_mode", rule.channel_mode), people_mode=typed.get("people_mode", rule.people_mode), alert_mode=typed.get("alert_mode", rule.alert_mode),
+            channels=frozenset(ids("channel")), roles=frozenset(ids("role")), users=frozenset(ids("user")),
+        )
+    return {
+        "rule": rule,
+        "match_modes": MATCH_MODES, "channel_modes": CHANNEL_MODES, "people_modes": PEOPLE_MODES, "alert_modes": ALERT_MODES,
+        "channels": channel_options(guild, rule.channels, include_categories=True),
+        "roles": role_options(guild, rule.roles),
+        "people": people_options(guild, rule.users, bot),
+        "alert_channels": [
+            {"id": channel.id, "label": f"#{channel.name}", "selected": channel.id == rule.alert_channel_id}
+            for channel in sorted(guild.channels, key=lambda c: (getattr(c, "position", 0), c.id)) if channel.type in ALERT_CHANNEL_TYPES
+        ],
+        "alert_step": typed.get("alert_step", rule.alert_step) if typed is not None else rule.alert_step,
+        "alert_cooldown": typed.get("alert_cooldown", rule.alert_cooldown) if typed is not None else rule.alert_cooldown,
+        "alert_reaction": typed.get("alert_reaction", rule.alert_reaction) if typed is not None else rule.alert_reaction,
+        "add_users": typed.get("add_users", "") if typed is not None else "",
+        "step_range": ALERT_STEP_RANGE, "cooldown_range": ALERT_COOLDOWN_RANGE,
+    }
+
+
+def keywords_page(request: web.Request, guild: discord.Guild, rules: ServerRules, selected: Optional[str], typed=None, errors=None, notice=None, status: int = 200, add_typed: str = "") -> web.Response:
+    rule = rules.keyword(selected) if selected else None
+    rows = [
+        {"keyword": item.keyword, "badges": rule_badges(item), "url": keyword_url(guild.id, item.keyword), "selected": rule is not None and item.keyword == rule.keyword}
+        for item in rules.keywords
+    ]
+    return render(
+        request, "server_keywords.html", "dashboard", status=status, notice=notice,
+        rows=rows, editor=keyword_editor(request, guild, rule, typed) if rule else None, errors=errors or {},
+        add_typed=add_typed, keywords_on=rules.settings.track_keywords, missing=selected if selected and rule is None else None,
+        **guild_context(guild, True, "keywords"),
+    )
+
+
+def whole_field(form, name: str, low: int, high: int, label: str, errors: Dict[str, str]) -> Optional[int]:
+    try:
+        number = int(str(form.get(name, "")).replace(",", "").strip())
+    except ValueError:
+        errors[name] = f"{label} must be a whole number."
+        return None
+    if not low <= number <= high:
+        errors[name] = f"{label} must be between {low:,} and {high:,}."
+        return None
+    return number
+
+
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/keywords")
+async def keywords_get(request: web.Request) -> web.Response:
+    guild, _, _ = await member_access(request)
+    rules = await request.app["bot"].db.get_rules(guild.id)
+    return keywords_page(request, guild, rules, request.query.get("keyword"))
+
+
+@routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/keywords")
+async def keywords_post(request: web.Request) -> web.Response:
+    guild, _, _ = await member_access(request)
+    db = request.app["bot"].db
+    form = await post_form(request)
+    action = form.get("action")
+    rules_now = await db.get_rules(guild.id)
+    if action == "add":
+        typed = str(form.get("keywords", ""))
+        if len(typed) > 2000:
+            return problem(request, {"keywords": "That's over 2,000 characters. Add them in a few goes."}, lambda notice: keywords_page(request, guild, rules_now, None, notice=notice, status=400, add_typed=typed[:2000]))
+        keywords = parse_keywords(typed)
+        if not keywords:
+            return done(guild.id, "keywords", "no_keywords")
+        added, _ = await db.add_keywords(guild.id, keywords)
+        return done(guild.id, "keywords", "keywords_added" if added else "keywords_known", anchor="rule" if added else "", keyword=added[0] if added else None)
+    keyword = str(form.get("keyword", ""))
+    current = rules_now.keyword(keyword)
+    if current is None:
+        return done(guild.id, "keywords", "keyword_gone")
+    if action == "remove":
+        await db.remove_keywords(guild.id, [current.keyword])
+        return done(guild.id, "keywords", "keyword_removed")
+    if action != "rule":
+        return done(guild.id, "keywords", "bad_action")
+    errors: Dict[str, str] = {}
+    step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
+    cooldown = whole_field(form, "alert_cooldown", *ALERT_COOLDOWN_RANGE, "The cooldown", errors)
+    alert_channel = whole_number(form.get("alert_channel")) or 0
+    if alert_channel and alert_channel != current.alert_channel_id:
+        channel = guild.get_channel(alert_channel)
+        if channel is None or channel.type not in ALERT_CHANNEL_TYPES:
+            errors["alert_channel"] = "Pick a text channel for the alerts."
+    rule = replace(
+        current,
+        match_mode=str(form.get("match_mode", "")), case_sensitive="case_sensitive" in form, once_per_message="once_per_message" in form,
+        channel_mode=str(form.get("channel_mode", "")),
+        channels=frozenset(picked_channels(guild, form, "channel", True, errors, known=current.channels)),
+        people_mode=str(form.get("people_mode", "")),
+        roles=frozenset(picked_roles(guild, form, "role", errors)),
+        users=frozenset(picked_people(guild, form, "user", "add_users", errors)),
+        alert_mode=str(form.get("alert_mode", "")),
+        alert_step=step if step is not None else current.alert_step,
+        alert_cooldown=cooldown if cooldown is not None else current.alert_cooldown,
+        alert_reaction=str(form.get("alert_reaction", "")).strip()[:64],
+        alert_channel_id=alert_channel,
+    )
+    if rule.channel_mode == "exclude" and not rule.channels:
+        errors["channel"] = "Pick at least one channel or category to leave out, or count it wherever the server counts."
+    if not errors:
+        trouble = validate_keyword_rule(rule)
+        if trouble:
+            errors["_"] = " ".join(trouble)
+        else:
+            saved = await db.save_keyword_rule(guild.id, rule)
+            if saved:
+                errors["_"] = saved
+    if errors:
+        return problem(request, errors, lambda notice: keywords_page(request, guild, rules_now, current.keyword, typed=form, errors=errors, notice=notice, status=400))
+    return done(guild.id, "keywords", "keyword_rule_saved", anchor="rule", keyword=current.keyword)
+
+
+# Quick setups.
+
+def preset_preview(rules: ServerRules, key: str) -> Dict[str, Any]:
+    """What a quick setup would change from where the server is now: each setting's label with its value now and after, and how many keywords move to its channel mode."""
+    title, text, changes, channel_mode = PRESETS[key]
+    settings = rules.settings
+    changed = [
+        {"label": SETTING_BY_NAME[name].label, "now": shown(name, getattr(settings, name)), "after": shown(name, value)}
+        for name, value in changes.items() if getattr(settings, name) != value
+    ]
+    moving = sum(1 for rule in rules.keywords if channel_mode is not None and rule.channel_mode != channel_mode)
+    return {
+        "key": key, "title": title, "text": text, "changes": changed,
+        "keywords": f"{moving} keyword(s) will count {CHANNEL_MODES[channel_mode].lower()}." if moving else "",
+        "same": not changed and not moving,
+    }
+
+
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/presets")
+async def presets_get(request: web.Request) -> web.Response:
+    guild, _, _ = await member_access(request)
+    rules = await request.app["bot"].db.get_rules(guild.id)
+    return render(request, "server_presets.html", "dashboard", presets=[preset_preview(rules, key) for key in PRESETS], **guild_context(guild, True, "presets"))
+
+
+@routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/presets")
+async def presets_post(request: web.Request) -> web.Response:
+    guild, _, _ = await member_access(request)
+    form = await post_form(request)
+    key = form.get("preset")
+    if key not in PRESETS:
+        return done(guild.id, "presets", "bad_action")
+    await request.app["bot"].db.apply_preset(guild.id, key)
+    return done(guild.id, "presets", "preset_applied")
+
+
+# Count lookup.
+
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/count")
+async def count_get(request: web.Request) -> web.Response:
+    """The website's /count: any stat or keyword, in the whole server, a channel or a category, for everyone or one member, over any time frame, as a total or the top members or channels. Read only, so it is a GET form that works without the script."""
+    guild, _, _ = await member_access(request)
+    bot = request.app["bot"]
+    rules = await bot.db.get_rules(guild.id)
+    settings = rules.settings
+    query = request.query
+    metrics = [{"value": key, "label": label} for key, label in lookup.METRIC_LABELS.items()]
+    metrics += [{"value": lookup.KEYWORD_PREFIX + rule.keyword, "label": f"“{rule.keyword}”"} for rule in rules.keywords]
+    known = {item["value"] for item in metrics}
+    form = {
+        "what": query.get("what") if query.get("what") in known else "words",
+        "channel": valid_channel(guild, query.get("channel"), include_categories=True),
+        "member": str(query.get("member", ""))[:100],
+        "timeframe": query.get("timeframe") if query.get("timeframe") in TIMEFRAMES else settings.default_timeframe,
+        "start": str(query.get("from", ""))[:10], "end": str(query.get("to", ""))[:10],
+        "view": query.get("view") if query.get("view") in lookup.VIEWS else "total",
+        "scope": "global" if query.get("scope") == "global" else "server",
+    }
+    notice = None
+    result = None
+    member_id = None
+    if form["member"]:
+        people, unknown = find_people(guild, form["member"])
+        if unknown or len(people) != 1:
+            notice = {"type": "error", "message": "Couldn't find that member. Use their user ID, a mention or their exact username."}
+        else:
+            member_id = people[0]
+    channel_ids, place = lookup.expand_channels(guild, form["channel"])
+    if notice is None:
+        try:
+            start, end = lookup.parse_day(form["start"] or None), lookup.parse_day(form["end"] or None)
+            result = await lookup.run(bot.db, lookup.Query(guild.id, form["what"], channel_ids, member_id, form["timeframe"], start, end, form["scope"], form["view"], settings.utc_offset))
+        except ValueError as error:
+            notice = {"type": "error", "message": str(error)}
+    rows = []
+    if result is not None and not result.refused:
+        found = result.rows
+        if result.query.view == "members" and not settings.include_left:
+            found = [(key, amount) for key, amount in found if guild.get_member(key) is not None]
+        for rank, (key, amount) in enumerate(found[:COUNT_ROWS], start=1):
+            label = person(guild, key, bot)["name"] if result.query.view == "members" else channel_label(guild, key)
+            rows.append({"rank": rank, "label": label, "amount": amount})
+    picker = [{"label": None, "options": [{"id": "", "label": "The whole server"}]}] + channel_groups(guild, include_categories=True)
+    return render(
+        request, "server_count.html", "dashboard", notice=notice,
+        form=form, metrics=metrics, timeframes=TIMEFRAMES, views=lookup.VIEWS, scopes=lookup.SCOPES, channel_picker=picker,
+        result=result, rows=rows, place="every server" if form["scope"] == "global" else (channel_label(guild, form["channel"]) if place.startswith("<#") else place),
+        metric_label=lookup.metric_label(form["what"]), unit=lookup.unit,
+        **guild_context(guild, True, "count"),
+    )
+
+
+# Every setting as JSON.
+
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/api/settings")
+async def settings_json(request: web.Request) -> web.Response:
+    """The server's counting settings, lists and keyword rules, in the shape /settings and these pages read them, for scripts and for checking what is saved."""
+    guild, _, _ = await member_access(request)
+    rules = await request.app["bot"].db.get_rules(guild.id)
+    settings = rules.settings
+    return web.json_response({
+        "guild_id": str(guild.id),
+        "settings": {setting.name: getattr(settings, setting.name) for setting in SETTINGS},
+        "lists": {name: [str(value) for value in sorted(getattr(settings, name))] for name in ("ignored_roles", "ignored_users", "command_channels")},
+        "keywords": [
+            {
+                "keyword": rule.keyword, "match_mode": rule.match_mode, "case_sensitive": rule.case_sensitive, "once_per_message": rule.once_per_message,
+                "channel_mode": rule.channel_mode, "channels": [str(c) for c in sorted(rule.channels)],
+                "people_mode": rule.people_mode, "roles": [str(r) for r in sorted(rule.roles)], "users": [str(u) for u in sorted(rule.users)],
+                "alert_mode": rule.alert_mode, "alert_step": rule.alert_step, "alert_cooldown": rule.alert_cooldown,
+                "alert_channel_id": str(rule.alert_channel_id) if rule.alert_channel_id else None, "alert_reaction": rule.alert_reaction,
+            }
+            for rule in rules.keywords
+        ],
+    })

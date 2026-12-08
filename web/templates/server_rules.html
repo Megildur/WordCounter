@@ -1,0 +1,55 @@
+{% extends "server_base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}{{ title }}, {{ guild.name }}, WordCounter{% endblock %}
+
+{% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">{{ title }}</h2>
+  <p>{{ intro }}</p>
+</div>
+
+<form method="post" class="settings-form" data-track aria-label="{{ title }}">
+  {{ ui.csrf_field() }}
+  {{ ui.form_problem(errors) }}
+  {% for group in groups %}
+    <section class="panel" aria-labelledby="group-{{ group.key }}">
+      <h3 id="group-{{ group.key }}">{{ group.title }}</h3>
+      <div class="settings-grid">
+        {% for field in group.fields %}{{ ui.setting_field(field) }}{% endfor %}
+      </div>
+    </section>
+  {% endfor %}
+
+  {% if roles is defined %}
+    <section class="panel" aria-labelledby="group-ignored">
+      <h3 id="group-ignored">Ignored roles and members</h3>
+      <p>Messages from these never count, keywords included.</p>
+      <div class="settings-grid">
+        {{ ui.picklist("ignored_role", [{"label": None, "options": roles}], "Roles", hint="Tick up to 25.", error=errors.get("ignored_role"), empty="This server has no roles to pick.") }}
+        <div class="form-row" data-field="add_users">
+          {% if people %}
+            {{ ui.picklist("ignored_user", [{"label": None, "options": people}], "Members ignored now", hint="Untick someone to count them again.") }}
+          {% endif %}
+          <label for="add-users">Ignore more members</label>
+          <input class="input" type="text" id="add-users" name="add_users" value="{{ people_typed }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-add-users err-add_users">
+          <p class="form-hint" id="help-add-users">User IDs, mentions or exact usernames, separated by commas. Up to 25 members in all.</p>
+          <p class="form-error" id="err-add_users" role="alert"{% if not errors.get("add_users") %} hidden{% endif %}>{{ errors.get("add_users", "") }}</p>
+        </div>
+      </div>
+    </section>
+  {% endif %}
+
+  {% if channels is defined %}
+    <section class="panel" aria-labelledby="group-command">
+      <h3 id="group-command">Command channels</h3>
+      <p>Answers are public only in these channels. Anywhere else they go only to the person who asked, and staff with Manage Server are never limited. With none ticked, answers can be public anywhere. Counting isn't affected.</p>
+      {{ ui.picklist("command_channel", channels, "Channels", hint="Tick up to 25.", error=errors.get("command_channel")) }}
+    </section>
+  {% endif %}
+
+  <div class="form-actions save-row">
+    <button type="submit" class="btn btn--primary">Save changes</button>
+    <span class="form-hint">Changes count from now on. Nothing already counted changes.</span>
+  </div>
+</form>
+{% endblock %}

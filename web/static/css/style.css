@@ -1347,3 +1347,182 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
     transition-duration: 0.01ms !important;
   }
 }
+
+/* A server's dashboard: a menu at the side on wide screens, a drawer on phones, and the page beside it. */
+.console { margin-top: var(--s-5); }
+.console__main { min-width: 0; }
+.side-toggle { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.side-open {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-height: 2.75rem;
+  margin-bottom: var(--s-5);
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--base-2);
+  color: var(--text);
+  font-weight: 700;
+  cursor: pointer;
+}
+.side-toggle:focus-visible + .side-open { outline: 2px solid var(--mark); outline-offset: 2px; }
+.side-nav__group {
+  padding: var(--s-4) 0.75rem var(--s-1);
+  font-family: var(--font-mono);
+  font-size: var(--label);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.side-nav__group:first-child { padding-top: 0; }
+.side-nav a {
+  display: block;
+  padding: 0.5rem 0.75rem;
+  border-left: 2px solid transparent;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  color: var(--text-2);
+  font-weight: 700;
+  text-decoration: none;
+}
+.side-nav a:hover { color: var(--text); background: var(--base-2); }
+.side-nav a[aria-current="page"] { color: var(--text); border-left-color: var(--accent); background: var(--base-2); }
+.side-backdrop { display: none; }
+@media (max-width: 899px) {
+  .side-nav {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 60;
+    width: min(18rem, 85vw);
+    padding: var(--s-5) var(--s-3);
+    overflow-y: auto;
+    background: var(--base-0);
+    border-right: 1px solid var(--line);
+    transform: translateX(-105%);
+    visibility: hidden;
+    transition: transform var(--t-base) var(--ease), visibility 0s linear var(--t-base);
+  }
+  .side-toggle:checked ~ .side-nav { transform: none; visibility: visible; transition: transform var(--t-base) var(--ease); }
+  .side-toggle:checked ~ .side-backdrop { display: block; position: fixed; inset: 0; z-index: 55; background: rgb(0 0 0 / 0.55); cursor: pointer; }
+}
+@media (min-width: 900px) {
+  .console { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: var(--s-6); align-items: start; }
+  .side-open { display: none; }
+  .side-nav { position: sticky; top: calc(var(--header-h) + var(--s-4)); }
+}
+
+.page-intro { margin-bottom: var(--s-5); }
+.page-intro .subhead { margin-bottom: var(--s-2); }
+.page-intro p { color: var(--text-2); max-width: 46rem; }
+.settings-form { display: grid; gap: var(--s-5); }
+.settings-form .panel + .panel { margin-top: 0; }
+.settings-grid { display: grid; gap: var(--s-5); margin-top: var(--s-4); max-width: 44rem; }
+.input--short { max-width: 12rem; }
+.input--select { appearance: auto; cursor: pointer; }
+.save-row { padding-top: var(--s-2); }
+
+/* A switch is a real checkbox, drawn as a track. */
+.switch { display: inline-flex; align-items: center; gap: var(--s-3); cursor: pointer; font-weight: 700; }
+.switch input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.switch__track {
+  position: relative;
+  flex: none;
+  width: 2.75rem;
+  height: 1.5rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--base);
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.switch__track::after {
+  content: "";
+  position: absolute;
+  top: 0.1875rem;
+  left: 0.1875rem;
+  width: 1rem;
+  height: 1rem;
+  border-radius: 50%;
+  background: var(--text-3);
+  transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+.switch input:checked + .switch__track { background: var(--accent); border-color: var(--accent); }
+.switch input:checked + .switch__track::after { transform: translateX(1.25rem); background: var(--accent-ink); }
+.switch input:focus-visible + .switch__track { outline: 2px solid var(--mark); outline-offset: 2px; }
+.setting .form-hint code, .form-hint code { font-family: var(--font-mono); font-size: 0.875em; color: var(--text-2); }
+
+.form-error { font-size: 0.875rem; font-weight: 700; color: var(--danger); }
+.form-error--general { padding: var(--s-3) var(--s-4); border: 1px solid color-mix(in srgb, var(--danger) 50%, transparent); border-radius: var(--radius); background: var(--base-2); }
+.has-error .input, .input[aria-invalid="true"] { border-color: var(--danger); }
+.has-error > .checklist { border-color: var(--danger); }
+[hidden] { display: none !important; }
+
+/* Keyword rules. */
+.rule-editor { scroll-margin-top: calc(var(--header-h) + var(--s-4)); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.rule-part { display: grid; gap: var(--s-3); margin: var(--s-4) 0 0; padding: var(--s-4) 0 0; border: 0; border-top: 1px solid var(--line-soft); min-width: 0; }
+.rule-part legend { float: left; width: 100%; margin-bottom: var(--s-2); font-family: var(--font-display); font-size: var(--step-1); font-weight: 700; color: var(--text); }
+.rule-part .choices { max-width: 44rem; }
+.remove-form { margin-top: var(--s-5); padding-top: var(--s-4); border-top: 1px solid var(--line-soft); }
+.rule-list li[aria-current="true"] { background: var(--base); }
+.rule-list__what { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); min-width: 0; overflow-wrap: anywhere; }
+.rule-list .tag { font-size: 0.75rem; }
+
+/* Quick setups. */
+.preset-cards { display: grid; gap: var(--s-5); }
+@media (min-width: 1100px) { .preset-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.preset-cards .panel + .panel { margin-top: 0; }
+.preset { display: flex; flex-direction: column; }
+.preset .form { margin-top: auto; padding-top: var(--s-4); }
+.preset__head { margin-top: var(--s-4); font-family: var(--font-mono); font-size: var(--label); letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
+.preset__changes { display: grid; gap: var(--s-1); margin-top: var(--s-2); font-size: 0.9375rem; color: var(--text-2); }
+.preset__changes .muted { color: var(--text-3); text-decoration: line-through; }
+.preset__same { margin-top: var(--s-4); color: var(--text-3); }
+
+/* Count lookup. */
+.count-grid { max-width: none; }
+@media (min-width: 700px) { .count-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.count-form .form-hint { margin-top: var(--s-3); }
+.count-form .form-actions { margin-top: var(--s-4); }
+.count-result { margin-top: var(--s-5); }
+.count-result .table-wrap { margin-top: var(--s-4); }
+.big-number { margin-top: var(--s-2); color: var(--text-2); font-size: var(--step-1); }
+.big-number .display { font-size: var(--step-5); line-height: 1; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* What the dashboard's script adds: the bar that saves or discards changes, the messages that pop up, and the question before leaving unsaved changes. */
+.savebar {
+  position: fixed;
+  inset: auto 0 0 0;
+  z-index: 50;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-3) var(--s-4);
+  padding: var(--s-3) var(--s-4) calc(var(--s-3) + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--accent);
+  background: var(--base-0);
+  box-shadow: 0 -8px 24px rgb(0 0 0 / 0.35);
+}
+.savebar p { font-weight: 700; }
+.savebar .btn[aria-busy="true"] { cursor: progress; opacity: 0.75; }
+.has-savebar { padding-bottom: 5rem; }
+.js .save-row button[type="submit"] { display: none; }
+.toasts { position: fixed; top: calc(var(--header-h) + var(--s-3)); right: var(--s-4); z-index: 70; display: grid; gap: var(--s-2); width: min(24rem, calc(100vw - 2rem)); }
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--status-online);
+  border-radius: var(--radius);
+  background: var(--base-0);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
+}
+.toast--error { border-left-color: var(--danger); }
+.toast p { flex: 1; }
+.toast button { padding: 0 var(--s-1); border: 0; background: none; color: var(--text-3); font-size: 1.25rem; line-height: 1; cursor: pointer; }
+.leave-dialog { max-width: 26rem; padding: var(--s-5); border: 1px solid var(--line); border-radius: var(--radius); background: var(--base-2); color: var(--text); }
+.leave-dialog::backdrop { background: rgb(0 0 0 / 0.6); }
+.leave-dialog h2 { font-size: var(--step-2); }
+.leave-dialog p { margin-top: var(--s-2); color: var(--text-2); }
+.leave-dialog .form-actions { margin-top: var(--s-5); }

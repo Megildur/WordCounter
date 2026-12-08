@@ -1,0 +1,35 @@
+{% extends "server_base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Quick setups, {{ guild.name }}, WordCounter{% endblock %}
+
+{% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">Quick setups</h2>
+  <p>One press sets several settings at once. Each card lists exactly what it changes from how this server is set up now. You can change any of it afterwards, and counts already kept stay as they are.</p>
+</div>
+
+<div class="preset-cards">
+  {% for preset in presets %}
+    <article class="panel preset" aria-labelledby="preset-{{ preset.key }}">
+      <h3 id="preset-{{ preset.key }}">{{ preset.title }}</h3>
+      <p>{{ preset.text }}</p>
+      {% if preset.same %}
+        <p class="preset__same">This server is already set up this way.</p>
+      {% else %}
+        <p class="preset__head">What changes</p>
+        <ul class="preset__changes">
+          {% for change in preset.changes %}
+            <li><span>{{ change.label }}</span> <span class="muted"><span class="sr-only">from </span>{{ change.now }}</span> <span aria-hidden="true">→</span><span class="sr-only"> to </span> <b>{{ change.after }}</b></li>
+          {% endfor %}
+          {% if preset.keywords %}<li>{{ preset.keywords }}</li>{% endif %}
+        </ul>
+      {% endif %}
+      <form method="post" class="form">
+        {{ ui.csrf_field() }}
+        <input type="hidden" name="preset" value="{{ preset.key }}">
+        <div class="form-actions"><button type="submit" class="btn btn--primary"{% if preset.same %} disabled{% endif %}>Use {{ preset.title }}</button></div>
+      </form>
+    </article>
+  {% endfor %}
+</div>
+{% endblock %}
