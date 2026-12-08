@@ -1,4 +1,4 @@
-"""The fixes from the overhaul's review, each held by a check: Message Stats keeps Message Word Count's plain word count whatever the server's rules, settings saves at the same time both land, keyword alerts forget their totals after a reset or deletion, keywords added under the Keyword tracker count everywhere, the keyword picker pages past 25, WordCounter never counts itself, the private-answer reason reaches every lookup, date errors say what is wrong, the website's rule pages recheck Manage Server, a keyword re-added in another case gets its counts back, and long keywords can be picked in /count.
+"""The fixes from the overhaul's review, each held by a check: Message Stats keeps Message Word Count's plain word count whatever the server's rules, settings saves at the same time both land, keyword alerts forget their totals after a reset or deletion, keywords added under the Keyword tracker count everywhere, the keyword picker pages past 25, WordCounter never counts itself, the private-answer reason reaches every lookup, date errors say what is wrong, the website's rule pages recheck Manage Server, a keyword re-added in another case gets its counts back, long keywords can be picked in /count, and an edit or delete after a time zone change never takes a day's counts below zero.
 
 Runs the real code on SQLite. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_review_fixes_check.py
@@ -402,6 +402,61 @@ async def scoped_forgetting():
     check((await db.get_rules(GUILD_ID)).settings.show_global, "and its next read sees the change")
 
 
+async def daily_floor_after_time_zone_change():
+    """An edit or delete files its day under the server's time zone at that moment, so after a time zone change it can take a message's counts off the neighbouring day (review finding 10, left as is). Such a decrement stops at zero and empties the row, and never leaves a day below zero."""
+    from datetime import datetime, timedelta, timezone
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+    from cogs.utils import database as D
+    for table in D.DAILY_TABLES:
+        update, prune = D._decrement_sql(table)
+        check("SET count = GREATEST(0, count - ?)" in update and prune.endswith("AND count <= 0"), f"{table}: a decrement is floored at zero and an emptied row deleted")
+    db, conn = make_db()
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    counter = CT.Counter.__new__(CT.Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    sent = [0]
+    now = datetime.now(timezone.utc)
+    minutes = now.hour * 60 + now.minute
+    # A time zone a few minutes past the day's edge, so the same moment falls on the day before (or after), within the setting's -720 to 840 minutes.
+    shift = -(minutes + 5) if minutes <= 715 else 1440 - minutes + 5
+
+    def message(content):
+        sent[0] += 1
+        when = datetime.now(timezone.utc) + timedelta(milliseconds=sent[0])
+        return SimpleNamespace(
+            id=discord.utils.time_snowflake(when), created_at=when, guild=SimpleNamespace(id=GUILD_ID), channel=SimpleNamespace(id=5), content=content,
+            attachments=[], stickers=[], webhook_id=None, is_system=lambda: False, author=SimpleNamespace(id=7, bot=False, roles=[]),
+        )
+
+    def day_rows(table):
+        column = "metric" if table == "daily_counts" else "keyword"
+        return {(day, name): count for day, name, count in conn.execute(f"SELECT day, {column}, count FROM {table} WHERE guild_id = ?", (GUILD_ID,)).fetchall()}
+    await asyncio.sleep(0.01)
+    home, shifted = R.day_number(now, 0), R.day_number(now, shift)
+    check(home != shifted, f"the shifted time zone puts this moment on another day ({home} and {shifted})")
+    with patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)), patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", 0, create=True):
+        first = message("one two bruh")
+        await counter.on_message(first)
+        await db.save_settings(GUILD_ID, {"utc_offset": shift})
+        check((await db.get_rules(GUILD_ID)).settings.rules_at < first.id, "a time zone change doesn't stop edits and deletes of older messages")
+        await counter.on_message(message("x"))
+        await counter.on_message_delete(first)
+        counts = day_rows("daily_counts")
+        check(counts.get((home, "words")) == 3 and (shifted, "words") not in counts and (shifted, "messages") not in counts, f"deleting the older message takes 3 words off the shifted day, which had 1: it stops at zero and the row goes ({counts})")
+        third = message("a b c d e bruh bruh")
+        await counter.on_message(third)
+        await db.save_settings(GUILD_ID, {"utc_offset": 0})
+        await counter.on_message_edit(third, SimpleNamespace(**{**vars(third), "content": "a"}))
+        counts, keywords = day_rows("daily_counts"), day_rows("daily_keywords")
+        check((home, "words") not in counts and (home, "bruh") not in keywords, f"an edit taking 6 words and 2 keywords off a day with 3 and 1 empties those rows ({counts}, {keywords})")
+        negatives = [row for table in D.DAILY_TABLES for row in conn.execute(f"SELECT * FROM {table} WHERE count < 0").fetchall()]
+        check(not negatives, f"no day is ever below zero ({negatives})")
+        check(conn.execute("SELECT count FROM server WHERE guild_id = ? AND user_id = 7", (GUILD_ID,)).fetchone()[0] == 2, "the all-time count stays exact (1 + 1 left)")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -420,6 +475,7 @@ async def main():
     await alert_cooldown()
     await daily_pruning()
     await scoped_forgetting()
+    await daily_floor_after_time_zone_change()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 
