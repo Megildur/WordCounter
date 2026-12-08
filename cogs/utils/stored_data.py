@@ -317,6 +317,10 @@ class StoredDataQueries:
             forget_kept = getattr(self, "forget_kept", None)
             if forget_kept is not None:
                 forget_kept()
+            # A person's counts are in every server, so every kept running total is out of date.
+            note_counts_cleared = getattr(self, "note_counts_cleared", None)
+            if note_counts_cleared is not None:
+                note_counts_cleared()
             # A website login whose rows were just deleted must stop working now, not when its look-up expires from memory, and a deleted server leaves everyone's server list too. This runs even when the deletion fails part-way, because a ban has already been recorded by then and the logins and lists of a banned person must not outlive it.
             self.forget_web_sessions(target_id)
             self.drop_web_server(target_id)

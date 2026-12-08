@@ -91,10 +91,35 @@ async def concurrent_saves():
         check(rules.keyword("bruh").match_mode == "contains" and rules.settings.private_replies and rules.settings.show_global, "a keyword rule and a setting saved together both land")
 
 
+async def alert_totals():
+    """A milestone's running total starts again from the database after the server's counts are deleted, however they were."""
+    from cogs.utils.alerts import KeywordAlerts
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+    alerts = KeywordAlerts(SimpleNamespace(db=db))
+
+    async def said(times):
+        await db.apply_activity(GUILD_ID, 7, 5, 2026, 12, messages=1, keywords={"bruh": times})
+        return await alerts._total(GUILD_ID, rule, times)
+    check(await said(10) == (0, 10), "the first total is read from the database")
+    check(await said(5) == (10, 15), "then kept and added to")
+    for name, clear in (("a reset", db.reset_counts(GUILD_ID)), ("a re-analysis", db.allow_reanalysis(GUILD_ID)), ("a server wipe", db.reset_entire_server(GUILD_ID, counts=True, jar=False))):
+        await said(3)
+        await clear
+        if name == "a server wipe":
+            await db.add_keywords(GUILD_ID, ["bruh"])
+        check(await said(10) == (0, 10), f"after {name} the total starts again from the database")
+    other = db.counts_version(2)
+    db.note_counts_cleared()
+    check(db.counts_version(2) != other, "a data deletion (every server) changes every server's version")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
     await concurrent_saves()
+    await alert_totals()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

@@ -464,6 +464,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
         self._guild_epochs: "OrderedDict[int, int]" = OrderedDict()
+        # How many times counts were deleted (a reset, a re-analysis, a server wipe, a data deletion), for every server and per server, so what keeps a running total (keyword alerts) knows to read it again (`counts_version`).
+        self._counts_cleared_all = 0
+        self._counts_cleared: Dict[int, int] = {}
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: Dict[Tuple[str, int], Tuple[Tuple[int, int], "asyncio.Future[Any]"]] = {}
         # The totals every status line and home page view asks for, which sum whole tables, and the lock that makes callers share one read.
@@ -490,6 +493,17 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     def db(self, session: Optional[Session]) -> None:
         # Only tests stand in for a block this way; SessionPool sets session_var itself, with a token it resets.
         self.session_var.set(None if session is None else (running_task(), session))
+
+    def note_counts_cleared(self, guild_id: Optional[int] = None) -> None:
+        """Records that one server's counts, or anyone's (None), were just deleted."""
+        if guild_id is None:
+            self._counts_cleared_all += 1
+        else:
+            self._counts_cleared[guild_id] = self._counts_cleared.get(guild_id, 0) + 1
+
+    def counts_version(self, guild_id: int) -> Tuple[int, int]:
+        """Changes whenever the server's counts are deleted; a total kept beside an older version is out of date."""
+        return (self._counts_cleared_all, self._counts_cleared.get(guild_id, 0))
 
     def _guild_lock(self, guild_id: int) -> asyncio.Lock:
         """The lock that runs one server's read-then-write blocks one at a time. Take it before `_flush_lock`, never after."""
@@ -1727,6 +1741,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             async with self.db_session:
                 await self._clear_counts(guild_id, user_id, channel_id)
                 await self.db.commit()
+        self.note_counts_cleared(guild_id)
 
     async def allow_reanalysis(self, guild_id: int, user_id: Optional[int] = None) -> None:
         """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again."""
@@ -1740,6 +1755,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             async with self.db_session:
                 await self._clear_counts(guild_id, user_id, None, extra_statements=extra)
                 await self.db.commit()
+        self.note_counts_cleared(guild_id)
 
     async def _clear_counts(
         self,
@@ -1817,6 +1833,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             statements.append((f"DELETE FROM `{table}` WHERE guild_id IN (SELECT guild_id FROM analysis_runs WHERE guild_id = ?{kind})", [(guild_id,)]))
         statements.append((f"DELETE FROM analysis_runs WHERE guild_id = ?{kind}", [(guild_id,)]))
         await self._write(statements, kept_guild=guild_id if counts else None, guild=guild_id, drain=True)
+        if counts:
+            self.note_counts_cleared(guild_id)
 
     async def is_user_analyzed(self, guild_id: int, user_id: int) -> bool:
         await self.ensure_connected()
