@@ -1,6 +1,8 @@
 """/count, the one lookup for any number WordCounter keeps.
 
 Pick what (a metric or a keyword, with autocomplete), where (a channel, a category or the whole server), who (one member or everyone), when (a time frame or your own dates) and how (a total, top members or top channels). The answer is a card whose buttons and menus switch the place, time frame and ranking in place. Global numbers appear only when asked for. The data comes from cogs/utils/lookup.py, which the website uses too.
+
+Also the lookup menus: Message Stats and Track a Word (staff) on a message, Keyword Counts on a member.
 """
 
 from __future__ import annotations
@@ -15,20 +17,26 @@ from cogs.utils import lookup
 from cogs.utils.components import (
     BRAND_COLOR,
     SERVER_ONLY_MESSAGE,
+    SUCCESS_COLOR,
     TRACKING_OFF_MESSAGE,
     AuthorOnlyView,
     acknowledge,
+    author_of,
     channel_family,
     clip_text,
     code_span,
+    create_v2_view,
     error_view,
     make_button,
+    manager_check_error,
+    place_of,
     private_followup,
     rank_prefix,
     reply_privately,
     safe_name,
 )
-from cogs.utils.rules import TIMEFRAMES, ServerRules
+from cogs.utils.counting import NOTHING
+from cogs.utils.rules import TIMEFRAMES, Author, Place, ServerRules, not_counted_reason
 
 PER_PAGE = 10
 LookupChannel = Union[discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel, discord.CategoryChannel, discord.Thread]
@@ -209,9 +217,184 @@ async def metric_choices(bot: commands.Bot, interaction: discord.Interaction, cu
     return choices[:25]
 
 
+class KeywordCountsView(AuthorOnlyView):
+    """A member's count of every keyword, for the whole server or the channel it was opened in, over a time frame the person picks."""
+
+    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, member: Union[discord.Member, discord.User], here_id: Optional[int], utc_offset: int, timeframe: str) -> None:
+        super().__init__(author_id=author_id, denied_message="Only the person who opened this can change it.")
+        self.bot, self.guild, self.member, self.here_id = bot, guild, member, here_id
+        self.utc_offset, self.timeframe, self.here = utc_offset, timeframe, False
+        self.message: Optional[discord.Message] = None
+        self.rows: List = []
+
+    async def load(self) -> None:
+        win = lookup.window(self.timeframe, self.utc_offset)
+        channel_ids = (self.here_id,) if self.here and self.here_id is not None else ()
+        self.rows = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
+        self.build(win)
+
+    def build(self, win: lookup.Window) -> None:
+        self.clear_items()
+        where = f"<#{self.here_id}>" if self.here else "this server"
+        counts = sorted(((keyword, users[0][1]) for keyword, users in self.rows if users), key=lambda item: (-item[1], item[0]))
+        lines = "\n".join(f"- {code_span(keyword)}: **{amount:,}**" for keyword, amount in counts[:40]) or "None of the tracked keywords yet."
+        if len(counts) > 40:
+            lines += f"\n…and {len(counts) - 40} more"
+        container = discord.ui.Container(accent_colour=BRAND_COLOR)
+        container.add_item(discord.ui.TextDisplay(clip_text(f"### Keyword counts · {win.label}\n{self.member.mention} in {where}\n\n{lines}", 3500)))
+        container.add_item(discord.ui.Separator())
+        buttons = [make_button("Whole server", discord.ButtonStyle.primary if not self.here else discord.ButtonStyle.secondary, self._server, disabled=not self.here)]
+        if self.here_id is not None:
+            buttons.append(make_button("This channel", discord.ButtonStyle.primary if self.here else discord.ButtonStyle.secondary, self._channel, disabled=self.here))
+        container.add_item(discord.ui.ActionRow(*buttons))
+        timeframe = discord.ui.Select(placeholder="Time frame", options=[discord.SelectOption(label=label, value=key, default=key == self.timeframe) for key, label in TIMEFRAMES.items()])
+        timeframe.callback = self._on_timeframe
+        container.add_item(discord.ui.ActionRow(timeframe))
+        self.add_item(container)
+
+    async def _refresh(self, interaction: discord.Interaction) -> None:
+        await acknowledge(interaction, "a press on Keyword Counts")
+        await self.load()
+        await interaction.edit_original_response(view=self)
+
+    async def _server(self, interaction: discord.Interaction) -> None:
+        self.here = False
+        await self._refresh(interaction)
+
+    async def _channel(self, interaction: discord.Interaction) -> None:
+        self.here = True
+        await self._refresh(interaction)
+
+    async def _on_timeframe(self, interaction: discord.Interaction) -> None:
+        self.timeframe = interaction.data["values"][0]
+        await self._refresh(interaction)
+
+
+def message_words(content: str) -> List[str]:
+    """The distinct words of a message a member could start tracking, in order, cleaned of surrounding punctuation, up to Discord's 25 options."""
+    seen: dict = {}
+    for piece in (content or "").split():
+        word = piece.strip(".,!?;:\"'()[]{}*_~<>")
+        if word and len(word) <= 100 and not word.lower().startswith(("http://", "https://")) and word.casefold() not in seen:
+            seen[word.casefold()] = word
+    return list(seen.values())[:25]
+
+
+class TrackWordView(AuthorOnlyView):
+    """Pick words from a message to start tracking them as keywords. Only the staff member who opened it can use it, and only while they still have Manage Server."""
+
+    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, words: List[str]) -> None:
+        super().__init__(author_id=author_id, needs_manager=True)
+        self.bot, self.guild = bot, guild
+        container = discord.ui.Container(accent_colour=BRAND_COLOR)
+        container.add_item(discord.ui.TextDisplay("### Track a word\nPick the words to count from now on. Each starts as a whole-word keyword, any case, wherever the server counts. Change how one is counted in `/settings` › Keywords."))
+        select = discord.ui.Select(placeholder="Words to track", min_values=1, max_values=len(words), options=[discord.SelectOption(label=word[:100], value=word[:100]) for word in words])
+        select.callback = self._on_pick
+        container.add_item(discord.ui.ActionRow(select))
+        self.add_item(container)
+
+    async def _on_pick(self, interaction: discord.Interaction) -> None:
+        await acknowledge(interaction, "Track a Word")
+        added, skipped = await self.bot.db.add_keywords(self.guild.id, interaction.data["values"])
+        parts = []
+        if added:
+            parts.append("Now tracking " + ", ".join(code_span(word) for word in added) + ".")
+        if skipped:
+            parts.append("Already tracked: " + ", ".join(code_span(word) for word in skipped) + ".")
+        self.clear_items()
+        self.add_item(discord.ui.Container(discord.ui.TextDisplay("### Track a word\n" + " ".join(parts)), accent_colour=SUCCESS_COLOR))
+        self.stop()
+        await interaction.edit_original_response(view=self)
+
+
+class Menus:
+    """The right-click menus that look things up: Message Stats and Track a Word on messages, Keyword Counts on members."""
+
+    def __init__(self, cog: "Count") -> None:
+        self.cog = cog
+        self.message_stats = app_commands.ContextMenu(
+            name="Message Stats",
+            callback=self.message_stats_callback,
+            extras={"details": "Right-click a message, then Apps > Message Stats, to see what it counts for here: its words (by the server's word rules), attachments, emojis and the tracked keywords in it, and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix)."},
+        )
+        self.track_word = app_commands.ContextMenu(
+            name="Track a Word",
+            callback=self.track_word_callback,
+            extras={"details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. Only for members with Manage Server."},
+        )
+        self.track_word.default_permissions = discord.Permissions(manage_guild=True)
+        self.keyword_counts = app_commands.ContextMenu(
+            name="Keyword Counts",
+            callback=self.keyword_counts_callback,
+            extras={"details": "Right-click a member, then Apps > Keyword Counts, to see how many times they said each tracked keyword, in the whole server or the channel you're in, over any time frame."},
+        )
+        for menu in (self.message_stats, self.track_word, self.keyword_counts):
+            cog.bot.tree.add_command(menu)
+
+    def remove(self) -> None:
+        for menu in (self.message_stats, self.track_word, self.keyword_counts):
+            self.cog.bot.tree.remove_command(menu.name, type=menu.type)
+
+    async def message_stats_callback(self, interaction: discord.Interaction, message: discord.Message) -> None:
+        bot = self.cog.bot
+        if interaction.guild is None:
+            await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
+            return
+        hidden, why = await reply_privately(bot, interaction)
+        await interaction.response.defer(ephemeral=hidden)
+        rules = await bot.db.get_rules(interaction.guild.id)
+        watched, ignored = await bot.db.get_guild_tracking_config(interaction.guild.id)
+        place = place_of(interaction.guild, message.channel, watched, ignored)
+        author = author_of(message.author, message.webhook_id is not None)
+        # What the message holds by the server's rules, as if it were counted, then whether it is.
+        shown = rules.measure(message.content, len(message.attachments), len(message.stickers), Place(place.channel_id, place.related, "text", True, True), Author(author.user_id, author.role_ids)) or NOTHING
+        reason = not_counted_reason(rules, author, message.content, place)
+        keywords = "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items())) or "None"
+        status = f"Not added to this server's stats: {reason}" if reason else "Added to this server's stats."
+        fields = [
+            ("Counts", f"**{shown.words:,}** words · **{shown.attachments:,}** attachments · **{shown.emojis:,}** emojis"),
+            ("Tracked keywords in it", keywords),
+        ]
+        view = create_v2_view("Message stats", f"This message from {message.author.mention}. {status}", fields=fields, footer=why or None, color=BRAND_COLOR)
+        await interaction.followup.send(view=view)
+
+    async def track_word_callback(self, interaction: discord.Interaction, message: discord.Message) -> None:
+        if interaction.guild is None:
+            await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
+            return
+        reason = manager_check_error(interaction)
+        if reason:
+            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
+            return
+        words = message_words(message.content)
+        if not words:
+            await interaction.response.send_message(view=error_view("This message has no words to track."), ephemeral=True)
+            return
+        await interaction.response.send_message(view=TrackWordView(self.cog.bot, interaction.guild, interaction.user.id, words), ephemeral=True)
+
+    async def keyword_counts_callback(self, interaction: discord.Interaction, member: Union[discord.Member, discord.User]) -> None:
+        bot = self.cog.bot
+        if interaction.guild is None:
+            await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
+            return
+        hidden, _ = await reply_privately(bot, interaction)
+        await interaction.response.defer(ephemeral=hidden)
+        if not await bot.db.has_tracking_enabled(interaction.guild.id):
+            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
+            return
+        settings = (await bot.db.get_rules(interaction.guild.id)).settings
+        view = KeywordCountsView(bot, interaction.guild, interaction.user.id, member, effective_channel(interaction.guild, interaction.channel), settings.utc_offset, settings.default_timeframe)
+        await view.load()
+        view.message = await interaction.followup.send(view=view, wait=True)
+
+
 class Count(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self.menus = Menus(self)
+
+    async def cog_unload(self) -> None:
+        self.menus.remove()
 
     @app_commands.command(
         name="count",

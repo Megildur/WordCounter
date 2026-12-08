@@ -21,6 +21,8 @@ from cogs.utils.menus import SectionMenu  # noqa: E402
 from cogs.counter import Counter, UserStatsPaginator  # noqa: E402
 from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
+from cogs.count import Menus  # noqa: E402
+from cogs.utils.rules import GuildRules, ServerRules  # noqa: E402
 
 
 class _SampleMenu(SectionMenu):
@@ -138,13 +140,17 @@ async def run_checks() -> None:
     # 6. counter.py errors are ephemeral & /stats user details says Newer and Older
     assert "Newer and Older" in Counter.user_stats_slash.extras["details"]
     assert "Previous and Next" not in Counter.user_stats_slash.extras["details"]
-    cog = Counter.__new__(Counter)
-    cog.bot = SimpleNamespace(db=SimpleNamespace(has_tracking_enabled=AsyncMock(return_value=False)))
+    # The lookup menus: outside a server the answer is a private error; with tracking off, Keyword Counts answers privately after a public defer (the loading message is deleted first).
+    menus = Menus.__new__(Menus)
+    rules_off = AsyncMock(return_value=ServerRules(GuildRules(private_replies=False)))
+    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=SimpleNamespace(has_tracking_enabled=AsyncMock(return_value=False), get_rules=rules_off)))
     inter_dm = _fake_interaction(guild_id=None)
-    await cog.message_word_count(inter_dm, SimpleNamespace(author=SimpleNamespace(bot=False)))
+    await menus.message_stats_callback(inter_dm, SimpleNamespace(author=SimpleNamespace(bot=False)))
     assert inter_dm.response.send_message.call_args.kwargs.get("ephemeral") is True
     inter_off = _fake_interaction(guild_id=123)
-    await cog.message_word_count(inter_off, SimpleNamespace(author=SimpleNamespace(bot=False)))
+    inter_off.guild = SimpleNamespace(id=123, name="Test Guild", get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None)
+    inter_off.channel = None
+    await menus.keyword_counts_callback(inter_off, SimpleNamespace(id=5, mention="<@5>"))
     inter_off.delete_original_response.assert_awaited_once()
     assert inter_off.followup.send.call_args.kwargs.get("ephemeral") is True
 

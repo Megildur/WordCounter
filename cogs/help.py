@@ -91,8 +91,8 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
             ("/keyword list", "The keywords this server tracks, and what is special about how each one is counted."),
             (
                 "Right-click menus",
-                "Right-click a message, then Apps > Message Word Count.\n"
-                "Right-click a member, then Apps > User Stats.",
+                "Right-click a message, then Apps > Message Stats for what it counts for, or Track a Word (staff) to start counting a word in it.\n"
+                "Right-click a member, then Apps > User Stats or Keyword Counts.",
             ),
         ],
     ),

@@ -101,6 +101,11 @@ def who_and_where():
         place = R.Place(5, frozenset({5}), kind, True, True)
         check(rules.measure("hi", 0, 0, place, HUMAN) is not None and rules_with(**{setting: False}).measure("hi", 0, 0, place, HUMAN) is None, f"{setting} switches {kind} off")
     check(rules.measure("hi", 0, 0, R.Place(5, frozenset({5}), "text", True, False), HUMAN) is None, "tracking off counts nothing, keywords included")
+    reason = R.not_counted_reason
+    check(reason(rules, HUMAN, "hi", TRACKED) == "", "a counted message has no reason")
+    check("Bot" in reason(rules, R.Author(1, bot=True), "hi", TRACKED) and "channel" in reason(rules, HUMAN, "hi", UNTRACKED), "reasons: a bot, an uncounted channel")
+    check("prefix" in reason(rules_with(ignore_prefixes="!"), HUMAN, "!x", TRACKED) and "off" in reason(rules, HUMAN, "hi", R.Place(5, frozenset({5}), "text", True, False)), "reasons: a prefix, tracking off")
+    check(R.rule_badges(R.KeywordRule("x")) == [] and R.rule_badges(R.KeywordRule("x", channel_mode="everywhere", alert_mode="milestone", alert_step=50)) == ["every channel", "milestone every 50"], "badges say only what differs")
 
 
 def keyword_rules():

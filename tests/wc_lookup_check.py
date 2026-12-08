@@ -172,6 +172,8 @@ async def end_to_end():
     rules = await db.get_rules(1)
     check(C.resolve_metric(rules, "BRUH") == "kw:bruh" and C.resolve_metric(rules, "Words") == "words" and C.resolve_metric(rules, "kw:bruh") == "kw:bruh", "metrics and keywords in any case")
     check(C.resolve_metric(rules, "kw:nope") is None and C.resolve_metric(rules, "nope") is None, "untracked words are refused")
+    words = C.message_words("Bruh, bruh! check https://x.y (lol) " + " ".join(f"w{i}" for i in range(40)))
+    check(words[:3] == ["Bruh", "check", "lol"] and len(words) == 25, f"Track a Word offers each word once, cleaned, without links, 25 at most ({words[:4]})")
 
 
 async def main():

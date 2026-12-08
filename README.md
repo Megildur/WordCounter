@@ -83,7 +83,9 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 
 Right-click menus:
 - **User Stats**: right-click a member, then Apps > User Stats.
-- **Message Word Count**: right-click a message, then Apps > Message Word Count.
+- **Keyword Counts**: right-click a member, then Apps > Keyword Counts, for how often they said each keyword, server-wide or in this channel, over any time frame.
+- **Message Stats**: right-click a message, then Apps > Message Stats, for its words, attachments, emojis and keywords by the server's rules, and whether it counts here or why not.
+- **Track a Word** (Manage Server): right-click a message, then Apps > Track a Word, to pick words from it to count as keywords.
 - **Swear Jar**: right-click a message, then Apps > Swear Jar to see its fine.
 
 ## Self-hosting

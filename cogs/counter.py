@@ -1,6 +1,6 @@
 """The live counter and /stats.
 
-Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats` and the daily tables). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back, and the Message Word Count menu, which counts the words of one message directly.
+Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats` and the daily tables). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back. The Message Stats menu, which measures one message, is in cogs/count.py.
 """
 
 from __future__ import annotations
@@ -130,13 +130,6 @@ class Counter(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.word_count_menu = app_commands.ContextMenu(
-            name="Message Word Count",
-            callback=self.message_word_count,
-            extras={
-                "details": "Right-click a message, then Apps > Message Word Count, to see how many words it has. Bot messages aren't counted.",
-            },
-        )
         self.user_stats_menu = app_commands.ContextMenu(
             name="User Stats",
             callback=self.user_stats,
@@ -147,7 +140,6 @@ class Counter(commands.Cog):
                 ),
             },
         )
-        self.bot.tree.add_command(self.word_count_menu)
         self.bot.tree.add_command(self.user_stats_menu)
         self.alerts = KeywordAlerts(bot)
 
@@ -156,29 +148,7 @@ class Counter(commands.Cog):
 
     async def cog_unload(self) -> None:
         self.prune_daily.cancel()
-        self.bot.tree.remove_command(self.word_count_menu.name, type=self.word_count_menu.type)
         self.bot.tree.remove_command(self.user_stats_menu.name, type=self.user_stats_menu.type)
-
-    async def message_word_count(self, interaction: discord.Interaction, message: discord.Message) -> None:
-        if interaction.guild_id is None:
-            await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
-            return
-        if message.author.bot:
-            await interaction.response.send_message(view=error_view("Bot messages aren't counted."), ephemeral=True)
-            return
-        # Every reply here is public, so deferring before the database check costs nothing and keeps the check inside Discord's 3 second window.
-        await interaction.response.defer()
-        if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
-            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE))
-            return
-        words = len(message.content.split())
-        await interaction.followup.send(
-            view=create_v2_view(
-                "Message word count",
-                f"This message from {message.author.mention} has **{words:,}** words.",
-                color=BRAND_COLOR,
-            )
-        )
 
     async def _send_user_stats(self, interaction: discord.Interaction, user: discord.Member, private: Optional[bool] = None) -> None:
         if interaction.guild_id is None:

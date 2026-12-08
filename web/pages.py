@@ -50,7 +50,7 @@ MODULES = {
     "help": "About WordCounter",
     "ad": "About WordCounter",
 }
-APP_MODULES = {"Message Word Count": "Stats", "User Stats": "Stats", "Swear Jar": "Swear jar"}
+APP_MODULES = {"Message Stats": "Stats", "User Stats": "Stats", "Keyword Counts": "Stats", "Track a Word": "Keywords", "Swear Jar": "Swear jar"}
 
 
 def module_key(name: str) -> str:

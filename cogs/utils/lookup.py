@@ -259,8 +259,8 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     return result
 
 
-async def keyword_leaders(db: Any, guild_id: int, channel_ids: Sequence[int], win: Window) -> List[Tuple[str, List[Tuple[int, int]]]]:
-    """Every keyword's members, biggest first, for the leaderboard's keyword tab over any channels and time frame: [(keyword, [(user_id, count)])] sorted by keyword."""
+async def keyword_leaders(db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: Optional[int] = None) -> List[Tuple[str, List[Tuple[int, int]]]]:
+    """Every keyword's members, biggest first, for the leaderboard's keyword tab over any channels and time frame (or for one member, for the Keyword Counts menu): [(keyword, [(user_id, count)])] sorted by keyword."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(win.kind, "keyword_channel" if channel_ids else "keyword_user")
     where, params = ["guild_id = ?"], [guild_id]
     if win.kind == "days":
@@ -272,6 +272,9 @@ async def keyword_leaders(db: Any, guild_id: int, channel_ids: Sequence[int], wi
     if channel_ids:
         where.append(f"channel_id IN ({', '.join('?' * len(channel_ids))})")
         params += list(channel_ids)
+    if user_id is not None:
+        where.append("user_id = ?")
+        params.append(user_id)
     await db.ensure_connected()
     await db.flush_activity()
     async with db.db_session:

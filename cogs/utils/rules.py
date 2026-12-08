@@ -513,3 +513,29 @@ def rule_badges(rule: KeywordRule) -> List[str]:
     if rule.alert_reaction:
         badges.append(f"reacts {rule.alert_reaction}")
     return badges
+
+
+def not_counted_reason(rules: ServerRules, author: Author, content: str, place: Place) -> str:
+    """Says in plain words why a message adds nothing to the server's stats, or returns "" when it does count."""
+    settings = rules.settings
+    if not place.server_on:
+        return "Tracking is off in this server."
+    if author.webhook and not settings.count_webhooks:
+        return "Webhook messages aren't counted here."
+    if author.bot and not author.webhook and not settings.count_bots:
+        return "Bot messages aren't counted here."
+    if author.user_id in settings.ignored_users:
+        return "This member's messages aren't counted here."
+    if author.role_ids & settings.ignored_roles:
+        return "This member has a role whose messages aren't counted here."
+    if place.kind == "thread" and not settings.count_threads:
+        return "Messages in threads aren't counted here."
+    if place.kind == "forum_post" and not settings.count_forums:
+        return "Forum posts aren't counted here."
+    if place.kind == "voice" and not settings.count_voice_chats:
+        return "Voice channel chats aren't counted here."
+    if settings.prefixes() and (content or "").lstrip().startswith(settings.prefixes()):
+        return "It starts with a command prefix this server skips."
+    if not place.tracked:
+        return "This channel isn't counted (only keywords set to reach it are)."
+    return ""
