@@ -278,6 +278,18 @@ class KeywordCountsView(AuthorOnlyView):
         self.timeframe = interaction.data["values"][0]
         await self._refresh(interaction)
 
+    async def on_timeout(self) -> None:
+        message, self.message = self.message, None
+        if message is None:
+            return
+        for item in self.walk_children():
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        try:
+            await message.edit(view=self)
+        except discord.HTTPException:
+            pass
+
 
 def message_words(content: str) -> List[str]:
     """The distinct words of a message a member could start tracking, in order, cleaned of surrounding punctuation, up to Discord's 25 options."""

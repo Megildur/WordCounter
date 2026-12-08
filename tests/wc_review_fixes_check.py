@@ -70,6 +70,14 @@ async def message_stats(db):
     check("has **10** words" in page and "**10** words ·" in page, "Message Stats shows the words under the Keyword tracker too")
     await db.save_settings(GUILD_ID, {"track_keywords": False})
     check("Every kind of count is turned off" in await shown(), "and says so when nothing at all is counted")
+    # KeywordCountsView disables its controls and drops its message reference on timeout.
+    kw_view = C.KeywordCountsView(SimpleNamespace(db=db), SimpleNamespace(id=GUILD_ID, name="G"), 1, SimpleNamespace(id=7, mention="<@7>"), 5, 0, "all")
+    await kw_view.load()
+    fake_msg = SimpleNamespace(edit=AsyncMock())
+    kw_view.message = fake_msg
+    await kw_view.on_timeout()
+    controls = [item for item in kw_view.walk_children() if isinstance(item, (discord.ui.Button, discord.ui.Select))]
+    check(fake_msg.edit.called and kw_view.message is None and controls and all(item.disabled for item in controls), "KeywordCountsView disables its controls and clears self.message on timeout")
 
 
 async def concurrent_saves():
