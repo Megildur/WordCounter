@@ -186,6 +186,11 @@ class Tally:
                 self.daily_keywords[(channel_id, keyword, day)] += count
 
     @property
+    def has_counts(self) -> bool:
+        """Whether this tally holds any counted activity at all, even when `track_messages` is off (for example under the Keyword tracker preset)."""
+        return bool(self.messages or self.words or self.attachments or self.emojis or self.keywords)
+
+    @property
     def activity(self) -> Tuple[Dict[Tuple[int, int, int], List[int]], Dict[Tuple[int, str, int, int], int], Dict[Tuple[int, int], List[int]], Dict[Tuple[int, str, int], int]]:
         return self.monthly, self.monthly_keywords, self.daily, self.daily_keywords
 
@@ -487,8 +492,8 @@ class CrawlRun:
         flushed, self.tallies = self.tallies, {}
         self._unsaved = (flushed, self.totals, set(self.credited))
         self.totals = combine([self.totals, *flushed.values()])
-        self.credited.update(user_id for user_id, tally in flushed.items() if tally.messages)
-        return {user_id: tally.activity for user_id, tally in flushed.items() if tally.messages}
+        self.credited.update(user_id for user_id, tally in flushed.items() if tally.has_counts)
+        return {user_id: tally.activity for user_id, tally in flushed.items() if tally.has_counts}
 
     def restore(self) -> None:
         """Undoes the last `flush` and `flush_swears` when their write failed before anything could be saved: their counts go back among the unsaved ones, added to whatever was counted since, and the totals are what they were, so the next write saves them all, once."""
@@ -508,7 +513,7 @@ class CrawlRun:
         return combine([self.totals, *self.tallies.values()])
 
     def credited_count(self) -> int:
-        return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.messages})
+        return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.has_counts})
 
     def state(self) -> str:
         """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, so a change to these names or this format must change it too."""
@@ -1467,7 +1472,7 @@ class AnalyzeChat(commands.Cog):
             log.info("Searching past messages of a member in guild %s", guild.id)
 
             def render() -> discord.ui.LayoutView:
-                return self._progress_view(guild, "member", members, tally, int(bool(tally.messages)), progress)
+                return self._progress_view(guild, "member", members, tally, int(tally.has_counts), progress)
 
             try:
                 async with self._live_status(status, render):
@@ -1494,7 +1499,7 @@ class AnalyzeChat(commands.Cog):
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
                 guild.id,
-                WithoutForgotten({target.id: tally.activity} if tally.messages else {}, self.forgotten),
+                WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, self.forgotten),
                 (user_id for user_id in members if user_id not in self.forgotten),
                 should_skip=lambda: self._guild_blocked(guild.id),
             )
@@ -1503,7 +1508,7 @@ class AnalyzeChat(commands.Cog):
                 return
             saved = True
             await status.show(
-                self._summary_view(guild, "member", members, tally, int(bool(tally.messages)), keywords, progress)
+                self._summary_view(guild, "member", members, tally, int(tally.has_counts), keywords, progress)
             )
         except Exception:
             log.exception("Analysis of %s in guild %s failed", target.id, guild.id)

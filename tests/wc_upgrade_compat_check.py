@@ -382,6 +382,21 @@ async def analysis_days(db):
     source = open(A.__file__, encoding="utf-8").read()
     adds = re.findall(r"tally(?:\(author_id\))?\.add\(([^\n]*)\)\n", source.replace("\r\n", "\n"))
     check(len(adds) == 2 and all("scope.day_of(" in call for call in adds), f"channel history and member search both fill the daily counts ({len(adds)} calls)")
+    # When track_messages is off (for example under the Keyword tracker preset), CrawlRun.flush and run_member still save and credit non-empty tallies.
+    kw_only = MessageStats(words=0, attachments=0, emojis=0, keywords={"bruh": 3}, messages=0)
+    record = {"kind": "server", "members": {30, 31}, "cutoff": 10**18, "totals": "{}", "channels": {}}
+    crawl = A.CrawlRun(7, record, A.LiveCoverage([], {}, 10**18), set())
+    crawl.tally(30).add(5, recent, kw_only, scope.day_of(recent))
+    crawl.tally(31).add(5, recent, MessageStats(0, 0, 0, {}, messages=0), scope.day_of(recent))
+    check(crawl.credited_count() == 1, "a crawl with track_messages off still credits members whose keywords counted")
+    flushed = crawl.flush()
+    check(30 in flushed and 31 not in flushed and 30 in crawl.credited and 31 not in crawl.credited, "and flush hands over keyword-only counts while leaving empty tallies out")
+    async with db._flush_lock:
+        async with db.db_session:
+            await db._write_results(7, flushed)
+            await db.db.commit()
+    check((await L.run(db, L.Query(7, "kw:bruh", user_id=30))).total == 3, "and those keyword-only counts land in the database")
+    check("{target.id: tally.activity} if tally.has_counts else {}" in source, "run_member also saves whenever tally.has_counts is true")
 
 
 async def main():
