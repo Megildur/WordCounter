@@ -1,0 +1,268 @@
+"""Upgrading a server from before the counting rules: a database laid out as the last version left it (the keyword table with only its two columns, no settings rows) is brought up by the same ADDED_COLUMNS start-up adds, and then counts, reads and answers exactly as before. Also the one-time update note (set once per database for servers that used WordCounter before, kept through saves, hidden by a manager in /settings) and /analyze_chat filling the daily tables for recent messages.
+
+Runs the real database methods on SQLite. Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_upgrade_compat_check.py
+"""
+import asyncio
+import os
+import random
+import re
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from fake_mysql import translate  # noqa: E402
+from wc_sqlite_db import Block  # noqa: E402
+from cogs import analyze_chat as A  # noqa: E402
+from cogs.counter_cmds import SettingsMenuView  # noqa: E402
+from cogs.utils import database as D  # noqa: E402
+from cogs.utils import lookup as L  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+from cogs.utils.components import TEXT_BUDGET  # noqa: E402
+from cogs.utils.counting import MessageStats  # noqa: E402
+from cogs.utils.stored_data import META_SCHEMA  # noqa: E402
+
+FAILS = []
+OLD_KEYWORD = "CREATE TABLE keyword (guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, PRIMARY KEY (guild_id, keyword))"
+# What every setting did before it was a setting. A new default that differs from this would change how an upgraded server counts or answers.
+BEFORE = {
+    "track_words": True, "track_messages": True, "track_files": True, "track_stickers": True, "track_links": True,
+    "track_unicode_emojis": True, "track_custom_emojis": True, "track_keywords": True,
+    "words_skip_links": False, "words_skip_mentions": False, "words_skip_custom_emojis": False, "words_skip_code": False, "min_word_length": 1,
+    "count_threads": True, "count_forums": True, "count_voice_chats": True,
+    "count_bots": False, "count_webhooks": False, "ignore_prefixes": "",
+    "follow_edits": True, "follow_deletes": True,
+    "private_replies": False, "default_timeframe": "all", "utc_offset": 0, "include_left": True,
+    "show_global": False, "contribute_global": True,
+}
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def plain(statement):
+    return translate(re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, "")))
+
+
+def old_database():
+    """A database as the last version left it: every table it had, the keyword table without its rule columns, and none of the new tables."""
+    conn = sqlite3.connect(":memory:")
+    conn.create_function("GREATEST", -1, max)
+    new_tables = {"guild_settings", "count_ignored_roles", "count_ignored_users", "command_channels", "keyword_scope", "keyword_roles", "keyword_users", "daily_counts", "daily_keywords"}
+    for statement in D.SCHEMA:
+        name = D.CREATED_TABLE.match(statement).group(1)
+        if name == "keyword":
+            conn.execute(OLD_KEYWORD)
+        elif name not in new_tables:
+            conn.execute(plain(statement))
+    # Old data: two servers that counted, one with keywords, one that only tracked channels.
+    conn.executemany("INSERT INTO keyword (guild_id, keyword) VALUES (?, ?)", [(1, "bruh"), (1, "hello world"), (1, "c++"), (2, "gg")])
+    conn.executemany("INSERT INTO channels (guild_id, channel_id) VALUES (?, ?)", [(1, 1), (3, 77)])
+    conn.executemany("INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, ?)", [(1, 10, 500), (1, 11, 250), (4, 12, 9)])
+    conn.executemany("INSERT INTO counters (guild_id, user_id, channel_id, count) VALUES (?, ?, ?, ?)", [(1, 10, 5, 500), (1, 11, 5, 250)])
+    conn.executemany("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, ?, ?, ?)", [(1, 10, "bruh", 40), (1, 11, "bruh", 2)])
+    conn.executemany("INSERT INTO keyword_channel (guild_id, channel_id, keyword, user_id, count) VALUES (?, ?, ?, ?, ?)", [(1, 5, "bruh", 10, 40), (1, 5, "bruh", 11, 2)])
+    now = datetime.now(timezone.utc)
+    conn.execute("INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis) VALUES (1, 10, 5, ?, ?, 80, 20, 1, 3)", (now.year, now.month))
+    # What start-up does to it: the new tables, then the columns ADDED_COLUMNS lists for tables that were already there.
+    for statement in D.SCHEMA:
+        if D.CREATED_TABLE.match(statement).group(1) in new_tables:
+            conn.execute(plain(statement))
+    for statement in META_SCHEMA:
+        conn.execute(plain(statement))
+    added = 0
+    for table, column, definition in D.ADDED_COLUMNS:
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info(`{table}`)")}
+        if column not in present and table in {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}:
+            conn.execute(translate(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}"))
+            added += 1
+    db = D.WordCounterDatabase(None)
+    db.pool = object()
+    db.db_session = Block(db, conn)
+    return db, conn, added
+
+
+async def old_data(db, conn, added):
+    keyword_columns = [c for t, c, _ in D.ADDED_COLUMNS if t == "keyword"]
+    check(added == len(keyword_columns) and set(keyword_columns) == set(R.rule_fields()), f"start-up adds every keyword rule column to the old table ({added})")
+    # Each ADDED_COLUMNS default is the KeywordRule default, so an old keyword reads as a new keyword with no rule changed.
+    defaults = R.KeywordRule("x")
+    for table, column, definition in D.ADDED_COLUMNS:
+        if table == "keyword":
+            stored = re.search(r"DEFAULT ('?)([^' ]*)\1", definition).group(2)
+            check(R.stored_text(getattr(defaults, column)) == stored, f"keyword.{column}'s column default ({stored}) is the rule's default")
+    rules = await db.get_rules(1)
+    check(rules.settings == R.GuildRules(), "an old server with no settings rows has every default")
+    check({s.name: s.default for s in R.SETTINGS} == BEFORE, "every setting's default is what WordCounter did before it was a setting")
+    check([k.keyword for k in rules.keywords] == ["bruh", "c++", "hello world"] and all(k == R.KeywordRule(k.keyword) for k in rules.keywords), "old keywords read with the default rule (whole word, any case, server channels, everyone, no alert)")
+    check(rules.settings.rules_at == 0 and all(k.rules_at == 0 for k in rules.keywords), "rules_at is 0, so edits and deletes of messages from before the update still change their counts")
+    # The same counts as before, on the rules read from the upgraded tables.
+    rng = random.Random(9)
+    pieces = ["hi", "Hello", "world", "c++", "https://x.y/z", "<@123>", "<:wave:42>", "😀", "bruh", "BRUH", "Bruh!", "bruhh", "`x`", "hello world"]
+    place = R.Place(5, frozenset({5}), "text", True, True)
+    old_words = [k.keyword for k in rules.keywords]
+    differ = 0
+    for _ in range(2000):
+        text = " ".join(rng.choice(pieces) for _ in range(rng.randint(0, 12)))
+        old = MessageStats.measure(text, 1, old_words)
+        new = rules.measure(text, 1, 0, place, R.Author(10))
+        if (old.words, old.messages, old.attachments, old.emojis, old.keywords) != (new.words, new.messages, new.attachments, new.emojis, new.keywords):
+            differ += 1
+    check(differ == 0, f"an upgraded server counts 2000 random messages exactly as before ({differ} differ)")
+    check(rules.measure("bruh", 0, 0, R.Place(9, frozenset({9}), "text", False, True), R.Author(10)) is None, "a channel the server doesn't track still counts nothing")
+    check(rules.measure("hi", 0, 0, place, R.Author(10, bot=True)) is None, "a bot's message still counts nothing")
+    # Lookups read the old tables: all time and this month as before; the day-by-day time frames start empty instead of failing.
+    check((await L.run(db, L.Query(1))).total == 750, "all-time words from the old tables")
+    check((await L.run(db, L.Query(1, "kw:bruh"))).total == 42, "all-time keyword count from the old tables")
+    check((await L.run(db, L.Query(1, timeframe="month"))).total == 80, "this month from the old monthly table")
+    today = await L.run(db, L.Query(1, timeframe="today"))
+    check(today.total == 0 and not today.refused, "Today on old data is 0 until counted or re-analyzed, not an error")
+    check(await db.get_user_full_stats(1, 10) is not None, "the old stats card still reads")
+    # Global numbers: a server that never saved a setting still shares, as before.
+    shares = conn.execute(f"SELECT COUNT(*) FROM server WHERE guild_id = 1 AND {D.SHARING_SERVERS}").fetchone()[0]
+    check(shares == 2, "an old server's counts still go into the global numbers")
+
+
+async def update_note(db, conn):
+    await db._mark_update_notice()
+    flagged = {row[0] for row in conn.execute("SELECT guild_id FROM guild_settings WHERE name = ? AND value = '1'", (R.UPDATE_NOTICE,))}
+    check(flagged == {1, 2, 3, 4}, f"the note is on for every server with channels, keywords or counts from before ({sorted(flagged)})")
+    check(conn.execute("SELECT COUNT(*) FROM db_meta WHERE name = ?", (D.UPDATE_NOTICE_MARK,)).fetchone()[0] == 1, "and the database is marked as done")
+    check((await db.get_rules(1)).settings.update_notice and not (await db.get_rules(99)).settings.update_notice, "rules carry it")
+    check((await db.get_rules(1)).settings.values() == R.GuildRules().values(), "the note isn't a setting and changes none")
+    # Saves keep it, whether a setting moves away from its default or back to it.
+    await db.save_settings(1, {"show_global": True})
+    await db.save_settings(1, {"show_global": False})
+    check((await db.get_rules(1)).settings.update_notice, "saving settings keeps the note")
+    await db.apply_preset(1, "silent")
+    check((await db.get_rules(1)).settings.update_notice, "a quick setup keeps the note")
+    await db.dismiss_update_notice(2)
+    check(not (await db.get_rules(2)).settings.update_notice, "hiding it turns it off")
+    # Once per database: a later start doesn't bring it back or give it to servers that start later.
+    conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (5, 1)")
+    await db._mark_update_notice()
+    check(not (await db.get_rules(2)).settings.update_notice and not (await db.get_rules(5)).settings.update_notice, "a later start doesn't bring it back, and a new server never gets it")
+    # Mutation: without the marker the step runs again, so the marker is what makes it once.
+    conn.execute("DELETE FROM db_meta")
+    await db._mark_update_notice()
+    check((await db.get_rules(5)).settings.update_notice, "mutation: with the marker gone the step runs again")
+    await db.dismiss_update_notice(5)
+    # Removing the server's data removes it.
+    await db.reset_entire_server(4, counts=True, jar=False)
+    check(not (await db.get_rules(4)).settings.update_notice, "resetting stats and settings takes the note with them")
+
+
+def count_components(item):
+    total = 1 + sum(count_components(child) for child in getattr(item, "children", []))
+    accessory = getattr(item, "accessory", None)
+    return total + (count_components(accessory) if accessory is not None else 0)
+
+
+def text_of(item):
+    if isinstance(item, discord.ui.TextDisplay):
+        return item.content + "\n"
+    return "".join(text_of(child) for child in getattr(item, "children", []))
+
+
+def buttons(menu):
+    found = {}
+
+    def walk(item):
+        if isinstance(item, discord.ui.Button):
+            found[item.label] = item
+        for child in getattr(item, "children", []):
+            walk(child)
+    for top in menu.children:
+        walk(top)
+    return found
+
+
+def interaction():
+    state = {"done": False}
+
+    async def defer(**_):
+        state["done"] = True
+    return SimpleNamespace(
+        data={}, user=SimpleNamespace(id=1),
+        response=SimpleNamespace(is_done=lambda: state["done"], defer=AsyncMock(side_effect=defer), send_message=AsyncMock()),
+        edit_original_response=AsyncMock(), followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+async def settings_panel(db):
+    guild = SimpleNamespace(id=1, name="Old Server", icon=None, get_channel=lambda cid: None, roles=[], text_channels=[])
+    menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1)
+    await menu.load_state()
+    menu.active_tab = "overview"
+    menu.status_banner = ("A long banner " + "x" * 300, discord.Colour.orange())
+    menu.build_ui()
+    top = menu.children[0]
+    text = text_of(top)
+    check("WordCounter has changed a lot" in text and "Allow re-analysis for everyone" in text and "/analyze_chat whole_server" in text, "/settings shows the note, with the optional re-analysis")
+    check("You don't have to do anything" in text, "and says it works without it")
+    check(count_components(top) <= 40 and len(text) <= TEXT_BUDGET, f"the overview with the note fits ({count_components(top)} components, {len(text)} characters)")
+    check({"Data & resets", "Got it, hide this"} <= set(buttons(menu)), "the note offers Data & resets and a way to hide it")
+    menu.active_tab = "counted"
+    menu.build_ui()
+    check("WordCounter has changed a lot" not in text_of(menu.children[0]), "the note is only on the overview")
+    menu.active_tab = "overview"
+    menu.status_banner = None
+    menu.build_ui()
+    await buttons(menu)["Got it, hide this"].callback(interaction())
+    text = text_of(menu.children[0])
+    check(not (await db.get_rules(1)).settings.update_notice and "WordCounter has changed a lot" not in text and "won't show again" in text, "Got it hides it for good and says so")
+
+
+async def analysis_days(db):
+    scope = A.ChannelScope(SimpleNamespace(threads=[]), {1}, set())
+    scope.rules = R.ServerRules(R.GuildRules(utc_offset=-300))
+    now = datetime.now(timezone.utc)
+    recent, old = now - timedelta(days=3), now - timedelta(days=D.DAILY_KEEP_DAYS + 5)
+    check(scope.day_of(recent) == R.day_number(recent, -300) and scope.day_of(old) is None, "analysis puts a message in the daily tables only within the days they keep, in the server's time zone")
+    tally = A.Tally()
+    stats = MessageStats(words=4, attachments=1, emojis=0, keywords={"bruh": 2})
+    tally.add(5, recent, stats, scope.day_of(recent))
+    tally.add(5, old, stats, scope.day_of(old))
+    tally.add(6, recent, stats, scope.day_of(recent))
+    other = A.Tally()
+    other.add(5, recent, stats, scope.day_of(recent))
+    tally.merge(other)
+    check(tally.daily[(5, scope.day_of(recent))] == [8, 2, 2, 0] and len(tally.daily) == 2, f"daily counts add up and merge ({dict(tally.daily)})")
+    async with db._flush_lock:
+        async with db.db_session:
+            await db._write_results(7, {20: tally.activity})
+            # An activity from before daily counts (two parts) is still saved.
+            await db._write_results(7, {21: (other.monthly, other.monthly_keywords)})
+            await db.db.commit()
+    today = await L.run(db, L.Query(7, timeframe="7d"))
+    check(today.total == 12, f"a re-analysis fills the last 7 days ({today.total})")
+    kw = await L.run(db, L.Query(7, "kw:bruh", timeframe="30d"))
+    check(kw.total == 6, f"and keywords by day ({kw.total})")
+    check((await L.run(db, L.Query(7))).total == 20, "while all time counts every analyzed message")
+    # Both ways /analyze_chat reads (channel history and member search) pass the day.
+    source = open(A.__file__, encoding="utf-8").read()
+    adds = re.findall(r"tally(?:\(author_id\))?\.add\(([^\n]*)\)\n", source.replace("\r\n", "\n"))
+    check(len(adds) == 2 and all("scope.day_of(" in call for call in adds), f"channel history and member search both fill the daily counts ({len(adds)} calls)")
+
+
+async def main():
+    db, conn, added = old_database()
+    await old_data(db, conn, added)
+    await update_note(db, conn)
+    await settings_panel(db)
+    await analysis_days(db)
+    print(f"wc_upgrade_compat_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

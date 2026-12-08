@@ -39,6 +39,19 @@ class Setting:
     max_length: int = 0
 
 
+# The `guild_settings` row that keeps a server's GuildRules.update_notice, beside the settings and `rules_at`.
+UPDATE_NOTICE = "update_notice"
+
+
+# The one-time note /settings shows servers that used WordCounter before the update (GuildRules.update_notice). The website's settings page says the same in its own words, in server_settings.html.
+UPDATE_NOTE = (
+    "### WordCounter has changed a lot\n"
+    "This update adds counting rules (what's counted, how words are counted, whose messages and where), keyword rules with alerts, quick setups, a time zone, command channels, and counts for Today and the last 7 and 30 days.\n\n"
+    "Your tracked channels, keywords, counts and swear jar carried over, and everything counts the way it did until you change a setting. You don't have to do anything.\n\n"
+    "**Optional, for the fullest numbers:** open **Data & resets**, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first."
+)
+
+
 # The groups settings are shown in, on /settings and the website, with their titles.
 GROUPS: Dict[str, str] = {
     "counted": "What's counted",
@@ -170,6 +183,8 @@ class GuildRules:
     contribute_global: bool = True
     # The snowflake of the last change to a setting that changes what a message counts; 0 when none was ever made.
     rules_at: int = 0
+    # Whether /settings and the website still show the one-time note about what the update added (UPDATE_NOTICE): the start-up migration sets it for servers that used WordCounter before, and anyone who can manage the server dismisses it.
+    update_notice: bool = False
     ignored_roles: FrozenSet[int] = frozenset()
     ignored_users: FrozenSet[int] = frozenset()
     command_channels: FrozenSet[int] = frozenset()
@@ -185,8 +200,9 @@ class GuildRules:
                 except ValueError:
                     pass
         rules_at = int(row.get("rules_at") or 0) if row is not None else 0
+        update_notice = row is not None and str(row.get(UPDATE_NOTICE) or "0") == "1"
         return cls(
-            **values, rules_at=rules_at,
+            **values, rules_at=rules_at, update_notice=update_notice,
             ignored_roles=frozenset(ignored_roles), ignored_users=frozenset(ignored_users), command_channels=frozenset(command_channels),
         )
 

@@ -15,7 +15,7 @@ import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, AsyncGenerator, Callable, Coroutine, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
 import aiohttp
 import discord
@@ -43,7 +43,8 @@ from cogs.utils.components import (
     private_followup,
 )
 from cogs.utils.counting import NOTHING, MessageStats
-from cogs.utils.rules import Author, Place, ServerRules
+from cogs.utils.database import DAILY_KEEP_DAYS
+from cogs.utils.rules import Author, Place, ServerRules, day_number
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -150,16 +151,19 @@ def can_read(channel: Union[discord.abc.GuildChannel, discord.Thread], me: disco
 
 
 class Tally:
-    """Running counts for one member's messages. `monthly` is keyed by (channel_id, year, month) and holds [words, messages, attachments, emojis], and `monthly_keywords` by (channel_id, keyword, year, month). `activity` is the pair the database saves."""
-    __slots__ = ("words", "messages", "attachments", "emojis", "keywords", "monthly", "monthly_keywords")
+    """Running counts for one member's messages. `monthly` is keyed by (channel_id, year, month) and holds [words, messages, attachments, emojis], and `monthly_keywords` by (channel_id, keyword, year, month). `daily` (channel_id, day) and `daily_keywords` (channel_id, keyword, day) hold the same for the messages recent enough for the daily tables. `activity` is what the database saves."""
+    __slots__ = ("words", "messages", "attachments", "emojis", "keywords", "monthly", "monthly_keywords", "daily", "daily_keywords")
 
     def __init__(self) -> None:
         self.words = self.messages = self.attachments = self.emojis = 0
         self.keywords: Dict[str, int] = defaultdict(int)
         self.monthly: Dict[Tuple[int, int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
         self.monthly_keywords: Dict[Tuple[int, str, int, int], int] = defaultdict(int)
+        self.daily: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
+        self.daily_keywords: Dict[Tuple[int, str, int], int] = defaultdict(int)
 
-    def add(self, channel_id: int, created_at: datetime, stats: MessageStats) -> None:
+    def add(self, channel_id: int, created_at: datetime, stats: MessageStats, day: Optional[int] = None) -> None:
+        """Counts one message. `day` (YYYYMMDD in the server's time zone, ChannelScope.day_of) also counts it in the daily breakdown; None leaves it to the months."""
         if stats == NOTHING:
             return
         self.messages += stats.messages
@@ -171,13 +175,19 @@ class Tally:
         month[1] += stats.messages
         month[2] += stats.attachments
         month[3] += stats.emojis
+        if day is not None:
+            daily = self.daily[(channel_id, day)]
+            for index, value in enumerate((stats.words, stats.messages, stats.attachments, stats.emojis)):
+                daily[index] += value
         for keyword, count in stats.keywords.items():
             self.keywords[keyword] += count
             self.monthly_keywords[(channel_id, keyword, created_at.year, created_at.month)] += count
+            if day is not None:
+                self.daily_keywords[(channel_id, keyword, day)] += count
 
     @property
-    def activity(self) -> Tuple[Dict[Tuple[int, int, int], List[int]], Dict[Tuple[int, str, int, int], int]]:
-        return self.monthly, self.monthly_keywords
+    def activity(self) -> Tuple[Dict[Tuple[int, int, int], List[int]], Dict[Tuple[int, str, int, int], int], Dict[Tuple[int, int], List[int]], Dict[Tuple[int, str, int], int]]:
+        return self.monthly, self.monthly_keywords, self.daily, self.daily_keywords
 
     def totals(self) -> Dict[str, Any]:
         return {
@@ -189,7 +199,7 @@ class Tally:
         }
 
     def merge(self, other: Tally) -> None:
-        """Adds `other`'s counts to these, the monthly breakdown included (CrawlRun.restore)."""
+        """Adds `other`'s counts to these, the monthly and daily breakdowns included (CrawlRun.restore)."""
         self.messages += other.messages
         self.words += other.words
         self.attachments += other.attachments
@@ -202,6 +212,12 @@ class Tally:
                 mine[index] += value
         for key, count in other.monthly_keywords.items():
             self.monthly_keywords[key] += count
+        for key, day in other.daily.items():
+            mine = self.daily[key]
+            for index, value in enumerate(day):
+                mine[index] += value
+        for key, count in other.daily_keywords.items():
+            self.daily_keywords[key] += count
 
     @classmethod
     def from_totals(cls, data: Dict[str, Any]) -> Tally:
@@ -311,6 +327,14 @@ class ChannelScope:
         self._resolved: Dict[int, Optional[int]] = {}
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
+        # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
+        self.daily_from = discord.utils.utcnow() - timedelta(days=DAILY_KEEP_DAYS)
+
+    def day_of(self, created_at: datetime) -> Optional[int]:
+        """The day a past message is counted under in the daily tables, in the server's time zone, or None when it is older than they keep."""
+        if created_at < self.daily_from:
+            return None
+        return day_number(created_at, self.rules.settings.utc_offset)
 
     def measure(self, content: str, files: int, stickers: int, channel_id: int, author: Author) -> MessageStats:
         """What a past message counts for by the server's rules, as the live counter measures it. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
@@ -989,7 +1013,8 @@ class AnalyzeChat(commands.Cog):
             member = guild.get_member(author_id)
             author = author_of(member) if member is not None else Author(author_id)
             stats = scope.measure(payload.get("content") or "", files, stickers, int(payload["channel_id"]), author)
-            tally.add(channel_id, discord.utils.snowflake_time(message_id), stats)
+            sent = discord.utils.snowflake_time(message_id)
+            tally.add(channel_id, sent, stats, scope.day_of(sent))
         progress.found = len(seen)
         return hits, new
 
@@ -1108,7 +1133,7 @@ class AnalyzeChat(commands.Cog):
                             ):
                                 continue
                             stats = scope.measure(message.content, len(message.attachments), len(message.stickers), message.channel.id, author_of(message.author, message.webhook_id is not None))
-                            run.tally(author_id).add(effective_id, message.created_at, stats)
+                            run.tally(author_id).add(effective_id, message.created_at, stats, scope.day_of(message.created_at))
                         outcome = "done"
                         return
                     except (discord.Forbidden, discord.NotFound):

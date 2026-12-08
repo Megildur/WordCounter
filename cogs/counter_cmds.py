@@ -37,7 +37,7 @@ from cogs.utils.components import (
 )
 from cogs.utils import cards, lookup
 from cogs.utils.menus import SectionMenu
-from cogs.utils.rules import TIMEFRAMES
+from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
 from cogs.utils.settings_pages import RulesPages
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
 from paginator import ButtonPaginator
@@ -200,6 +200,16 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 f"**Keywords ({len(self.keywords)}):** {keyword_preview}\n\n{self.rules_summary()}"
             )
         )
+        if self.rules.settings.update_notice and self.pending_confirmation is None:
+            container.add_item(discord.ui.Separator())
+            container.add_item(discord.ui.TextDisplay(UPDATE_NOTE))
+            container.add_item(
+                discord.ui.ActionRow(
+                    make_button("Data & resets", discord.ButtonStyle.secondary, self._goto("reset")),
+                    make_button("Got it, hide this", discord.ButtonStyle.secondary, self._dismiss_update_notice),
+                )
+            )
+            container.add_item(discord.ui.Separator())
 
         if self.pending_confirmation == "whole_server":
             self._confirmation(
@@ -423,6 +433,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 make_button("Reset everything", discord.ButtonStyle.danger, self._prompt("wipe_server")),
             )
         )
+
+    async def _dismiss_update_notice(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self.bot.db.dismiss_update_notice(self.guild.id)
+        self.status_banner = ("Hidden. The update note won't show again, here or on the website.", SUCCESS_COLOR)
+        await self.refresh_and_edit(interaction)
 
     async def _btn_enable_whole_server(self, interaction: discord.Interaction) -> None:
         # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose.

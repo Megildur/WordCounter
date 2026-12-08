@@ -681,6 +681,7 @@ async def settings(request: web.Request) -> web.Response:
         keywords=await bot.db.get_keywords(guild.id),
         running=running,
         busy=busy,
+        update_notice=(await bot.db.get_rules(guild.id)).settings.update_notice,
         **guild_context(guild, can_manage, "settings"),
     )
 
@@ -719,6 +720,9 @@ async def settings_action(request: web.Request) -> web.Response:
             else:
                 await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
                 result = "keywords_saved"
+        elif action == "dismiss_update_notice":
+            await db.dismiss_update_notice(guild.id)
+            result = "update_notice_hidden"
         elif action == "tracking_off":
             # running_only: turning tracking off and resetting the server are blocked only by an analysis that is running now, while the count resets below also wait for an interrupted one.
             result = await confirmed_and_free(request, form, guild, running_only=True) or "tracking_off"

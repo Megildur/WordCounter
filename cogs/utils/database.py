@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Opti
 import logging
 from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
-from cogs.utils.rules import PRESETS, SETTINGS, GuildRules, KeywordRule, ServerRules, counting_changed, matching_changed, rule_fields, rules_from_rows, stored_text, validate_keyword_rule, with_settings
+from cogs.utils.rules import PRESETS, SETTINGS, UPDATE_NOTICE, GuildRules, KeywordRule, ServerRules, counting_changed, matching_changed, rule_fields, rules_from_rows, stored_text, validate_keyword_rule, with_settings
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
 from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, Session, SessionPool, create_pool, running_task
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
@@ -36,10 +36,8 @@ def _error_summary(error: BaseException) -> str:
         return f"{type(error).__name__} ({error.args[0]})"
     return type(error).__name__
 
-# What an analysis hands over for one user: counts per (channel_id, year, month) as [words, messages, attachments, emojis], and keyword counts per (channel_id, keyword, year, month).
-MonthlyKey = Tuple[int, int, int]
-MonthlyKeywordKey = Tuple[int, str, int, int]
-UserActivity = Tuple[Mapping[MonthlyKey, Sequence[int]], Mapping[MonthlyKeywordKey, int]]
+# What an analysis hands over for one member: counts per (channel_id, year, month) as [words, messages, attachments, emojis] and keyword counts per (channel_id, keyword, year, month), then optionally the same per (channel_id, day) and (channel_id, keyword, day) for the messages the daily tables keep (DAILY_KEEP_DAYS).
+UserActivity = Tuple[Mapping[Any, Any], ...]
 # What `_write` takes: pairs of an SQL statement and the rows to run it with.
 Statements = Sequence[Tuple[str, Sequence[Sequence[Any]]]]
 
@@ -364,6 +362,8 @@ ADDED_COLUMNS = (
     ("keyword", "alert_reaction", "VARCHAR(64) NOT NULL DEFAULT ''"),
     ("keyword", "rules_at", "BIGINT NOT NULL DEFAULT 0"),
 )
+# The `db_meta` row that says the update note (rules.UPDATE_NOTICE) was turned on for the servers that used WordCounter before the update, so it is done once per database.
+UPDATE_NOTICE_MARK = "update_notice_4_4"
 # Indexes added after their table first shipped, as (table, index_name, columns_sql). They are in CREATE TABLE too, and `create_tables` adds them to databases made before them.
 ADDED_INDEXES = (
     ("counters", "idx_counters_channel", "guild_id, channel_id, count"),
@@ -602,8 +602,27 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             await self._ensure_indexes(existing, present_indexes)
 
     async def initialize_database(self) -> None:
-        """Creates the tables and adds the columns and indexes that older databases lack."""
+        """Creates the tables, adds the columns and indexes that older databases lack, and turns the update note on once for the servers that used WordCounter before it."""
         await self.create_tables()
+        await self._mark_update_notice()
+
+    async def _mark_update_notice(self) -> None:
+        """Once per database (the `db_meta` row UPDATE_NOTICE_MARK), turns the update note on for every server that has tracked channels, keywords or word counts from before it. A server that starts using WordCounter later never sees it."""
+        async with self.db_session:
+            cursor = await self.db.execute("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,))
+            if await cursor.fetchone() is not None:
+                return
+            await self.db.execute(
+                "INSERT IGNORE INTO guild_settings (guild_id, name, value) SELECT guild_id, ?, '1' FROM "
+                "(SELECT guild_id FROM channels UNION SELECT guild_id FROM keyword UNION SELECT guild_id FROM server) AS earlier",
+                (UPDATE_NOTICE,),
+            )
+            await self.db.execute("INSERT IGNORE INTO db_meta (name, value) VALUES (?, ?)", (UPDATE_NOTICE_MARK, str(int(time.time()))))
+            await self.db.commit()
+
+    async def dismiss_update_notice(self, guild_id: int) -> None:
+        """Hides the update note for the server, on /settings and the website."""
+        await self._write([("DELETE FROM guild_settings WHERE guild_id = ? AND name = ?", [(guild_id, UPDATE_NOTICE)])], kept_guild=guild_id)
 
     async def _fetch_value(self, sql: str, params: Sequence[Any]) -> int:
         """Returns the first column of the first row, or 0 when there is no row or the value is NULL (a SUM over no rows). Call it inside a block."""
@@ -840,7 +859,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         words: int, messages: int, attachments: int, emojis: int, keywords: Optional[Mapping[str, int]],
         day: Optional[int] = None,
     ) -> Tuple[List[Tuple[str, Tuple[Any, ...], int]], Tuple[int, ...], Tuple[int, int, int, int]]:
-        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes; `/analyze_chat` passes none, so past messages it counts land in the months and all-time totals only."""
+        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
         ids: Dict[str, Any] = {"guild_id": guild_id, "user_id": user_id, "channel_id": channel_id, "year": year, "month": month, "day": day}
         changes: List[Tuple[str, Tuple[Any, ...], int]] = []
         for metric, delta in (("words", words), ("messages", messages), ("attachments", attachments), ("emojis", emojis)):
@@ -1108,11 +1127,19 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return self._activity.forget(target_id)
 
     async def _write_results(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
-        """Adds analysis results, a `UserActivity` per user, to the counter tables. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""
+        """Adds analysis results, a `UserActivity` per user, to the counter tables, the daily ones included when it has them. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""
         rows: Dict[str, List[Tuple[Any, ...]]] = defaultdict(list)
         monthly_rows: List[Tuple[int, ...]] = []
 
-        for user_id, (monthly, monthly_keywords) in results.items():
+        for user_id, (monthly, monthly_keywords, *daily) in results.items():
+            daily_counts, daily_keywords = daily if daily else ({}, {})
+            for (channel_id, day), counts in daily_counts.items():
+                for metric, value in zip(("words", "messages", "attachments", "emojis"), counts):
+                    if value > 0:
+                        rows["daily_counts"].append((guild_id, user_id, channel_id, day, metric, value))
+            for (channel_id, keyword, day), count in daily_keywords.items():
+                if count > 0:
+                    rows["daily_keywords"].append((guild_id, user_id, channel_id, keyword, day, count))
             # The per-channel and per-user totals are summed from the monthly counts, so every table agrees with them.
             channel_totals: Dict[int, List[int]] = defaultdict(lambda: [0, 0, 0, 0])
             for (channel_id, year, month), counts in monthly.items():
@@ -1586,6 +1613,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         rows = [(guild_id, setting.name, stored_text(getattr(updated, setting.name))) for setting in SETTINGS if getattr(updated, setting.name) != setting.default]
         if updated.rules_at:
             rows.append((guild_id, "rules_at", str(updated.rules_at)))
+        if updated.update_notice:
+            rows.append((guild_id, UPDATE_NOTICE, "1"))
         if rows:
             statements.append(("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", rows))
         for table, column, values in (("count_ignored_roles", "role_id", ignored_roles), ("count_ignored_users", "user_id", ignored_users), ("command_channels", "channel_id", command_channels)):

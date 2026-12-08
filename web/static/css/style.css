@@ -421,6 +421,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 }
 .alert--error { border-color: color-mix(in srgb, var(--danger) 50%, transparent); }
 .alert--error .alert__label { color: var(--danger); }
+.panel--note { border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
 
 .section { padding-block: var(--s-8); }
 .section--surface { background: var(--base-2); border-block: 1px solid var(--line-soft); }

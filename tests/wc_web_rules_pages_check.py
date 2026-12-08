@@ -249,6 +249,20 @@ async def main() -> None:
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
         check('id="resets"' in page and "Tracking mode" in page, "the tracking page and its resets are still there")
 
+        # The one-time update note: shown on the settings page while the server has it, hidden by a manager for /settings too.
+        check("WordCounter has changed a lot" not in page, "no update note for a server that doesn't have one")
+        await db._write([("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", [(GID, "update_notice", "1")])], kept_guild=GID)
+        page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        check("WordCounter has changed a lot" in page and 'href="#resets"' in page and "/analyze_chat whole_server" in page, "the update note shows, pointing to the re-analysis")
+        refused = await post("/dashboard/1/settings", {"action": "dismiss_update_notice"}, headers=pleb_h)
+        check(refused.status == 403 and (await rules()).settings.update_notice, "a member without Manage Server can't hide it")
+        hidden = await post("/dashboard/1/settings", {"action": "dismiss_update_notice"})
+        body = await hidden.json()
+        check(body["ok"] and "won't show again" in body["message"] and not (await rules()).settings.update_notice, "a manager hides it, in JSON")
+        check((await rules()).settings.utc_offset == 330, "hiding it keeps the other settings")
+        page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        check("WordCounter has changed a lot" not in page, "and it stays hidden")
+
         # The settings JSON and the count lookup.
         data = await (await client.get("/dashboard/1/api/settings", headers=boss_h)).json()
         check(data["settings"]["utc_offset"] == 330 and data["lists"]["command_channels"] == ["102"] and any(k["keyword"] == "bruh" and k["channel_mode"] == "everywhere" for k in data["keywords"]), "the settings JSON holds what was saved")

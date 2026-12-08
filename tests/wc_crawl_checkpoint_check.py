@@ -52,7 +52,8 @@ def count(run, plan):
 
 
 def snapshot(results):
-    return {user_id: ({key: list(month) for key, month in monthly.items()}, dict(keywords)) for user_id, (monthly, keywords) in results.items()}
+    # Every part of each member's activity: the months, keywords by month, and the daily breakdowns.
+    return {user_id: tuple({key: list(value) if isinstance(value, list) else value for key, value in part.items()} for part in activity) for user_id, activity in results.items()}
 
 
 FIRST = [(1, 100, NOV, 3, {"hi": 1}), (1, 100, NOV, 4, {}), (2, 200, OCT, 7, {"hi": 2})]

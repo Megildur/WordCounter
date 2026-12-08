@@ -2,6 +2,19 @@
 {% import "_macros.html" as ui with context %}
 
 {% block server_content %}
+{% if update_notice %}
+  <section class="panel panel--note" aria-labelledby="update-title">
+    <h2 id="update-title">WordCounter has changed a lot</h2>
+    <p>This update adds counting rules (what's counted, how words are counted, whose messages and where), keyword rules with alerts, quick setups, a time zone, command channels, and counts for Today and the last 7 and 30 days. Each has its own page in the menu.</p>
+    <p>Your tracked channels, keywords, counts and swear jar carried over, and everything counts the way it did until you change a setting. You don't have to do anything.</p>
+    <p><strong>Optional, for the fullest numbers:</strong> use <a href="#resets">Re-analyze everyone</a> below, then run <code>/analyze_chat whole_server</code> in Discord. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first.</p>
+    <form method="post" class="form">
+      {{ ui.csrf_field() }}
+      <input type="hidden" name="action" value="dismiss_update_notice">
+      <div class="form-actions"><button type="submit" class="btn btn--ghost">Got it, hide this</button></div>
+    </form>
+  </section>
+{% endif %}
 {% if busy %}
   <div class="alert alert--error" role="status">
     <span class="alert__label">Busy</span>
