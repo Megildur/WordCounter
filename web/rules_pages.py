@@ -183,7 +183,7 @@ def rules_page(request: web.Request, guild: discord.Guild, rules: ServerRules, p
     title, groups, intro, lists = PAGES[page]
     settings = rules.settings
     bot = request.app["bot"]
-    typed_ids = (lambda field: [whole_number(v) for v in typed.getall(field, [])]) if typed is not None else None
+    typed_ids = (lambda field: [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]) if typed is not None else None
     context: Dict[str, Any] = {
         "page": page, "title": title, "intro": intro, "errors": errors or {},
         "groups": [{"key": group, "title": GROUPS[group], "fields": setting_fields(settings, group, typed, errors)} for group in groups],

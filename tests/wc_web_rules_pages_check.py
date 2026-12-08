@@ -182,6 +182,8 @@ async def main() -> None:
         wrong = await post("/dashboard/1/rules/who", who + [("ignored_role", "999"), ("add_users", "nobody")])
         body = await wrong.json()
         check(set(body["errors"]) == {"ignored_role", "add_users"}, f"an unknown role and an unknown member are both named ({body['errors']})")
+        bad_id_html = await post("/dashboard/1/rules/who", who + [("ignored_user", "not-an-id"), ("ignored_user", "43"), ("add_users", "nobody")], as_json=False)
+        check(bad_id_html.status == 400 and "Couldn&#39;t find nobody" in await bad_id_html.text(), "non-numeric ignored_user values on a no-script error re-render return 400 cleanly without crashing")
         fine = await post("/dashboard/1/rules/who", who + [("ignored_role", "301"), ("add_users", "spammer, 123456789012345678")])
         settings = (await rules()).settings
         check((await fine.json())["ok"] and settings.ignored_roles == {301} and settings.ignored_users == {44, 123456789012345678} and settings.ignore_prefixes == "! ?", "roles, members by name and by ID, and prefixes save")
