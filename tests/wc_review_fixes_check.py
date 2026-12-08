@@ -115,11 +115,38 @@ async def alert_totals():
     check(db.counts_version(2) != other, "a data deletion (every server) changes every server's version")
 
 
+async def keyword_adds():
+    """Keywords added under the Keyword tracker count everywhere; a keyword added again in another case gets its counts back; global numbers match a keyword in any case."""
+    from cogs.utils import lookup as L
+    db, conn = make_db()
+    await db.add_keywords(GUILD_ID, ["alpha"])
+    await db.apply_preset(GUILD_ID, "keywords_only")
+    await db.add_keywords(GUILD_ID, ["beta"])
+    modes = {k.keyword: k.channel_mode for k in (await db.get_rules(GUILD_ID)).keywords}
+    check(modes == {"alpha": "everywhere", "beta": "everywhere"}, f"a keyword added after the Keyword tracker counts in every channel ({modes})")
+    await db.apply_preset(GUILD_ID, "full")
+    await db.add_keywords(GUILD_ID, ["gamma"])
+    check((await db.get_rules(GUILD_ID)).keyword("gamma").channel_mode == "server", "once other counts are on, new keywords follow the server's channels again")
+    await db.add_keywords(2, ["Hello"])
+    await db.apply_activity(2, 7, 5, 2026, 12, messages=1, keywords={"Hello": 7})
+    await db.remove_keywords(2, ["Hello"])
+    added, _ = await db.add_keywords(2, ["hello"])
+    rules = await db.get_rules(2)
+    check(added == ["Hello"] and rules.keyword("Hello") is not None, f"a keyword added again in another case takes back the spelling of its counts ({added})")
+    check((await L.run(db, L.Query(2, "kw:Hello"))).total == 7, "so its counts come back")
+    for guild_id, spelling in ((3, "BRUH"), (4, "bruh"), (5, "Bruh"), (6, "bruh"), (7, "bRuh")):
+        conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, ?, 2)", (guild_id, spelling))
+    L._global_kept.clear()
+    total = await L.run(db, L.Query(3, "kw:BRUH", scope="global"))
+    check(not total.refused and total.total == 10 and total.servers == 5, f"a global keyword count adds up every server's spelling ({total.total} from {total.servers})")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
     await concurrent_saves()
     await alert_totals()
+    await keyword_adds()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

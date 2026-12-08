@@ -213,6 +213,10 @@ class GuildRules:
     def prefixes(self) -> Tuple[str, ...]:
         return tuple(part for part in self.ignore_prefixes.split() if part)
 
+    def counts_only_keywords(self) -> bool:
+        """Whether the server counts its keywords and nothing else, as the Keyword tracker quick setup leaves it."""
+        return self.track_keywords and not any((self.track_words, self.track_messages, self.track_files, self.track_stickers, self.track_links, self.track_unicode_emojis, self.track_custom_emojis))
+
     def counts_anything(self) -> bool:
         """Whether any metric or keyword can still be counted at all."""
         return any((self.track_words, self.track_messages, self.track_files, self.track_stickers, self.track_links, self.track_unicode_emojis, self.track_custom_emojis, self.track_keywords))
@@ -430,7 +434,7 @@ def counting_changed(old: GuildRules, new: GuildRules) -> bool:
 PRESETS: Dict[str, Tuple[str, str, Dict[str, Any], Optional[str]]] = {
     "keywords_only": (
         "Keyword tracker",
-        "Counts only your keywords, in every channel, and nothing else. Words, messages, attachments and emojis stop being counted.",
+        "Counts only your keywords, in every channel, and nothing else. Words, messages, attachments and emojis stop being counted. Keywords you add later count in every channel too.",
         {"track_words": False, "track_messages": False, "track_files": False, "track_stickers": False, "track_links": False, "track_unicode_emojis": False, "track_custom_emojis": False, "track_keywords": True},
         "everywhere",
     ),

@@ -1520,32 +1520,50 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             _keep_bounded(self._keywords_kept, guild_id, (time.monotonic(), list(keywords)))
         return keywords
 
-    async def add_keywords(self, guild_id: int, keywords: Sequence[str], channel_mode: str = "server") -> Tuple[List[str], List[str]]:
-        """Returns (added, skipped). A keyword keeps the spelling it was typed in, and is skipped when the server already has it in any case or it is longer than KEYWORD_LIMIT. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone."""
+    async def add_keywords(self, guild_id: int, keywords: Sequence[str], channel_mode: Optional[str] = None) -> Tuple[List[str], List[str]]:
+        """Returns (added, skipped). A keyword keeps the spelling it was typed in, and is skipped when the server already has it in any case or it is longer than KEYWORD_LIMIT. A keyword added again, in any case, takes back the spelling its counts were kept under (the one with the most), so its counts come back. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, which by default is every channel when the server counts only keywords (the Keyword tracker) and the server's channels otherwise, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone."""
         await self.ensure_connected()
         added: List[str] = []
         skipped: List[str] = []
-        async with self._guild_lock(guild_id), self.db_session:
-            if hasattr(self.db, "kept_scope"):
-                self.db.kept_scope = guild_id
-            cursor = await self.db.execute("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,))
-            existing = {row[0].casefold() for row in await cursor.fetchall()}
-            to_insert: List[Tuple[Any, ...]] = []
-            stamp = now_snowflake()
-            for keyword in keywords:
-                cleaned = keyword.strip()
-                if not cleaned:
-                    continue
-                if cleaned.casefold() in existing or len(cleaned) > KEYWORD_LIMIT:
-                    skipped.append(cleaned)
-                    continue
-                to_insert.append((guild_id, cleaned, channel_mode, stamp))
-                existing.add(cleaned.casefold())
-                added.append(cleaned)
-            if to_insert:
-                await self.db.executemany("INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at) VALUES (?, ?, ?, ?)", to_insert)
-            await self.db.commit()
+        async with self._guild_lock(guild_id):
+            if channel_mode is None:
+                settings = (await self._read_rules(guild_id, self._epoch_for(guild_id))).settings
+                channel_mode = "everywhere" if settings.counts_only_keywords() else "server"
+            async with self.db_session:
+                await self._insert_keywords(guild_id, keywords, channel_mode, added, skipped)
         return added, skipped
+
+    async def _insert_keywords(self, guild_id: int, keywords: Sequence[str], channel_mode: str, added: List[str], skipped: List[str]) -> None:
+        """add_keywords' block: the caller holds the server's lock and has a block open."""
+        if hasattr(self.db, "kept_scope"):
+            self.db.kept_scope = guild_id
+        listed, counted = await self.db.run_many([
+            ("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)),
+            ("SELECT keyword, SUM(count) FROM keyword_user WHERE guild_id = ? GROUP BY keyword", (guild_id,)),
+        ])
+        existing = {row[0].casefold() for row in listed.rows}
+        # The spelling each untracked keyword's counts are kept under, the one with the most when there are several.
+        kept_spelling: Dict[str, Tuple[int, str]] = {}
+        for spelling, total in counted.rows:
+            folded = spelling.casefold()
+            if folded not in kept_spelling or int(total or 0) > kept_spelling[folded][0]:
+                kept_spelling[folded] = (int(total or 0), spelling)
+        to_insert: List[Tuple[Any, ...]] = []
+        stamp = now_snowflake()
+        for keyword in keywords:
+            cleaned = keyword.strip()
+            if not cleaned:
+                continue
+            if cleaned.casefold() in existing or len(cleaned) > KEYWORD_LIMIT:
+                skipped.append(cleaned)
+                continue
+            cleaned = kept_spelling.get(cleaned.casefold(), (0, cleaned))[1]
+            to_insert.append((guild_id, cleaned, channel_mode, stamp))
+            existing.add(cleaned.casefold())
+            added.append(cleaned)
+        if to_insert:
+            await self.db.executemany("INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at) VALUES (?, ?, ?, ?)", to_insert)
+        await self.db.commit()
 
     async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
         """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added, and the ones already there (matched without regard to case) keep their spelling, rule and counts."""
@@ -1564,7 +1582,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             await self.add_keywords(guild_id, new)
 
     async def remove_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
-        """Stops counting the keywords and drops their rules. Their counts stay, as they always did, and come back if the keyword is added again."""
+        """Stops counting the keywords and drops their rules. Their counts stay, as they always did, and come back if the keyword is added again, in any case (add_keywords takes back their spelling)."""
         rows = [(guild_id, k) for k in keywords]
         await self._write(
             [(f"DELETE FROM `{table}` WHERE guild_id = ? AND keyword = ?", rows) for table in ("keyword", *KEYWORD_RULE_TABLES)],

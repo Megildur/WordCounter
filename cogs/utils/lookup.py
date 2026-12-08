@@ -193,10 +193,10 @@ def statements(query: Query, win: Window) -> List[Tuple[str, Tuple[Any, ...]]]:
 
 
 def global_statement(metric: str) -> Tuple[str, Tuple[Any, ...]]:
-    """The SQL of a global lookup: how many sharing servers have the count, and its sum. A server shares unless it turned `contribute_global` off."""
+    """The SQL of a global lookup: how many sharing servers have the count, and its sum. A server shares unless it turned `contribute_global` off. A keyword is matched in any case, since each server keeps its own spelling."""
     sharing = SHARING_SERVERS
     if metric.startswith(KEYWORD_PREFIX):
-        return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM(count), 0) FROM keyword_user WHERE keyword = ? AND {sharing}", (metric[len(KEYWORD_PREFIX):],)
+        return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM(count), 0) FROM keyword_user WHERE LOWER(keyword) = LOWER(?) AND {sharing}", (metric[len(KEYWORD_PREFIX):],)
     _, _, user_table, user_column, _ = METRICS[metric]
     return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM({user_column}), 0) FROM `{user_table}` WHERE {sharing}", ()
 
