@@ -147,6 +147,7 @@ async def main() -> None:
         # Most dashboard forms hold an input named "action" (or could hold "method"), which hides the form's own property of that name, so the script must read attributes.
         source = await script.text()
         check(not re.search(r"\bform\.(action|method)\b", source), "the script never reads form.action or form.method, which a field of that name hides")
+        check(source.index("await swap(reply.location)") < source.index("setBusy(form, false)"), "the script keeps the form busy until the in-place swap finishes")
 
         # Manage Server and the CSRF token.
         check((await client.get("/dashboard/1/rules/counted", headers=pleb_h)).status == 403, "a member without Manage Server can't open a rules page")

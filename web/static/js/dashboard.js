@@ -121,41 +121,43 @@
     setBusy(form, true);
     let reply;
     try {
-      // Read as an attribute: most forms here hold an input named "action", which hides the form's own action property.
-      const target = new URL(form.getAttribute("action") || "", window.location.href);
-      const response = await fetch(target.href, {
-        method: "POST",
-        body: formBody(form, submitter),
-        headers: { Accept: "application/json", "X-CSRF-Token": csrf() },
-        credentials: "same-origin",
-      });
-      const type = response.headers.get("Content-Type") || "";
-      reply = type.includes("application/json") ? await response.json() : { ok: false, message: response.status === 429 ? TOO_FAST : NETWORK_PROBLEM };
-    } catch {
-      reply = { ok: false, message: NETWORK_PROBLEM };
+      try {
+        // Read as an attribute: most forms here hold an input named "action", which hides the form's own action property.
+        const target = new URL(form.getAttribute("action") || "", window.location.href);
+        const response = await fetch(target.href, {
+          method: "POST",
+          body: formBody(form, submitter),
+          headers: { Accept: "application/json", "X-CSRF-Token": csrf() },
+          credentials: "same-origin",
+        });
+        const type = response.headers.get("Content-Type") || "";
+        reply = type.includes("application/json") ? await response.json() : { ok: false, message: response.status === 429 ? TOO_FAST : NETWORK_PROBLEM };
+      } catch {
+        reply = { ok: false, message: NETWORK_PROBLEM };
+      }
+      clearErrors(form);
+      if (reply.navigate && reply.location) {
+        leaving = true;
+        window.location.assign(reply.location);
+        return reply;
+      }
+      if (!reply.ok) {
+        showErrors(form, reply);
+        toast(reply.message || NETWORK_PROBLEM, "error");
+        return reply;
+      }
+      for (const stale of document.querySelectorAll(".toast--error")) stale.remove();
+      toast(reply.message || "Saved.", "success");
+      if (reply.location) {
+        await swap(reply.location);
+      } else {
+        tracked.set(form, snapshot(form));
+        refreshBar();
+      }
+      return reply;
     } finally {
       setBusy(form, false);
     }
-    clearErrors(form);
-    if (reply.navigate && reply.location) {
-      leaving = true;
-      window.location.assign(reply.location);
-      return reply;
-    }
-    if (!reply.ok) {
-      showErrors(form, reply);
-      toast(reply.message || NETWORK_PROBLEM, "error");
-      return reply;
-    }
-    for (const stale of document.querySelectorAll(".toast--error")) stale.remove();
-    toast(reply.message || "Saved.", "success");
-    if (reply.location) {
-      await swap(reply.location);
-    } else {
-      tracked.set(form, snapshot(form));
-      refreshBar();
-    }
-    return reply;
   }
 
   // Loads a page of the dashboard and puts its main part in place of this one's, keeping the scroll position, so a save never reloads the page.
