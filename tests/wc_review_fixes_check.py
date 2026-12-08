@@ -281,6 +281,12 @@ async def found_next(menu, label, first):
     menu.build_ui()
 
 
+def help_time_frames():
+    """/help's /count page names only time frames /count has."""
+    source = open("cogs/help.py", encoding="utf-8").read()
+    check("this week" not in source and "the last 7 or 30 days" in source, "/help offers the time frames /count has (no \"this week\")")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -293,6 +299,7 @@ async def main():
     await web_rechecks()
     long_keywords()
     await keyword_picker_pages()
+    help_time_frames()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

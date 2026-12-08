@@ -78,7 +78,7 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
         [
             (
                 "/count what [channel] [member] [timeframe]",
-                "One lookup for anything: words, messages, attachments, emojis or a keyword, in a channel, a category or the whole server, for one member or everyone, today, this week, this month or all time. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
+                "One lookup for anything: words, messages, attachments, emojis or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
             ),
             (
                 "/leaderboard [channel] [metric] [timeframe]",
