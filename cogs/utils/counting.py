@@ -73,12 +73,13 @@ def count_keywords(text: str, keywords: Iterable[str]) -> Dict[str, int]:
 class MessageStats:
     """The counts one message adds.
 
-    `words` is the number of whitespace-separated pieces, so a link or an emoji on its own is a word. `attachments` is uploaded files plus stickers plus links in the text. `keywords` maps each keyword found to its hit count.
+    `words` is the number of whitespace-separated pieces, so a link or an emoji on its own is a word. `attachments` is uploaded files plus stickers plus links in the text. `keywords` maps each keyword found to its hit count. `messages` is 1, or 0 when the message adds keyword hits only (a server's rules can count a keyword where nothing else is counted). This is the default measure; a server's own rules measure through `rules.ServerRules.measure`, which returns the same shape.
     """
     words: int
     attachments: int
     emojis: int
     keywords: Dict[str, int]
+    messages: int = 1
 
     @classmethod
     def measure(cls, content: str, file_count: int, keywords: Iterable[str]) -> MessageStats:
@@ -95,3 +96,7 @@ class MessageStats:
     @classmethod
     def of(cls, message: discord.Message, keywords: Iterable[str]) -> MessageStats:
         return cls.measure(message.content, len(message.attachments) + len(message.stickers), keywords)
+
+
+# A message that counts for nothing.
+NOTHING = MessageStats(0, 0, 0, {}, messages=0)

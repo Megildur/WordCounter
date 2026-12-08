@@ -30,6 +30,7 @@ from cogs.utils.components import (
     WARNING_COLOR,
     AuthorOnlyView,
     activity_line,
+    author_of,
     check_channel_with_config,
     code_span,
     create_v2_container,
@@ -38,9 +39,11 @@ from cogs.utils.components import (
     keyword_summary,
     make_button,
     manager_check_error,
+    place_of,
     private_followup,
 )
-from cogs.utils.counting import MessageStats
+from cogs.utils.counting import NOTHING, MessageStats
+from cogs.utils.rules import Author, Place, ServerRules
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -157,13 +160,15 @@ class Tally:
         self.monthly_keywords: Dict[Tuple[int, str, int, int], int] = defaultdict(int)
 
     def add(self, channel_id: int, created_at: datetime, stats: MessageStats) -> None:
-        self.messages += 1
+        if stats == NOTHING:
+            return
+        self.messages += stats.messages
         self.words += stats.words
         self.attachments += stats.attachments
         self.emojis += stats.emojis
         month = self.monthly[(channel_id, created_at.year, created_at.month)]
         month[0] += stats.words
-        month[1] += 1
+        month[1] += stats.messages
         month[2] += stats.attachments
         month[3] += stats.emojis
         for keyword, count in stats.keywords.items():
@@ -304,6 +309,14 @@ class ChannelScope:
         self.skip_age_restricted = skip_age_restricted
         self.thread_parents: Dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
         self._resolved: Dict[int, Optional[int]] = {}
+        # The server's counting rules, set by `_load_scope`; the defaults until then.
+        self.rules = ServerRules()
+
+    def measure(self, content: str, files: int, stickers: int, channel_id: int, author: Author) -> MessageStats:
+        """What a past message counts for by the server's rules, as the live counter measures it. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
+        place = place_of(self.guild, channel_id, self.watched, self.ignored, self.thread_parents)
+        place = Place(place.channel_id, place.related, place.kind, True, True)
+        return self.rules.measure(content, files, stickers, place, author) or NOTHING
 
     def check(self, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> Tuple[bool, int]:
         if self.jar_rules is not None:
@@ -837,8 +850,9 @@ class AnalyzeChat(commands.Cog):
 
     async def _load_scope(self, guild: discord.Guild) -> Tuple[ChannelScope, List[str]]:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
-        keywords = await self.bot.db.get_keywords(guild.id)
-        return ChannelScope(guild, watched, ignored), keywords
+        scope = ChannelScope(guild, watched, ignored)
+        scope.rules = await self.bot.db.get_rules(guild.id)
+        return scope, [rule.keyword for rule in scope.rules.keywords]
 
     async def _load_jar_scope(self, guild: discord.Guild) -> ChannelScope:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
@@ -970,8 +984,11 @@ class AnalyzeChat(commands.Cog):
             channel_id = await scope.resolve(int(payload["channel_id"]))
             if channel_id is None or not coverage.counts(author_id, channel_id, message_id):
                 continue
-            files = len(payload.get("attachments") or []) + len(payload.get("sticker_items") or payload.get("stickers") or [])
-            stats = MessageStats.measure(payload.get("content") or "", files, keywords)
+            files = len(payload.get("attachments") or [])
+            stickers = len(payload.get("sticker_items") or payload.get("stickers") or [])
+            member = guild.get_member(author_id)
+            author = author_of(member) if member is not None else Author(author_id)
+            stats = scope.measure(payload.get("content") or "", files, stickers, int(payload["channel_id"]), author)
             tally.add(channel_id, discord.utils.snowflake_time(message_id), stats)
         progress.found = len(seen)
         return hits, new
@@ -1090,7 +1107,8 @@ class AnalyzeChat(commands.Cog):
                                 or not run.coverage.counts(author_id, effective_id, message.id)
                             ):
                                 continue
-                            run.tally(author_id).add(effective_id, message.created_at, MessageStats.of(message, keywords))
+                            stats = scope.measure(message.content, len(message.attachments), len(message.stickers), message.channel.id, author_of(message.author, message.webhook_id is not None))
+                            run.tally(author_id).add(effective_id, message.created_at, stats)
                         outcome = "done"
                         return
                     except (discord.Forbidden, discord.NotFound):

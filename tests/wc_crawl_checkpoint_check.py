@@ -21,6 +21,7 @@ from asyncmy import errors as mysql_errors  # noqa: E402
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils.counting import MessageStats  # noqa: E402
 
 FAILS = []
 DOWN = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
@@ -35,7 +36,7 @@ def check(cond, msg):
 
 
 def stats(words, keywords=None):
-    return SimpleNamespace(words=words, attachments=1, emojis=2, keywords=keywords or {})
+    return MessageStats(words, 1, 2, keywords or {})
 
 
 def new_run(kind="members"):

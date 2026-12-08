@@ -1,6 +1,6 @@
 """Shared Components v2 helpers.
 
-The accent colours, the container and view builders every reply uses, button and tab helpers, display-name lookup, the `can_attach` check, and the channel rules that decide what is tracked (`check_channel_with_config`). Nearly every cog imports from here, so a change affects every reply.
+The accent colours, the container and view builders every reply uses, button and tab helpers, display-name lookup, the `can_attach` check, and the channel rules that decide what is tracked (`check_channel_with_config`, and `place_of` and `author_of`, which describe a message for the counting rules). Nearly every cog imports from here, so a change affects every reply.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Seq
 import weakref
 import discord
 from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.rules import Author, Place
 
 log = logging.getLogger(__name__)
 
@@ -499,6 +500,37 @@ def check_channel_with_config(
     if 1 in watched_ids or related & watched_ids:
         return True, effective_id
     return False, effective_id
+
+
+def place_of(
+    guild: discord.Guild,
+    channel_or_id: Union[discord.abc.GuildChannel, discord.Thread, int],
+    watched_ids: Set[int],
+    ignored_ids: Set[int],
+    thread_parent_map: Optional[Dict[int, int]] = None,
+) -> Place:
+    """Where a message was sent, for the counting rules (`rules.Place`): the channel its counts go under, the ids a rule can name (channel, parent, category), the kind of channel, whether the server's channel rules count there, and whether tracking is on at all."""
+    tracked, effective_id = check_channel_with_config(guild, channel_or_id, watched_ids, ignored_ids, thread_parent_map)
+    _, related = channel_family(guild, channel_or_id, thread_parent_map)
+    channel = guild.get_channel_or_thread(channel_or_id) if isinstance(channel_or_id, int) else channel_or_id
+    raw_id = channel_or_id if isinstance(channel_or_id, int) else channel_or_id.id
+    if isinstance(channel, discord.Thread):
+        kind = "forum_post" if isinstance(channel.parent, (discord.ForumChannel, getattr(discord, "MediaChannel", discord.ForumChannel))) else "thread"
+    elif isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+        kind = "voice"
+    elif channel is None and raw_id != effective_id:
+        # A thread the cache doesn't hold, known only from its parent.
+        parent = guild.get_channel(effective_id)
+        kind = "forum_post" if isinstance(parent, discord.ForumChannel) else "thread"
+    else:
+        kind = "text"
+    return Place(effective_id, frozenset(related), kind, tracked, bool(watched_ids))
+
+
+def author_of(user: Union[discord.Member, discord.User, discord.abc.User], webhook: bool = False) -> Author:
+    """Who sent a message, for the counting rules: their id, role ids (none outside the member cache) and whether they are a bot or a webhook."""
+    roles = getattr(user, "roles", None) or ()
+    return Author(user.id, frozenset(role.id for role in roles), bool(getattr(user, "bot", False)), webhook)
 
 
 def format_channel_or_category(guild: discord.Guild, target_id: int) -> str:

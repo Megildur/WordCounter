@@ -12,12 +12,14 @@ import contextvars
 import re
 import time
 import weakref
+from dataclasses import replace
 from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import logging
 from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
+from cogs.utils.rules import PRESETS, SETTINGS, GuildRules, KeywordRule, ServerRules, counting_changed, matching_changed, rule_fields, rules_from_rows, stored_text, validate_keyword_rule, with_settings
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
 from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, Session, SessionPool, create_pool, running_task
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
@@ -57,6 +59,8 @@ COUNT_TABLES: Dict[str, Tuple[Tuple[str, ...], str]] = {
     "keyword_channel": (("guild_id", "channel_id", "keyword", "user_id"), "count"),
     "keyword_user": (("guild_id", "user_id", "keyword"), "count"),
     "monthly_user_keywords": (("guild_id", "user_id", "channel_id", "keyword", "year", "month"), "count"),
+    "daily_counts": (("guild_id", "user_id", "channel_id", "day", "metric"), "count"),
+    "daily_keywords": (("guild_id", "user_id", "channel_id", "keyword", "day"), "count"),
     **SWEAR_COUNT_TABLES,
 }
 
@@ -130,9 +134,50 @@ SCHEMA = tuple(statement + TABLE_OPTIONS for statement in (
     """CREATE TABLE IF NOT EXISTS `ignore` (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
         PRIMARY KEY (guild_id, channel_id))""",
+    # A keyword and its rule (rules.KeywordRule); the defaults are how keywords were matched before rules existed. Its channel, role and member lists are in keyword_scope, keyword_roles and keyword_users.
     """CREATE TABLE IF NOT EXISTS keyword (
         guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL,
+        match_mode VARCHAR(16) NOT NULL DEFAULT 'word', case_sensitive TINYINT NOT NULL DEFAULT 0,
+        once_per_message TINYINT NOT NULL DEFAULT 0, channel_mode VARCHAR(16) NOT NULL DEFAULT 'server',
+        people_mode VARCHAR(16) NOT NULL DEFAULT 'everyone', alert_mode VARCHAR(16) NOT NULL DEFAULT 'off',
+        alert_step INT NOT NULL DEFAULT 100, alert_channel_id BIGINT NOT NULL DEFAULT 0, alert_cooldown INT NOT NULL DEFAULT 60,
+        alert_reaction VARCHAR(64) NOT NULL DEFAULT '', rules_at BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, keyword))""",
+    """CREATE TABLE IF NOT EXISTS keyword_scope (
+        guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, channel_id BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, keyword, channel_id))""",
+    """CREATE TABLE IF NOT EXISTS keyword_roles (
+        guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, role_id BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, keyword, role_id))""",
+    """CREATE TABLE IF NOT EXISTS keyword_users (
+        guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, user_id BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, keyword, user_id))""",
+    # A server's settings (rules.SETTINGS), one row per setting that differs from its default, the value as text; `rules_at` is kept here too. Key and value rows mean a new setting needs no ALTER TABLE.
+    """CREATE TABLE IF NOT EXISTS guild_settings (
+        guild_id BIGINT NOT NULL, name VARCHAR(64) NOT NULL, value VARCHAR(255) NOT NULL,
+        PRIMARY KEY (guild_id, name))""",
+    # Roles and members whose messages the server doesn't count at all.
+    """CREATE TABLE IF NOT EXISTS count_ignored_roles (
+        guild_id BIGINT NOT NULL, role_id BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, role_id))""",
+    """CREATE TABLE IF NOT EXISTS count_ignored_users (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, user_id))""",
+    # The channels where WordCounter's commands answer publicly; none means everywhere.
+    """CREATE TABLE IF NOT EXISTS command_channels (
+        guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, channel_id))""",
+    # Counts per day (day is YYYYMMDD in the server's time zone, metric one of words, messages, attachments, emojis), kept DAILY_KEEP_DAYS for the short time frames of lookups. Months and all time come from the other tables.
+    """CREATE TABLE IF NOT EXISTS daily_counts (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, day INT NOT NULL,
+        metric VARCHAR(16) NOT NULL, count BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, user_id, channel_id, day, metric),
+        INDEX idx_daily_counts_day (guild_id, day))""",
+    """CREATE TABLE IF NOT EXISTS daily_keywords (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL,
+        day INT NOT NULL, count BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, user_id, channel_id, keyword, day),
+        INDEX idx_daily_keywords_day (guild_id, day))""",
     """CREATE TABLE IF NOT EXISTS keyword_channel (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, user_id BIGINT NOT NULL,
         count BIGINT NOT NULL,
@@ -203,13 +248,21 @@ SCHEMA = tuple(statement + TABLE_OPTIONS for statement in (
 COUNT_DATA_TABLES = (
     "server", "counters", "message_user", "message_channels", "attachments_users", "attachments_channels",
     "emojis_users", "emojis_channels", "keyword_user", "keyword_channel", "monthly_user_stats", "monthly_user_keywords",
+    "daily_counts", "daily_keywords",
 )
+# A server's counting rules: its settings and keyword lists. A "stats and settings" wipe clears them with the rest of TRACKING_TABLES.
+RULE_TABLES = ("guild_settings", "count_ignored_roles", "count_ignored_users", "command_channels", "keyword_scope", "keyword_roles", "keyword_users")
+# How many days of daily counts are kept; older ones are pruned, since months and all time are kept in their own tables.
+DAILY_KEEP_DAYS = 120
+DAILY_TABLES = ("daily_counts", "daily_keywords")
+# A keyword's lists, deleted with it.
+KEYWORD_RULE_TABLES = ("keyword_scope", "keyword_roles", "keyword_users")
 
 ANALYSIS_RUN_TABLES = ("analysis_runs", "analysis_run_members", "analysis_run_channels")
 
 # Every table of the tracking side with a guild_id, apart from a saved analysis. `reset_entire_server` deletes one server's rows from these and from JAR_TABLES (the swear jar), so a new per-server table must be added to one of the two. The one exception is `stats_panels`, the bot owner's own panel, which isn't the server's data and stays.
 TRACKING_TABLES = (
-    *COUNT_DATA_TABLES, "analyzed_users", "channels", "ignore", "keyword", "tracking_periods", "count_resets",
+    *COUNT_DATA_TABLES, "analyzed_users", "channels", "ignore", "keyword", "tracking_periods", "count_resets", *RULE_TABLES,
 )
 
 
@@ -297,6 +350,17 @@ ADDED_COLUMNS = (
     ("jar_settings", "polish", "INT NOT NULL DEFAULT 0"),
     ("analyzed_users", "analyzed_at", "BIGINT NULL"),
     ("jar_fines", "units", "BIGINT NULL"),
+    ("keyword", "match_mode", "VARCHAR(16) NOT NULL DEFAULT 'word'"),
+    ("keyword", "case_sensitive", "TINYINT NOT NULL DEFAULT 0"),
+    ("keyword", "once_per_message", "TINYINT NOT NULL DEFAULT 0"),
+    ("keyword", "channel_mode", "VARCHAR(16) NOT NULL DEFAULT 'server'"),
+    ("keyword", "people_mode", "VARCHAR(16) NOT NULL DEFAULT 'everyone'"),
+    ("keyword", "alert_mode", "VARCHAR(16) NOT NULL DEFAULT 'off'"),
+    ("keyword", "alert_step", "INT NOT NULL DEFAULT 100"),
+    ("keyword", "alert_channel_id", "BIGINT NOT NULL DEFAULT 0"),
+    ("keyword", "alert_cooldown", "INT NOT NULL DEFAULT 60"),
+    ("keyword", "alert_reaction", "VARCHAR(64) NOT NULL DEFAULT ''"),
+    ("keyword", "rules_at", "BIGINT NOT NULL DEFAULT 0"),
 )
 # Indexes added after their table first shipped, as (table, index_name, columns_sql). They are in CREATE TABLE too, and `create_tables` adds them to databases made before them.
 ADDED_INDEXES = (
@@ -393,6 +457,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         # What every message needs and almost never changes, per server: (time read, watched IDs, ignored IDs) and (time read, keywords). They last KEPT_SECONDS at most, so a change made some way `forget_kept` didn't see still shows up soon, and each keeps MAX_KEPT_GUILDS servers at most.
         self._config_kept: "OrderedDict[int, Tuple[float, Set[int], Set[int]]]" = OrderedDict()
         self._keywords_kept: "OrderedDict[int, Tuple[float, List[str]]]" = OrderedDict()
+        # The same for a server's counting rules (rules.ServerRules: its settings and keyword rules).
+        self._rules_kept: "OrderedDict[int, Tuple[float, ServerRules]]" = OrderedDict()
         # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
         self._guild_epochs: "OrderedDict[int, int]" = OrderedDict()
@@ -477,11 +543,12 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: Optional[int] = None) -> None:
-        """Drops what is kept in memory of the tracking settings and keywords, for one server or all of them. `SessionPool` calls it when a block that wrote to those tables ends, however it ends and whichever method wrote. A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
+        """Drops what is kept in memory of the tracking settings, keywords and counting rules, for one server or all of them. `SessionPool` calls it when a block that wrote to those tables ends, however it ends and whichever method wrote. A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
             self._keywords_kept.clear()
+            getattr(self, "_rules_kept", {}).clear()
             return
         guild_epochs = getattr(self, "_guild_epochs", None)
         if guild_epochs is None:
@@ -491,6 +558,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             self._kept_epoch += 1
         self._config_kept.pop(guild_id, None)
         self._keywords_kept.pop(guild_id, None)
+        getattr(self, "_rules_kept", {}).pop(guild_id, None)
 
     async def _ensure_indexes(self, existing: Set[str], present_indexes: Set[Tuple[str, str]]) -> Set[str]:
         """Adds only missing indexes on pre-existing tables, matching Botzilla's Schema.ensure_indexes idempotency."""
@@ -768,18 +836,23 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
     def _plan_activity(
         guild_id: int, user_id: int, channel_id: int, year: int, month: int,
         words: int, messages: int, attachments: int, emojis: int, keywords: Optional[Mapping[str, int]],
+        day: Optional[int] = None,
     ) -> Tuple[List[Tuple[str, Tuple[Any, ...], int]], Tuple[int, ...], Tuple[int, int, int, int]]:
-        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out."""
-        ids: Dict[str, Any] = {"guild_id": guild_id, "user_id": user_id, "channel_id": channel_id, "year": year, "month": month}
+        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes; `/analyze_chat` passes none, so past messages it counts land in the months and all-time totals only."""
+        ids: Dict[str, Any] = {"guild_id": guild_id, "user_id": user_id, "channel_id": channel_id, "year": year, "month": month, "day": day}
         changes: List[Tuple[str, Tuple[Any, ...], int]] = []
         for metric, delta in (("words", words), ("messages", messages), ("attachments", attachments), ("emojis", emojis)):
             if delta:
                 channel_table, user_table = METRIC_TABLES[metric]
                 changes += [(channel_table, _key_values(channel_table, ids), delta), (user_table, _key_values(user_table, ids), delta)]
+                if day is not None:
+                    changes.append(("daily_counts", _key_values("daily_counts", {**ids, "metric": metric}), delta))
         for keyword, delta in (keywords or {}).items():
             if delta:
                 keyword_ids = {**ids, "keyword": keyword}
                 changes += [(table, _key_values(table, keyword_ids), delta) for table in ("keyword_channel", "keyword_user", "monthly_user_keywords")]
+                if day is not None:
+                    changes.append(("daily_keywords", _key_values("daily_keywords", keyword_ids), delta))
         return changes, (guild_id, user_id, channel_id, year, month), (words, messages, attachments, emojis)
 
     @staticmethod
@@ -812,9 +885,10 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         attachments: int = 0,
         emojis: int = 0,
         keywords: Optional[Mapping[str, int]] = None,
+        day: Optional[int] = None,
     ) -> None:
         """Applies one message's effect to every counter table in a single transaction, now. `queue_activity` takes the same values and writes them a moment later together with other messages'."""
-        changes, month_key, monthly = self._plan_activity(guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords)
+        changes, month_key, monthly = self._plan_activity(guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day)
         if not changes and not any(monthly):
             return
         await self.ensure_connected()
@@ -840,12 +914,13 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         attachments: int = 0,
         emojis: int = 0,
         keywords: Optional[Mapping[str, int]] = None,
+        day: Optional[int] = None,
     ) -> None:
         """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away as before."""
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
-            await self.apply_activity(guild_id, user_id, channel_id, year, month, words=words, messages=messages, attachments=attachments, emojis=emojis, keywords=keywords)
+            await self.apply_activity(guild_id, user_id, channel_id, year, month, words=words, messages=messages, attachments=attachments, emojis=emojis, keywords=keywords, day=day)
             return
-        changes, month_key, monthly = self._plan_activity(guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords)
+        changes, month_key, monthly = self._plan_activity(guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day)
         if not changes and not any(monthly):
             return
         if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
@@ -1401,8 +1476,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             _keep_bounded(self._keywords_kept, guild_id, (time.monotonic(), list(keywords)))
         return keywords
 
-    async def add_keywords(self, guild_id: int, keywords: Sequence[str]) -> Tuple[List[str], List[str]]:
-        """Returns (added, skipped). Keywords are lowercased. A keyword is skipped when the server already has it or it is longer than KEYWORD_LIMIT."""
+    async def add_keywords(self, guild_id: int, keywords: Sequence[str], channel_mode: str = "server") -> Tuple[List[str], List[str]]:
+        """Returns (added, skipped). A keyword keeps the spelling it was typed in, and is skipped when the server already has it in any case or it is longer than KEYWORD_LIMIT. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone."""
         await self.ensure_connected()
         added: List[str] = []
         skipped: List[str] = []
@@ -1410,43 +1485,172 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             if hasattr(self.db, "kept_scope"):
                 self.db.kept_scope = guild_id
             cursor = await self.db.execute("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,))
-            existing = {row[0].lower() for row in await cursor.fetchall()}
-            to_insert: List[Tuple[int, str]] = []
+            existing = {row[0].casefold() for row in await cursor.fetchall()}
+            to_insert: List[Tuple[Any, ...]] = []
+            stamp = now_snowflake()
             for keyword in keywords:
-                cleaned = keyword.strip().lower()
+                cleaned = keyword.strip()
                 if not cleaned:
                     continue
-                if cleaned in existing or len(cleaned) > KEYWORD_LIMIT:
+                if cleaned.casefold() in existing or len(cleaned) > KEYWORD_LIMIT:
                     skipped.append(cleaned)
                     continue
-                to_insert.append((guild_id, cleaned))
-                existing.add(cleaned)
+                to_insert.append((guild_id, cleaned, channel_mode, stamp))
+                existing.add(cleaned.casefold())
                 added.append(cleaned)
             if to_insert:
-                await self.db.executemany("INSERT INTO keyword (guild_id, keyword) VALUES (?, ?)", to_insert)
+                await self.db.executemany("INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at) VALUES (?, ?, ?, ?)", to_insert)
             await self.db.commit()
         return added, skipped
 
     async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
-        await self._write(
-            [
-                ("DELETE FROM keyword WHERE guild_id = ?", [(guild_id,)]),
-                (
-                    "INSERT IGNORE INTO keyword (guild_id, keyword) VALUES (?, ?)",
-                    [(guild_id, k.strip().lower()) for k in keywords if k.strip() and len(k.strip()) <= KEYWORD_LIMIT],
-                ),
-            ],
-            kept_guild=guild_id,
-        )
+        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added, and the ones already there (matched without regard to case) keep their spelling, rule and counts."""
+        wanted: Dict[str, str] = {}
+        for keyword in keywords:
+            cleaned = keyword.strip()
+            if cleaned and len(cleaned) <= KEYWORD_LIMIT:
+                wanted.setdefault(cleaned.casefold(), cleaned)
+        current = await self.get_keywords(guild_id)
+        kept = {keyword.casefold() for keyword in current}
+        gone = [keyword for keyword in current if keyword.casefold() not in wanted]
+        if gone:
+            await self.remove_keywords(guild_id, gone)
+        new = [spelling for folded, spelling in wanted.items() if folded not in kept]
+        if new:
+            await self.add_keywords(guild_id, new)
 
     async def remove_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
+        """Stops counting the keywords and drops their rules. Their counts stay, as they always did, and come back if the keyword is added again."""
+        rows = [(guild_id, k) for k in keywords]
         await self._write(
-            [("DELETE FROM keyword WHERE guild_id = ? AND keyword = ?", [(guild_id, k) for k in keywords])],
+            [(f"DELETE FROM `{table}` WHERE guild_id = ? AND keyword = ?", rows) for table in ("keyword", *KEYWORD_RULE_TABLES)],
             kept_guild=guild_id,
         )
 
     async def clear_keywords(self, guild_id: int) -> None:
-        await self._write([("DELETE FROM keyword WHERE guild_id = ?", [(guild_id,)])], kept_guild=guild_id)
+        await self._write([(f"DELETE FROM `{table}` WHERE guild_id = ?", [(guild_id,)]) for table in ("keyword", *KEYWORD_RULE_TABLES)], kept_guild=guild_id)
+
+    async def get_rules(self, guild_id: int) -> ServerRules:
+        """Returns the server's counting rules (settings and keyword rules). Every message asks, so they are kept, read again once and used past their time while the database can't be reached, like the tracking settings are."""
+        kept = self._rules_kept.get(guild_id)
+        if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
+            _touch(self._rules_kept, guild_id)
+            return kept[1]
+        stale = kept[1] if kept is not None else None
+        return await resilience.kept_while_down(
+            lambda: self._read_once("rules", guild_id, lambda epoch: self._read_rules(guild_id, epoch)), stale, "a server's counting rules",
+        )
+
+    async def _read_rules(self, guild_id: int, epoch: Tuple[int, int]) -> ServerRules:
+        await self.ensure_connected()
+        columns = rule_fields()
+        async with self.db_session:
+            settings, roles, users, command, keywords, scope, keyword_roles, keyword_users = await self.db.run_many([
+                ("SELECT name, value FROM guild_settings WHERE guild_id = ?", (guild_id,)),
+                ("SELECT role_id FROM count_ignored_roles WHERE guild_id = ?", (guild_id,)),
+                ("SELECT user_id FROM count_ignored_users WHERE guild_id = ?", (guild_id,)),
+                ("SELECT channel_id FROM command_channels WHERE guild_id = ?", (guild_id,)),
+                (f"SELECT keyword, {', '.join(columns)} FROM keyword WHERE guild_id = ? ORDER BY keyword ASC", (guild_id,)),
+                ("SELECT keyword, channel_id FROM keyword_scope WHERE guild_id = ?", (guild_id,)),
+                ("SELECT keyword, role_id FROM keyword_roles WHERE guild_id = ?", (guild_id,)),
+                ("SELECT keyword, user_id FROM keyword_users WHERE guild_id = ?", (guild_id,)),
+            ])
+        rules = rules_from_rows(settings.rows, roles.rows, users.rows, command.rows, keywords.rows, scope.rows, keyword_roles.rows, keyword_users.rows)
+        if epoch == self._epoch_for(guild_id):
+            _keep_bounded(self._rules_kept, guild_id, (time.monotonic(), rules))
+        return rules
+
+    async def save_settings(
+        self,
+        guild_id: int,
+        changes: Mapping[str, Any],
+        *,
+        ignored_roles: Optional[Iterable[int]] = None,
+        ignored_users: Optional[Iterable[int]] = None,
+        command_channels: Optional[Iterable[int]] = None,
+    ) -> GuildRules:
+        """Saves setting changes ({setting name: value}) and, when given, replaces the ignored roles, ignored members and command channels. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved."""
+        current = (await self.get_rules(guild_id)).settings
+        updated = with_settings(current, changes)
+        lists = {
+            "ignored_roles": frozenset(ignored_roles) if ignored_roles is not None else current.ignored_roles,
+            "ignored_users": frozenset(ignored_users) if ignored_users is not None else current.ignored_users,
+            "command_channels": frozenset(command_channels) if command_channels is not None else current.command_channels,
+        }
+        updated = replace(updated, **lists)
+        if counting_changed(current, updated):
+            updated = replace(updated, rules_at=now_snowflake())
+        statements: List[Tuple[str, Sequence[Sequence[Any]]]] = [("DELETE FROM guild_settings WHERE guild_id = ?", [(guild_id,)])]
+        rows = [(guild_id, setting.name, stored_text(getattr(updated, setting.name))) for setting in SETTINGS if getattr(updated, setting.name) != setting.default]
+        if updated.rules_at:
+            rows.append((guild_id, "rules_at", str(updated.rules_at)))
+        if rows:
+            statements.append(("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", rows))
+        for table, column, values in (("count_ignored_roles", "role_id", ignored_roles), ("count_ignored_users", "user_id", ignored_users), ("command_channels", "channel_id", command_channels)):
+            if values is not None:
+                statements.append((f"DELETE FROM {table} WHERE guild_id = ?", [(guild_id,)]))
+                picked = sorted(set(values))
+                if picked:
+                    statements.append((f"INSERT INTO {table} (guild_id, {column}) VALUES (?, ?)", [(guild_id, value) for value in picked]))
+        await self._write(statements, kept_guild=guild_id)
+        return updated
+
+    async def save_keyword_rule(self, guild_id: int, rule: KeywordRule) -> Optional[str]:
+        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now."""
+        problems = validate_keyword_rule(rule)
+        if problems:
+            return " ".join(problems)
+        current = (await self.get_rules(guild_id)).keyword(rule.keyword)
+        if current is None:
+            return f"{rule.keyword} isn't tracked any more."
+        if matching_changed(current, rule):
+            rule = replace(rule, rules_at=now_snowflake())
+        columns = rule_fields()
+        values = tuple(int(value) if isinstance(value, bool) else value for value in (getattr(rule, name) for name in columns))
+        key = [(guild_id, rule.keyword)]
+        statements: List[Tuple[str, Sequence[Sequence[Any]]]] = [
+            (f"UPDATE keyword SET {', '.join(f'{name} = ?' for name in columns)} WHERE guild_id = ? AND keyword = ?", [(*values, guild_id, rule.keyword)]),
+        ]
+        for table, column, picked in (("keyword_scope", "channel_id", rule.channels), ("keyword_roles", "role_id", rule.roles), ("keyword_users", "user_id", rule.users)):
+            statements.append((f"DELETE FROM {table} WHERE guild_id = ? AND keyword = ?", key))
+            if picked:
+                statements.append((f"INSERT INTO {table} (guild_id, keyword, {column}) VALUES (?, ?, ?)", [(guild_id, rule.keyword, value) for value in sorted(picked)]))
+        await self._write(statements, kept_guild=guild_id)
+        return None
+
+    async def apply_preset(self, guild_id: int, preset: str) -> GuildRules:
+        """Applies one of rules.PRESETS: its settings, and its keyword channel mode to every keyword (moving their `rules_at` when it changes). Raises KeyError for an unknown preset."""
+        _, _, changes, channel_mode = PRESETS[preset]
+        updated = await self.save_settings(guild_id, changes)
+        if channel_mode is not None:
+            await self._write(
+                [("UPDATE keyword SET channel_mode = ?, rules_at = ? WHERE guild_id = ? AND channel_mode <> ?", [(channel_mode, now_snowflake(), guild_id, channel_mode)])],
+                kept_guild=guild_id,
+            )
+        return updated
+
+    async def get_keyword_total(self, guild_id: int, keyword: str) -> int:
+        """The server's all-time count of one keyword, with the waiting counts written first."""
+        await self.flush_activity()
+        await self.ensure_connected()
+        async with self.db_session:
+            return int(await self._fetch_value("SELECT COALESCE(SUM(count), 0) FROM keyword_user WHERE guild_id = ? AND keyword = ?", (guild_id, keyword)) or 0)
+
+    async def prune_daily(self, before_day: int, batch: int = 5000) -> int:
+        """Deletes daily counts older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""
+        await self.ensure_connected()
+        removed = 0
+        for table in DAILY_TABLES:
+            while True:
+                async with self._flush_lock:
+                    async with self.db_session:
+                        cursor = await self.db.execute(f"DELETE FROM {table} WHERE day < ? LIMIT {int(batch)}", (before_day,))
+                        gone = cursor.rowcount or 0
+                        await self.db.commit()
+                removed += gone
+                if gone < batch:
+                    break
+        return removed
 
     async def get_user_full_stats(self, guild_id: int, user_id: int) -> Tuple[int, int, int, int, List[Tuple[str, int]]]:
         """Returns (words, messages, attachments, emojis, [(keyword, count)]). A member with no rows gets zeros and an empty list."""
@@ -1535,7 +1739,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await planned.execute(f"DELETE FROM keyword_channel WHERE {scope}", params)
         await self._subtract("keyword_user", kw_removed, target=planned)
 
-        for table in ("monthly_user_stats", "monthly_user_keywords"):
+        for table in ("monthly_user_stats", "monthly_user_keywords", *DAILY_TABLES):
             await planned.execute(f"DELETE FROM `{table}` WHERE {scope}", params)
 
         # A marker of 0 for the user or the channel means all of them. The analysis reads these to count the wiped messages again.

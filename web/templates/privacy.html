@@ -13,7 +13,7 @@
 {{ ui.pixel_banner("legal.png") }}
       <p class="eyebrow">Legal</p>
       <h1 class="page-title display">Privacy Policy</h1>
-      <p class="legal__dates">Effective October 5, 2026 &middot; Last revised November 29, 2026</p>
+      <p class="legal__dates">Effective October 5, 2026 &middot; Last revised December 8, 2026</p>
     </header>
 
     <div class="legal">
@@ -38,7 +38,7 @@
       <div>
         <div class="legal__summary">
           <h2>The short version</h2>
-          <p>WordCounter stores counts, not conversations. It keeps how many words, messages, attachments, emojis and keywords each member sends in each channel, month by month, plus your server's tracking settings. If a server turns on the swear jar, it also keeps each member's swear count, fines, wallet and clean streak. It reads messages to count them, then throws the text away. It never keeps message content, files or direct messages. When you ask us to delete your data, a ban from using WordCounter stays (section 09). We never sell data or use it for ads.</p>
+          <p>WordCounter stores counts, not conversations. It keeps how many words, messages, attachments, emojis and keywords each member sends in each channel, month by month and, for the last 120 days, day by day, plus your server's tracking settings. If a server turns on the swear jar, it also keeps each member's swear count, fines, wallet and clean streak. It reads messages to count them, then throws the text away. It never keeps message content, files or direct messages. When you ask us to delete your data, a ban from using WordCounter stays (section 09). We never sell data or use it for ads.</p>
         </div>
 
         <div class="prose">
@@ -72,12 +72,12 @@
                 <dd>Server, channel and member IDs. These are the numbers Discord uses to tell accounts and channels apart. We use them to attach each count to the right place and person.</dd>
               </div>
               <div>
-                <dt>Counts per member, per channel and per month</dt>
-                <dd>The number of words, messages, attachments (files, stickers and links) and emojis, and how many times each tracked keyword was said.</dd>
+                <dt>Counts per member, per channel, per month and per day</dt>
+                <dd>The number of words, messages, attachments (files, stickers and links) and emojis, and how many times each tracked keyword was said. The counts per day are kept for 120 days, so lookups can answer for today or the last week, and then deleted; the monthly and all-time counts stay.</dd>
               </div>
               <div>
                 <dt>Server settings</dt>
-                <dd>Which channels and categories are tracked or ignored, the keywords the server's admins chose to track, and which members have had their past messages analyzed, and when.</dd>
+                <dd>Which channels and categories are tracked or ignored, the keywords the server's admins chose to track and how each is counted (including any channels, roles and members a keyword is limited to or leaves out), what the server counts and how it shows results, the roles and members whose messages it doesn't count, the channels where commands answer, and which members have had their past messages analyzed, and when.</dd>
               </div>
               <div>
                 <dt>Records that keep counts accurate</dt>
