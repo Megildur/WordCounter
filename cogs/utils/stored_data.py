@@ -405,6 +405,10 @@ class StoredDataQueries:
             # A website login whose rows were just deleted must stop working now, not when its look-up expires from memory, and a deleted server leaves everyone's server list too. This runs even when the deletion fails part-way, because a ban has already been recorded by then and the logins and lists of a banned person must not outlive it.
             self.forget_web_sessions(target_id)
             self.drop_web_server(target_id)
+            # Who has seen the update note is kept in memory too, beside its rows in update_notice_seen, which the deletion removes.
+            forget_seen = getattr(self, "forget_update_notice_seen", None)
+            if forget_seen is not None:
+                forget_seen(target_id)
         return deleted
 
     async def kept_entries(self, user_id: int) -> List[KeptEntry]:

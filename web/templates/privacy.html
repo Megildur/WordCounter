@@ -84,6 +84,10 @@
                 <dd>When tracking was turned on or off and when counts were reset, so past messages are never counted twice. While <code>/analyze_chat</code> is running, the ID of the last message read in each channel and which members the run has counted so far (their user IDs), so it can pick up where it left off after a restart. These checkpoints are deleted when the analysis finishes, and when your data is deleted your ID is taken out of a running or interrupted analysis's list of counted members.</dd>
               </div>
               <div>
+                <dt>Who has seen the update note</dt>
+                <dd>Servers that used WordCounter before the counting rules get a one-time note for the members who manage them. So it isn't shown to you twice, even after a restart, we keep your user ID, the server's ID and the time it was shown to you. This is temporary: it is deleted for the whole server when a manager hides the note, when a whole-server <code>/analyze_chat</code> run finishes after a server-wide reset (which hides the note too), when the server's stats and settings are reset, and when the server's data is deleted. Asking for your data to be deleted (<code>/owner delete_data</code>) deletes yours.</dd>
+              </div>
+              <div>
                 <dt>Support emails</dt>
                 <dd>If you email {{ support_email }}, we receive the address you wrote from, your message and anything you attach. It arrives in a Gmail mailbox that only the developer reads, and stays there only as long as it takes to answer you and sort out the problem. We delete it if you ask. Replies are sent from the same address. We don't add it to any list or use it for anything else.</dd>
               </div>

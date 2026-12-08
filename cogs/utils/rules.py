@@ -39,8 +39,13 @@ class Setting:
     max_length: int = 0
 
 
-# The `guild_settings` row that keeps a server's GuildRules.update_notice, beside the settings and `rules_at`.
+# The `guild_settings` row that keeps a server's GuildRules.update_notice, beside the settings and `rules_at`: "1" while the note shows, or the time of a server-wide reset since (GuildRules.update_notice_reset); no row once it is hidden.
 UPDATE_NOTICE = "update_notice"
+
+
+def update_notice_value(reset_ms: int) -> str:
+    """What the UPDATE_NOTICE row holds while the note shows: "1", or the time in milliseconds of a server-wide reset since."""
+    return str(reset_ms) if reset_ms else "1"
 
 
 # The one-time note for servers that used WordCounter before the update (GuildRules.update_notice): on /settings, and privately after the next command of each member who can manage the server (counter_cmds.UpdateNoteView). The website's settings page says the same in its own words, in server_settings.html.
@@ -48,7 +53,7 @@ UPDATE_NOTE = (
     "### WordCounter has changed a lot\n"
     "This update adds counting rules (what's counted, how words are counted, whose messages and where), keyword rules with alerts, quick setups, a time zone, command channels, and counts for Today and the last 7 and 30 days.\n\n"
     "Your tracked channels, keywords, counts and swear jar carried over, and everything counts the way it did until you change a setting. You don't have to do anything.\n\n"
-    "**Optional, for the fullest numbers:** open **Data & resets** in `/settings`, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first."
+    "**Optional, for the fullest numbers:** open **Data & resets** in `/settings`, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone."
 )
 
 
@@ -185,6 +190,8 @@ class GuildRules:
     rules_at: int = 0
     # Whether /settings, the website and the next command of each member who can manage the server still show the one-time note about what the update added (UPDATE_NOTICE): the start-up migration sets it for servers that used WordCounter before, and anyone who can manage the server dismisses it.
     update_notice: bool = False
+    # When a server-wide reset (of the counts, the analyzed members or everything) happened while the note was on, in milliseconds since 1970; 0 when none has. The note's row holds it in place of "1" (update_notice_value), and a whole-server /analyze_chat that starts after it hides the note when it finishes (database.finish_analysis_run).
+    update_notice_reset: int = 0
     ignored_roles: FrozenSet[int] = frozenset()
     ignored_users: FrozenSet[int] = frozenset()
     command_channels: FrozenSet[int] = frozenset()
@@ -200,9 +207,10 @@ class GuildRules:
                 except ValueError:
                     pass
         rules_at = int(row.get("rules_at") or 0) if row is not None else 0
-        update_notice = row is not None and str(row.get(UPDATE_NOTICE) or "0") == "1"
+        notice = str(row.get(UPDATE_NOTICE) or "0") if row is not None else "0"
+        update_notice = notice.isdigit() and notice != "0"
         return cls(
-            **values, rules_at=rules_at, update_notice=update_notice,
+            **values, rules_at=rules_at, update_notice=update_notice, update_notice_reset=int(notice) if update_notice and notice != "1" else 0,
             ignored_roles=frozenset(ignored_roles), ignored_users=frozenset(ignored_users), command_channels=frozenset(command_channels),
         )
 

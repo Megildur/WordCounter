@@ -192,7 +192,7 @@ async def final_write_retries():
         async def get_analysis_run(self, guild_id):
             return {"totals": json.dumps({"messages": 5, "words": 50, "credited": [9]}), "kind": "members", "members": {1, 2}, "cutoff": 10**18, "channels": {}, "started_at": 0, "messages_read": 0}
 
-        async def finish_analysis_run(self, guild_id, results, user_ids, swears, before, should_skip=None):
+        async def finish_analysis_run(self, guild_id, results, user_ids, swears, before, should_skip=None, reanalysis_since=None):
             finals.append(snapshot({user_id: results[user_id] for user_id in results}))
             error = plan.pop(0) if plan else None
             if error is not None:

@@ -57,7 +57,7 @@ def old_database():
     """A database as the last version left it: every table it had, the keyword table without its rule columns, and none of the new tables."""
     conn = sqlite3.connect(":memory:")
     conn.create_function("GREATEST", -1, max)
-    new_tables = {"guild_settings", "count_ignored_roles", "count_ignored_users", "command_channels", "keyword_scope", "keyword_roles", "keyword_users", "daily_counts", "daily_keywords"}
+    new_tables = {"guild_settings", "count_ignored_roles", "count_ignored_users", "command_channels", "keyword_scope", "keyword_roles", "keyword_users", "daily_counts", "daily_keywords", "update_notice_seen"}
     for statement in D.SCHEMA:
         name = D.CREATED_TABLE.match(statement).group(1)
         if name == "keyword":
@@ -156,9 +156,11 @@ async def update_note(db, conn):
     await db._mark_update_notice()
     check((await db.get_rules(5)).settings.update_notice, "mutation: with the marker gone the step runs again")
     await db.dismiss_update_notice(5)
-    # Removing the server's data removes it.
+    # Resetting stats and settings keeps it, noting the reset, so the whole-server /analyze_chat the note asks for can still hide it.
     await db.reset_entire_server(4, counts=True, jar=False)
-    check(not (await db.get_rules(4)).settings.update_notice, "resetting stats and settings takes the note with them")
+    after = (await db.get_rules(4)).settings
+    check(after.update_notice and after.update_notice_reset > 0, "resetting stats and settings keeps the note and notes the reset")
+    check(not conn.execute("SELECT 1 FROM guild_settings WHERE guild_id = 4 AND name <> ?", (R.UPDATE_NOTICE,)).fetchall(), "and every other setting goes")
 
 
 def count_components(item):
@@ -248,8 +250,22 @@ async def after_any_command(db, conn):
     check(not await note_after(3, 32, manager=False), "a member who can't manage the server (or run /analyze_chat) never sees it")
     check(not await note_after(99, 30), "a server without the note shows nothing")
     check(not await note_after(3, 33, name="settings") and not await note_after(3, 33), "/settings shows it itself, so it counts as seen")
+    def saved(guild_id, user_id):
+        return conn.execute("SELECT COUNT(*) FROM update_notice_seen WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)).fetchone()[0] == 1
+    check(saved(3, 30) and saved(3, 31) and saved(3, 33) and not saved(3, 32), "who has seen it is saved in the database, /settings included")
     await note_after(3, 34, fails=True)
-    check((3, 34) not in cog.update_note_seen and await note_after(3, 34), "a command that can't take a follow-up leaves it for the next one")
+    check(not saved(3, 34), "a follow-up that couldn't be sent saves nothing")
+    check(await note_after(3, 34) and saved(3, 34), "so the next command brings it, and then it is saved")
+    # A restart: a new cog and a database layer that remembers nothing, reading the same tables.
+    db._notice_seen.clear()
+    cog = Counter_Cmds(SimpleNamespace(db=db))
+    check(not await note_after(3, 30) and not await note_after(3, 33), "after a restart, nobody who saw it sees it again")
+    check(await note_after(3, 37), "while a manager who hasn't still does")
+    # Two commands finishing together send it once.
+    first, command = used(3, 38)
+    second, _ = used(3, 38)
+    await asyncio.gather(cog.on_app_command_completion(first, command), cog.on_app_command_completion(second, command))
+    check(first.followup.send.call_count + second.followup.send.call_count == 1, "two commands finishing at once send it once")
     view = UpdateNoteView(SimpleNamespace(db=db))
     shown = text_of(view.children[0])
     check("WordCounter has changed a lot" in shown and "in `/settings`" in shown and "Only you can see this" in shown, "the note says where Data & resets is")
@@ -262,7 +278,78 @@ async def after_any_command(db, conn):
     inter.edit_original_response = AsyncMock()
     await buttons(view)["Got it, hide this"].callback(inter)
     check(not (await db.get_rules(3)).settings.update_notice and "Hidden" in text_of(view.children[0]), "a manager hides it for the whole server")
+    check(not conn.execute("SELECT 1 FROM update_notice_seen WHERE guild_id = 3").fetchall() and not any(key[0] == 3 for key in db._notice_seen), "and who had seen it is deleted, in the database and in memory")
     check(not await note_after(3, 36), "after which nobody sees it after a command")
+    await db.mark_update_notice_seen(3, 39)
+    check(not saved(3, 39), "a member marked as seen once it is hidden leaves no row")
+
+
+async def reanalysis_hides_note(db, conn):
+    """A server-wide reset (Allow re-analysis for everyone, a reset of the whole server's counts, or of its stats and settings) followed by a whole-server /analyze_chat that starts after it and finishes hides the note for the server, everywhere, and deletes who had seen it. A reset alone, a run that began before it, a member run and a reset of one member don't."""
+    from cogs.counter_cmds import Counter_Cmds, SettingsMenuView, UpdateNoteView
+
+    def note_on(guild_id):
+        conn.execute("INSERT OR REPLACE INTO guild_settings (guild_id, name, value) VALUES (?, 'update_notice', '1')", (guild_id,))
+        conn.execute("INSERT OR IGNORE INTO update_notice_seen (guild_id, user_id, seen_at) VALUES (?, 60, 0)", (guild_id,))
+        db.forget_kept()
+
+    async def run(guild_id, kind="server"):
+        await db.start_analysis_run(guild_id, kind, 0, None, None, [])
+        return (await db.get_analysis_run(guild_id))["started_at"]
+
+    async def finish(guild_id, since):
+        return await db.finish_analysis_run(guild_id, {}, [], reanalysis_since=since)
+
+    def seen_rows(guild_id):
+        return conn.execute("SELECT COUNT(*) FROM update_notice_seen WHERE guild_id = ?", (guild_id,)).fetchone()[0]
+    note_on(5)
+    check(await finish(5, await run(5)) and (await db.get_rules(5)).settings.update_notice and seen_rows(5) == 1, "a whole-server run with no reset before it doesn't hide the note")
+    note_on(6)
+    await db.reset_counts(6, user_id=1)
+    check((await db.get_rules(6)).settings.update_notice_reset == 0, "resetting one member isn't a server-wide reset")
+    early = await run(6)
+    await asyncio.sleep(0.01)
+    await db.allow_reanalysis(6)
+    rules = (await db.get_rules(6)).settings
+    check(rules.update_notice and rules.update_notice_reset > 0 and seen_rows(6) == 1, "Allow re-analysis for everyone notes the reset and keeps the note and who saw it")
+    await db.save_settings(6, {"show_global": True})
+    check((await db.get_rules(6)).settings.update_notice_reset == rules.update_notice_reset, "a settings save keeps the noted reset")
+    check(await finish(6, early) and (await db.get_rules(6)).settings.update_notice, "a whole-server run that began before the reset doesn't hide it")
+    await asyncio.sleep(0.01)
+    await run(6, "member")
+    check(await finish(6, None) and (await db.get_rules(6)).settings.update_notice, "nor does a member run")
+    db._remember_notice_seen((6, 60))
+    started = await run(6)
+    check(await finish(6, started), "a whole-server run after the reset finishes")
+    check(not (await db.get_rules(6)).settings.update_notice and seen_rows(6) == 0 and (6, 60) not in db._notice_seen, "and hides the note for the server, deleting who had seen it")
+    guild = SimpleNamespace(id=6, name="Six", icon=None, get_channel=lambda cid: None, roles=[], text_channels=[])
+    menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1)
+    await menu.load_state()
+    menu.active_tab = "overview"
+    menu.build_ui()
+    check("WordCounter has changed a lot" not in text_of(menu.children[0]), "/settings no longer shows it")
+    menu.stop()
+    cog = Counter_Cmds(SimpleNamespace(db=db))
+    inter = SimpleNamespace(guild=SimpleNamespace(id=6), guild_id=6, user=SimpleNamespace(id=61, is_timed_out=lambda: False, guild_permissions=SimpleNamespace(manage_guild=True)), followup=SimpleNamespace(send=AsyncMock()))
+    await cog.on_app_command_completion(inter, SimpleNamespace(qualified_name="count"))
+    check(not inter.followup.send.called, "and no command brings it")
+    # The other server-wide resets note it too.
+    for guild_id, reset in ((7, lambda: db.reset_counts(7)), (8, lambda: db.reset_entire_server(8, counts=True, jar=False))):
+        note_on(guild_id)
+        await asyncio.sleep(0.01)
+        await reset()
+        noted = (await db.get_rules(guild_id)).settings
+        check(noted.update_notice and noted.update_notice_reset > 0, f"{'resetting the whole server' + chr(39) + 's counts' if guild_id == 7 else 'resetting stats and settings'} notes the reset")
+        check(seen_rows(guild_id) == (1 if guild_id == 7 else 0), "a stats and settings reset deletes who had seen it, a counts reset keeps them" if guild_id == 8 else "a counts reset keeps who had seen it")
+        started = await run(guild_id)
+        check(await finish(guild_id, started) and not (await db.get_rules(guild_id)).settings.update_notice, "and the whole-server run after it hides the note")
+    # A reset of a server whose note is already hidden writes nothing.
+    await db.allow_reanalysis(9)
+    check(not conn.execute("SELECT 1 FROM guild_settings WHERE guild_id = 9").fetchall(), "a reset where the note is hidden writes no note row")
+    source = open("cogs/analyze_chat.py", encoding="utf-8").read()
+    check('reanalysis_since=record["started_at"] if record["kind"] == "server" else None' in source, "/analyze_chat passes the start of whole-server runs only")
+    shown = text_of(UpdateNoteView(SimpleNamespace(db=db)).children[0])
+    check("this note hides itself" in shown, "the note says a finished re-analysis hides it")
 
 
 async def analysis_days(db):
@@ -303,6 +390,7 @@ async def main():
     await update_note(db, conn)
     await settings_panel(db)
     await after_any_command(db, conn)
+    await reanalysis_hides_note(db, conn)
     await analysis_days(db)
     print(f"wc_upgrade_compat_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)

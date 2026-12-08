@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Opti
 import logging
 from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
-from cogs.utils.rules import PRESETS, SETTINGS, UPDATE_NOTICE, GuildRules, KeywordRule, ServerRules, counting_changed, matching_changed, rule_fields, rules_from_rows, stored_text, validate_keyword_rule, with_settings
+from cogs.utils.rules import PRESETS, SETTINGS, UPDATE_NOTICE, GuildRules, update_notice_value, KeywordRule, ServerRules, counting_changed, matching_changed, rule_fields, rules_from_rows, stored_text, validate_keyword_rule, with_settings
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
 from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, Session, SessionPool, create_pool, running_task
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
@@ -240,6 +240,10 @@ SCHEMA = tuple(statement + TABLE_OPTIONS for statement in (
     """CREATE TABLE IF NOT EXISTS analysis_run_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, before_id BIGINT, status VARCHAR(32) NOT NULL,
         PRIMARY KEY (guild_id, channel_id))""",
+    # The members who can manage a server and have seen the one-time update note (rules.UPDATE_NOTICE), after a command or in /settings, so it shows once to each, restarts included. A server's rows go when its note is hidden.
+    """CREATE TABLE IF NOT EXISTS update_notice_seen (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, seen_at DOUBLE NOT NULL,
+        PRIMARY KEY (guild_id, user_id))""",
 ))
 
 # Everything a counts reset clears: the counted activity, but none of the settings.
@@ -262,8 +266,15 @@ ANALYSIS_RUN_TABLES = ("analysis_runs", "analysis_run_members", "analysis_run_ch
 
 # Every table of the tracking side with a guild_id, apart from a saved analysis. `reset_entire_server` deletes one server's rows from these and from JAR_TABLES (the swear jar), so a new per-server table must be added to one of the two. The one exception is `stats_panels`, the bot owner's own panel, which isn't the server's data and stays.
 TRACKING_TABLES = (
-    *COUNT_DATA_TABLES, "analyzed_users", "channels", "ignore", "keyword", "tracking_periods", "count_resets", *RULE_TABLES,
+    *COUNT_DATA_TABLES, "analyzed_users", "channels", "ignore", "keyword", "tracking_periods", "count_resets", *RULE_TABLES, "update_notice_seen",
 )
+# The most (server, member) pairs kept in memory as having seen the update note; the rest are read from update_notice_seen.
+MAX_NOTICE_SEEN = 20_000
+
+
+def _notice_reset(guild_id: int) -> Tuple[str, Tuple[Any, ...]]:
+    """The statement that notes a server-wide reset on the update note's row (rules.GuildRules.update_notice_reset). A server whose note is hidden has no row, so nothing is written there."""
+    return "UPDATE guild_settings SET value = ? WHERE guild_id = ? AND name = ?", (update_notice_value(int(time.time() * 1000)), guild_id, UPDATE_NOTICE)
 
 
 def now_snowflake() -> int:
@@ -482,6 +493,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self._web_kept: "OrderedDict[str, Tuple[float, Optional[int]]]" = OrderedDict()
         self._web_epoch = 0
         self._web_servers: Dict[int, Tuple[float, List[Dict[str, Any]], Optional[asyncio.TimerHandle]]] = {}
+        # (server, member) pairs known to have seen the update note, so each command doesn't ask the database again (MAX_NOTICE_SEEN at most).
+        self._notice_seen: "OrderedDict[Tuple[int, int], None]" = OrderedDict()
 
     @property
     def db(self) -> Optional[Session]:
@@ -635,8 +648,47 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             await self.db.commit()
 
     async def dismiss_update_notice(self, guild_id: int) -> None:
-        """Hides the update note for the server, on /settings and the website."""
-        await self._write([("DELETE FROM guild_settings WHERE guild_id = ? AND name = ?", [(guild_id, UPDATE_NOTICE)])], kept_guild=guild_id)
+        """Hides the update note for the server, on /settings, the website and after commands, and deletes the record of who has seen it."""
+        await self._write([
+            ("DELETE FROM guild_settings WHERE guild_id = ? AND name = ?", [(guild_id, UPDATE_NOTICE)]),
+            ("DELETE FROM update_notice_seen WHERE guild_id = ?", [(guild_id,)]),
+        ], kept_guild=guild_id)
+        self.forget_update_notice_seen(guild_id)
+
+    async def update_notice_seen(self, guild_id: int, user_id: int) -> bool:
+        """Whether the member has seen the update note in the server. A yes is kept in memory; a no is read again next time."""
+        key = (guild_id, user_id)
+        if key in self._notice_seen:
+            return True
+        await self.ensure_connected()
+        async with self.db_session:
+            cursor = await self.db.execute("SELECT 1 FROM update_notice_seen WHERE guild_id = ? AND user_id = ?", key)
+            seen = await cursor.fetchone() is not None
+        if seen:
+            self._remember_notice_seen(key)
+        return seen
+
+    async def mark_update_notice_seen(self, guild_id: int, user_id: int) -> None:
+        """Saves that the member has seen the update note in the server, only while the note's row is there: both run under the server's lock, which hiding the note takes too, so a note hidden meanwhile leaves no row behind. The row is read first rather than inserted from, because the session treats any write that names guild_settings as a change to every server's cached rules."""
+        await self.ensure_connected()
+        async with self._guild_lock(guild_id), self.db_session:
+            cursor = await self.db.execute("SELECT 1 FROM guild_settings WHERE guild_id = ? AND name = ?", (guild_id, UPDATE_NOTICE))
+            if await cursor.fetchone() is None:
+                return
+            await self.db.execute("INSERT IGNORE INTO update_notice_seen (guild_id, user_id, seen_at) VALUES (?, ?, ?)", (guild_id, user_id, time.time()))
+            await self.db.commit()
+        self._remember_notice_seen((guild_id, user_id))
+
+    def _remember_notice_seen(self, key: Tuple[int, int]) -> None:
+        self._notice_seen[key] = None
+        self._notice_seen.move_to_end(key)
+        while len(self._notice_seen) > MAX_NOTICE_SEEN:
+            self._notice_seen.popitem(last=False)
+
+    def forget_update_notice_seen(self, target_id: int) -> None:
+        """Drops what memory holds about who has seen the update note, for a server's ID or a user's (an ID is never both)."""
+        for key in [key for key in self._notice_seen if target_id in key]:
+            del self._notice_seen[key]
 
     async def _fetch_value(self, sql: str, params: Sequence[Any]) -> int:
         """Returns the first column of the first row, or 0 when there is no row or the value is NULL (a SUM over no rows). Call it inside a block."""
@@ -1341,8 +1393,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         swears: Optional[SwearCounts] = None,
         swear_history_before: Optional[int] = None,
         should_skip: Optional[Callable[[], bool]] = None,
+        reanalysis_since: Optional[float] = None,
     ) -> bool:
-        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
+        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. For a whole-server run, `reanalysis_since` is when it started (time.time()): a server-wide reset noted on the update note before then means this is the re-analysis the note asks for, so the note is hidden for the server in the same transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
         await self.ensure_connected()
         committing = False
         try:
@@ -1355,6 +1408,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     cursor = await self.db.execute("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,))
                     if cursor.rowcount == 0:
                         return False
+                    hides_notice = reanalysis_since is not None and await self._hide_notice_after_reanalysis(guild_id, reanalysis_since)
                     await self._write_results(guild_id, results)
                     await self._mark_analyzed(guild_id, user_ids)
                     if swears:
@@ -1365,11 +1419,26 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     await self.db.run_many([(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES[1:]])
                     committing = True
                     await self.db.commit()
+                    if hides_notice:
+                        self.forget_update_notice_seen(guild_id)
                     return True
         except Exception as error:
             if committing:
                 raise CommitOutcomeUnknown("the final /analyze_chat write") from error
             raise
+
+    async def _hide_notice_after_reanalysis(self, guild_id: int, since: float) -> bool:
+        """Hides the update note, and deletes who has seen it, when its row notes a server-wide reset (GuildRules.update_notice_reset) from before `since`, the run's start. The caller has a block open whose transaction has begun, and holds the server's lock, which every write of the row takes. The delete names the value it read, so a row changed in between is left alone. Returns whether it hid the note."""
+        cursor = await self.db.execute("SELECT value FROM guild_settings WHERE guild_id = ? AND name = ?", (guild_id, UPDATE_NOTICE))
+        row = await cursor.fetchone()
+        value = _schema_text(row[0]) if row is not None else ""
+        if not value.isdigit() or value in ("0", "1") or int(value) > since * 1000:
+            return False
+        await self.db.run_many([
+            ("DELETE FROM guild_settings WHERE guild_id = ? AND name = ? AND value = ?", (guild_id, UPDATE_NOTICE, value)),
+            ("DELETE FROM update_notice_seen WHERE guild_id = ?", (guild_id,)),
+        ])
+        return True
 
     async def get_leaderboard_page(
         self, metric: str, guild_id: int, channel_id: Optional[int], limit: int, offset: int,
@@ -1658,7 +1727,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if updated.rules_at:
             rows.append((guild_id, "rules_at", str(updated.rules_at)))
         if updated.update_notice:
-            rows.append((guild_id, UPDATE_NOTICE, "1"))
+            rows.append((guild_id, UPDATE_NOTICE, update_notice_value(updated.update_notice_reset)))
         if rows:
             statements.append(("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", rows))
         for table, column, values in (("count_ignored_roles", "role_id", ignored_roles), ("count_ignored_users", "user_id", ignored_users), ("command_channels", "channel_id", command_channels)):
@@ -1757,7 +1826,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         async with self._guild_lock(guild_id), self._flush_lock:
             await self._flush_held()
             async with self.db_session:
-                await self._clear_counts(guild_id, user_id, channel_id)
+                await self._clear_counts(guild_id, user_id, channel_id, extra_statements=[_notice_reset(guild_id)] if user_id is None and channel_id is None else ())
                 await self.db.commit()
         self.note_counts_cleared(guild_id)
 
@@ -1765,7 +1834,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again."""
         await self.ensure_connected()
         if user_id is None:
-            extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,))]
+            extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,)), _notice_reset(guild_id)]
         else:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))]
         async with self._guild_lock(guild_id), self._flush_lock:
@@ -1844,7 +1913,14 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if not counts and not jar:
             return
         tables = [*(TRACKING_TABLES if counts else ()), *(JAR_TABLES if jar else ())]
-        statements: List[Tuple[str, Sequence[Sequence[Any]]]] = [(f"DELETE FROM `{table}` WHERE guild_id = ?", [(guild_id,)]) for table in tables]
+        statements: List[Tuple[str, Sequence[Sequence[Any]]]] = [
+            # The update note's row stays through the wipe and notes it, so the whole-server /analyze_chat that the note asks for still hides it when it finishes. Who has seen it goes with the rest.
+            ("DELETE FROM guild_settings WHERE guild_id = ? AND name <> ?", [(guild_id, UPDATE_NOTICE)]) if table == "guild_settings" else (f"DELETE FROM `{table}` WHERE guild_id = ?", [(guild_id,)])
+            for table in tables
+        ]
+        if counts:
+            reset_sql, reset_params = _notice_reset(guild_id)
+            statements.append((reset_sql, [reset_params]))
         # A server has one saved run, and its kind says which side it belongs to. Its two detail tables have no kind, so they go first, while the run row they are matched against is still there.
         kind = "" if counts and jar else " AND kind <> 'swears'" if counts else " AND kind = 'swears'"
         for table in ANALYSIS_RUN_TABLES[1:]:
@@ -1853,6 +1929,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await self._write(statements, kept_guild=guild_id if counts else None, guild=guild_id, drain=True)
         if counts:
             self.note_counts_cleared(guild_id)
+            self.forget_update_notice_seen(guild_id)
 
     async def is_user_analyzed(self, guild_id: int, user_id: int) -> bool:
         await self.ensure_connected()

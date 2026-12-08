@@ -262,6 +262,18 @@ async def main() -> None:
         check((await rules()).settings.utc_offset == 330, "hiding it keeps the other settings")
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
         check("WordCounter has changed a lot" not in page, "and it stays hidden")
+        # Re-analyze everyone from the website, then a whole-server /analyze_chat that starts after it and finishes: the note hides itself.
+        await db._write([("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", [(GID, "update_notice", "1")])], kept_guild=GID)
+        await asyncio.sleep(0.01)
+        ready = await post("/dashboard/1/settings", {"action": "reanalyze_all", "confirm": "yes"})
+        noted = (await rules()).settings
+        check((await ready.json())["ok"] and noted.update_notice and noted.update_notice_reset > 0, "Re-analyze everyone on the website notes the reset and keeps the note")
+        page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        check("WordCounter has changed a lot" in page and "this note hides itself" in page, "which still shows, saying the re-analysis will hide it")
+        await db.start_analysis_run(GID, "server", 0, None, None, [])
+        await db.finish_analysis_run(GID, {}, [], reanalysis_since=(await db.get_analysis_run(GID))["started_at"])
+        page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        check("WordCounter has changed a lot" not in page and not (await rules()).settings.update_notice, "and once the whole-server run finishes the website no longer shows it")
 
         # The settings JSON and the count lookup.
         data = await (await client.get("/dashboard/1/api/settings", headers=boss_h)).json()

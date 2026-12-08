@@ -1399,6 +1399,8 @@ class AnalyzeChat(commands.Cog):
                             swear_counts,
                             run.scan_before if run.counts_swears else None,
                             should_skip=lambda: self._guild_blocked(guild.id),
+                            # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
+                            reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
                         )
                         break
                     except Exception as error:

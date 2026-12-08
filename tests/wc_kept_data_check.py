@@ -85,7 +85,13 @@ async def setup():
             conn.execute("INSERT INTO daily_counts (guild_id, user_id, channel_id, day, metric, count) VALUES (?, ?, 5, 20261208, 'words', 5)", (guild_id, user_id))
             conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, ?, 'skip', 2)", (guild_id, user_id))
             conn.execute("INSERT INTO analyzed_users (user_id, guild_id, analyzed_at) VALUES (?, ?, 1)", (user_id, guild_id))
+    # G still shows the update note, and both members have seen it.
+    conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, 'update_notice', '1')", (G,))
+    conn.executemany("INSERT INTO update_notice_seen (guild_id, user_id, seen_at) VALUES (?, ?, 0)", [(G, GONE), (G, OTHER)])
     conn.commit()
+    db.forget_kept()
+    db._remember_notice_seen((G, GONE))
+    db._remember_notice_seen((G, OTHER))
     return db, conn
 
 
@@ -118,6 +124,8 @@ async def deletion():
     check(deleted.kept == {"count_ignored_users": 2, "keyword_users": 2}, f"the deletion reports what it kept ({deleted.kept})")
     check(deleted.removed.get("keyword_users") == 3 and deleted.removed.get("server") == 3 and deleted.removed.get("analyzed_users") == 3, f"and deletes the rest: `only` and `free` lists, counts, analyzed markers ({deleted.removed})")
     check(G not in db._rules_kept, "the cached rules are dropped, so the next message reads them again")
+    check(deleted.removed.get("update_notice_seen") == 1 and not rows(conn, "SELECT 1 FROM update_notice_seen WHERE user_id = ?", GONE), "that the member saw the update note is deleted: it isn't a kept exclusion")
+    check((G, GONE) not in db._notice_seen and (G, OTHER) in db._notice_seen and rows(conn, "SELECT 1 FROM update_notice_seen WHERE user_id = ?", OTHER), "in memory too, and another member's stays")
     check(rows(conn, "SELECT guild_id FROM count_ignored_users WHERE user_id = ? ORDER BY guild_id", GONE) == [(G,), (G2,)], "the member stays on both servers' \"don't count this member\" lists")
     check(rows(conn, "SELECT guild_id, keyword FROM keyword_users WHERE user_id = ? ORDER BY guild_id, keyword", GONE) == [(G, "skip"), (G3, "skip")], "and on `skip`'s list of members it leaves out, and on no `only` or `free` list")
     for table in ("server", "daily_counts", "keyword_user", "analyzed_users"):
@@ -221,6 +229,7 @@ async def kept_data_command(db):
 async def server_deletion(db, conn):
     deleted = await db.delete_by_id(G)
     check(not deleted.kept and not rows(conn, "SELECT 1 FROM count_ignored_users WHERE guild_id = ?", G) and not rows(conn, "SELECT 1 FROM keyword_users WHERE guild_id = ?", G), "deleting a server's ID deletes all of its lists, kept entries included")
+    check(not rows(conn, "SELECT 1 FROM update_notice_seen WHERE guild_id = ?", G) and not any(key[0] == G for key in db._notice_seen), "and who saw its update note, in the database and in memory")
     check([e.guild_id for e in await db.kept_entries(GONE)] == [G2, G3], "and the member's entries there with them")
 
 
