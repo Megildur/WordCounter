@@ -77,7 +77,7 @@
             {% if editor.people %}{{ ui.picklist("user", [{"label": None, "options": editor.people}], "Members picked", hint="Untick someone to take them off.") }}{% endif %}
             <label for="rule-add-users">Add members</label>
             <input class="input" type="text" id="rule-add-users" name="add_users" value="{{ editor.add_users }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-rule-users err-add_users">
-            <p class="form-hint" id="help-rule-users">User IDs, mentions or exact usernames, separated by commas. Up to 25.</p>
+            <p class="form-hint" id="help-rule-users">User IDs, mentions or exact usernames, separated by commas. Up to 25. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off the list.</p>
             <p class="form-error" id="err-add_users" role="alert"{% if not errors.get("add_users") %} hidden{% endif %}>{{ errors.get("add_users", "") }}</p>
           </div>
         </div>

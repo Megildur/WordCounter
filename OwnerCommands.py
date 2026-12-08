@@ -10,7 +10,7 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -76,9 +76,20 @@ class Target:
         return f"{self.what} {self.name} ({self.id})" if self.name else f"{self.what} {self.id}"
 
 
+KEPT_WHY = "a server's choice not to count them, kept so they aren't counted again"
+KEPT_SECTION = "the Privacy Policy's \"What we keep after a deletion request\" (`KEPT_POLICY`)"
+
+
 def found_lines(found: stored_data.Found) -> str:
-    # A row that only lists the id (in a saved analysis) stays, and the id is taken out of its list.
-    lines = [f"- `{table.name}`: {table.count:,}" + (" (the row stays, only their ID is taken out of its lists)" if table.listed else "") for table in found.tables]
+    # A row that only lists the id (in a saved analysis) stays, and the id is taken out of its list. A kept exclusion (KEPT_ROWS) stays whole.
+    lines = []
+    for table in found.tables:
+        line = f"- `{table.name}`: {table.count:,}"
+        if table.listed:
+            line += " (the row stays, only their ID is taken out of its lists)"
+        if table.kept:
+            line += f" ({'all' if table.kept == table.count else f'{table.kept:,}'} kept: {KEPT_WHY})"
+        lines.append(line)
     if len(lines) > LISTED_TABLES:
         lines = lines[:LISTED_TABLES] + [f"- and {plural(len(lines) - LISTED_TABLES, 'more table')}"]
     return "\n".join(lines)
@@ -87,17 +98,23 @@ def found_lines(found: stored_data.Found) -> str:
 def deleted_text(deleted: stored_data.Deleted) -> str:
     rows, cleared = sum(deleted.removed.values()), sum(deleted.cleared.values())
     if not rows and not cleared:
-        return "There were no rows left to delete."
-    text = f"Deleted {plural(rows, 'row')} from {plural(len(deleted.removed), 'table')}." if rows else ""
-    if cleared:
-        text += f"{' ' if text else ''}Took the ID out of the lists in {plural(cleared, 'row')} that belong to a server, which stay."
+        text = "There were no rows left to delete."
+    else:
+        text = f"Deleted {plural(rows, 'row')} from {plural(len(deleted.removed), 'table')}." if rows else ""
+        if cleared:
+            text += f"{' ' if text else ''}Took the ID out of the lists in {plural(cleared, 'row')} that belong to a server, which stay."
+    if deleted.kept:
+        text += f"\nKept under {KEPT_SECTION}: {stored_data.kept_text(deleted.kept)}, so the servers that chose not to count them still don't. Their counts and stats in those servers were deleted with the rest."
     return text
 
 
-def kept_view(target: Target, banned: Optional[stored_data.BlacklistEntry]) -> discord.ui.LayoutView:
-    """Builds the notice about what remains after a deletion: nothing, or the ban record together with the Privacy Policy's text (`stored_data.KEPT_POLICY`)."""
+def kept_view(target: Target, kept: Dict[str, int], banned: Optional[stored_data.BlacklistEntry]) -> discord.ui.LayoutView:
+    """Builds the notice about what remains after a deletion: nothing, or the kept records (a ban, and the servers' choices not to count a user: KEPT_ROWS) together with the Privacy Policy's text (`stored_data.KEPT_POLICY`)."""
     view = discord.ui.LayoutView()
-    if banned is None:
+    lines = [f"- {stored_data.kept_text({table: count})}, {KEPT_WHY}" for table, count in kept.items()]
+    if banned is not None:
+        lines.append(f"- A ban from using WordCounter, since <t:{int(banned.added_at)}:D>")
+    if not lines:
         view.add_item(discord.ui.Container(
             discord.ui.TextDisplay(f"### Nothing kept\nWordCounter stores nothing about {target.label} any more."),
             accent_colour=NEUTRAL_COLOR,
@@ -106,8 +123,7 @@ def kept_view(target: Target, banned: Optional[stored_data.BlacklistEntry]) -> d
         return view
     view.add_item(discord.ui.Container(
         discord.ui.TextDisplay(
-            f"### Records WordCounter keeps\nEverything else WordCounter stored about {target.label} has been deleted. This record stays, and it will not be deleted on request:\n"
-            f"- A ban from using WordCounter, since <t:{int(banned.added_at)}:D>"
+            f"### Records WordCounter keeps\nEverything else WordCounter stored about {target.label} has been deleted. {'This record stays' if len(lines) == 1 else 'These records stay'}, and {'it' if len(lines) == 1 else 'they'} will not be deleted on request:\n" + "\n".join(lines)
         ),
         discord.ui.Separator(),
         discord.ui.TextDisplay("**From WordCounter's Privacy Policy, section 09: What we keep after a deletion request**"),
@@ -153,6 +169,8 @@ class DataConfirmView(AuthorOnlyView):
             confirm = "Delete everything"
         if not found.empty:
             description += "\n" + found_lines(found)
+        if found.kept():
+            description += f"\n**Stays:** {stored_data.kept_text(found.kept())} ({KEPT_WHY}, under {KEPT_SECTION})."
         footer = "This can't be undone." + (" Lifting the ban later doesn't bring the data back." if ban else "")
         self.confirm_button = make_button(confirm, discord.ButtonStyle.danger, self._confirm)
         self.cancel_button = make_button("Cancel", callback=self._cancel)
@@ -508,6 +526,14 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             view = create_v2_view("Nothing stored", f"WordCounter has nothing stored about {target.label}.", color=NEUTRAL_COLOR)
             await interaction.followup.send(view=view, ephemeral=True)
             return
+        if not found.left_to_delete:
+            view = create_v2_view(
+                "Nothing left to delete",
+                f"WordCounter only keeps {stored_data.kept_text(found.kept())} for {target.label}: {KEPT_WHY}, under {KEPT_SECTION}. A deletion leaves them, and `/owner kept_data` posts what stays and why.",
+                color=NEUTRAL_COLOR,
+            )
+            await interaction.followup.send(view=view, ephemeral=True)
+            return
         view = DataConfirmView(self.bot, interaction.user.id, target, found)
         await interaction.followup.send(view=view, ephemeral=True)
         view.interaction = interaction
@@ -575,13 +601,14 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target is None:
             await private_followup(interaction, error_view(problem, title="Can't use that ID"))
             return
-        if not (await self.bot.db.find_by_id(target.id)).empty:
+        found = await self.bot.db.find_by_id(target.id)
+        if found.left_to_delete:
             await private_followup(interaction, error_view(
                 f"WordCounter still stores data about {target.label} that a deletion removes. Delete it with `/owner delete_data` first, then post this.",
                 title="Not deleted yet",
             ))
             return
-        view = kept_view(target, await self.bot.db.blacklist_entry(target.id))
+        view = kept_view(target, found.kept(), await self.bot.db.blacklist_entry(target.id))
         await interaction.followup.send(view=view, allowed_mentions=NO_PINGS)
 
     @app_commands.command(name="blacklist", description="Ban a user or server from using WordCounter, lift a ban, or list bans")

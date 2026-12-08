@@ -169,7 +169,8 @@ class RulesPages:
         prefixes = " ".join(code_span(p) for p in settings.prefixes()) or "none"
         container.add_item(discord.ui.TextDisplay(
             f"### Who and where\nWhich messages count at all, before any keyword rule.\n\n{self._setting_lines(PAGE_SETTINGS['who'])}\n"
-            f"**Ignored roles** · {len(settings.ignored_roles)} · **Ignored members** · {len(settings.ignored_users)} · **Command prefixes** · {prefixes}"
+            f"**Ignored roles** · {len(settings.ignored_roles)} · **Ignored members** · {len(settings.ignored_users)} · **Command prefixes** · {prefixes}\n"
+            "-# An ignored member stays ignored if they ask WordCounter to delete their data, so they aren't counted again; they can see it with `/kept_data`."
         ))
         for row in self._toggle_rows(PAGE_SETTINGS["who"]):
             container.add_item(row)
@@ -383,7 +384,7 @@ class RulesPages:
         mode = (self.waiting_mode or {}).get("people_mode", rule.people_mode)
         container.add_item(discord.ui.TextDisplay(
             f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Picked** · {len(rule.roles)} role(s), {len(rule.users)} member(s)\n"
-            "-# Members the server ignores are never counted, whatever this says."
+            "-# Members the server ignores are never counted, whatever this says. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off its list."
         ))
         container.add_item(self._mode_select("Whose messages count", PEOPLE_MODES, mode, "people_mode", rule, needs_list=("only", "ignore")))
         if mode != "everyone":

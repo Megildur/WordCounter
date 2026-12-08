@@ -49,6 +49,7 @@ MODULES = {
     "swearjar": "Swear jar",
     "help": "About WordCounter",
     "ad": "About WordCounter",
+    "kept_data": "About WordCounter",
 }
 APP_MODULES = {"Message Stats": "Stats", "User Stats": "Stats", "Keyword Counts": "Stats", "Track a Word": "Keywords", "Swear Jar": "Swear jar"}
 

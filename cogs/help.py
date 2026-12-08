@@ -170,6 +170,7 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
             ("/ad", "Post a card about WordCounter with invite links."),
             ("Website", f"See your stats in every server you share with WordCounter, and manage settings for servers you run: {SITE_URL}"),
             ("Your data", f"WordCounter stores counts, not message text. [Privacy Policy]({PRIVACY_URL}) · [Terms]({TERMS_URL})"),
+            ("/kept_data", "See, privately, what WordCounter keeps about you even after a deletion request: a server's choice not to count you, which its managers can undo in `/settings`."),
             (
                 "From the same lab",
                 f"WordCounter is Specimen 02. Specimen 01 is [Botzilla]({BOTZILLA_URL}), and its free game [Botzilla: Specimen 01]({GAME_URL}) has WordCounter in it as the station's archivist.",

@@ -38,7 +38,7 @@
       <div>
         <div class="legal__summary">
           <h2>The short version</h2>
-          <p>WordCounter stores counts, not conversations. It keeps how many words, messages, attachments, emojis and keywords each member sends in each channel, month by month and, for the last 120 days, day by day, plus your server's tracking settings. If a server turns on the swear jar, it also keeps each member's swear count, fines, wallet and clean streak. It reads messages to count them, then throws the text away. It never keeps message content, files or direct messages. When you ask us to delete your data, a ban from using WordCounter stays (section 09). We never sell data or use it for ads.</p>
+          <p>WordCounter stores counts, not conversations. It keeps how many words, messages, attachments, emojis and keywords each member sends in each channel, month by month and, for the last 120 days, day by day, plus your server's tracking settings. If a server turns on the swear jar, it also keeps each member's swear count, fines, wallet and clean streak. It reads messages to count them, then throws the text away. It never keeps message content, files or direct messages. When you ask us to delete your data, a ban from using WordCounter stays, and so does a server's choice not to count you (section 09). We never sell data or use it for ads.</p>
         </div>
 
         <div class="prose">
@@ -77,7 +77,7 @@
               </div>
               <div>
                 <dt>Server settings</dt>
-                <dd>Which channels and categories are tracked or ignored, the keywords the server's admins chose to track and how each is counted (including any channels, roles and members a keyword is limited to or leaves out), what the server counts and how it shows results, the roles and members whose messages it doesn't count, the channels where commands answer, and which members have had their past messages analyzed, and when.</dd>
+                <dd>Which channels and categories are tracked or ignored, the keywords the server's admins chose to track and how each is counted (including any channels, roles and members a keyword is limited to or leaves out), what the server counts and how it shows results, the roles and members whose messages it doesn't count (a member stays on that list, and on a keyword's list of members it leaves out, if they ask us to delete their data: see section 09), the channels where commands answer, and which members have had their past messages analyzed, and when.</dd>
               </div>
               <div>
                 <dt>Records that keep counts accurate</dt>
@@ -105,7 +105,7 @@
               </div>
               <div>
                 <dt>Bans from WordCounter</dt>
-                <dd>If we ban a user or a server from using WordCounter, we keep its ID, whether it's a user or a server, the reason we noted, who added the ban and when, until the ban is lifted, even if you ask us to delete your data (see section 09). Banning deletes everything else WordCounter stores under that ID, and while the ban lasts WordCounter ignores what they do, so none of it is saved. The one exception: in servers where the swear jar removes swearing, it still removes a banned user's swearing, without fining them or saving anything about it.</dd>
+                <dd>If we ban a user or a server from using WordCounter, we keep its ID, whether it's a user or a server, the reason we noted, who added the ban and when, until the ban is lifted, even if you ask us to delete your data (see section 09). Banning deletes everything else WordCounter stores under that ID, but for a server's choice not to count a banned user (section 09), and while the ban lasts WordCounter ignores what they do, so none of it is saved. The one exception: in servers where the swear jar removes swearing, it still removes a banned user's swearing, without fining them or saving anything about it.</dd>
               </div>
             </dl>
             <p>Only in servers that turn on the swear jar, we also store:</p>
@@ -197,7 +197,7 @@
               <li><strong>Swear jar:</strong> server admins can reset one member's swear jar or the whole jar in <code>/swearjar settings</code> or on this website.</li>
               <li><strong>Stats panel:</strong> <code>/owner stats_panel</code> with remove on deletes the panel's settings and its message. Deleting its channel, or WordCounter leaving the server, removes it too (a channel deleted while WordCounter was offline is noticed once it's back).</li>
               <li><strong>Website:</strong> log out at any time and your session cookie and its record are deleted. <strong>Log out everywhere</strong> on the dashboard does it for every browser you used.</li>
-              <li><strong>Everything else:</strong> anyone can ask us to delete the data tied to their Discord user ID, and server owners can ask us to delete all of a server's data, in our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">support server</a> or by email to <a href="mailto:{{ support_email }}">{{ support_email }}</a>. We'll finish within 30 days of the request. A ban from using WordCounter is kept, as described just below. You can ask for a copy of everything stored in our database under your ID too, and we'll send it to you as a text file. The short-lived server list in the website's memory (section 07) isn't in that file, since it is never saved and is gone within the hour.</li>
+              <li><strong>Everything else:</strong> anyone can ask us to delete the data tied to their Discord user ID, and server owners can ask us to delete all of a server's data, in our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">support server</a> or by email to <a href="mailto:{{ support_email }}">{{ support_email }}</a>. We'll finish within 30 days of the request. A ban from using WordCounter, and a server's choice not to count you, are kept, as described just below; <code>/kept_data</code> in Discord shows you, privately, which of those entries name you. You can ask for a copy of everything stored in our database under your ID too, and we'll send it to you as a text file. The short-lived server list in the website's memory (section 07) isn't in that file, since it is never saved and is gone within the hour.</li>
             </ul>
 
             <h3 id="kept">What we keep after a deletion request</h3>

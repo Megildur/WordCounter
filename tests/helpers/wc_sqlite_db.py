@@ -1,6 +1,6 @@
 """A WordCounterDatabase whose blocks run on in-memory SQLite, for checks that call the real database methods (settings, keyword rules, counting, lookups) without MySQL.
 
-The schema is WordCounter's own (`database.SCHEMA`, indexes dropped), translated by the fake MySQL helper. A block that wrote to a kept table makes the layer forget what it kept, as MySQL's session does: only the servers named by `kept_scope` when every such write set it, otherwise every server.
+The schema is WordCounter's own (`database.SCHEMA`, indexes dropped), translated by the fake MySQL helper. stored_data's read of information_schema.COLUMNS is answered from SQLite's own list of tables and columns, so the data commands' search and deletion run too. A block that wrote to a kept table makes the layer forget what it kept, as MySQL's session does: only the servers named by `kept_scope` when every such write set it, otherwise every server.
 """
 import re
 import sqlite3
@@ -8,6 +8,7 @@ import sqlite3
 from fake_mysql import translate
 from cogs.utils import database as D
 from cogs.utils import mysql as M
+from cogs.utils import stored_data as S
 
 
 class Cursor:
@@ -24,6 +25,27 @@ class Cursor:
         return self.rows[0] if self.rows else None
 
 
+class _Answer:
+    """A finished read of rows the helper made up itself, shaped like a sqlite3 cursor for Cursor."""
+    description = (("answer",),)
+    rowcount = -1
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def fetchall(self):
+        return self.rows
+
+
+def schema_columns(conn):
+    """What stored_data's information_schema.COLUMNS read returns on MySQL, (table, column, data type) in table and column order, from SQLite's own list of tables and columns."""
+    rows = []
+    for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
+        for _, column, kind, *_ in conn.execute(f"PRAGMA table_info(`{table}`)").fetchall():
+            rows.append((table, column, kind.split("(")[0].lower()))
+    return rows
+
+
 class SqliteSession:
     def __init__(self, conn):
         self.conn = conn
@@ -33,6 +55,8 @@ class SqliteSession:
         self.touches_kept = False
 
     async def execute(self, sql, args=()):
+        if "FROM information_schema.COLUMNS" in sql and "TABLE_SCHEMA = DATABASE()" in sql:
+            return Cursor(_Answer(schema_columns(self.conn)))
         cleaned = M._LEADING_COMMENTS.sub("", sql)
         if M._WRITES.match(cleaned) and M._KEPT_TABLE.search(cleaned):
             self.touches_kept = True
@@ -73,10 +97,10 @@ class Block:
 
 
 def make_db():
-    """Returns (database, sqlite connection) with every table of the tracking side created."""
+    """Returns (database, sqlite connection) with every table of the tracking side created, and the blacklist and db_meta tables the data commands read."""
     conn = sqlite3.connect(":memory:")
     conn.create_function("GREATEST", -1, max)
-    for statement in D.SCHEMA:
+    for statement in (*D.SCHEMA, *S.BLACKLIST_SCHEMA, *S.META_SCHEMA):
         plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, ""))
         conn.execute(translate(plain))
     db = D.WordCounterDatabase(None)

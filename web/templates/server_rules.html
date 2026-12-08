@@ -32,7 +32,7 @@
           {% endif %}
           <label for="add-users">Ignore more members</label>
           <input class="input" type="text" id="add-users" name="add_users" value="{{ people_typed }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-add-users err-add_users">
-          <p class="form-hint" id="help-add-users">User IDs, mentions or exact usernames, separated by commas. Up to 25 members in all.</p>
+          <p class="form-hint" id="help-add-users">User IDs, mentions or exact usernames, separated by commas. Up to 25 members in all. A member on this list stays on it if they ask WordCounter to delete their data, so they aren't counted again; they can see it with <code>/kept_data</code>.</p>
           <p class="form-error" id="err-add_users" role="alert"{% if not errors.get("add_users") %} hidden{% endif %}>{{ errors.get("add_users", "") }}</p>
         </div>
       </div>

@@ -169,7 +169,8 @@ async def run_checks() -> None:
     # 8. Errors.py logs MissingPermissions/CheckFailure/CommandOnCooldown at INFO without traceback, stops static ErrorDisplayView
     static_err = Errors.ErrorDisplayView("Title", "Desc", traceback_str="", author_id=1)
     assert static_err.is_finished()
-    assert OwnerCommands.kept_view(SimpleNamespace(label="user"), None).is_finished()
+    assert OwnerCommands.kept_view(SimpleNamespace(label="user"), {}, None).is_finished()
+    assert OwnerCommands.kept_view(SimpleNamespace(label="user"), {"count_ignored_users": 1}, None).is_finished()
 
     handler = _CaptureHandler()
     Errors.log.addHandler(handler)
