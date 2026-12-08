@@ -43,11 +43,19 @@ PER_PAGE = 10
 LookupChannel = Union[discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel, discord.CategoryChannel, discord.Thread]
 
 
+# The most characters Discord takes in an autocomplete choice's name and value.
+CHOICE_LIMIT = 100
+
+
 def resolve_metric(rules: ServerRules, text: str) -> Optional[str]:
-    """Turns what was typed or picked into a lookup metric: an autocomplete value as it is, a metric's name, or a tracked keyword in any case. None when it is neither."""
+    """Turns what was typed or picked into a lookup metric: an autocomplete value as it is, a metric's name, or a tracked keyword in any case. A keyword's autocomplete value is cut to Discord's CHOICE_LIMIT characters, so a cut value stands for the one keyword it starts. None when it is neither, or when a cut value starts more than one keyword."""
     cleaned = (text or "").strip()
     if cleaned in lookup.METRICS or (cleaned.startswith(lookup.KEYWORD_PREFIX) and rules.keyword(cleaned[len(lookup.KEYWORD_PREFIX):])):
         return cleaned
+    if cleaned.startswith(lookup.KEYWORD_PREFIX) and len(cleaned) == CHOICE_LIMIT:
+        started = [rule.keyword for rule in rules.keywords if (lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT] == cleaned]
+        if len(started) == 1:
+            return lookup.KEYWORD_PREFIX + started[0]
     lowered = cleaned.casefold()
     for metric, label in lookup.METRIC_LABELS.items():
         if lowered in (metric, label.casefold()):
@@ -214,7 +222,7 @@ async def metric_choices(bot: commands.Bot, interaction: discord.Interaction, cu
             rules = ServerRules()
         for rule in rules.keywords:
             if typed in rule.keyword.casefold():
-                choices.append(app_commands.Choice(name=f"Keyword: {rule.keyword}"[:100], value=(lookup.KEYWORD_PREFIX + rule.keyword)[:100]))
+                choices.append(app_commands.Choice(name=f"Keyword: {rule.keyword}"[:CHOICE_LIMIT], value=(lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT]))
     return choices[:25]
 
 

@@ -209,6 +209,18 @@ async def web_rechecks():
     check(len(handlers) == 8 and refused == 8, f"all {len(handlers)} rule page handlers recheck Manage Server ({refused} refused)")
 
 
+def long_keywords():
+    """A keyword longer than an autocomplete value can hold is still found from its cut value, unless two keywords start the same."""
+    from cogs.utils import lookup as L
+    long_one = "a" * 150
+    rules = R.ServerRules(R.GuildRules(), (R.KeywordRule(long_one), R.KeywordRule("bruh")))
+    cut = (L.KEYWORD_PREFIX + long_one)[:C.CHOICE_LIMIT]
+    check(C.resolve_metric(rules, cut) == L.KEYWORD_PREFIX + long_one, "a 150-character keyword picked from the suggestions is found")
+    twins = R.ServerRules(R.GuildRules(), (R.KeywordRule(long_one), R.KeywordRule(long_one + "b")))
+    check(C.resolve_metric(twins, cut) is None, "a cut value two keywords start is refused rather than guessed")
+    check(C.resolve_metric(rules, "kw:bruh") == "kw:bruh" and C.resolve_metric(rules, "BRUH") == "kw:bruh", "short keywords resolve as before")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -219,6 +231,7 @@ async def main():
     await private_reasons()
     dates()
     await web_rechecks()
+    long_keywords()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 
