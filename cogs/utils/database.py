@@ -637,10 +637,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         kept_guild: Optional[int] = None,
         guild: Optional[int] = None,
         drain: bool = False,
+        lock_held: bool = False,
     ) -> None:
         """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction.
 
-        The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for statements that write or delete counter or jar day rows, so they are ordered against the counts.
+        The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for statements that write or delete counter or jar day rows, so they are ordered against the counts. Pass `lock_held` when the caller already holds the server's `_guild_lock` (it isn't re-entrant) because it read what it writes under it.
         """
         planned = _Planned()
         for sql, rows in statements:
@@ -649,7 +650,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         guild_id = next((value for value in (guild, sync_tracking_for, kept_guild) if value is not None), None)
         async with contextlib.AsyncExitStack() as held:
             # No await that can suspend comes before these locks are asked for, so a write is queued for them in the order it was called (`jar_add_day_messages` depends on it).
-            if guild_id is not None:
+            if guild_id is not None and not lock_held:
                 await held.enter_async_context(self._guild_lock(guild_id))
             if drain:
                 await held.enter_async_context(self._flush_lock)
@@ -1598,8 +1599,19 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         ignored_users: Optional[Iterable[int]] = None,
         command_channels: Optional[Iterable[int]] = None,
     ) -> GuildRules:
-        """Saves setting changes ({setting name: value}) and, when given, replaces the ignored roles, ignored members and command channels. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved."""
-        current = (await self.get_rules(guild_id)).settings
+        """Saves setting changes ({setting name: value}) and, when given, replaces the ignored roles, ignored members and command channels. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved. The settings are read fresh and written back under the server's `_guild_lock`, so two saves at once both land."""
+        async with self._guild_lock(guild_id):
+            return await self._save_settings_held(guild_id, changes, ignored_roles, ignored_users, command_channels)
+
+    async def _save_settings_held(
+        self,
+        guild_id: int,
+        changes: Mapping[str, Any],
+        ignored_roles: Optional[Iterable[int]],
+        ignored_users: Optional[Iterable[int]],
+        command_channels: Optional[Iterable[int]],
+    ) -> GuildRules:
+        current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).settings
         updated = with_settings(current, changes)
         lists = {
             "ignored_roles": frozenset(ignored_roles) if ignored_roles is not None else current.ignored_roles,
@@ -1623,7 +1635,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 picked = sorted(set(values))
                 if picked:
                     statements.append((f"INSERT INTO {table} (guild_id, {column}) VALUES (?, ?)", [(guild_id, value) for value in picked]))
-        await self._write(statements, kept_guild=guild_id)
+        await self._write(statements, kept_guild=guild_id, lock_held=True)
         return updated
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule) -> Optional[str]:
@@ -1631,7 +1643,12 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         problems = validate_keyword_rule(rule)
         if problems:
             return " ".join(problems)
-        current = (await self.get_rules(guild_id)).keyword(rule.keyword)
+        # Read fresh and written under the server's lock, like save_settings, so a save at the same moment can't be undone by this one's older view.
+        async with self._guild_lock(guild_id):
+            return await self._save_keyword_rule_held(guild_id, rule)
+
+    async def _save_keyword_rule_held(self, guild_id: int, rule: KeywordRule) -> Optional[str]:
+        current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).keyword(rule.keyword)
         if current is None:
             return f"{rule.keyword} isn't tracked any more."
         if matching_changed(current, rule):
@@ -1646,7 +1663,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             statements.append((f"DELETE FROM {table} WHERE guild_id = ? AND keyword = ?", key))
             if picked:
                 statements.append((f"INSERT INTO {table} (guild_id, keyword, {column}) VALUES (?, ?, ?)", [(guild_id, rule.keyword, value) for value in sorted(picked)]))
-        await self._write(statements, kept_guild=guild_id)
+        await self._write(statements, kept_guild=guild_id, lock_held=True)
         return None
 
     async def apply_preset(self, guild_id: int, preset: str) -> GuildRules:

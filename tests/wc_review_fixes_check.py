@@ -13,6 +13,7 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
@@ -71,9 +72,29 @@ async def message_stats(db):
     check("Every kind of count is turned off" in await shown(), "and says so when nothing at all is counted")
 
 
+async def concurrent_saves():
+    """Two saves that start together, each statement slowed so they overlap, both land."""
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    plain = wc_sqlite_db.SqliteSession.execute
+
+    async def slow(self, sql, args=()):
+        await asyncio.sleep(0.01)
+        return await plain(self, sql, args)
+    with patch.object(wc_sqlite_db.SqliteSession, "execute", slow):
+        await asyncio.gather(db.save_settings(GUILD_ID, {"track_words": False}), db.save_settings(GUILD_ID, {"show_global": True}), db.save_settings(GUILD_ID, {}, command_channels=[9]))
+        settings = (await db.get_rules(GUILD_ID)).settings
+        check(not settings.track_words and settings.show_global and settings.command_channels == frozenset({9}), "three settings saves at once all land")
+        rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        await asyncio.gather(db.save_keyword_rule(GUILD_ID, R.replace(rule, match_mode="contains")), db.save_settings(GUILD_ID, {"private_replies": True}))
+        rules = await db.get_rules(GUILD_ID)
+        check(rules.keyword("bruh").match_mode == "contains" and rules.settings.private_replies and rules.settings.show_global, "a keyword rule and a setting saved together both land")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
+    await concurrent_saves()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 
