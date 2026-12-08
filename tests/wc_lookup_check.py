@@ -142,6 +142,12 @@ async def end_to_end():
         conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, 'bruh', 10)", (other,))
     L._global_kept.clear()
     check((await L.run(db, query(scope="global"))).total == 44, "five sharing servers: the global count shows")
+    # Global keyword lookups share one case-insensitive cache entry and the cache stays bounded.
+    check((await L.run(db, L.Query(1, "kw:BRUH", scope="global"))).total == 44 and len(L._global_kept) == 1, "case variants of a global keyword lookup share one cache entry")
+    for idx in range(L.MAX_GLOBAL_KEPT + 20):
+        L._global_kept[f"kw:w{idx}"] = (0.0, 0, 0)
+    await L.run(db, L.Query(1, "kw:overflow_probe", scope="global"))
+    check(len(L._global_kept) <= L.MAX_GLOBAL_KEPT, f"the global lookup cache is bounded ({len(L._global_kept)} <= {L.MAX_GLOBAL_KEPT})")
     await db.save_settings(5, {"contribute_global": False})
     L._global_kept.clear()
     hidden = await L.run(db, query(scope="global"))

@@ -5,6 +5,7 @@ Shared by `/count`, the context menus and the website, so a lookup gives the sam
 
 from __future__ import annotations
 import calendar
+from collections import OrderedDict
 import re
 import time
 from dataclasses import dataclass, field, replace
@@ -34,9 +35,11 @@ SCOPES = {"server": "This server", "global": "Every server"}
 DAILY_DAYS = 120
 GLOBAL_MIN_SERVERS = 5
 GLOBAL_SECONDS = 600.0
+# The most global metric/keyword results kept in memory at once, oldest evicted first so arbitrary keyword lookups can't grow the cache without bound.
+MAX_GLOBAL_KEPT = 1000
 # The most members or channels a ranking holds.
 RANK_LIMIT = 1000
-_global_kept: Dict[str, Tuple[float, int, int]] = {}
+_global_kept: "OrderedDict[str, Tuple[float, int, int]]" = OrderedDict()
 
 
 @dataclass(frozen=True)
@@ -248,8 +251,10 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     notes = []
     if win.kind != "all" or query.channel_ids or query.user_id is not None or query.view != "total":
         notes.append("Global numbers are all-time totals for every server, so the time frame, channel, member and ranking were left out.")
-    kept = _global_kept.get(query.metric)
+    cache_key = KEYWORD_PREFIX + query.keyword.casefold() if query.keyword is not None else query.metric
+    kept = _global_kept.get(cache_key)
     if kept is not None and time.monotonic() - kept[0] < GLOBAL_SECONDS:
+        _global_kept.move_to_end(cache_key)
         servers, total = kept[1], kept[2]
     else:
         await db.ensure_connected()
@@ -258,7 +263,10 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
             (outcome,) = await db.db.run_many([global_statement(query.metric)])
         row = outcome.rows[0] if outcome.rows else (0, 0)
         servers, total = int(row[0] or 0), int(row[1] or 0)
-        _global_kept[query.metric] = (time.monotonic(), servers, total)
+        _global_kept[cache_key] = (time.monotonic(), servers, total)
+        _global_kept.move_to_end(cache_key)
+        while len(_global_kept) > MAX_GLOBAL_KEPT:
+            _global_kept.popitem(last=False)
     result.servers = servers
     if query.keyword is not None and servers < GLOBAL_MIN_SERVERS:
         result.refused = f"Fewer than {GLOBAL_MIN_SERVERS} servers that share their numbers count this keyword, so its global count stays private."
