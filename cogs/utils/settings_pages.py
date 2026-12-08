@@ -285,17 +285,28 @@ class RulesPages:
         )
 
     def keyword_picker(self) -> Optional[discord.ui.ActionRow]:
-        """A select of the keywords on the current page whose rule can be opened. Discord allows 25 options and 100 characters a value, so a longer keyword's value is cut and stands for the one keyword it starts."""
+        """A select of the keywords on the current page whose rule can be opened. Discord allows 25 options and 100 characters a value (which must be unique), so a keyword over 100 characters gets a unique short key mapped back to its full name."""
         start, end = self.keyword_window()
-        options = [discord.SelectOption(label=rule.keyword[:100], value=rule.keyword[:100], description=", ".join(_badges(rule))[:100] or "Default rule") for rule in self.rules.keywords[start:end]]
-        if not options:
+        page = self.rules.keywords[start:end]
+        if not page:
             return None
+        used = {rule.keyword for rule in page if len(rule.keyword) <= 100}
+        by_value: Dict[str, str] = {}
+        options: List[discord.SelectOption] = []
+        for index, rule in enumerate(page, start=start):
+            if len(rule.keyword) <= 100 and rule.keyword not in by_value:
+                value = rule.keyword
+            else:
+                value = f"idx:{index}"
+                while value in used or value in by_value:
+                    value = f"_{value}"
+            by_value[value] = rule.keyword
+            options.append(discord.SelectOption(label=rule.keyword[:100], value=value, description=", ".join(_badges(rule))[:100] or "Default rule"))
         select = discord.ui.Select(placeholder="Change how a keyword is counted", options=options)
 
         async def on_pick(interaction: discord.Interaction) -> None:
             picked = interaction.data["values"][0]
-            started = [rule.keyword for rule in self.rules.keywords if rule.keyword[:100] == picked]
-            self.keyword_name = started[0] if len(started) == 1 else picked
+            self.keyword_name = by_value.get(picked, picked)
             self.keyword_page = "match"
             self.waiting_mode = None
             self.active_tab = "keyword"

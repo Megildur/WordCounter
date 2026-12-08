@@ -234,6 +234,19 @@ async def handlers(db):
     await find(menu, discord.ui.Button, "Back to keywords").callback(interaction())
     check(menu.active_tab == "keywords", "Back returns to the keywords")
 
+    # Two keywords over 100 characters sharing the same 100-character prefix keep unique select values and each opens its own full keyword.
+    long_a, long_b = "x" * 100 + "alpha", "x" * 100 + "beta"
+    await db.add_keywords(GUILD_ID, [long_a, long_b])
+    await menu.refresh_and_edit(interaction())
+    picker = find(menu, discord.ui.Select, "Change how a keyword is counted")
+    values = [opt.value for opt in picker.options]
+    check(len(values) == len(set(values)) and all(len(v) <= 100 and len(opt.label) <= 100 for opt, v in zip(picker.options, values)), "long duplicate-prefix keywords have unique select values within 100 chars")
+    long_opts = [opt for opt in picker.options if opt.label == "x" * 100]
+    check(len(long_opts) == 2 and long_opts[0].value != long_opts[1].value, "both long keywords appear with distinct option values")
+    await picker.callback(interaction([long_opts[1].value]))
+    check(menu.active_tab == "keyword" and menu.keyword_name == long_b and "isn't tracked" not in text_of(menu.children[0]), "picking the second long keyword opens its exact rule")
+    await db.remove_keywords(GUILD_ID, [long_a, long_b])
+
     opener = interaction()
     await render(menu, "overview", banner=False)
     await find(menu, discord.ui.Button, "Swear jar").callback(opener)
