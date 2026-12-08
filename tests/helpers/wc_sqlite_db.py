@@ -1,6 +1,6 @@
 """A WordCounterDatabase whose blocks run on in-memory SQLite, for checks that call the real database methods (settings, keyword rules, counting, lookups) without MySQL.
 
-The schema is WordCounter's own (`database.SCHEMA`, indexes dropped), translated by the fake MySQL helper. A block that wrote anything makes the layer forget what it kept, as a block that touched the kept tables does on MySQL.
+The schema is WordCounter's own (`database.SCHEMA`, indexes dropped), translated by the fake MySQL helper. A block that wrote to a kept table makes the layer forget what it kept, as MySQL's session does: only the servers named by `kept_scope` when every such write set it, otherwise every server.
 """
 import re
 import sqlite3
@@ -27,11 +27,19 @@ class Cursor:
 class SqliteSession:
     def __init__(self, conn):
         self.conn = conn
-        self.wrote = False
+        self.kept_scope = None
+        self.kept_guilds = set()
+        self.kept_all = False
+        self.touches_kept = False
 
     async def execute(self, sql, args=()):
-        if M._WRITES.match(sql):
-            self.wrote = True
+        cleaned = M._LEADING_COMMENTS.sub("", sql)
+        if M._WRITES.match(cleaned) and M._KEPT_TABLE.search(cleaned):
+            self.touches_kept = True
+            if self.kept_scope is not None:
+                self.kept_guilds.add(self.kept_scope)
+            else:
+                self.kept_all = True
         return Cursor(self.conn.execute(translate(sql), tuple(args)))
 
     async def executemany(self, sql, rows):
@@ -56,8 +64,12 @@ class Block:
 
     async def __aexit__(self, *exc):
         self.owner.db = None
-        if self.session.wrote:
-            self.owner.forget_kept()
+        if self.session.touches_kept:
+            if not self.session.kept_all and self.session.kept_guilds:
+                for guild_id in self.session.kept_guilds:
+                    self.owner.forget_kept(guild_id)
+            else:
+                self.owner.forget_kept()
 
 
 def make_db():
