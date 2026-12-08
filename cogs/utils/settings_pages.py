@@ -290,15 +290,16 @@ class RulesPages:
         page = self.rules.keywords[start:end]
         if not page:
             return None
-        used = {rule.keyword for rule in page if len(rule.keyword) <= 100}
+        used_exact = {rule.keyword for rule in page if len(rule.keyword) <= 100}
         by_value: Dict[str, str] = {}
         options: List[discord.SelectOption] = []
         for index, rule in enumerate(page, start=start):
-            if len(rule.keyword) <= 100 and rule.keyword not in by_value:
-                value = rule.keyword
+            candidate = rule.keyword[:100]
+            if candidate not in by_value and (len(rule.keyword) <= 100 or candidate not in used_exact):
+                value = candidate
             else:
                 value = f"idx:{index}"
-                while value in used or value in by_value:
+                while value in used_exact or value in by_value:
                     value = f"_{value}"
             by_value[value] = rule.keyword
             options.append(discord.SelectOption(label=rule.keyword[:100], value=value, description=", ".join(_badges(rule))[:100] or "Default rule"))
