@@ -1,0 +1,428 @@
+"""The /settings pages for the counting rules: what's counted, how words are counted, who and where, replies and display, presets, and one keyword's rule (how it matches, its channels, its people, its alerts).
+
+`RulesPages` is mixed into `SettingsMenuView` (cogs/counter_cmds.py), which is a `SectionMenu`: each page is a `_populate_<key>_tab` method, every change is saved at once through `bot.db.save_settings` or `save_keyword_rule` (the same calls the website makes) and the menu redraws with a banner saying what changed. A keyword's page sits under Keywords, with a breadcrumb (Settings › Keywords › “bruh” › Channels) and Back. Every page stays inside Discord's 40 components and 4,000 characters.
+"""
+
+from __future__ import annotations
+from dataclasses import replace
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+import discord
+
+from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, WARNING_COLOR, Callback, code_span, error_view, make_button, manager_check_error
+from cogs.utils.rules import (
+    ALERT_MODES, CHANNEL_MODES, GROUPS, MATCH_MODES, PEOPLE_MODES, PRESETS, SETTING_BY_NAME, TIMEFRAMES,
+    KeywordRule, ServerRules, format_utc_offset, parse_utc_offset, rule_badges,
+)
+from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES
+
+# The settings on each page, in the order shown.
+PAGE_SETTINGS: Dict[str, Sequence[str]] = {
+    "counted": ("track_words", "track_messages", "track_files", "track_stickers", "track_links", "track_unicode_emojis", "track_custom_emojis", "track_keywords"),
+    "words": ("words_skip_links", "words_skip_mentions", "words_skip_custom_emojis", "words_skip_code"),
+    "who": ("count_threads", "count_forums", "count_voice_chats", "count_bots", "count_webhooks", "follow_edits", "follow_deletes"),
+    "display": ("private_replies", "include_left", "show_global", "contribute_global"),
+}
+# The parts of one keyword's page.
+KEYWORD_PAGES = {"match": "Matching", "channels": "Channels", "people": "People", "alerts": "Alerts"}
+PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
+
+
+def on_off(value: bool) -> str:
+    return "On" if value else "Off"
+
+
+async def _manager_ok(interaction: discord.Interaction) -> bool:
+    reason = manager_check_error(interaction)
+    if reason:
+        await interaction.response.send_message(view=error_view(reason), ephemeral=True)
+        return False
+    return True
+
+
+class TextModal(discord.ui.Modal):
+    """A one-field modal that hands what was typed to `on_value(interaction, text)`. Manage Server is checked again when it is sent, since a modal can stay open a while."""
+
+    def __init__(self, title: str, label: str, default: str, placeholder: str, on_value, max_length: int = 100) -> None:
+        super().__init__(title=title)
+        self.on_value = on_value
+        self.field = discord.ui.TextInput(label=label, default=default, placeholder=placeholder, required=False, max_length=max_length)
+        self.add_item(self.field)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await _manager_ok(interaction):
+            return
+        await interaction.response.defer()
+        await self.on_value(interaction, self.field.value or "")
+
+
+class AlertModal(discord.ui.Modal, title="Alert details"):
+    def __init__(self, menu: "RulesPages", rule: KeywordRule) -> None:
+        super().__init__()
+        self.menu, self.rule = menu, rule
+        self.step = discord.ui.TextInput(label="Milestone every (times said)", default=str(rule.alert_step), max_length=7)
+        self.cooldown = discord.ui.TextInput(label="Reply at most once every (seconds)", default=str(rule.alert_cooldown), max_length=5)
+        self.reaction = discord.ui.TextInput(label="React with (an emoji, or empty for none)", default=rule.alert_reaction, required=False, max_length=64)
+        for item in (self.step, self.cooldown, self.reaction):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await _manager_ok(interaction):
+            return
+        await interaction.response.defer()
+        try:
+            changes = {"alert_step": int(self.step.value.replace(",", "").strip()), "alert_cooldown": int(self.cooldown.value.strip()), "alert_reaction": self.reaction.value.strip()}
+        except ValueError:
+            self.menu.status_banner = ("The milestone and the cooldown must be whole numbers.", WARNING_COLOR)
+            await self.menu.refresh_and_edit(interaction)
+            return
+        await self.menu._save_rule(interaction, replace(self.rule, **changes))
+
+
+class RulesPages:
+    """The counting-rule pages of /settings. The class using it is a SectionMenu with `bot`, `guild`, `status_banner`, `pending_confirmation`, `active_tab` and `refresh_and_edit`, and loads `self.rules` in its `load_state`."""
+
+    # The defaults until `load_state` reads the server's own, so a menu drawn before its first load still shows.
+    rules: ServerRules = ServerRules()
+    keyword_name: Optional[str] = None
+    keyword_page: str = "match"
+    # A channel or people mode picked before its list, waiting for the list to be saved with it.
+    waiting_mode: Optional[Dict[str, str]] = None
+
+    def breadcrumb(self) -> str:
+        names = {key: label for key, label, _ in self.sections}
+        if self.active_tab == "keyword" and self.keyword_name is not None:
+            return f"Settings › Keywords › {code_span(self.keyword_name)} › {KEYWORD_PAGES[self.keyword_page]}"
+        return f"Settings › {names.get(self.active_tab, 'Overview')}"
+
+    def _setting_lines(self, names: Iterable[str]) -> str:
+        settings = self.rules.settings
+        lines = []
+        for name in names:
+            setting = SETTING_BY_NAME[name]
+            value = getattr(settings, name)
+            shown = on_off(value) if setting.kind == "bool" else str(value)
+            lines.append(f"**{setting.label}** · {shown}\n-# {setting.help}")
+        return "\n".join(lines)
+
+    def _toggle_rows(self, names: Sequence[str]) -> List[discord.ui.ActionRow]:
+        settings = self.rules.settings
+        buttons = [
+            make_button(
+                f"{SETTING_BY_NAME[name].label}: {on_off(getattr(settings, name))}",
+                discord.ButtonStyle.success if getattr(settings, name) else discord.ButtonStyle.secondary,
+                self._toggle(name),
+            )
+            for name in names
+        ]
+        return [discord.ui.ActionRow(*buttons[start:start + 5]) for start in range(0, len(buttons), 5)]
+
+    def _toggle(self, name: str) -> Callback:
+        async def callback(interaction: discord.Interaction) -> None:
+            value = not getattr(self.rules.settings, name)
+            await self._save(interaction, {name: value}, f"{SETTING_BY_NAME[name].label} is {on_off(value).lower()}.")
+
+        return callback
+
+    async def _save(self, interaction: discord.Interaction, changes: Dict[str, Any], done: str, **lists: Iterable[int]) -> None:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        try:
+            await self.bot.db.save_settings(self.guild.id, changes, **lists)
+            self.status_banner = (done, SUCCESS_COLOR)
+        except ValueError as error:
+            self.status_banner = (str(error), WARNING_COLOR)
+        await self.refresh_and_edit(interaction)
+
+    def _settings_page(self, container: discord.ui.Container, page: str, intro: str) -> None:
+        container.add_item(discord.ui.TextDisplay(f"### {GROUPS.get(page, page)}\n{intro}\n\n{self._setting_lines(PAGE_SETTINGS[page])}"))
+        for row in self._toggle_rows(PAGE_SETTINGS[page]):
+            container.add_item(row)
+
+    def _populate_counted_tab(self, container: discord.ui.Container) -> None:
+        self._settings_page(container, "counted", "Turn each kind of count on or off. Off stops counting it from now on; what was already counted stays.")
+        if not self.rules.settings.counts_anything():
+            container.add_item(discord.ui.TextDisplay("-# Everything is off, so nothing is counted even though tracking is on."))
+
+    def _populate_words_tab(self, container: discord.ui.Container) -> None:
+        container.add_item(discord.ui.TextDisplay(f"### {GROUPS['words']}\nA word is anything between spaces. Leave out what shouldn't count.\n\n{self._setting_lines(PAGE_SETTINGS['words'] + ('min_word_length',))}"))
+        for row in self._toggle_rows(PAGE_SETTINGS["words"]):
+            container.add_item(row)
+        current = self.rules.settings.min_word_length
+        select = discord.ui.Select(placeholder="Shortest word that counts", options=[
+            discord.SelectOption(label="Every word" if n == 1 else f"{n} letters or more", value=str(n), default=n == current) for n in range(1, 21)
+        ])
+
+        async def on_pick(interaction: discord.Interaction) -> None:
+            n = int(interaction.data["values"][0])
+            await self._save(interaction, {"min_word_length": n}, "Every word counts now." if n == 1 else f"Words need {n} letters or more now.")
+
+        select.callback = on_pick
+        container.add_item(discord.ui.ActionRow(select))
+
+    def _populate_who_tab(self, container: discord.ui.Container) -> None:
+        settings = self.rules.settings
+        prefixes = " ".join(code_span(p) for p in settings.prefixes()) or "none"
+        container.add_item(discord.ui.TextDisplay(
+            f"### Who and where\nWhich messages count at all, before any keyword rule.\n\n{self._setting_lines(PAGE_SETTINGS['who'])}\n"
+            f"**Ignored roles** · {len(settings.ignored_roles)} · **Ignored members** · {len(settings.ignored_users)} · **Command prefixes** · {prefixes}"
+        ))
+        for row in self._toggle_rows(PAGE_SETTINGS["who"]):
+            container.add_item(row)
+        roles = discord.ui.RoleSelect(placeholder="Roles whose messages don't count", min_values=0, max_values=25, default_values=[discord.Object(id=r) for r in sorted(settings.ignored_roles)[:25]])
+
+        async def on_roles(interaction: discord.Interaction) -> None:
+            picked = self._selected_ids(interaction)
+            await self._save(interaction, {}, f"Ignoring {len(picked)} role(s).", ignored_roles=picked)
+
+        roles.callback = on_roles
+        container.add_item(discord.ui.ActionRow(roles))
+        users = discord.ui.UserSelect(placeholder="Members whose messages don't count", min_values=0, max_values=25, default_values=[discord.Object(id=u) for u in sorted(settings.ignored_users)[:25]])
+
+        async def on_users(interaction: discord.Interaction) -> None:
+            picked = self._selected_ids(interaction)
+            await self._save(interaction, {}, f"Ignoring {len(picked)} member(s).", ignored_users=picked)
+
+        users.callback = on_users
+        container.add_item(discord.ui.ActionRow(users))
+        container.add_item(discord.ui.ActionRow(make_button("Command prefixes…", discord.ButtonStyle.primary, self._open_prefixes)))
+
+    async def _open_prefixes(self, interaction: discord.Interaction) -> None:
+        async def on_value(inner: discord.Interaction, text: str) -> None:
+            await self._save(inner, {"ignore_prefixes": text}, "Command prefixes saved." if text.strip() else "No command prefixes are skipped now.")
+
+        await interaction.response.send_modal(TextModal("Command prefixes", "Prefixes, separated by spaces", self.rules.settings.ignore_prefixes, "! ? . $", on_value, max_length=40))
+
+    def _populate_display_tab(self, container: discord.ui.Container) -> None:
+        settings = self.rules.settings
+        places = ", ".join(f"<#{cid}>" for cid in sorted(settings.command_channels)) or "anywhere"
+        container.add_item(discord.ui.TextDisplay(
+            f"### Replies and display\nHow lookups answer, where, and what they show. Counting isn't affected.\n\n{self._setting_lines(PAGE_SETTINGS['display'])}\n"
+            f"**Default time frame** · {TIMEFRAMES[settings.default_timeframe]} · **Time zone** · {format_utc_offset(settings.utc_offset)}\n"
+            f"**Command channels** · {places}\n-# Outside these, answers go only to the person who asked (staff are never limited). Counting still happens everywhere tracking is on."
+        ))
+        for row in self._toggle_rows(PAGE_SETTINGS["display"]):
+            container.add_item(row)
+        timeframe = discord.ui.Select(placeholder="Default time frame", options=[discord.SelectOption(label=label, value=key, default=key == settings.default_timeframe) for key, label in TIMEFRAMES.items()])
+
+        async def on_timeframe(interaction: discord.Interaction) -> None:
+            key = interaction.data["values"][0]
+            await self._save(interaction, {"default_timeframe": key}, f"Lookups default to {TIMEFRAMES[key].lower()} now.")
+
+        timeframe.callback = on_timeframe
+        container.add_item(discord.ui.ActionRow(timeframe))
+        channels = discord.ui.ChannelSelect(placeholder="Command channels (none = anywhere)", channel_types=list(TRACKABLE_CHANNEL_TYPES), min_values=0, max_values=25, default_values=[discord.Object(id=c) for c in sorted(settings.command_channels)[:25]])
+
+        async def on_channels(interaction: discord.Interaction) -> None:
+            picked = self._selected_ids(interaction)
+            await self._save(interaction, {}, f"Public answers only in {len(picked)} channel(s) now." if picked else "Answers can be public anywhere now.", command_channels=picked)
+
+        channels.callback = on_channels
+        container.add_item(discord.ui.ActionRow(channels))
+        container.add_item(discord.ui.ActionRow(make_button("Time zone…", discord.ButtonStyle.primary, self._open_time_zone)))
+
+    async def _open_time_zone(self, interaction: discord.Interaction) -> None:
+        async def on_value(inner: discord.Interaction, text: str) -> None:
+            try:
+                minutes = parse_utc_offset(text)
+            except ValueError as error:
+                self.status_banner = (str(error), WARNING_COLOR)
+                await self.refresh_and_edit(inner)
+                return
+            await self._save(inner, {"utc_offset": minutes}, f"Time zone set to {format_utc_offset(minutes)}.")
+
+        await interaction.response.send_modal(TextModal("Time zone", "Hours from UTC, like +1, -5 or +5:30", format_utc_offset(self.rules.settings.utc_offset)[3:] or "+0", "+0", on_value, max_length=10))
+
+    def _populate_presets_tab(self, container: discord.ui.Container) -> None:
+        if self.pending_confirmation and self.pending_confirmation.startswith("preset:"):
+            key = self.pending_confirmation.split(":", 1)[1]
+            title, text, _, _ = PRESETS[key]
+            self._confirmation(container, f"**Use {title}?**\n{text}\nCounts already kept stay as they are.", "Use it", discord.ButtonStyle.success, self._apply_preset(key))
+            return
+        lines = "\n\n".join(f"**{title}**\n{text}" for title, text, _, _ in PRESETS.values())
+        container.add_item(discord.ui.TextDisplay(f"### Quick setups\nOne press sets several settings at once. You can change any of them afterwards.\n\n{lines}"))
+        container.add_item(discord.ui.ActionRow(*(make_button(title, discord.ButtonStyle.primary, self._prompt(f"preset:{key}")) for key, (title, _, _, _) in PRESETS.items())))
+
+    def _apply_preset(self, key: str) -> Callback:
+        async def callback(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            await self.bot.db.apply_preset(self.guild.id, key)
+            self.pending_confirmation = None
+            follow_up = " Pick command channels in Replies and display to keep answers in one place." if key == "silent" else ""
+            self.status_banner = (f"{PRESETS[key][0]} is set.{follow_up}", SUCCESS_COLOR)
+            await self.refresh_and_edit(interaction)
+
+        return callback
+
+    def keyword_picker(self) -> Optional[discord.ui.ActionRow]:
+        """A select of the keywords whose rule can be opened (Discord allows 25 options of up to 100 characters)."""
+        options = [discord.SelectOption(label=rule.keyword, value=rule.keyword, description=", ".join(badges)[:100] or "Default rule") for rule, badges in ((r, _badges(r)) for r in self.rules.keywords) if len(rule.keyword) <= 100][:25]
+        if not options:
+            return None
+        select = discord.ui.Select(placeholder="Change how a keyword is counted", options=options)
+
+        async def on_pick(interaction: discord.Interaction) -> None:
+            self.keyword_name = interaction.data["values"][0]
+            self.keyword_page = "match"
+            self.waiting_mode = None
+            self.active_tab = "keyword"
+            self.status_banner = None
+            await self.refresh_and_edit(interaction)
+
+        select.callback = on_pick
+        return discord.ui.ActionRow(select)
+
+    def _populate_keyword_tab(self, container: discord.ui.Container) -> None:
+        rule = self.rules.keyword(self.keyword_name or "")
+        if rule is None:
+            container.add_item(discord.ui.TextDisplay("This keyword isn't tracked any more."))
+            container.add_item(discord.ui.ActionRow(make_button("Back to keywords", discord.ButtonStyle.primary, self._goto("keywords"))))
+            return
+        tabs = [
+            make_button(label, discord.ButtonStyle.primary if key == self.keyword_page else discord.ButtonStyle.secondary, self._keyword_page(key), disabled=key == self.keyword_page)
+            for key, label in KEYWORD_PAGES.items()
+        ]
+        tabs.append(make_button("Back", discord.ButtonStyle.secondary, self._goto("keywords")))
+        container.add_item(discord.ui.ActionRow(*tabs))
+        getattr(self, f"_keyword_{self.keyword_page}")(container, rule)
+
+    def _keyword_page(self, page: str) -> Callback:
+        async def callback(interaction: discord.Interaction) -> None:
+            self.keyword_page = page
+            self.waiting_mode = None
+            self.status_banner = None
+            await self.refresh_and_edit(interaction)
+
+        return callback
+
+    def _mode_select(self, placeholder: str, modes: Dict[str, str], current: str, field: str, rule: KeywordRule, needs_list: Sequence[str] = ()) -> discord.ui.ActionRow:
+        select = discord.ui.Select(placeholder=placeholder, options=[discord.SelectOption(label=label[:100], value=key, default=key == current) for key, label in modes.items()])
+
+        async def on_pick(interaction: discord.Interaction) -> None:
+            value = interaction.data["values"][0]
+            lists = {"channel_mode": rule.channels, "people_mode": rule.roles | rule.users}
+            if value in needs_list and not lists.get(field):
+                # Saved together with the first pick below, since the rule isn't valid without one.
+                self.waiting_mode = {field: value}
+                self.status_banner = ("Now pick below who or where, and it is saved with this choice.", NEUTRAL_COLOR)
+                await self.refresh_and_edit(interaction)
+                return
+            await self._save_rule(interaction, replace(rule, **{field: value}))
+
+        select.callback = on_pick
+        return discord.ui.ActionRow(select)
+
+    def _keyword_match(self, container: discord.ui.Container, rule: KeywordRule) -> None:
+        container.add_item(discord.ui.TextDisplay(
+            f"### {code_span(rule.keyword)}: matching\n**Match** · {MATCH_MODES[rule.match_mode]}\n**Exact case** · {on_off(rule.case_sensitive)}\n-# On, “Bruh” and “bruh” are different.\n"
+            f"**Once per message** · {on_off(rule.once_per_message)}\n-# On, a message counts once however many times it says the keyword."
+        ))
+        container.add_item(self._mode_select("How it matches", MATCH_MODES, rule.match_mode, "match_mode", rule))
+        container.add_item(discord.ui.ActionRow(
+            make_button(f"Exact case: {on_off(rule.case_sensitive)}", discord.ButtonStyle.success if rule.case_sensitive else discord.ButtonStyle.secondary, self._rule_flip(rule, "case_sensitive")),
+            make_button(f"Once per message: {on_off(rule.once_per_message)}", discord.ButtonStyle.success if rule.once_per_message else discord.ButtonStyle.secondary, self._rule_flip(rule, "once_per_message")),
+        ))
+
+    def _rule_flip(self, rule: KeywordRule, field: str) -> Callback:
+        async def callback(interaction: discord.Interaction) -> None:
+            await self._save_rule(interaction, replace(rule, **{field: not getattr(rule, field)}))
+
+        return callback
+
+    def _keyword_channels(self, container: discord.ui.Container, rule: KeywordRule) -> None:
+        mode = (self.waiting_mode or {}).get("channel_mode", rule.channel_mode)
+        listed = ", ".join(f"<#{cid}>" for cid in sorted(rule.channels)) or "none picked"
+        container.add_item(discord.ui.TextDisplay(
+            f"### {code_span(rule.keyword)}: channels\n**Counted** · {CHANNEL_MODES[mode]}\n**Picked** · {listed}\n"
+            "-# “Every channel” and “Only the channels picked” count the keyword even where the server counts nothing else, as long as tracking is on."
+        ))
+        container.add_item(self._mode_select("Where it is counted", CHANNEL_MODES, mode, "channel_mode", rule, needs_list=("only", "exclude")))
+        if mode in ("only", "exclude"):
+            picker = discord.ui.ChannelSelect(placeholder="Channels and categories", channel_types=PICKABLE_CHANNELS, min_values=0, max_values=25, default_values=[discord.Object(id=c) for c in sorted(rule.channels)[:25]])
+
+            async def on_pick(interaction: discord.Interaction) -> None:
+                picked = frozenset(self._selected_ids(interaction))
+                await self._save_rule(interaction, replace(rule, channel_mode=mode, channels=picked))
+
+            picker.callback = on_pick
+            container.add_item(discord.ui.ActionRow(picker))
+
+    def _keyword_people(self, container: discord.ui.Container, rule: KeywordRule) -> None:
+        mode = (self.waiting_mode or {}).get("people_mode", rule.people_mode)
+        container.add_item(discord.ui.TextDisplay(
+            f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Picked** · {len(rule.roles)} role(s), {len(rule.users)} member(s)\n"
+            "-# Members the server ignores are never counted, whatever this says."
+        ))
+        container.add_item(self._mode_select("Whose messages count", PEOPLE_MODES, mode, "people_mode", rule, needs_list=("only", "ignore")))
+        if mode != "everyone":
+            roles = discord.ui.RoleSelect(placeholder="Roles", min_values=0, max_values=25, default_values=[discord.Object(id=r) for r in sorted(rule.roles)[:25]])
+            users = discord.ui.UserSelect(placeholder="Members", min_values=0, max_values=25, default_values=[discord.Object(id=u) for u in sorted(rule.users)[:25]])
+
+            async def on_roles(interaction: discord.Interaction) -> None:
+                await self._save_rule(interaction, replace(rule, people_mode=mode, roles=frozenset(self._selected_ids(interaction))))
+
+            async def on_users(interaction: discord.Interaction) -> None:
+                await self._save_rule(interaction, replace(rule, people_mode=mode, users=frozenset(self._selected_ids(interaction))))
+
+            roles.callback, users.callback = on_roles, on_users
+            container.add_item(discord.ui.ActionRow(roles))
+            container.add_item(discord.ui.ActionRow(users))
+
+    def _keyword_alerts(self, container: discord.ui.Container, rule: KeywordRule) -> None:
+        where = f"<#{rule.alert_channel_id}>" if rule.alert_channel_id else "the channel it was said in"
+        container.add_item(discord.ui.TextDisplay(
+            f"### {code_span(rule.keyword)}: alerts\n**When said** · {ALERT_MODES[rule.alert_mode]}\n**Milestone every** · {rule.alert_step:,} · **Cooldown** · {rule.alert_cooldown}s\n"
+            f"**Posts in** · {where} · **Reaction** · {rule.alert_reaction or 'none'}\n-# Alerts never ping anyone."
+        ))
+        container.add_item(self._mode_select("What happens when it's said", ALERT_MODES, rule.alert_mode, "alert_mode", rule))
+        channel = discord.ui.ChannelSelect(placeholder="Post alerts in (none = where it was said)", channel_types=[discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.voice], min_values=0, max_values=1, default_values=[discord.Object(id=rule.alert_channel_id)] if rule.alert_channel_id else [])
+
+        async def on_channel(interaction: discord.Interaction) -> None:
+            picked = self._selected_ids(interaction)
+            await self._save_rule(interaction, replace(rule, alert_channel_id=picked[0] if picked else 0))
+
+        channel.callback = on_channel
+        container.add_item(discord.ui.ActionRow(channel))
+
+        async def open_details(interaction: discord.Interaction) -> None:
+            await interaction.response.send_modal(AlertModal(self, rule))
+
+        container.add_item(discord.ui.ActionRow(make_button("Milestone, cooldown and reaction…", discord.ButtonStyle.primary, open_details)))
+
+    async def _save_rule(self, interaction: discord.Interaction, rule: KeywordRule) -> None:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        problem = await self.bot.db.save_keyword_rule(self.guild.id, rule)
+        if problem:
+            self.status_banner = (problem, WARNING_COLOR)
+        else:
+            self.waiting_mode = None
+            self.status_banner = (f"Saved how {code_span(rule.keyword)} is counted.", SUCCESS_COLOR)
+        await self.refresh_and_edit(interaction)
+
+    async def _open_swear_jar(self, interaction: discord.Interaction) -> None:
+        """Opens the swear jar's own settings in a new private message, as /swearjar settings does, leaving this menu where it is."""
+        from cogs.swear_jar import JarSettingsView
+
+        cog = self.bot.get_cog("SwearJar")
+        if cog is None:
+            await interaction.response.send_message(view=error_view("The swear jar isn't loaded right now. Try again in a minute."), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        menu = JarSettingsView(cog, self.guild, interaction.user.id)
+        await menu.load_state()
+        menu.build_ui()
+        menu.message = await interaction.followup.send(view=menu, ephemeral=True, wait=True)
+
+    def rules_summary(self) -> str:
+        """One line each for the overview: what's counted, keywords' special rules, replies."""
+        settings = self.rules.settings
+        off = [SETTING_BY_NAME[name].label for name in PAGE_SETTINGS["counted"] if not getattr(settings, name)]
+        counted = "Everything" if not off else ("Nothing" if not settings.counts_anything() else f"Everything but {', '.join(off)}")
+        special = sum(1 for rule in self.rules.keywords if _badges(rule))
+        places = ", ".join(f"<#{cid}>" for cid in sorted(settings.command_channels)[:3]) or "anywhere"
+        replies = f"{'Private' if settings.private_replies else 'Public'}, in {places}"
+        return f"**What's counted:** {counted}\n**Keyword rules:** {special} of {len(self.rules.keywords)} keyword(s) have their own\n**Replies:** {replies}"
+
+
+_badges = rule_badges

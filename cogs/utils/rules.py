@@ -485,6 +485,41 @@ def day_number(moment: Any, utc_offset: int = 0) -> int:
     return local.year * 10000 + local.month * 100 + local.day
 
 
+def format_utc_offset(minutes: int) -> str:
+    """A time zone `minutes` from UTC as people write it: "UTC", "UTC+1", "UTC-5" or "UTC+5:30"."""
+    if not minutes:
+        return "UTC"
+    sign = "+" if minutes > 0 else "-"
+    hours, rest = divmod(abs(minutes), 60)
+    return f"UTC{sign}{hours}:{rest:02d}" if rest else f"UTC{sign}{hours}"
+
+
+UTC_OFFSET_PATTERN = re.compile(r"^(?:utc|gmt)?\s*([+-]?)\s*(\d{1,2})(?:[:.](\d{1,2}))?$", re.IGNORECASE)
+
+
+def parse_utc_offset(text: str) -> int:
+    """Reads a time zone typed as hours from UTC ("+1", "-5", "UTC+5:30", "GMT-3", "0") into minutes, raising ValueError with a plain message when it can't, or when it is outside UTC-12 to UTC+14."""
+    cleaned = text.strip()
+    if cleaned.lower() in ("", "utc", "gmt"):
+        return 0
+    match = UTC_OFFSET_PATTERN.match(cleaned)
+    if not match:
+        raise ValueError("Type the time zone as hours from UTC, like +1, -5 or +5:30.")
+    sign, hours, rest = match.groups()
+    if rest is not None and "." in cleaned:
+        # "+5.5" and "+5.75" are decimal hours.
+        minutes = round(float(f"{hours}.{rest}") * 60)
+    else:
+        if rest is not None and int(rest) >= 60:
+            raise ValueError("Minutes after the colon go up to 59.")
+        minutes = int(hours) * 60 + int(rest or 0)
+    minutes = -minutes if sign == "-" else minutes
+    setting = SETTING_BY_NAME["utc_offset"]
+    if not setting.low <= minutes <= setting.high:
+        raise ValueError("Time zones run from UTC-12 to UTC+14.")
+    return minutes
+
+
 def rule_badges(rule: KeywordRule) -> List[str]:
     """Short plain words for what is different about a keyword's rule (nothing for the default), for lists of keywords."""
     badges: List[str] = []

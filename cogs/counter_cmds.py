@@ -38,6 +38,7 @@ from cogs.utils.components import (
 from cogs.utils import cards, lookup
 from cogs.utils.menus import SectionMenu
 from cogs.utils.rules import TIMEFRAMES
+from cogs.utils.settings_pages import RulesPages
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
 from paginator import ButtonPaginator
 
@@ -49,7 +50,12 @@ _summarize_channels = summarize_channels
 SECTIONS = (
     ("overview", "Overview", "Turn tracking on or off and pick a mode"),
     ("channels", "Channels & Categories", "Choose what to track or ignore"),
-    ("keywords", "Keywords", "Add, edit or remove keywords"),
+    ("keywords", "Keywords", "Add keywords and set how each is counted"),
+    ("counted", "What's Counted", "Words, messages, attachments, emojis, keywords"),
+    ("words", "How Words Are Counted", "Skip links, mentions, emojis, code, short words"),
+    ("who", "Who & Where", "Threads, forums, voice chats, bots, ignored people"),
+    ("display", "Replies & Display", "Private replies, command channels, time zone, global"),
+    ("presets", "Quick Setups", "Keyword tracker, full analytics, silent tracking"),
     ("reset", "Data & Reset Tools", "Reset counts or allow re-analysis"),
 )
 
@@ -131,10 +137,10 @@ class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
         await self.menu_view.refresh_and_edit(interaction)
 
 
-class SettingsMenuView(SectionMenu):
+class SettingsMenuView(RulesPages, SectionMenu):
     """The /settings menu, only usable by the admin who opened it.
 
-    `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids` and its keywords on every redraw. Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
+    `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids`, its keywords and its counting rules (`rules`) on every redraw. The counting-rule pages and each keyword's own page come from `RulesPages` (cogs/utils/settings_pages.py). Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
     """
     sections = SECTIONS
     title = "Settings"
@@ -151,6 +157,7 @@ class SettingsMenuView(SectionMenu):
     async def load_state(self) -> None:
         self.watched_ids, self.ignored_ids = await self.bot.db.get_guild_tracking_config(self.guild.id)
         self.keywords = await self.bot.db.get_keywords(self.guild.id)
+        self.rules = await self.bot.db.get_rules(self.guild.id)
 
     @property
     def is_whole_server(self) -> bool:
@@ -161,7 +168,9 @@ class SettingsMenuView(SectionMenu):
         return bool(self.watched_ids)
 
     def description(self) -> str:
-        return f"Tracking, channels, keywords and resets for **{safe_name(self.guild.name)}**."
+        if self.active_tab == "overview":
+            return f"Tracking, channels, keywords, counting rules and resets for **{safe_name(self.guild.name)}**."
+        return self.breadcrumb()
 
     def _populate_overview_tab(self, container: discord.ui.Container) -> None:
         if not self.is_enabled:
@@ -188,7 +197,7 @@ class SettingsMenuView(SectionMenu):
         container.add_item(
             discord.ui.TextDisplay(
                 f"**Mode:** {mode}\n\n**{scope_title}:** {scope_value}\n\n"
-                f"**Keywords ({len(self.keywords)}):** {keyword_preview}"
+                f"**Keywords ({len(self.keywords)}):** {keyword_preview}\n\n{self.rules_summary()}"
             )
         )
 
@@ -225,7 +234,16 @@ class SettingsMenuView(SectionMenu):
         )
         container.add_item(
             discord.ui.ActionRow(
+                make_button("What's counted", discord.ButtonStyle.primary, self._goto("counted")),
+                make_button("Who & where", discord.ButtonStyle.primary, self._goto("who")),
+                make_button("Replies & display", discord.ButtonStyle.primary, self._goto("display")),
+                make_button("Quick setups", discord.ButtonStyle.primary, self._goto("presets")),
+            )
+        )
+        container.add_item(
+            discord.ui.ActionRow(
                 make_button("Data & resets", discord.ButtonStyle.primary, self._goto("reset")),
+                make_button("Swear jar", discord.ButtonStyle.secondary, self._open_swear_jar),
                 make_button("Turn off tracking", discord.ButtonStyle.danger, self._prompt("disable_server"), disabled=not self.is_enabled),
             )
         )
@@ -303,7 +321,7 @@ class SettingsMenuView(SectionMenu):
             note = "\n-# Your keyword list is over 2,000 characters, so **Edit list** is disabled here to avoid cutting it short. Use Add, Remove, or the web dashboard."
         container.add_item(
             discord.ui.TextDisplay(
-                "### Keywords\nA keyword is counted every time someone says it in a tracked channel.\n\n"
+                "### Keywords\nA keyword is counted every time someone says it in a tracked channel, unless its own rule says otherwise: pick one below to change how it matches, where and whose messages it counts, and its alerts.\n\n"
                 f"**Tracked ({len(self.keywords)}):**\n{listed}{note}"
             )
         )
@@ -317,6 +335,9 @@ class SettingsMenuView(SectionMenu):
                 )
                 remove_select.callback = self._on_keywords_removed
                 container.add_item(discord.ui.ActionRow(remove_select))
+            picker = self.keyword_picker()
+            if picker is not None:
+                container.add_item(picker)
 
         container.add_item(
             discord.ui.ActionRow(
@@ -753,9 +774,9 @@ class Counter_Cmds(commands.Cog):
 
     @app_commands.command(
         name="settings",
-        description="Choose what gets tracked, manage keywords and reset data",
+        description="Choose what gets counted and how, manage keywords and their rules, and reset data",
         extras={
-            "details": "Opens WordCounter's settings privately. Choose how tracking works: the whole server with an ignore list, only the channels and categories you pick, or off. Tracking or ignoring a category covers every channel in it. Add and remove keywords, then use the Data & Reset Tools to reset counts for a member, a channel or both, let a member be re-analyzed from scratch, or reset the whole server. Nothing is counted until you pick channels or turn on whole server mode. Only the person who opened it can press its buttons.",
+            "details": "Opens WordCounter's settings privately. Choose how tracking works: the whole server with an ignore list, only the channels and categories you pick, or off. Tracking or ignoring a category covers every channel in it. Add and remove keywords and open any keyword to set its own rule: how it matches, which channels and whose messages it counts, and its alerts. Turn each kind of count on or off, choose how words are counted, who and where is counted, and how lookups reply (privately, in command channels, the default time frame, the time zone, global numbers), or use a quick setup. Use the Data & Reset Tools to reset counts for a member, a channel or both, let a member be re-analyzed from scratch, or reset the whole server. Nothing is counted until you pick channels or turn on whole server mode. Only the person who opened it can press its buttons.",
             "user_perms": (
                 "Manage Server"
             ),

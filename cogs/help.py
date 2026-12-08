@@ -106,7 +106,11 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
                 "Specific channels counts only the channels and categories you pick.",
             ),
             ("Categories", "Tracking or ignoring a category applies to every channel inside it."),
-            ("Keywords", "Words or phrases to count separately, like an inside joke or a catchphrase."),
+            ("Keywords", "Words or phrases to count separately, like an inside joke or a catchphrase. Pick one to set its own rule: whole word, inside other words or a pattern, exact case, once per message, which channels (even ones nothing else is counted in), whose messages, and a milestone post, a reply or a reaction when it's said."),
+            ("What's counted", "Turn words, messages, files, stickers, links, emojis and keywords on or off one by one, and choose how words are counted: skip links, mentions, custom emojis, code or short words."),
+            ("Who & where", "Count threads, forum posts, voice channel chats, bots and webhooks or not, follow edits and deletes, ignore roles or members, and skip messages that start with another bot's command prefix."),
+            ("Replies & display", "Answer lookups privately, keep public answers in command channels, pick the default time frame and your time zone, show members who left, and choose whether this server shares its totals with the global numbers and offers a Global button."),
+            ("Quick setups", "Keyword tracker, Full analytics or Silent tracking sets several of these in one press."),
             (
                 "Data & Reset Tools",
                 "Reset all counts for a member, a channel or both, re-analyze a member from scratch, or reset the whole server: its stats and settings, its swear jar, or both.",
