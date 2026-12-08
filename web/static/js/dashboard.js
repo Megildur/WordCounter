@@ -207,6 +207,7 @@
       form.reset();
       clearErrors(form);
       showWhen(form);
+      for (const note of form.querySelectorAll("[data-people-cleared]")) note.hidden = true;
     }
     refreshBar();
     toast("Changes discarded.", "success");
@@ -273,9 +274,25 @@
       for (const row of document.querySelectorAll(`${filter.dataset.filter} [data-filter-text]`)) row.hidden = words !== "" && !row.dataset.filterText.includes(words);
     }
   });
+  // Switching a keyword between "only" and "ignore" clears the previous member and role ticks so a left-out member isn't carried into a tracking list.
+  function syncPeopleSwitch(target) {
+    if (target?.name !== "people_mode") return;
+    const part = target.closest("[data-saved-people-mode]");
+    if (!part) return;
+    const saved = part.dataset.savedPeopleMode;
+    const next = target.value;
+    const switching = (saved === "ignore" && next === "only") || (saved === "only" && next === "ignore");
+    const note = part.querySelector("[data-people-cleared]");
+    if (note) note.hidden = !switching;
+    if (switching) {
+      for (const box of part.querySelectorAll('input[name="user"], input[name="role"]')) box.checked = false;
+    }
+  }
+
   document.addEventListener("change", (event) => {
     const form = event.target.closest?.("form");
     if (!form) return;
+    syncPeopleSwitch(event.target);
     showWhen(form);
     if (tracked.has(form)) refreshBar();
   });

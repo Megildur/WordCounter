@@ -334,10 +334,15 @@ class RulesPages:
         async def on_pick(interaction: discord.Interaction) -> None:
             value = interaction.data["values"][0]
             lists = {"channel_mode": rule.channels, "people_mode": rule.roles | rule.users}
-            if value in needs_list and not lists.get(field):
-                # Saved together with the first pick below, since the rule isn't valid without one.
+            switching_people = field == "people_mode" and {rule.people_mode, value} == {"only", "ignore"}
+            if switching_people or (value in needs_list and not lists.get(field)):
+                # Saved together with the first pick below, since the rule isn't valid without one; switching between "only" and "ignore" clears the previous list so left-out members aren't flipped into targets.
                 self.waiting_mode = {field: value}
-                self.status_banner = ("Now pick below who or where, and it is saved with this choice.", NEUTRAL_COLOR)
+                self.status_banner = (
+                    "Switching modes clears the previous list. Now pick below who this applies to, and it is saved with this choice."
+                    if switching_people else "Now pick below who or where, and it is saved with this choice.",
+                    NEUTRAL_COLOR,
+                )
                 await self.refresh_and_edit(interaction)
                 return
             await self._save_rule(interaction, replace(rule, **{field: value}))
@@ -382,20 +387,23 @@ class RulesPages:
 
     def _keyword_people(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         mode = (self.waiting_mode or {}).get("people_mode", rule.people_mode)
+        switching = {rule.people_mode, mode} == {"only", "ignore"}
+        shown_roles = frozenset() if switching else rule.roles
+        shown_users = frozenset() if switching else rule.users
         container.add_item(discord.ui.TextDisplay(
-            f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Picked** · {len(rule.roles)} role(s), {len(rule.users)} member(s)\n"
+            f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Picked** · {len(shown_roles)} role(s), {len(shown_users)} member(s)\n"
             "-# Members the server ignores are never counted, whatever this says. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off its list."
         ))
         container.add_item(self._mode_select("Whose messages count", PEOPLE_MODES, mode, "people_mode", rule, needs_list=("only", "ignore")))
         if mode != "everyone":
-            roles = discord.ui.RoleSelect(placeholder="Roles", min_values=0, max_values=25, default_values=[discord.Object(id=r) for r in sorted(rule.roles)[:25]])
-            users = discord.ui.UserSelect(placeholder="Members", min_values=0, max_values=25, default_values=[discord.Object(id=u) for u in sorted(rule.users)[:25]])
+            roles = discord.ui.RoleSelect(placeholder="Roles", min_values=0, max_values=25, default_values=[discord.Object(id=r) for r in sorted(shown_roles)[:25]])
+            users = discord.ui.UserSelect(placeholder="Members", min_values=0, max_values=25, default_values=[discord.Object(id=u) for u in sorted(shown_users)[:25]])
 
             async def on_roles(interaction: discord.Interaction) -> None:
-                await self._save_rule(interaction, replace(rule, people_mode=mode, roles=frozenset(self._selected_ids(interaction))))
+                await self._save_rule(interaction, replace(rule, people_mode=mode, roles=frozenset(self._selected_ids(interaction)), users=shown_users))
 
             async def on_users(interaction: discord.Interaction) -> None:
-                await self._save_rule(interaction, replace(rule, people_mode=mode, users=frozenset(self._selected_ids(interaction))))
+                await self._save_rule(interaction, replace(rule, people_mode=mode, roles=shown_roles, users=frozenset(self._selected_ids(interaction))))
 
             roles.callback, users.callback = on_roles, on_users
             container.add_item(discord.ui.ActionRow(roles))

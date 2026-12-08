@@ -140,7 +140,7 @@ def picked_roles(guild: discord.Guild, form, field: str, errors: Dict[str, str])
 
 
 def picked_people(guild: discord.Guild, form, kept_field: str, added_field: str, errors: Dict[str, str]) -> List[int]:
-    kept = [user_id for user_id in (whole_number(value) for value in form.getall(kept_field, [])) if user_id]
+    kept = [user_id for user_id in (whole_number(value) for value in form.getall(kept_field, [])) if user_id] if kept_field else []
     added, unknown = find_people(guild, str(form.get(added_field, ""))[:2000])
     people = list(dict.fromkeys([*kept, *added]))
     if unknown:
@@ -254,10 +254,14 @@ def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule
     if typed is not None:
         def ids(field: str) -> List[int]:
             return [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]
+        new_people_mode = typed.get("people_mode", rule.people_mode)
+        switching_people = {rule.people_mode, new_people_mode} == {"only", "ignore"}
         rule = replace(
             rule, match_mode=typed.get("match_mode", rule.match_mode), case_sensitive="case_sensitive" in typed, once_per_message="once_per_message" in typed,
-            channel_mode=typed.get("channel_mode", rule.channel_mode), people_mode=typed.get("people_mode", rule.people_mode), alert_mode=typed.get("alert_mode", rule.alert_mode),
-            channels=frozenset(ids("channel")), roles=frozenset(ids("role")), users=frozenset(ids("user")),
+            channel_mode=typed.get("channel_mode", rule.channel_mode), people_mode=new_people_mode, alert_mode=typed.get("alert_mode", rule.alert_mode),
+            channels=frozenset(ids("channel")),
+            roles=frozenset(ids("role")) - rule.roles if switching_people else frozenset(ids("role")),
+            users=frozenset() if switching_people else frozenset(ids("user")),
         )
     return {
         "rule": rule,
@@ -347,14 +351,26 @@ async def keywords_post(request: web.Request) -> web.Response:
         channel = guild.get_channel(alert_channel)
         if channel is None or channel.type not in ALERT_CHANNEL_TYPES:
             errors["alert_channel"] = "Pick a text channel for the alerts."
+    people_mode = str(form.get("people_mode", ""))
+    switching_people = {current.people_mode, people_mode} == {"only", "ignore"}
+    if people_mode == "everyone":
+        rule_roles = frozenset()
+        rule_users = frozenset()
+    elif switching_people:
+        # Switching between "only" and "ignore" drops the old mode's pre-ticked members and roles so a left-out member can't silently become a tracking target; only newly added members or newly ticked roles count.
+        rule_roles = frozenset(picked_roles(guild, form, "role", errors)) - current.roles
+        rule_users = frozenset(picked_people(guild, form, "", "add_users", errors))
+    else:
+        rule_roles = frozenset(picked_roles(guild, form, "role", errors))
+        rule_users = frozenset(picked_people(guild, form, "user", "add_users", errors))
     rule = replace(
         current,
         match_mode=str(form.get("match_mode", "")), case_sensitive="case_sensitive" in form, once_per_message="once_per_message" in form,
         channel_mode=str(form.get("channel_mode", "")),
         channels=frozenset(picked_channels(guild, form, "channel", True, errors, known=current.channels)),
-        people_mode=str(form.get("people_mode", "")),
-        roles=frozenset(picked_roles(guild, form, "role", errors)),
-        users=frozenset(picked_people(guild, form, "user", "add_users", errors)),
+        people_mode=people_mode,
+        roles=rule_roles,
+        users=rule_users,
         alert_mode=str(form.get("alert_mode", "")),
         alert_step=step if step is not None else current.alert_step,
         alert_cooldown=cooldown if cooldown is not None else current.alert_cooldown,
@@ -363,6 +379,8 @@ async def keywords_post(request: web.Request) -> web.Response:
     )
     if rule.channel_mode == "exclude" and not rule.channels:
         errors["channel"] = "Pick at least one channel or category to leave out, or count it wherever the server counts."
+    if switching_people and not (rule.roles or rule.users) and "add_users" not in errors:
+        errors["add_users"] = "Switching between leaving members out and counting only picked members clears the previous list. Pick at least one role or member and save again."
     if not errors:
         trouble = validate_keyword_rule(rule)
         if trouble:

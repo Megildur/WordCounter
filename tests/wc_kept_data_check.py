@@ -226,6 +226,30 @@ async def kept_data_command(db):
     check(size <= 4000, f"the longest reply fits Discord's 4,000 characters ({size})")
 
 
+async def mode_switches(db, conn):
+    """A kept exclusion on a keyword can never be flipped into an 'only these members' target when a manager changes people_mode."""
+    skip = (await db.get_rules(G)).keyword("skip")
+    assert skip.people_mode == "ignore" and GONE in skip.users
+    # Direct switch from ignore to only carrying GONE is refused at the database layer.
+    problem = await db.save_keyword_rule(G, replace(skip, people_mode="only"))
+    check(problem is not None and "previous member list" in problem, "switching a keyword from ignore to only with the same excluded members is refused")
+    still = (await db.get_rules(G)).keyword("skip")
+    check(still.people_mode == "ignore" and GONE in still.users, "and leaves the keyword's exclusion untouched")
+
+    # Switching from ignore to everyone clears keyword_users immediately so GONE doesn't linger or resurface in a later switch to only.
+    check(await db.save_keyword_rule(G, replace(still, people_mode="everyone")) is None, "switching a keyword from ignore to everyone succeeds")
+    check(not rows(conn, "SELECT 1 FROM keyword_users WHERE guild_id = ? AND keyword = 'skip'", G), "and deletes its keyword_users rows immediately")
+    check((G, "keyword_users", "skip") not in [(e.guild_id, e.table, e.keyword) for e in await db.kept_entries(GONE)], "so /kept_data no longer lists that keyword")
+
+    # Restore skip in G so server_deletion tests G's kept rows as before, and test G3's direct switch to only with a new member.
+    await rule(db, G, "skip", "ignore", [GONE, OTHER])
+    g3_skip = (await db.get_rules(G3)).keyword("skip")
+    check(await db.save_keyword_rule(G3, replace(g3_skip, people_mode="only", users=frozenset({FRESH}))) is None, "switching ignore to only with a different member succeeds")
+    after = (await db.get_rules(G3)).keyword("skip")
+    check(after.people_mode == "only" and after.users == frozenset({FRESH}) and GONE not in after.users, "and never carries the excluded member into the only-list")
+    await rule(db, G3, "skip", "ignore", [GONE, OTHER])
+
+
 async def server_deletion(db, conn):
     deleted = await db.delete_by_id(G)
     check(not deleted.kept and not rows(conn, "SELECT 1 FROM count_ignored_users WHERE guild_id = ?", G) and not rows(conn, "SELECT 1 FROM keyword_users WHERE guild_id = ?", G), "deleting a server's ID deletes all of its lists, kept entries included")
@@ -251,6 +275,7 @@ async def main():
     await owner_commands(db)
     await still_uncounted(db, conn)
     await kept_data_command(db)
+    await mode_switches(db, conn)
     await server_deletion(db, conn)
     documents()
     print(f"wc_kept_data_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")

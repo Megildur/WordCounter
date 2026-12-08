@@ -1752,6 +1752,12 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).keyword(rule.keyword)
         if current is None:
             return f"{rule.keyword} isn't tracked any more."
+        # Leaving a people filter for "everyone" drops its member and role lists so excluded IDs never linger in keyword_users or resurface if the mode later changes to "only".
+        if rule.people_mode == "everyone":
+            rule = replace(rule, roles=frozenset(), users=frozenset())
+        # A member kept on a keyword's "leave out" list (stored_data.KEPT_ROWS) must never be carried straight into an "only these members" list when switching modes.
+        elif current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
+            return "Switching from leaving members out to counting only picked members clears the previous member list. Pick who should count and save again."
         if matching_changed(current, rule):
             rule = replace(rule, rules_at=now_snowflake())
         columns = rule_fields()

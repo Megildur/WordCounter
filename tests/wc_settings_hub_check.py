@@ -192,6 +192,21 @@ async def handlers(db):
     await find(menu, discord.ui.UserSelect, "Members").callback(interaction([444]))
     gg = (await rules()).keyword("gg")
     check(gg.people_mode == "ignore" and gg.users == frozenset({444}), "people mode and members save")
+    # Switching from ignore to only clears the previous list and waits for a new pick so an excluded member can't become a tracking target.
+    await find(menu, discord.ui.Select, "Whose messages count").callback(interaction(["only"]))
+    gg = (await rules()).keyword("gg")
+    user_picker = find(menu, discord.ui.UserSelect, "Members")
+    check(menu.waiting_mode == {"people_mode": "only"} and gg.people_mode == "ignore" and not user_picker.default_values, "switching ignore to only waits and clears pre-picked members")
+    await find(menu, discord.ui.RoleSelect, "Roles").callback(interaction([77]))
+    gg = (await rules()).keyword("gg")
+    check(gg.people_mode == "only" and gg.roles == frozenset({77}) and not gg.users and menu.waiting_mode is None, "picking a role after switching ignore to only drops the old excluded members")
+    # Switching back to ignore waits and clears roles, and switching to everyone drops the lists.
+    await find(menu, discord.ui.Select, "Whose messages count").callback(interaction(["ignore"]))
+    check(menu.waiting_mode == {"people_mode": "ignore"} and not find(menu, discord.ui.RoleSelect, "Roles").default_values, "switching only to ignore waits and clears pre-picked roles")
+    await find(menu, discord.ui.UserSelect, "Members").callback(interaction([444]))
+    await find(menu, discord.ui.Select, "Whose messages count").callback(interaction(["everyone"]))
+    gg = (await rules()).keyword("gg")
+    check(gg.people_mode == "everyone" and not gg.users and not gg.roles, "switching to everyone clears the keyword's member and role lists")
 
     await find(menu, discord.ui.Button, "Alerts").callback(interaction())
     await find(menu, discord.ui.Select, "What happens").callback(interaction(["milestone"]))
