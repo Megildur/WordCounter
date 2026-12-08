@@ -222,6 +222,49 @@ async def settings_panel(db):
     check(not (await db.get_rules(1)).settings.update_notice and "WordCounter has changed a lot" not in text and "won't show again" in text, "Got it hides it for good and says so")
 
 
+async def after_any_command(db, conn):
+    """The note also reaches each member who can manage the server (and so run /analyze_chat) once, privately, after their next command of any kind."""
+    from cogs.counter_cmds import Counter_Cmds, UpdateNoteView
+    conn.execute("INSERT OR IGNORE INTO guild_settings (guild_id, name, value) VALUES (3, 'update_notice', '1')")
+    db.forget_kept()
+    cog = Counter_Cmds(SimpleNamespace(db=db))
+
+    def used(guild_id, user_id, manager=True, name="count", fails=False):
+        inter = SimpleNamespace(
+            guild=SimpleNamespace(id=guild_id), guild_id=guild_id,
+            user=SimpleNamespace(id=user_id, is_timed_out=lambda: False, guild_permissions=SimpleNamespace(manage_guild=manager)),
+            followup=SimpleNamespace(send=AsyncMock(side_effect=discord.HTTPException(SimpleNamespace(status=400, reason="Bad"), "no") if fails else None)),
+        )
+        return inter, SimpleNamespace(qualified_name=name)
+
+    async def note_after(*args, **kwargs):
+        inter, command = used(*args, **kwargs)
+        await cog.on_app_command_completion(inter, command)
+        call = inter.followup.send.call_args
+        return call is not None and call.kwargs.get("ephemeral") is True and isinstance(call.kwargs.get("view"), UpdateNoteView)
+    check(await note_after(3, 30), "a manager's next command of any kind is followed by the note, privately")
+    check(not await note_after(3, 30, name="leaderboard"), "only once per member")
+    check(await note_after(3, 31, name="Message Stats"), "each manager sees it once, after a context menu too")
+    check(not await note_after(3, 32, manager=False), "a member who can't manage the server (or run /analyze_chat) never sees it")
+    check(not await note_after(99, 30), "a server without the note shows nothing")
+    check(not await note_after(3, 33, name="settings") and not await note_after(3, 33), "/settings shows it itself, so it counts as seen")
+    await note_after(3, 34, fails=True)
+    check((3, 34) not in cog.update_note_seen and await note_after(3, 34), "a command that can't take a follow-up leaves it for the next one")
+    view = UpdateNoteView(SimpleNamespace(db=db))
+    shown = text_of(view.children[0])
+    check("WordCounter has changed a lot" in shown and "in `/settings`" in shown and "Only you can see this" in shown, "the note says where Data & resets is")
+    inter, _ = used(3, 35, manager=False)
+    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
+    await buttons(view)["Got it, hide this"].callback(inter)
+    check((await db.get_rules(3)).settings.update_notice and inter.response.send_message.called, "hiding it needs Manage Server")
+    inter, _ = used(3, 35)
+    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
+    inter.edit_original_response = AsyncMock()
+    await buttons(view)["Got it, hide this"].callback(inter)
+    check(not (await db.get_rules(3)).settings.update_notice and "Hidden" in text_of(view.children[0]), "a manager hides it for the whole server")
+    check(not await note_after(3, 36), "after which nobody sees it after a command")
+
+
 async def analysis_days(db):
     scope = A.ChannelScope(SimpleNamespace(threads=[]), {1}, set())
     scope.rules = R.ServerRules(R.GuildRules(utc_offset=-300))
@@ -259,6 +302,7 @@ async def main():
     await old_data(db, conn, added)
     await update_note(db, conn)
     await settings_panel(db)
+    await after_any_command(db, conn)
     await analysis_days(db)
     print(f"wc_upgrade_compat_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)

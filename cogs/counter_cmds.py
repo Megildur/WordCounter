@@ -6,6 +6,7 @@
 from __future__ import annotations
 import asyncio
 import calendar
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import discord
 from discord import app_commands
@@ -789,9 +790,71 @@ class LeaderboardPaginator(ButtonPaginator):
         return callback
 
 
+# The most (server, member) pairs kept as having seen the update note after a command.
+UPDATE_NOTE_SEEN_LIMIT = 20_000
+
+
+class UpdateNoteView(discord.ui.LayoutView):
+    """The update note (rules.UPDATE_NOTE), sent privately after a command, with a button that hides it for the whole server."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        super().__init__(timeout=600)
+        self.bot = bot
+        self.draw()
+
+    def draw(self, done: Optional[str] = None) -> None:
+        self.clear_items()
+        container = discord.ui.Container(accent_colour=BRAND_COLOR)
+        if done:
+            container.add_item(discord.ui.TextDisplay(done))
+        else:
+            container.add_item(discord.ui.TextDisplay(UPDATE_NOTE))
+            container.add_item(discord.ui.TextDisplay("-# Only you can see this. It shows once to each member who can manage this server, until someone hides it."))
+            container.add_item(discord.ui.ActionRow(make_button("Got it, hide this", discord.ButtonStyle.secondary, self._hide)))
+        self.add_item(container)
+
+    async def _hide(self, interaction: discord.Interaction) -> None:
+        reason = manager_check_error(interaction)
+        if reason:
+            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
+            return
+        await interaction.response.defer()
+        await self.bot.db.dismiss_update_notice(interaction.guild.id)
+        self.draw("Hidden. The update note won't show again in this server, here, in /settings or on the website.")
+        self.stop()
+        await interaction.edit_original_response(view=self)
+
+
 class Counter_Cmds(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        # (server, member) pairs that have seen the update note, so each sees it after one command only. Kept in memory: after a restart a member who hasn't hidden it may see it once more.
+        self.update_note_seen: "OrderedDict[Tuple[int, int], None]" = OrderedDict()
+
+    @commands.Cog.listener()
+    async def on_app_command_completion(self, interaction: discord.Interaction, command: Union[app_commands.Command, app_commands.ContextMenu]) -> None:
+        """After any command finishes, sends the update note privately to a member who can manage the server (and so run /analyze_chat), once, while the server still has it. /settings shows the note itself, so using it counts as seen."""
+        if interaction.guild is None or manager_check_error(interaction):
+            return
+        key = (interaction.guild.id, interaction.user.id)
+        if key in self.update_note_seen:
+            return
+        try:
+            rules = await self.bot.db.get_rules(interaction.guild.id)
+        except Exception:
+            return
+        if not rules.settings.update_notice:
+            return
+        self.update_note_seen[key] = None
+        while len(self.update_note_seen) > UPDATE_NOTE_SEEN_LIMIT:
+            self.update_note_seen.popitem(last=False)
+        if command.qualified_name == "settings":
+            return
+        try:
+            await interaction.followup.send(view=UpdateNoteView(self.bot), ephemeral=True)
+        except discord.HTTPException:
+            # A command answered with a form, or whose answer expired, can't take a follow-up; the member gets the note after their next command instead.
+            self.update_note_seen.pop(key, None)
 
     @app_commands.command(
         name="settings",
