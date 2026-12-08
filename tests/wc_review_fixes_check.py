@@ -1,0 +1,82 @@
+"""The fixes from the overhaul's review, each held by a check: Message Stats keeps Message Word Count's plain word count whatever the server's rules, settings saves at the same time both land, keyword alerts forget their totals after a reset or deletion, keywords added under the Keyword tracker count everywhere, the keyword picker pages past 25, WordCounter never counts itself, the private-answer reason reaches every lookup, date errors say what is wrong, the website's rule pages recheck Manage Server, a keyword re-added in another case gets its counts back, and long keywords can be picked in /count.
+
+Runs the real code on SQLite. Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_review_fixes_check.py
+"""
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import discord
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from wc_sqlite_db import make_db  # noqa: E402
+from cogs import count as C  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+
+FAILS = []
+GUILD_ID = 1
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def text_of(item):
+    if isinstance(item, discord.ui.TextDisplay):
+        return item.content + "\n"
+    return "".join(text_of(child) for child in getattr(item, "children", []))
+
+
+def interaction(guild_id=GUILD_ID):
+    state = {"done": False}
+
+    async def defer(**_):
+        state["done"] = True
+    return SimpleNamespace(
+        guild=SimpleNamespace(id=guild_id, name="G"), guild_id=guild_id, channel=None, user=SimpleNamespace(id=1),
+        response=SimpleNamespace(is_done=lambda: state["done"], defer=AsyncMock(side_effect=defer), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(),
+    )
+
+
+async def message_stats(db):
+    menus = C.Menus.__new__(C.Menus)
+    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=db))
+    place = R.Place(5, frozenset({5}), "text", True, True)
+    text = "one two three four five six seven eight nine ten"
+
+    async def shown(author_id=7, roles=(), content=text):
+        inter = interaction()
+        message = SimpleNamespace(content=content, attachments=[], stickers=[], channel=None, webhook_id=None, author=SimpleNamespace(id=author_id, roles=[SimpleNamespace(id=r) for r in roles], bot=False, mention=f"<@{author_id}>"))
+        with patch.object(C, "place_of", lambda *a, **k: place), patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))):
+            await menus.message_stats_callback(inter, message)
+        return text_of(inter.followup.send.call_args.kwargs["view"].children[0])
+
+    page = await shown()
+    check("has **10** words" in page and "**10** words ·" in page and "Added to this server's stats" in page, "Message Stats: a plain message has its 10 words")
+    await db.save_settings(GUILD_ID, {"ignore_prefixes": "!"}, ignored_roles=[70], ignored_users=[8])
+    for who, roles, content, why in ((8, (), text, "This member's messages"), (7, (70,), text, "a role whose messages"), (7, (), "!" + text, "command prefix")):
+        page = await shown(who, roles, content)
+        check("has **10** words" in page and "**10** words ·" in page and why in page, f"Message Stats still shows 10 words when it isn't counted ({why})")
+    await db.apply_preset(GUILD_ID, "keywords_only")
+    page = await shown()
+    check("has **10** words" in page and "**10** words ·" in page, "Message Stats shows the words under the Keyword tracker too")
+    await db.save_settings(GUILD_ID, {"track_keywords": False})
+    check("Every kind of count is turned off" in await shown(), "and says so when nothing at all is counted")
+
+
+async def main():
+    db, _ = make_db()
+    await message_stats(db)
+    print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

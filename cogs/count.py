@@ -36,7 +36,7 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.utils.counting import NOTHING
-from cogs.utils.rules import TIMEFRAMES, Author, Place, ServerRules, not_counted_reason
+from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, not_counted_reason
 
 PER_PAGE = 10
 LookupChannel = Union[discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel, discord.CategoryChannel, discord.Thread]
@@ -307,6 +307,13 @@ class TrackWordView(AuthorOnlyView):
         await interaction.edit_original_response(view=self)
 
 
+def showing_everything(rules: ServerRules) -> ServerRules:
+    """The server's rules with every kind of count on and nobody and nothing left out (ignored roles and members, command prefixes, bots), so Message Stats shows what a message holds even when it isn't counted; its status line says why it isn't. How words are counted stays the server's."""
+    every_count = {setting.name: True for setting in SETTINGS if setting.group == "counted"}
+    settings = replace(rules.settings, **every_count, count_bots=True, count_webhooks=True, ignore_prefixes="", ignored_roles=frozenset(), ignored_users=frozenset())
+    return ServerRules(settings, rules.keywords)
+
+
 class Menus:
     """The right-click menus that look things up: Message Stats and Track a Word on messages, Keyword Counts on members."""
 
@@ -315,7 +322,7 @@ class Menus:
         self.message_stats = app_commands.ContextMenu(
             name="Message Stats",
             callback=self.message_stats_callback,
-            extras={"details": "Right-click a message, then Apps > Message Stats, to see what it counts for here: its words (by the server's word rules), attachments, emojis and the tracked keywords in it, and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix)."},
+            extras={"details": "Right-click a message, then Apps > Message Stats, to see how many words it has, what it holds by the server's rules (words as the server counts them, attachments, emojis and the tracked keywords in it), and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or every kind of count turned off)."},
         )
         self.track_word = app_commands.ContextMenu(
             name="Track a Word",
@@ -346,16 +353,17 @@ class Menus:
         watched, ignored = await bot.db.get_guild_tracking_config(interaction.guild.id)
         place = place_of(interaction.guild, message.channel, watched, ignored)
         author = author_of(message.author, message.webhook_id is not None)
-        # What the message holds by the server's rules, as if it were counted, then whether it is.
-        shown = rules.measure(message.content, len(message.attachments), len(message.stickers), Place(place.channel_id, place.related, "text", True, True), Author(author.user_id, author.role_ids)) or NOTHING
+        # What the message holds by the server's rules, as if it were counted, then whether it is. Its plain word count (every word between spaces) is shown too, as Message Word Count showed it.
+        shown = showing_everything(rules).measure(message.content, len(message.attachments), len(message.stickers), Place(place.channel_id, place.related, "text", True, True), Author(author.user_id, author.role_ids)) or NOTHING
+        written = len((message.content or "").split())
         reason = not_counted_reason(rules, author, message.content, place)
         keywords = "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items())) or "None"
         status = f"Not added to this server's stats: {reason}" if reason else "Added to this server's stats."
         fields = [
-            ("Counts", f"**{shown.words:,}** words · **{shown.attachments:,}** attachments · **{shown.emojis:,}** emojis"),
+            ("By this server's rules", f"**{shown.words:,}** words · **{shown.attachments:,}** attachments · **{shown.emojis:,}** emojis"),
             ("Tracked keywords in it", keywords),
         ]
-        view = create_v2_view("Message stats", f"This message from {message.author.mention}. {status}", fields=fields, footer=why or None, color=BRAND_COLOR)
+        view = create_v2_view("Message stats", f"This message from {message.author.mention} has **{written:,}** words. {status}", fields=fields, footer=why or None, color=BRAND_COLOR)
         await interaction.followup.send(view=view)
 
     async def track_word_callback(self, interaction: discord.Interaction, message: discord.Message) -> None:

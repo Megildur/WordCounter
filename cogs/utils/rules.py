@@ -587,6 +587,8 @@ def not_counted_reason(rules: ServerRules, author: Author, content: str, place: 
         return "Voice channel chats aren't counted here."
     if settings.prefixes() and (content or "").lstrip().startswith(settings.prefixes()):
         return "It starts with a command prefix this server skips."
+    if not settings.counts_anything():
+        return "Every kind of count is turned off in this server."
     if not place.tracked:
         return "This channel isn't counted (only keywords set to reach it are)."
     return ""
