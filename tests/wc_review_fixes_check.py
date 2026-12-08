@@ -197,6 +197,18 @@ def dates():
             check("isn't a date" in str(error), f"{typed} is refused with how to write a date")
 
 
+async def web_rechecks():
+    """Every handler of the website's rule pages refuses a person without Manage Server by itself, even if the guard before it let them through."""
+    os.environ.setdefault("API_TOKEN", "test-bot-token")
+    from web import rules_pages as W
+    handlers = [route.handler for route in W.routes]
+    refused = 0
+    with patch.object(W, "member_access", AsyncMock(return_value=(SimpleNamespace(id=GUILD_ID), None, False))), patch.object(W, "manager_only", lambda request: "refused"):
+        for handler in handlers:
+            refused += await handler(SimpleNamespace(match_info={"guild_id": str(GUILD_ID), "page": "counted"})) == "refused"
+    check(len(handlers) == 8 and refused == 8, f"all {len(handlers)} rule page handlers recheck Manage Server ({refused} refused)")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -206,6 +218,7 @@ async def main():
     await own_messages()
     await private_reasons()
     dates()
+    await web_rechecks()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

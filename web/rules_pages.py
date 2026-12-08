@@ -1,6 +1,6 @@
 """The dashboard's counting-rule pages: What's counted, Who & where and Replies & display (`/rules/{page}`), the keyword rules (`/keywords`), the quick setups (`/presets`), the count lookup (`/count`) and every setting as JSON (`/api/settings`).
 
-They read and save through the same database calls as /settings in Discord (`get_rules`, `save_settings`, `save_keyword_rule`, `apply_preset`), so a change made in one shows in the other at once. `dashboard_guard` has already checked, before any handler here runs, that the person may manage the server (Manage Server, checked live) and, for a POST, its CSRF token. A POST answers the dashboard's script with JSON (each problem next to its field, `json_answer` in web/core.py for the rest) and a browser without the script with a redirect, or with the page again holding what was typed and what was wrong.
+They read and save through the same database calls as /settings in Discord (`get_rules`, `save_settings`, `save_keyword_rule`, `apply_preset`), so a change made in one shows in the other at once. `dashboard_guard` has already checked, before any handler here runs, that the person may manage the server (Manage Server, checked live) and, for a POST, its CSRF token, and each handler checks Manage Server again from `member_access`, as every dashboard page does. A POST answers the dashboard's script with JSON (each problem next to its field, `json_answer` in web/core.py for the rest) and a browser without the script with a redirect, or with the page again holding what was typed and what was wrong.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from cogs.utils.rules import (
 )
 from cogs.utils.server_settings import parse_keywords
 from web.core import post_form, redirect, render, wants_json
-from web.dashboard import channel_groups, channel_label, guild_context, member_access, person, valid_channel, whole_number
+from web.dashboard import channel_groups, channel_label, guild_context, manager_only, member_access, person, valid_channel, whole_number
 
 routes = web.RouteTableDef()
 
@@ -199,14 +199,18 @@ def rules_page(request: web.Request, guild: discord.Guild, rules: ServerRules, p
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|display}")
 async def rules_get(request: web.Request) -> web.Response:
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     rules = await request.app["bot"].db.get_rules(guild.id)
     return rules_page(request, guild, rules, request.match_info["page"])
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|display}")
 async def rules_post(request: web.Request) -> web.Response:
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     page = request.match_info["page"]
     db = request.app["bot"].db
     form = await post_form(request)
@@ -301,14 +305,18 @@ def whole_field(form, name: str, low: int, high: int, label: str, errors: Dict[s
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/keywords")
 async def keywords_get(request: web.Request) -> web.Response:
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     rules = await request.app["bot"].db.get_rules(guild.id)
     return keywords_page(request, guild, rules, request.query.get("keyword"))
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/keywords")
 async def keywords_post(request: web.Request) -> web.Response:
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     db = request.app["bot"].db
     form = await post_form(request)
     action = form.get("action")
@@ -388,14 +396,18 @@ def preset_preview(rules: ServerRules, key: str) -> Dict[str, Any]:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/presets")
 async def presets_get(request: web.Request) -> web.Response:
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     rules = await request.app["bot"].db.get_rules(guild.id)
     return render(request, "server_presets.html", "dashboard", presets=[preset_preview(rules, key) for key in PRESETS], **guild_context(guild, True, "presets"))
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/presets")
 async def presets_post(request: web.Request) -> web.Response:
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     form = await post_form(request)
     key = form.get("preset")
     if key not in PRESETS:
@@ -409,7 +421,9 @@ async def presets_post(request: web.Request) -> web.Response:
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/count")
 async def count_get(request: web.Request) -> web.Response:
     """The website's /count: any stat or keyword, in the whole server, a channel or a category, for everyone or one member, over any time frame, as a total or the top members or channels. Read only, so it is a GET form that works without the script."""
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     bot = request.app["bot"]
     rules = await bot.db.get_rules(guild.id)
     settings = rules.settings
@@ -465,7 +479,9 @@ async def count_get(request: web.Request) -> web.Response:
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/api/settings")
 async def settings_json(request: web.Request) -> web.Response:
     """The server's counting settings, lists and keyword rules, in the shape /settings and these pages read them, for scripts and for checking what is saved."""
-    guild, _, _ = await member_access(request)
+    guild, _, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
     rules = await request.app["bot"].db.get_rules(guild.id)
     settings = rules.settings
     return web.json_response({
