@@ -5,6 +5,7 @@ Shared by `/count`, the context menus and the website, so a lookup gives the sam
 
 from __future__ import annotations
 import calendar
+import re
 import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -89,13 +90,19 @@ def unit(metric: str, count: int) -> str:
     return name[:-1] if count == 1 and name.endswith("s") else name
 
 
+# A typed date: year, month and day (parse_day turns / and . into -).
+DATE_PATTERN = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
+
+
 def parse_day(text: Optional[str]) -> Optional[date]:
-    """Reads a date typed as YYYY-MM-DD (or with / or .). Raises ValueError with a sentence for the person."""
+    """Reads a date typed as YYYY-MM-DD (or with / or ., and the month and day with one digit or two). Raises ValueError with a sentence for the person."""
     if not text:
         return None
-    cleaned = text.strip().replace("/", "-").replace(".", "-")
+    parts = DATE_PATTERN.fullmatch(text.strip().replace("/", "-").replace(".", "-"))
     try:
-        return date.fromisoformat(cleaned)
+        if parts is None:
+            raise ValueError
+        return date(*(int(part) for part in parts.groups()))
     except ValueError:
         raise ValueError(f"“{text[:20]}” isn't a date. Write it as YYYY-MM-DD, like 2026-12-08.") from None
 
@@ -106,7 +113,7 @@ def _months_back(year: int, month: int, back: int) -> Tuple[int, int]:
 
 
 def window(timeframe: str, utc_offset: int = 0, now: Optional[datetime] = None, start: Optional[date] = None, end: Optional[date] = None) -> Window:
-    """The rows a time frame reads, as of `now` in the server's time zone. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. Raises ValueError for an end before its start."""
+    """The rows a time frame reads, as of `now` in the server's time zone. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. Raises ValueError for a start in the future or an end before its start."""
     local = (now or datetime.now(timezone.utc)) + timedelta(minutes=utc_offset)
     today = local.date()
 
@@ -114,6 +121,8 @@ def window(timeframe: str, utc_offset: int = 0, now: Optional[datetime] = None, 
         return value.year * 10000 + value.month * 100 + value.day
 
     if start or end:
+        if start is not None and start > today:
+            raise ValueError(f"The start date, {start:%b %d, %Y}, is in the future.")
         start, end = start or date(2015, 1, 1), min(end or today, today)
         if end < start:
             raise ValueError("The end date is before the start date.")

@@ -177,6 +177,26 @@ async def private_reasons():
     check(not quiet.followup.send.called, "and nothing is sent without one")
 
 
+def dates():
+    """Typed dates: a start in the future says so, week forms aren't dates, one-digit months and days are."""
+    from datetime import date, datetime, timezone
+    from cogs.utils import lookup as L
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    try:
+        L.window("all", now=now, start=date(2027, 1, 1))
+        check(False, "a start date in the future is refused")
+    except ValueError as error:
+        check("is in the future" in str(error), f"a start date in the future says so ({error})")
+    for typed, wanted in (("2026-12-08", date(2026, 12, 8)), ("2026/1/5", date(2026, 1, 5)), ("2026.03.09", date(2026, 3, 9))):
+        check(L.parse_day(typed) == wanted, f"{typed} is a date")
+    for typed in ("2026W501", "20261208", "2026-13-01", "2026-02-30", "yesterday"):
+        try:
+            L.parse_day(typed)
+            check(False, f"{typed} is refused")
+        except ValueError as error:
+            check("isn't a date" in str(error), f"{typed} is refused with how to write a date")
+
+
 async def main():
     db, _ = make_db()
     await message_stats(db)
@@ -185,6 +205,7 @@ async def main():
     await keyword_adds()
     await own_messages()
     await private_reasons()
+    dates()
     print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 
