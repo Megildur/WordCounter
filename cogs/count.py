@@ -377,7 +377,14 @@ class Menus:
         # What the message holds by the server's rules, as if it were counted, then whether it is. Its plain word count (every word between spaces) is shown too, as Message Word Count showed it.
         shown = showing_everything(rules).measure(message.content, len(message.attachments), len(message.stickers), Place(place.channel_id, place.related, "text", True, True), Author(author.user_id, author.role_ids)) or NOTHING
         written = len((message.content or "").split())
-        reason = not_counted_reason(rules, author, message.content, place)
+        is_system = getattr(message, "is_system", None)
+        bot_user = getattr(bot, "user", None)
+        if callable(is_system) and is_system():
+            reason = "System messages aren't counted."
+        elif bot_user is not None and message.author.id == bot_user.id:
+            reason = "WordCounter never counts its own messages."
+        else:
+            reason = not_counted_reason(rules, author, message.content, place)
         keywords = "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items())) or "None"
         status = f"Not added to this server's stats: {reason}" if reason else "Added to this server's stats."
         fields = [

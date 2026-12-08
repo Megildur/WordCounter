@@ -70,6 +70,19 @@ async def message_stats(db):
     check("has **10** words" in page and "**10** words ·" in page, "Message Stats shows the words under the Keyword tracker too")
     await db.save_settings(GUILD_ID, {"track_keywords": False})
     check("Every kind of count is turned off" in await shown(), "and says so when nothing at all is counted")
+    # Message Stats reports WordCounter's own messages (even with count_bots on) and system messages as not counted, matching Counter._context.
+    await db.save_settings(GUILD_ID, {"track_words": True, "count_bots": True})
+    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=db, user=SimpleNamespace(id=999)))
+    inter = interaction()
+    own_msg = SimpleNamespace(content=text, attachments=[], stickers=[], channel=None, webhook_id=None, is_system=lambda: False, author=SimpleNamespace(id=999, roles=[], bot=True, mention="<@999>"))
+    with patch.object(C, "place_of", lambda *a, **k: place), patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))):
+        await menus.message_stats_callback(inter, own_msg)
+    check("WordCounter never counts its own messages" in text_of(inter.followup.send.call_args.kwargs["view"].children[0]), "Message Stats reports WordCounter's own messages as not counted even with count_bots on")
+    inter = interaction()
+    sys_msg = SimpleNamespace(content=text, attachments=[], stickers=[], channel=None, webhook_id=None, is_system=lambda: True, author=SimpleNamespace(id=7, roles=[], bot=False, mention="<@7>"))
+    with patch.object(C, "place_of", lambda *a, **k: place), patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))):
+        await menus.message_stats_callback(inter, sys_msg)
+    check("System messages aren't counted" in text_of(inter.followup.send.call_args.kwargs["view"].children[0]), "Message Stats reports system messages as not counted")
     # KeywordCountsView disables its controls and drops its message reference on timeout.
     kw_view = C.KeywordCountsView(SimpleNamespace(db=db), SimpleNamespace(id=GUILD_ID, name="G"), 1, SimpleNamespace(id=7, mention="<@7>"), 5, 0, "all")
     await kw_view.load()
