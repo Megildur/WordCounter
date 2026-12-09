@@ -195,8 +195,9 @@
     else window.scrollTo(0, scroll);
   }
 
-  async function saveAll() {
+  async function saveAll(except) {
     for (const form of dirtyForms()) {
+      if (form === except) continue;
       if (!form.reportValidity()) return false;
       const reply = await send(form);
       if (!reply.ok) return false;
@@ -220,9 +221,9 @@
   saveButton.addEventListener("click", () => saveAll());
   bar.querySelector("[data-discard]").addEventListener("click", discardAll);
 
-  // The question before leaving a page with unsaved changes: save them and go, throw them away and go, or stay.
+  // The question before unsaved changes would be lost, by leaving the page or by another form's save redrawing it: save them first, throw them away, or stay. `then` goes on after saving or discarding, and `except` is the form about to be sent, which is left to it.
   let dialog = null;
-  function askToLeave(href) {
+  function askFirst(then, saveLabel, except) {
     if (!dialog) {
       dialog = document.createElement("dialog");
       dialog.className = "leave-dialog";
@@ -230,19 +231,26 @@
       dialog.innerHTML = '<form method="dialog"><h2 id="leave-title">Save your changes?</h2><p>You changed settings on this page and haven\'t saved them yet.</p><div class="form-actions"><button class="btn btn--primary" value="save">Save and leave</button><button class="btn btn--danger" value="discard">Discard</button><button class="btn btn--ghost" value="stay">Stay</button></div></form>';
       document.body.append(dialog);
     }
+    dialog.querySelector('[value="save"]').textContent = saveLabel;
     dialog.returnValue = "stay";
     dialog.onclose = async () => {
       const choice = dialog.returnValue;
       if (choice === "save") {
-        if (!(await saveAll())) return;
+        if (!(await saveAll(except))) return;
       } else if (choice !== "discard") {
         return;
       }
-      leaving = true;
-      window.location.assign(href);
+      then();
     };
     dialog.showModal();
     dialog.querySelector('[value="save"]').focus();
+  }
+
+  function askToLeave(href) {
+    askFirst(() => {
+      leaving = true;
+      window.location.assign(href);
+    }, "Save and leave");
   }
 
   // Shows the lists a choice needs (the channels for "Only the channels picked") and hides the rest; without the script they all show.
@@ -266,7 +274,13 @@
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || (form.getAttribute("method") || "").toLowerCase() !== "post" || !mainArea()?.contains(form)) return;
     event.preventDefault();
-    send(form, event.submitter);
+    const submitter = event.submitter;
+    // A save redraws the page in place, which would throw away changes waiting in another form on it (a keyword's rule while a keyword is added), so ask first, as leaving the page does.
+    if (dirtyForms().some((other) => other !== form)) {
+      askFirst(() => send(form, submitter), "Save them first", form);
+      return;
+    }
+    send(form, submitter);
   });
 
   document.addEventListener("input", (event) => {

@@ -151,6 +151,8 @@ async def main() -> None:
         switch_back = source[source.index("function syncPeopleSwitch"):source.index("document.addEventListener(\"change\"")]
         check("box.checked = box.defaultChecked" in switch_back and source.count("delete part.dataset.peopleSwitched") == 2, "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch")
         check('name="people_fresh"' in switch_back and 'marker.remove()' in source, "a switch tells the server its ticks were made after it, and going back or Discard takes that away")
+        submit = source[source.index('document.addEventListener("submit"'):source.index('document.addEventListener("input"')]
+        check("dirtyForms().some((other) => other !== form)" in submit and "askFirst(" in submit and "if (form === except) continue;" in source, "sending one form while another has unsaved changes asks first, since the save redraws the page")
 
         # Manage Server and the CSRF token.
         check((await client.get("/dashboard/1/rules/counted", headers=pleb_h)).status == 403, "a member without Manage Server can't open a rules page")
