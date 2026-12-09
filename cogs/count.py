@@ -7,7 +7,6 @@ Also the lookup menus: Message Stats and Track a Word (staff) on a message, Keyw
 
 from __future__ import annotations
 from dataclasses import replace
-from typing import List, Optional, Union
 
 import discord
 from discord import app_commands
@@ -40,21 +39,21 @@ from cogs.utils.counting import NOTHING
 from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, not_counted_reason
 
 PER_PAGE = 10
-LookupChannel = Union[
-    discord.TextChannel,
-    discord.VoiceChannel,
-    discord.ForumChannel,
-    discord.StageChannel,
-    discord.CategoryChannel,
-    discord.Thread,
-]
+LookupChannel = (
+    discord.TextChannel
+    | discord.VoiceChannel
+    | discord.ForumChannel
+    | discord.StageChannel
+    | discord.CategoryChannel
+    | discord.Thread
+)
 
 
 # The most characters Discord takes in an autocomplete choice's name and value.
 CHOICE_LIMIT = 100
 
 
-def resolve_metric(rules: ServerRules, text: str) -> Optional[str]:
+def resolve_metric(rules: ServerRules, text: str) -> str | None:
     """Turns what was typed or picked into a lookup metric: an autocomplete value as it is, a metric's name, or a tracked keyword in any case. A keyword's autocomplete value is cut to Discord's CHOICE_LIMIT characters, so a cut value stands for the one keyword it starts. None when it is neither, or when a cut value starts more than one keyword."""
     cleaned = (text or "").strip()
     if cleaned in lookup.METRICS or (
@@ -77,7 +76,7 @@ def resolve_metric(rules: ServerRules, text: str) -> Optional[str]:
     return None
 
 
-def effective_channel(guild: discord.Guild, channel: Optional[discord.abc.GuildChannel]) -> Optional[int]:
+def effective_channel(guild: discord.Guild, channel: discord.abc.GuildChannel | None) -> int | None:
     """The channel a lookup for 'this channel' reads: a thread's counts are kept under its parent."""
     if channel is None:
         return None
@@ -96,7 +95,7 @@ class CountView(AuthorOnlyView):
         query: lookup.Query,
         *,
         place_label: str,
-        here_id: Optional[int],
+        here_id: int | None,
         show_global: bool,
         member_label: str = "",
         extra_note: str = "",
@@ -109,9 +108,9 @@ class CountView(AuthorOnlyView):
         self.bot, self.guild, self.query = bot, guild, query
         self.place_label, self.here_id, self.show_global = place_label, here_id, show_global
         self.member_label, self.extra_note, self.include_left = member_label, extra_note, include_left
-        self.result: Optional[lookup.Result] = None
+        self.result: lookup.Result | None = None
         self.page = 0
-        self.message: Optional[discord.Message] = None
+        self.message: discord.Message | None = None
 
     async def load(self) -> None:
         self.result = await lookup.run(self.bot.db, self.query)
@@ -228,7 +227,7 @@ class CountView(AuthorOnlyView):
             )
         self.add_item(container)
 
-    async def _redraw(self, interaction: discord.Interaction, query: Optional[lookup.Query] = None) -> None:
+    async def _redraw(self, interaction: discord.Interaction, query: lookup.Query | None = None) -> None:
         await acknowledge(interaction, "a press on a /count card")
         if query is not None:
             self.query = query
@@ -283,7 +282,7 @@ class CountView(AuthorOnlyView):
 
 async def metric_choices(
     bot: commands.Bot, interaction: discord.Interaction, current: str
-) -> List[app_commands.Choice[str]]:
+) -> list[app_commands.Choice[str]]:
     """Autocomplete for 'what': the four metrics, then the server's keywords, filtered by what has been typed. Discord shows 25 at most."""
     typed = (current or "").casefold()
     choices = [
@@ -315,16 +314,16 @@ class KeywordCountsView(AuthorOnlyView):
         bot: commands.Bot,
         guild: discord.Guild,
         author_id: int,
-        member: Union[discord.Member, discord.User],
-        here_id: Optional[int],
+        member: discord.Member | discord.User,
+        here_id: int | None,
         utc_offset: int,
         timeframe: str,
     ) -> None:
         super().__init__(author_id=author_id, denied_message="Only the person who opened this can change it.")
         self.bot, self.guild, self.member, self.here_id = bot, guild, member, here_id
         self.utc_offset, self.timeframe, self.here = utc_offset, timeframe, False
-        self.message: Optional[discord.Message] = None
-        self.rows: List = []
+        self.message: discord.Message | None = None
+        self.rows: list = []
 
     async def load(self) -> None:
         win = lookup.window(self.timeframe, self.utc_offset)
@@ -410,7 +409,7 @@ class KeywordCountsView(AuthorOnlyView):
             pass
 
 
-def message_words(content: str) -> List[str]:
+def message_words(content: str) -> list[str]:
     """The distinct words of a message a member could start tracking, in order, cleaned of surrounding punctuation, up to Discord's 25 options."""
     seen: dict = {}
     for piece in (content or "").split():
@@ -428,7 +427,7 @@ def message_words(content: str) -> List[str]:
 class TrackWordView(AuthorOnlyView):
     """Pick words from a message to start tracking them as keywords. Only the staff member who opened it can use it, and only while they still have Manage Server."""
 
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, words: List[str]) -> None:
+    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, words: list[str]) -> None:
         super().__init__(author_id=author_id, needs_manager=True)
         self.bot, self.guild = bot, guild
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
@@ -483,7 +482,7 @@ def showing_everything(rules: ServerRules) -> ServerRules:
 class Menus:
     """The right-click menus that look things up: Message Stats and Track a Word on messages, Keyword Counts on members."""
 
-    def __init__(self, cog: "Count") -> None:
+    def __init__(self, cog: Count) -> None:
         self.cog = cog
         self.message_stats = app_commands.ContextMenu(
             name="Message Stats",
@@ -585,7 +584,7 @@ class Menus:
         )
 
     async def keyword_counts_callback(
-        self, interaction: discord.Interaction, member: Union[discord.Member, discord.User]
+        self, interaction: discord.Interaction, member: discord.Member | discord.User
     ) -> None:
         bot = self.cog.bot
         if interaction.guild is None:
@@ -647,14 +646,14 @@ class Count(commands.Cog):
         self,
         interaction: discord.Interaction,
         what: str,
-        channel: Optional[LookupChannel] = None,
-        member: Optional[discord.User] = None,
-        timeframe: Optional[str] = None,
-        start: Optional[str] = None,
-        end: Optional[str] = None,
-        show: Optional[str] = None,
-        scope: Optional[str] = None,
-        private: Optional[bool] = None,
+        channel: LookupChannel | None = None,
+        member: discord.User | None = None,
+        timeframe: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        show: str | None = None,
+        scope: str | None = None,
+        private: bool | None = None,
     ) -> None:
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
@@ -726,7 +725,7 @@ class Count(commands.Cog):
         view.message = await interaction.followup.send(view=view, wait=True)
 
     @count.autocomplete("what")
-    async def _what(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
+    async def _what(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         return await metric_choices(self.bot, interaction, current)
 
 

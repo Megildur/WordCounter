@@ -26,7 +26,7 @@ from cogs.utils import blacklist, expired, resilience, startup  # noqa: E402
 from web import dashboard  # noqa: E402
 
 FAILS = []
-NETWORK = (aiohttp.ServerDisconnectedError(), ConnectionResetError(errno.ECONNRESET, "reset"), asyncio.TimeoutError())
+NETWORK = (aiohttp.ServerDisconnectedError(), ConnectionResetError(errno.ECONNRESET, "reset"), TimeoutError())
 
 
 def check(cond, msg):

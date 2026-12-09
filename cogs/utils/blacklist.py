@@ -6,7 +6,8 @@ Gateway events from them are dropped by `screen`, which MyBot.dispatch calls fir
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Any, Dict, Iterator, Optional, Sequence, Set, Tuple
+from typing import Any
+from collections.abc import Iterator, Sequence
 import discord
 from cogs.utils.components import ERROR_COLOR, create_v2_view
 from cogs.utils.config import SUPPORT_EMAIL, SUPPORT_URL
@@ -22,10 +23,10 @@ USER_TYPES = (discord.user.BaseUser, discord.Member)
 # High-frequency internal or non-actionable gateway events that never need blacklist reflection.
 _SKIP_EVENTS = frozenset({"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing"})
 # Keeps the refusal tasks referenced until they finish, because the event loop only holds weak references to tasks.
-_TASKS: Set[asyncio.Task] = set()
+_TASKS: set[asyncio.Task] = set()
 
 
-def ids(bot: Any) -> Set[int]:
+def ids(bot: Any) -> set[int]:
     """Returns the bot's set of banned user and server ids, creating an empty one if the bot doesn't have it yet."""
     found = getattr(bot, "blacklisted", None)
     if found is None:
@@ -33,7 +34,7 @@ def ids(bot: Any) -> Set[int]:
     return found
 
 
-def _ids_in(value: Any) -> Iterator[Tuple[str, int]]:
+def _ids_in(value: Any) -> Iterator[tuple[str, int]]:
     """Yields (kind, id) for each user or server an event argument refers to: itself, its guild or guild_id, its user_id, author or user, and the author and guild of a message it carries."""
     if isinstance(value, discord.Guild):
         yield SERVER, value.id
@@ -58,7 +59,7 @@ def _ids_in(value: Any) -> Iterator[Tuple[str, int]]:
             yield SERVER, message.guild.id
 
 
-def blocked_by(bot: Any, args: Sequence[Any]) -> Optional[str]:
+def blocked_by(bot: Any, args: Sequence[Any]) -> str | None:
     """Returns SERVER or USER if any event argument is banned, otherwise None. A banned server wins over a banned user. If the check itself fails, the event is let through."""
     blocked = ids(bot)
     if not blocked:
@@ -76,7 +77,7 @@ def blocked_by(bot: Any, args: Sequence[Any]) -> Optional[str]:
         return None
 
 
-def screen(bot: Any, event: str, args: Sequence[Any], kwargs: Dict[str, Any]) -> bool:
+def screen(bot: Any, event: str, args: Sequence[Any], kwargs: dict[str, Any]) -> bool:
     """Returns True if the event is blocked, and MyBot.dispatch then drops it.
 
     When only a user is banned, the listeners of cogs with `acts_on_blacklisted` still get the event, scheduled directly. Only cog listeners are re-sent, not the bot's own handlers.
@@ -94,14 +95,14 @@ def screen(bot: Any, event: str, args: Sequence[Any], kwargs: Dict[str, Any]) ->
     return True
 
 
-def _snowflake(value: Any) -> Optional[int]:
+def _snowflake(value: Any) -> int | None:
     try:
         return int(value)
     except TypeError, ValueError:
         return None
 
 
-def blocked_kind(bot: Any, data: dict) -> Optional[str]:
+def blocked_kind(bot: Any, data: dict) -> str | None:
     """Runs the same check on a raw INTERACTION_CREATE payload, before discord.py builds an Interaction from it. Returns USER, SERVER or None, looking at the user first."""
     blocked = ids(bot)
     if not blocked:

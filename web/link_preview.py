@@ -8,7 +8,7 @@ Discord's rules (docs.discord.com, Link Previews > Component Embeds): the JSON i
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any
 
 from cogs.utils.components import BRAND_COLOR
 from cogs.utils.config import SITE_URL, SUPPORT_URL
@@ -32,15 +32,15 @@ def embed_url(page: str) -> str:
     return SITE_URL + EMBED_PATH.format(page)
 
 
-def _text(content: str) -> Dict[str, Any]:
+def _text(content: str) -> dict[str, Any]:
     return {"type": 10, "content": content}
 
 
-def _link(label: str, url: str) -> Dict[str, Any]:
+def _link(label: str, url: str) -> dict[str, Any]:
     return {"type": 2, "style": 5, "label": label, "url": url}
 
 
-def _header(title: str, lede: str) -> Dict[str, Any]:
+def _header(title: str, lede: str) -> dict[str, Any]:
     """The top of every preview: the title and a short line, with WordCounter's icon beside them."""
     return {
         "type": 9,
@@ -53,11 +53,11 @@ def _header(title: str, lede: str) -> Dict[str, Any]:
     }
 
 
-def _container(*components: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _container(*components: dict[str, Any] | None) -> dict[str, Any]:
     return {"component": {"type": 17, "accent_color": BRAND_COLOR.value, "components": [c for c in components if c]}}
 
 
-def _buttons(*pairs: tuple) -> Dict[str, Any]:
+def _buttons(*pairs: tuple) -> dict[str, Any]:
     return {"type": 1, "components": [_link(label, url) for label, url in pairs]}
 
 
@@ -68,7 +68,7 @@ SUPPORT = ("Support server", SUPPORT_URL)
 DIVIDER = {"type": 14, "divider": True, "spacing": 1}
 
 
-def _gallery(*shots: tuple) -> Dict[str, Any]:
+def _gallery(*shots: tuple) -> dict[str, Any]:
     return {
         "type": 12,
         "items": [
@@ -77,7 +77,7 @@ def _gallery(*shots: tuple) -> Dict[str, Any]:
     }
 
 
-def _payloads() -> Dict[str, Dict[str, Any]]:
+def _payloads() -> dict[str, dict[str, Any]]:
     return {
         "home": _container(
             _header(
@@ -139,12 +139,12 @@ def _payloads() -> Dict[str, Dict[str, Any]]:
     }
 
 
-PAYLOADS: Dict[str, Dict[str, Any]] = _payloads()
+PAYLOADS: dict[str, dict[str, Any]] = _payloads()
 # The bytes each /embed/<page>.json answers with, compact so they stay well under Discord's 3,000.
-BODIES: Dict[str, bytes] = {
+BODIES: dict[str, bytes] = {
     page: json.dumps(payload, separators=(",", ":")).encode() for page, payload in PAYLOADS.items()
 }
 
 
-def body(page: str) -> Optional[bytes]:
+def body(page: str) -> bytes | None:
     return BODIES.get(page)

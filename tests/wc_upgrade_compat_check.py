@@ -11,7 +11,7 @@ import random
 import re
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -119,7 +119,7 @@ def old_database():
         "INSERT INTO keyword_channel (guild_id, channel_id, keyword, user_id, count) VALUES (?, ?, ?, ?, ?)",
         [(1, 5, "bruh", 10, 40), (1, 5, "bruh", 11, 2)],
     )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     conn.execute(
         "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis) VALUES (1, 10, 5, ?, ?, 80, 20, 1, 3)",
         (now.year, now.month),
@@ -618,7 +618,7 @@ async def reanalysis_hides_note(db, conn):
 async def analysis_days(db):
     scope = A.ChannelScope(SimpleNamespace(threads=[]), {1}, set())
     scope.rules = R.ServerRules(R.GuildRules(utc_offset=-300))
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     recent, old = now - timedelta(days=3), now - timedelta(days=D.DAILY_KEEP_DAYS + 5)
     check(
         scope.day_of(recent) == R.day_number(recent, -300) and scope.day_of(old) is None,

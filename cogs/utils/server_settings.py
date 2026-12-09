@@ -1,7 +1,6 @@
 """Constants and small helpers shared by the /settings screens, the swear jar settings and the website dashboard."""
 
 from __future__ import annotations
-from typing import List, Tuple
 import discord
 
 ANALYSIS_BUSY_MESSAGE = "An analysis is running in this server. Try again once it finishes."
@@ -43,13 +42,13 @@ TRACKABLE_CHANNEL_TYPES = [
 ]
 
 
-def parse_keywords(raw: str) -> List[str]:
+def parse_keywords(raw: str) -> list[str]:
     """Splits typed input on commas and new lines, lowercases it and drops repeats, so "Foo" and "foo" are one keyword even though the tables compare text case-sensitively."""
     parts = [part.strip().lower() for line in raw.splitlines() for part in line.split(",") if part.strip()]
     return list(dict.fromkeys(parts))
 
 
-async def analysis_state(bot, guild_id: int) -> Tuple[bool, bool]:
+async def analysis_state(bot, guild_id: int) -> tuple[bool, bool]:
     """Returns (running, busy) for a server's analysis.
 
     `running` is true while an analysis is going in this process. `busy` is also true when an interrupted run is saved and waits to resume.

@@ -9,7 +9,6 @@ import io
 import logging
 import secrets
 import traceback
-from typing import Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -33,7 +32,7 @@ INLINE_TRACEBACK_LIMIT = 3500
 
 
 class TracebackView(LayoutView):
-    def __init__(self, traceback_str: str, file: Optional[discord.File] = None) -> None:
+    def __init__(self, traceback_str: str, file: discord.File | None = None) -> None:
         super().__init__(timeout=None)
         container = Container(accent_colour=NEUTRAL_COLOR)
         if file is None:
@@ -57,7 +56,7 @@ class ErrorDisplayView(AuthorOnlyView):
         title: str,
         description: str,
         traceback_str: str = "",
-        author_id: Optional[int] = None,
+        author_id: int | None = None,
         reference: str = "",
     ) -> None:
         super().__init__(
@@ -117,7 +116,7 @@ async def can_see_details(interaction: discord.Interaction) -> bool:
         return False
 
 
-def format_error_details(error: BaseException, detailed: bool = False) -> Tuple[str, str, str]:
+def format_error_details(error: BaseException, detailed: bool = False) -> tuple[str, str, str]:
     """Returns (title, description, full traceback) for an error.
 
     discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks and Discord API errors get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and message, which can name file paths or the database host.

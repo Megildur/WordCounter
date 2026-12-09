@@ -10,11 +10,12 @@ The server takes a query of at most its max_allowed_packet (16 MB on the host), 
 import decimal
 import re
 from dataclasses import dataclass
-from typing import Any, List, Sequence, Tuple
+from typing import Any
+from collections.abc import Sequence
 
 from asyncmy import errors
 
-Statement = Tuple[str, Sequence[Any]]
+Statement = tuple[str, Sequence[Any]]
 
 # A quarter of the host's 16 MB max_allowed_packet, so a row's estimated size (its repr) can be far off and still fit.
 MAX_BYTES = 4_000_000
@@ -65,7 +66,7 @@ def close_connection(cursor: Any) -> None:
             pass
 
 
-def _one_row(mark: str) -> "re.Pattern[str]":
+def _one_row(mark: str) -> re.Pattern[str]:
     """An INSERT or REPLACE whose one VALUES group is all `mark` placeholders, with what comes after it (ON DUPLICATE KEY UPDATE): the shape asyncmy's executemany folds into one statement."""
     m = re.escape(mark)
     return re.compile(
@@ -87,19 +88,19 @@ class Outcome:
     """One statement's result: rows it changed or found, the rows of a SELECT, and the id an INSERT made."""
 
     rowcount: int
-    rows: List[tuple]
+    rows: list[tuple]
     lastrowid: int
 
 
-def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> List[Statement]:
+def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> list[Statement]:
     """The statements that write `rows` with `sql` (placeholders written as `mark`: MySQL's `%s`, or the `?` the rest of the code writes): multi-row statements of at most about MAX_BYTES each when `sql` is an INSERT of one VALUES group, as executemany sends it, or one statement a row otherwise."""
     rows = [tuple(row) for row in rows]
     match = _ONE_ROW[mark].match(sql)
     if not rows or match is None or mark in match.group(3):
         return [(sql, row) for row in rows]
     head, group, tail = match.groups()
-    statements: List[Statement] = []
-    chunk: List[tuple] = []
+    statements: list[Statement] = []
+    chunk: list[tuple] = []
     size = 0
     for row in rows:
         cost = len(repr(row)) + len(group)
@@ -114,11 +115,11 @@ def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> List
     return statements
 
 
-async def run_many(cursor: Any, statements: Sequence[Statement]) -> List[Outcome]:
+async def run_many(cursor: Any, statements: Sequence[Statement]) -> list[Outcome]:
     """Runs `statements` (in MySQL's `%s` form) in order on `cursor`, in one round trip unless together they pass MAX_BYTES, and returns each one's outcome."""
     if not statements:
         return []
-    queries: List[List[str]] = [[]]
+    queries: list[list[str]] = [[]]
     size = 0
     for sql, args in statements:
         text = cursor.mogrify(sql, None if args is None else tuple(args))

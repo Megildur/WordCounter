@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 from dataclasses import replace
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
+from collections.abc import Iterable, Sequence
 
 import discord
 
@@ -37,7 +38,7 @@ from cogs.utils.rules import (
 from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES
 
 # The settings on each page, in the order shown.
-PAGE_SETTINGS: Dict[str, Sequence[str]] = {
+PAGE_SETTINGS: dict[str, Sequence[str]] = {
     "counted": (
         "track_words",
         "track_messages",
@@ -98,7 +99,7 @@ class TextModal(discord.ui.Modal):
 
 
 class AlertModal(discord.ui.Modal, title="Alert details"):
-    def __init__(self, menu: "RulesPages", rule: KeywordRule) -> None:
+    def __init__(self, menu: RulesPages, rule: KeywordRule) -> None:
         super().__init__()
         self.menu, self.rule = menu, rule
         self.step = discord.ui.TextInput(
@@ -135,12 +136,12 @@ class RulesPages:
 
     # The defaults until `load_state` reads the server's own, so a menu drawn before its first load still shows.
     rules: ServerRules = ServerRules()
-    keyword_name: Optional[str] = None
+    keyword_name: str | None = None
     # The first keyword of the page the keyword selects show (KEYWORDS_PER_SELECT at a time).
     keyword_offset: int = 0
     keyword_page: str = "match"
     # A channel or people mode picked before its list, waiting for the list to be saved with it.
-    waiting_mode: Optional[Dict[str, str]] = None
+    waiting_mode: dict[str, str] | None = None
 
     def breadcrumb(self) -> str:
         names = {key: label for key, label, _ in self.sections}
@@ -158,7 +159,7 @@ class RulesPages:
             lines.append(f"**{setting.label}** · {shown}\n-# {setting.help}")
         return "\n".join(lines)
 
-    def _toggle_rows(self, names: Sequence[str]) -> List[discord.ui.ActionRow]:
+    def _toggle_rows(self, names: Sequence[str]) -> list[discord.ui.ActionRow]:
         settings = self.rules.settings
         buttons = [
             make_button(
@@ -178,7 +179,7 @@ class RulesPages:
         return callback
 
     async def _save(
-        self, interaction: discord.Interaction, changes: Dict[str, Any], done: str, **lists: Iterable[int]
+        self, interaction: discord.Interaction, changes: dict[str, Any], done: str, **lists: Iterable[int]
     ) -> None:
         if not interaction.response.is_done():
             await interaction.response.defer()
@@ -414,13 +415,13 @@ class RulesPages:
 
         return callback
 
-    def keyword_window(self) -> Tuple[int, int]:
+    def keyword_window(self) -> tuple[int, int]:
         """The page of keywords the selects show, as (start, end) indexes, moved back to the first page when the list got shorter."""
         if self.keyword_offset >= len(self.rules.keywords):
             self.keyword_offset = 0
         return self.keyword_offset, self.keyword_offset + KEYWORDS_PER_SELECT
 
-    def keyword_pages(self) -> Optional[discord.ui.ActionRow]:
+    def keyword_pages(self) -> discord.ui.ActionRow | None:
         """Previous and Next for the keyword selects, when the server has more keywords than one select holds."""
         total = len(self.rules.keywords)
         if total <= KEYWORDS_PER_SELECT:
@@ -451,15 +452,15 @@ class RulesPages:
             make_button("Next keywords", discord.ButtonStyle.secondary, move(end), disabled=end >= total),
         )
 
-    def keyword_picker(self) -> Optional[discord.ui.ActionRow]:
+    def keyword_picker(self) -> discord.ui.ActionRow | None:
         """A select of the keywords on the current page whose rule can be opened. Discord allows 25 options and 100 characters a value (which must be unique), so a keyword over 100 characters gets a unique short key mapped back to its full name."""
         start, end = self.keyword_window()
         page = self.rules.keywords[start:end]
         if not page:
             return None
         used_exact = {rule.keyword for rule in page if len(rule.keyword) <= 100}
-        by_value: Dict[str, str] = {}
-        options: List[discord.SelectOption] = []
+        by_value: dict[str, str] = {}
+        options: list[discord.SelectOption] = []
         for index, rule in enumerate(page, start=start):
             candidate = rule.keyword[:100]
             if candidate not in by_value and (len(rule.keyword) <= 100 or candidate not in used_exact):
@@ -523,7 +524,7 @@ class RulesPages:
     def _mode_select(
         self,
         placeholder: str,
-        modes: Dict[str, str],
+        modes: dict[str, str],
         current: str,
         field: str,
         rule: KeywordRule,

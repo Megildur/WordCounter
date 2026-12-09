@@ -18,19 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import (
     Any,
-    AsyncGenerator,
-    Callable,
-    Coroutine,
-    Dict,
-    Iterable,
-    Iterator,
-    List,
-    Mapping,
-    Optional,
-    Set,
-    Tuple,
-    Union,
 )
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
 import aiohttp
 import discord
 from discord import app_commands
@@ -109,7 +98,7 @@ COUNTED_MESSAGE_TYPES = frozenset(
     )
 )
 
-HistoryChannel = Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]
+HistoryChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread
 
 
 RUN_KIND_LABEL = {
@@ -154,7 +143,7 @@ def mention_list(channel_ids: Iterable[int]) -> str:
     return text
 
 
-def can_read(channel: Union[discord.abc.GuildChannel, discord.Thread], me: discord.Member) -> bool:
+def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
     """Returns whether the bot can read the channel's history: View Channel and Read Message History, plus Connect for voice and stage channels."""
     try:
         perms = channel.permissions_for(me)
@@ -183,13 +172,13 @@ class Tally:
 
     def __init__(self) -> None:
         self.words = self.messages = self.attachments = self.emojis = 0
-        self.keywords: Dict[str, int] = defaultdict(int)
-        self.monthly: Dict[Tuple[int, int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
-        self.monthly_keywords: Dict[Tuple[int, str, int, int], int] = defaultdict(int)
-        self.daily: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
-        self.daily_keywords: Dict[Tuple[int, str, int], int] = defaultdict(int)
+        self.keywords: dict[str, int] = defaultdict(int)
+        self.monthly: dict[tuple[int, int, int], list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+        self.monthly_keywords: dict[tuple[int, str, int, int], int] = defaultdict(int)
+        self.daily: dict[tuple[int, int], list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+        self.daily_keywords: dict[tuple[int, str, int], int] = defaultdict(int)
 
-    def add(self, channel_id: int, created_at: datetime, stats: MessageStats, day: Optional[int] = None) -> None:
+    def add(self, channel_id: int, created_at: datetime, stats: MessageStats, day: int | None = None) -> None:
         """Counts one message. `day` (YYYYMMDD in the server's time zone, ChannelScope.day_of) also counts it in the daily breakdown; None leaves it to the months."""
         if stats == NOTHING:
             return
@@ -220,15 +209,15 @@ class Tally:
     @property
     def activity(
         self,
-    ) -> Tuple[
-        Dict[Tuple[int, int, int], List[int]],
-        Dict[Tuple[int, str, int, int], int],
-        Dict[Tuple[int, int], List[int]],
-        Dict[Tuple[int, str, int], int],
+    ) -> tuple[
+        dict[tuple[int, int, int], list[int]],
+        dict[tuple[int, str, int, int], int],
+        dict[tuple[int, int], list[int]],
+        dict[tuple[int, str, int], int],
     ]:
         return self.monthly, self.monthly_keywords, self.daily, self.daily_keywords
 
-    def totals(self) -> Dict[str, Any]:
+    def totals(self) -> dict[str, Any]:
         return {
             "messages": self.messages,
             "words": self.words,
@@ -259,7 +248,7 @@ class Tally:
             self.daily_keywords[key] += count
 
     @classmethod
-    def from_totals(cls, data: Dict[str, Any]) -> Tally:
+    def from_totals(cls, data: dict[str, Any]) -> Tally:
         tally = cls()
         for name in ("messages", "words", "attachments", "emojis"):
             setattr(tally, name, int(data.get(name, 0)))
@@ -290,13 +279,13 @@ class LiveCoverage:
 
     def __init__(
         self,
-        periods: List[Tuple[int, Optional[int]]],
-        resets: Dict[Tuple[int, int], int],
+        periods: list[tuple[int, int | None]],
+        resets: dict[tuple[int, int], int],
         command_cutoff: int,
     ) -> None:
         self.periods = periods
         self.resets = resets
-        self._reset_before: Dict[Tuple[int, int], int] = {}
+        self._reset_before: dict[tuple[int, int], int] = {}
         open_starts = [start for start, end in periods if end is None]
         self.tracking_since = min(open_starts) if open_starts else None
         if self.tracking_since is None:
@@ -339,9 +328,9 @@ class Progress:
     channels_done: int = 0
     channels_total: int = 0
     read: int = 0
-    active: Set[int] = field(default_factory=set)
-    unreadable: List[int] = field(default_factory=list)
-    failed: List[int] = field(default_factory=list)
+    active: set[int] = field(default_factory=set)
+    unreadable: list[int] = field(default_factory=list)
+    failed: list[int] = field(default_factory=list)
     used_history: bool = False
 
     @property
@@ -355,9 +344,9 @@ class ChannelScope:
     def __init__(
         self,
         guild: discord.Guild,
-        watched: Set[int],
-        ignored: Set[int],
-        jar_rules: Optional[Dict[int, str]] = None,
+        watched: set[int],
+        ignored: set[int],
+        jar_rules: dict[int, str] | None = None,
         skip_age_restricted: bool = False,
     ) -> None:
         self.guild = guild
@@ -365,14 +354,14 @@ class ChannelScope:
         self.ignored = ignored
         self.jar_rules = jar_rules
         self.skip_age_restricted = skip_age_restricted
-        self.thread_parents: Dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
-        self._resolved: Dict[int, Optional[int]] = {}
+        self.thread_parents: dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
+        self._resolved: dict[int, int | None] = {}
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
         # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
         self.daily_from = discord.utils.utcnow() - timedelta(days=DAILY_KEEP_DAYS)
 
-    def day_of(self, created_at: datetime) -> Optional[int]:
+    def day_of(self, created_at: datetime) -> int | None:
         """The day a past message is counted under in the daily tables, in the server's time zone, or None when it is older than they keep."""
         if created_at < self.daily_from:
             return None
@@ -384,17 +373,17 @@ class ChannelScope:
         place = Place(place.channel_id, place.related, place.kind, True, True)
         return self.rules.measure(content, files, stickers, place, author) or NOTHING
 
-    def check(self, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> Tuple[bool, int]:
+    def check(self, channel: discord.abc.GuildChannel | discord.Thread) -> tuple[bool, int]:
         if self.jar_rules is not None:
             return self.check_jar(channel)
         return check_channel_with_config(self.guild, channel, self.watched, self.ignored)
 
-    def learn_threads(self, threads: Iterable[Dict[str, Any]]) -> None:
+    def learn_threads(self, threads: Iterable[dict[str, Any]]) -> None:
         for thread in threads:
             if thread.get("id") and thread.get("parent_id"):
                 self.thread_parents[int(thread["id"])] = int(thread["parent_id"])
 
-    def check_jar(self, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> Tuple[bool, int]:
+    def check_jar(self, channel: discord.abc.GuildChannel | discord.Thread) -> tuple[bool, int]:
         return jar_checks(
             self.guild,
             channel,
@@ -405,7 +394,7 @@ class ChannelScope:
             self.thread_parents,
         )
 
-    async def resolve(self, channel_id: int) -> Optional[int]:
+    async def resolve(self, channel_id: int) -> int | None:
         """Returns the channel a search hit is credited to, or None when it isn't tracked. Answers are cached, since a search returns many hits from the same channel."""
         if channel_id in self._resolved:
             return self._resolved[channel_id]
@@ -429,21 +418,21 @@ class StatusMessage:
 
     def __init__(
         self,
-        message: Optional[Union[discord.Message, discord.PartialMessage]],
-        interaction: Optional[discord.Interaction] = None,
+        message: discord.Message | discord.PartialMessage | None,
+        interaction: discord.Interaction | None = None,
     ) -> None:
         self.message = message
         self.interaction = interaction
 
     @property
-    def ids(self) -> Tuple[Optional[int], Optional[int]]:
+    def ids(self) -> tuple[int | None, int | None]:
         if self.message is None:
             return None, None
         return self.message.channel.id, self.message.id
 
     async def show(self, view: discord.ui.LayoutView) -> None:
         """Edits the status message. An HTTP error from the edit is logged, not raised, so a deleted message can't stop an analysis."""
-        error: Optional[Exception] = None
+        error: Exception | None = None
         if self.message is not None:
             try:
                 await self.message.edit(view=view)
@@ -463,7 +452,7 @@ class StatusMessage:
 class WithoutForgotten(Mapping):
     """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it holds the flush lock, which a deletion holds too. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
 
-    def __init__(self, counts: Mapping[int, Any], forgotten: Set[int]) -> None:
+    def __init__(self, counts: Mapping[int, Any], forgotten: set[int]) -> None:
         self.counts, self.forgotten = counts, forgotten
 
     def __getitem__(self, user_id: int) -> Any:
@@ -482,30 +471,30 @@ class CrawlRun:
     `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`, and `restore` undoes that when the write failed before it could be saved. `cursors` maps channel_id to the oldest message read so far in channels still being read, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
     """
 
-    def __init__(self, guild_id: int, record: Dict[str, Any], coverage: LiveCoverage, forgotten: Set[int]) -> None:
+    def __init__(self, guild_id: int, record: dict[str, Any], coverage: LiveCoverage, forgotten: set[int]) -> None:
         state = json.loads(record["totals"] or "{}")
         self.guild_id = guild_id
         self.forgotten = forgotten
         self.kind: str = record["kind"]
-        self.authors: Set[int] = record["members"]
+        self.authors: set[int] = record["members"]
         self.scan_before: int = record["cutoff"]
         self.coverage = coverage
-        self.tallies: Dict[int, Tally] = {}
+        self.tallies: dict[int, Tally] = {}
         self.totals = Tally.from_totals(state)
-        self.credited: Set[int] = set(state.get("credited", []))
-        self.cursors: Dict[int, int] = {
+        self.credited: set[int] = set(state.get("credited", []))
+        self.cursors: dict[int, int] = {
             cid: before for cid, (before, status) in record["channels"].items() if status == "reading" and before
         }
-        self.finished: Dict[int, str] = {
+        self.finished: dict[int, str] = {
             cid: status for cid, (_, status) in record["channels"].items() if status != "reading"
         }
-        self.matcher: Optional[SwearMatcher] = None
-        self.swears: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        self.matcher: SwearMatcher | None = None
+        self.swears: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self.swear_total = int(state.get("swears", 0))
-        self.swear_members: Set[int] = set(state.get("swear_members", []))
+        self.swear_members: set[int] = set(state.get("swear_members", []))
         # What the last flush and flush_swears handed over, with the totals from before them, until `restore` puts them back.
-        self._unsaved: Optional[Tuple[Dict[int, Tally], Tally, Set[int]]] = None
-        self._unsaved_swears: Optional[Tuple[Dict[int, Dict[int, int]], int, Set[int]]] = None
+        self._unsaved: tuple[dict[int, Tally], Tally, set[int]] | None = None
+        self._unsaved_swears: tuple[dict[int, dict[int, int]], int, set[int]] | None = None
 
     @property
     def counts_swears(self) -> bool:
@@ -517,7 +506,7 @@ class CrawlRun:
             # A message counts at most MAX_FINED_PER_MESSAGE swears, the same cap the live swear jar uses.
             self.swears[user_id][channel_id] += min(len(found), MAX_FINED_PER_MESSAGE)
 
-    def flush_swears(self) -> Dict[int, Dict[int, int]]:
+    def flush_swears(self) -> dict[int, dict[int, int]]:
         flushed, self.swears = self.swears, defaultdict(lambda: defaultdict(int))
         self._unsaved_swears = (flushed, self.swear_total, set(self.swear_members))
         for user_id, channels in flushed.items():
@@ -525,7 +514,7 @@ class CrawlRun:
             self.swear_members.add(user_id)
         return {user_id: dict(channels) for user_id, channels in flushed.items()}
 
-    def live_swears(self) -> Tuple[int, int]:
+    def live_swears(self) -> tuple[int, int]:
         pending = {user_id: sum(channels.values()) for user_id, channels in self.swears.items()}
         return self.swear_total + sum(pending.values()), len(self.swear_members | set(pending))
 
@@ -535,7 +524,7 @@ class CrawlRun:
             tally = self.tallies[user_id] = Tally()
         return tally
 
-    def flush(self) -> Dict[int, Any]:
+    def flush(self) -> dict[int, Any]:
         """Hands over the counts not saved yet as {user_id: activity} and folds them into `totals`, so `state()` taken afterwards includes them. Members with no counted message are left out."""
         flushed, self.tallies = self.tallies, {}
         self._unsaved = (flushed, self.totals, set(self.credited))
@@ -582,10 +571,10 @@ class AnalyzeConfirmView(AuthorOnlyView):
         self,
         cog: AnalyzeChat,
         author_id: int,
-        keywords: List[str],
+        keywords: list[str],
         coverage: LiveCoverage,
         *,
-        target: Optional[discord.Member] = None,
+        target: discord.Member | None = None,
         pending: int = 0,
         already_done: int = 0,
         swears: bool = False,
@@ -599,7 +588,7 @@ class AnalyzeConfirmView(AuthorOnlyView):
         self.cog = cog
         self.target = target
         self.swears = swears
-        self.message: Optional[discord.Message] = None
+        self.message: discord.Message | None = None
 
         if keywords:
             keyword_text = ", ".join(code_span(k) for k in keywords[:LIST_LIMIT])
@@ -730,9 +719,9 @@ class AnalyzeChat(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         # Servers with an analysis running in this process, whether it is searching or reading history. Other cogs read it through server_settings.analysis_state.
-        self.running_guilds: Set[int] = set()
+        self.running_guilds: set[int] = set()
         # IDs whose stored data the owner deleted, or who were banned, while an analysis was running. Only kept until the last running analysis ends (`_finished`), because a later one starts from the database, where they are gone.
-        self.forgotten: Set[int] = set()
+        self.forgotten: set[int] = set()
         # Search requests from every server go through one lock and one clock, so they stay SEARCH_INTERVAL apart.
         self.search_lock = asyncio.Lock()
         self.last_search = 0.0
@@ -740,7 +729,7 @@ class AnalyzeChat(commands.Cog):
         # on_ready can fire again after a reconnect, and start-up must only run once.
         self._started_up = False
         # References to background tasks, because asyncio only keeps weak ones and could drop a task mid-run.
-        self._tasks: Set[asyncio.Task] = set()
+        self._tasks: set[asyncio.Task] = set()
         self._closed = False
 
     async def cog_load(self) -> None:
@@ -852,7 +841,7 @@ class AnalyzeChat(commands.Cog):
         finally:
             self._finished(guild.id)
 
-    async def _blocked_reason(self, interaction: discord.Interaction) -> Optional[str]:
+    async def _blocked_reason(self, interaction: discord.Interaction) -> str | None:
         """Returns why the command can't run (not a manager, tracking is off, or an analysis is already running), or None when it can."""
         reason = manager_check_error(interaction)
         if reason:
@@ -880,7 +869,7 @@ class AnalyzeChat(commands.Cog):
         return await interaction.original_response()
 
     @tracked
-    async def _resume_interrupted(self, interaction: discord.Interaction, expected_kind: Optional[str] = None) -> bool:
+    async def _resume_interrupted(self, interaction: discord.Interaction, expected_kind: str | None = None) -> bool:
         """Every command calls this after its checks and before starting a run. When a run was interrupted in this server it is continued here if it matches `expected_kind`, or explained without starting a conflicting run."""
         if not self._reserve(interaction.guild.id):
             await private_followup(
@@ -923,20 +912,20 @@ class AnalyzeChat(commands.Cog):
             if not resumed:
                 self._finished(interaction.guild.id)
 
-    async def _pending_members(self, guild: discord.Guild) -> Tuple[List[discord.Member], int]:
+    async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
         """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
         if not guild.chunked:
             try:
                 await guild.chunk()
-            except (discord.ClientException, asyncio.TimeoutError) as error:
+            except (TimeoutError, discord.ClientException) as error:
                 log.warning("Could not load the member list for guild %s: %s", guild.id, error)
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
         humans = [member for member in guild.members if not member.bot and member.id not in self.bot.blacklisted]
         pending = [member for member in humans if member.id not in analyzed]
         return pending, len(humans) - len(pending)
 
-    async def _load_scope(self, guild: discord.Guild) -> Tuple[ChannelScope, List[str]]:
+    async def _load_scope(self, guild: discord.Guild) -> tuple[ChannelScope, list[str]]:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
         scope = ChannelScope(guild, watched, ignored)
         scope.rules = await self.bot.db.get_rules(guild.id)
@@ -955,7 +944,7 @@ class AnalyzeChat(commands.Cog):
     @contextlib.asynccontextmanager
     async def _live_status(
         self, status: StatusMessage, render: Callable[[], discord.ui.LayoutView]
-    ) -> AsyncGenerator[None, None]:
+    ) -> AsyncGenerator[None]:
         """Edits the progress message every PROGRESS_INTERVAL seconds while the block runs. `render` builds a fresh view each time. The refresh task is stopped however the block ends."""
 
         async def refresh() -> None:
@@ -971,7 +960,7 @@ class AnalyzeChat(commands.Cog):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def _search(self, guild_id: int, author_id: int, before: int, progress: Progress) -> Dict[str, Any]:
+    async def _search(self, guild_id: int, author_id: int, before: int, progress: Progress) -> dict[str, Any]:
         """Asks Discord's message search for one page of a member's messages older than the snowflake `before`, newest first, and returns the response. It raises SearchUnavailable when the request is rejected, keeps failing, or the search index isn't ready."""
         # discord.py has no method for searching a server's messages, so the request is made by hand through its HTTP client.
         route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=guild_id)
@@ -1025,10 +1014,10 @@ class AnalyzeChat(commands.Cog):
             await asyncio.sleep(delay)
 
     @staticmethod
-    def _author_hits(data: Dict[str, Any], author_id: int, before: int) -> Dict[int, Dict[str, Any]]:
+    def _author_hits(data: dict[str, Any], author_id: int, before: int) -> dict[int, dict[str, Any]]:
         """Returns {message_id: payload} for the real hits in a search response that were written by `author_id` and are older than `before`."""
         author = str(author_id)
-        hits: Dict[int, Dict[str, Any]] = {}
+        hits: dict[int, dict[str, Any]] = {}
         # Each group can hold context messages around a hit, and those are marked hit False.
         for group in data.get("messages") or []:
             for payload in group:
@@ -1044,13 +1033,13 @@ class AnalyzeChat(commands.Cog):
         guild: discord.Guild,
         author_id: int,
         before: int,
-        seen: Set[int],
+        seen: set[int],
         tally: Tally,
         coverage: LiveCoverage,
         scope: ChannelScope,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
-    ) -> Tuple[Dict[int, Dict[str, Any]], int]:
+    ) -> tuple[dict[int, dict[str, Any]], int]:
         """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
         if author_id in self.forgotten or self._guild_blocked(guild.id):
             raise AnalysisCancelled()
@@ -1090,14 +1079,14 @@ class AnalyzeChat(commands.Cog):
         coverage: LiveCoverage,
         tally: Tally,
         scope: ChannelScope,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
     ) -> None:
         """Counts one member's past messages with search, paging back from `coverage.scan_before`. A page that comes back short while the search's total says more exist is searched again, up to SEARCH_RECHECKS more passes and MAX_RECHECK_WINDOWS per sweep. An empty page is searched again only when at least a page's worth is missing: a spurious empty page partway back leaves that much uncounted, while a total that is merely a little high would cost two more searches for nothing."""
-        seen: Set[int] = set()
+        seen: set[int] = set()
         starts = [coverage.scan_before]
         for sweep in range(1 + SEARCH_RECHECKS):
-            short_windows: List[int] = []
+            short_windows: list[int] = []
             for cursor in starts:
                 while True:
                     hits, new = await self._search_window(
@@ -1122,13 +1111,13 @@ class AnalyzeChat(commands.Cog):
 
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
-    ) -> List[HistoryChannel]:
+    ) -> list[HistoryChannel]:
         """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`."""
         me = guild.me
         if me is None:
             return []
-        targets: List[HistoryChannel] = []
-        parents: List[Union[discord.TextChannel, discord.ForumChannel]] = []
+        targets: list[HistoryChannel] = []
+        parents: list[discord.TextChannel | discord.ForumChannel] = []
         for channel in guild.channels:
             if not isinstance(channel, TRACKABLE_TYPES) or not scope.check(channel)[0]:
                 continue
@@ -1141,14 +1130,14 @@ class AnalyzeChat(commands.Cog):
                 parents.append(channel)
 
         # The cache only has threads the bot has seen, so ask Discord for the active ones too. Archived threads are listed per channel below.
-        threads: Dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
+        threads: dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
         try:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
         except DISCORD_REST_ERRORS as error:
             log.warning("Could not list active threads in guild %s: %s", guild.id, error)
 
         for parent in parents:
-            listings: List[Dict[str, bool]] = [{}]
+            listings: list[dict[str, bool]] = [{}]
             if isinstance(parent, discord.TextChannel):
                 # Private archived threads are only all listed with Manage Threads. Without it Discord lists the ones the bot has joined.
                 listings.append({"private": True, "joined": not parent.permissions_for(me).manage_threads})
@@ -1166,7 +1155,7 @@ class AnalyzeChat(commands.Cog):
         self,
         channel: HistoryChannel,
         run: CrawlRun,
-        keywords: List[str],
+        keywords: list[str],
         scope: ChannelScope,
         progress: Progress,
     ) -> None:
@@ -1174,13 +1163,13 @@ class AnalyzeChat(commands.Cog):
         # Threads are credited to their parent channel.
         effective_id = scope.check(channel)[1]
         before: discord.abc.Snowflake = discord.Object(id=run.cursors.get(channel.id, run.scan_before))
-        outcome: Optional[str] = None
+        outcome: str | None = None
         async with self.crawl_slots:
             progress.active.add(channel.id)
             try:
                 attempt = 0
                 wait = CRAWL_RETRY_SECONDS
-                failing_since: Optional[float] = None
+                failing_since: float | None = None
                 while True:
                     attempt += 1
                     started_from = before.id
@@ -1311,7 +1300,7 @@ class AnalyzeChat(commands.Cog):
         guild: discord.Guild,
         run: CrawlRun,
         scope: ChannelScope,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
     ) -> None:
         """Reads every target channel and thread in parallel and saves a checkpoint every CHECKPOINT_INTERVAL seconds until they are all done. The caller makes the final write."""
@@ -1351,13 +1340,13 @@ class AnalyzeChat(commands.Cog):
         self,
         guild: discord.Guild,
         kind: str,
-        authors: Set[int],
+        authors: set[int],
         totals: Tally,
         credited: int,
         progress: Progress,
-        swears: Optional[Tuple[int, int]] = None,
+        swears: tuple[int, int] | None = None,
     ) -> discord.ui.LayoutView:
-        lines: List[str] = []
+        lines: list[str] = []
         thumbnail = None
         if kind == "member":
             member_id = next(iter(authors))
@@ -1397,12 +1386,12 @@ class AnalyzeChat(commands.Cog):
         self,
         guild: discord.Guild,
         kind: str,
-        authors: Set[int],
+        authors: set[int],
         totals: Tally,
         credited: int,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
-        swears: Optional[Tuple[int, int]] = None,
+        swears: tuple[int, int] | None = None,
     ) -> discord.ui.LayoutView:
         thumbnail = None
         if swears is not None:

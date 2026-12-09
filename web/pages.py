@@ -5,7 +5,7 @@ The home page, command reference, terms, privacy policy, invite and support redi
 
 from __future__ import annotations
 import logging
-from typing import Any, Dict, List
+from typing import Any
 from urllib.parse import parse_qs
 from aiohttp import web
 from discord import AppCommandOptionType, AppCommandType, app_commands
@@ -73,13 +73,13 @@ def works_anywhere(*items) -> bool:
     return False
 
 
-def extras_of(item) -> Dict[str, str]:
+def extras_of(item) -> dict[str, str]:
     """Returns the 'details', 'user_perms' and 'bot_perms' text the /commands page shows, taken from a command's `extras` and empty when not set."""
     extras = getattr(item, "extras", None) or {}
     return {key: str(extras.get(key) or "") for key in ("details", "user_perms", "bot_perms")}
 
 
-def command_reference(bot) -> Dict[str, List[Dict[str, Any]]]:
+def command_reference(bot) -> dict[str, list[dict[str, Any]]]:
     """Builds the /commands data from the live command tree: slash commands (subcommands included, groups skipped) and the right-click menus. A command is manager-only when it or its root group requires Manage Server."""
     slash = []
     for command in bot.tree.walk_commands():
@@ -126,13 +126,13 @@ def command_reference(bot) -> Dict[str, List[Dict[str, Any]]]:
     return {"slash": sorted(slash, key=lambda item: item["name"]), "apps": apps}
 
 
-def command_filters(request: web.Request, reference: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+def command_filters(request: web.Request, reference: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     """Applies the search, group and "works anywhere" filters from the query string and returns what the template needs, counts included. The filtering happens here on the server, since the page has no JavaScript."""
     everything = reference["slash"] + reference["apps"]
     query = request.query.get("q", "").strip()[:80]
     wanted = request.query.get("module", "")
     anywhere = request.query.get("anywhere") == "1"
-    modules: Dict[str, Dict[str, Any]] = {}
+    modules: dict[str, dict[str, Any]] = {}
     for item in everything:
         entry = modules.setdefault(item["module_key"], {"key": item["module_key"], "name": item["module"], "count": 0})
         entry["count"] += 1
@@ -140,7 +140,7 @@ def command_filters(request: web.Request, reference: Dict[str, List[Dict[str, An
         wanted = ""
     needle = query.casefold()
 
-    def shown(item: Dict[str, Any]) -> bool:
+    def shown(item: dict[str, Any]) -> bool:
         if wanted and item["module_key"] != wanted:
             return False
         if anywhere and item["reach"] != "anywhere":

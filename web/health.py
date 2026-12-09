@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Optional
+from typing import Any
 from aiohttp import web
 
 log = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ class HealthCheck:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
-        self._checked_at: Optional[float] = None
+        self._checked_at: float | None = None
         self._database_ok = False
 
     async def _probe(self, bot: Any) -> None:

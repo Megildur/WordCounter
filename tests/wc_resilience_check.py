@@ -85,7 +85,7 @@ def classification():
         "aiohttp 503": aiohttp.ClientResponseError(SimpleNamespace(real_url="x"), (), status=503),
         "ConnectionResetError": ConnectionResetError(errno.ECONNRESET, "reset"),
         "TimeoutError": TimeoutError(),
-        "asyncio.TimeoutError": asyncio.TimeoutError(),
+        "asyncio.TimeoutError": TimeoutError(),
         "socket.gaierror (DNS)": socket.gaierror(-3, "Temporary failure in name resolution"),
         "OSError ENETUNREACH": OSError(errno.ENETUNREACH, "Network is unreachable"),
         "a plain OSError with no errno": OSError("Connect call failed"),

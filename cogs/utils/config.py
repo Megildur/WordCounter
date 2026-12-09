@@ -6,7 +6,6 @@ import logging
 import math
 import os
 from logging.handlers import TimedRotatingFileHandler
-from typing import List, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -23,7 +22,7 @@ SUPPORT_URL = _env("BOT_SERVER", "https://discord.gg/prUsgFHvRS")
 SUPPORT_EMAIL = _env("SUPPORT_EMAIL", "support@wordcounter.dev")
 WEBHOOK_URL = _env("BOT_WEBHOOK_URL")
 # The servers where the owner commands exist, from a comma-separated list. Parts that aren't numbers are ignored.
-ALLOWED_GUILD_IDS: List[int] = [
+ALLOWED_GUILD_IDS: list[int] = [
     int(part) for part in os.getenv("ALLOWED_GUILDS", "").replace(" ", "").split(",") if part.isdigit()
 ]
 
@@ -94,11 +93,11 @@ def daily_log_handler(filename: str) -> logging.Handler:
     return TimedRotatingFileHandler(filename, when="midnight", backupCount=LOG_RETENTION_DAYS - 1, encoding="utf-8")
 
 
-def invite_url(client_id: Optional[int] = None) -> str:
+def invite_url(client_id: int | None = None) -> str:
     """The bot's invite link with the permissions it needs. Uses DEFAULT_CLIENT_ID when no ID is passed."""
     return f"https://discord.com/oauth2/authorize?client_id={client_id or DEFAULT_CLIENT_ID}&permissions={INVITE_PERMISSIONS}&scope=bot+applications.commands&integration_type=0"
 
 
-def guild_invite_url(guild_id: int, client_id: Optional[int] = None) -> str:
+def guild_invite_url(guild_id: int, client_id: int | None = None) -> str:
     """The invite link with one server already picked and locked. Discord only honours guild_id when the link asks for the bot scope, which is why it is built on `invite_url` and not on a custom link."""
     return f"{invite_url(client_id)}&guild_id={int(guild_id)}&disable_guild_select=true"

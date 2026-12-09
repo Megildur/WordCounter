@@ -8,7 +8,7 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
-from typing import Dict, Mapping, Optional, Set, Tuple
+from collections.abc import Mapping
 
 import discord
 
@@ -27,11 +27,11 @@ class KeywordAlerts:
     def __init__(self, bot: discord.Client) -> None:
         self.bot = bot
         # (server, keyword) to (time read, total, the server's counts_version when it was read).
-        self.totals: "OrderedDict[Tuple[int, str], Tuple[float, int, Tuple[int, int]]]" = OrderedDict()
-        self.last_reply: "OrderedDict[Tuple[int, str], float]" = OrderedDict()
-        self.tasks: Set[asyncio.Task] = set()
+        self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int]]] = OrderedDict()
+        self.last_reply: OrderedDict[tuple[int, str], float] = OrderedDict()
+        self.tasks: set[asyncio.Task] = set()
         # One lock per server and keyword, so two messages heard together add to the total one after the other.
-        self.locks: Dict[Tuple[int, str], asyncio.Lock] = {}
+        self.locks: dict[tuple[int, str], asyncio.Lock] = {}
 
     def heard(self, message: discord.Message, rules: ServerRules, hits: Mapping[str, int]) -> None:
         """Starts the alerts for the keywords a new message counted, if any keyword has one."""
@@ -46,7 +46,7 @@ class KeywordAlerts:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    def forget(self, guild_id: Optional[int] = None) -> None:
+    def forget(self, guild_id: int | None = None) -> None:
         """Drops kept totals (for one server, or all), so the next milestone reads the database again. A reset or a deletion needs no call: `_total` sees the server's counts_version change."""
         for key in [key for key in self.totals if guild_id is None or key[0] == guild_id]:
             del self.totals[key]
@@ -60,7 +60,7 @@ class KeywordAlerts:
             except Exception as error:
                 log.warning("A keyword alert failed in one server: %s", type(error).__name__)
 
-    async def _total(self, guild_id: int, rule: KeywordRule, hits: int) -> Tuple[int, int]:
+    async def _total(self, guild_id: int, rule: KeywordRule, hits: int) -> tuple[int, int]:
         """Returns (total before this message, total after it)."""
         key = (guild_id, rule.keyword)
         lock = self.locks.setdefault(key, asyncio.Lock())

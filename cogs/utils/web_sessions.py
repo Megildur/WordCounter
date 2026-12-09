@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from cogs.utils.mysql import TABLE_OPTIONS
 
 # user_id is an integer `_id` column, so /owner export_data and delete_data find these rows like any other.
@@ -52,7 +52,7 @@ class WebSessionQueries:
         now = int(time.time())
         last_prune = getattr(self, "_last_expired_prune", 0.0)
         should_prune = now - last_prune >= EXPIRED_PRUNE_SECONDS
-        statements: List[Tuple[str, Tuple[Any, ...]]] = []
+        statements: list[tuple[str, tuple[Any, ...]]] = []
         if should_prune:
             statements.append(("DELETE FROM web_sessions WHERE expires < ? LIMIT ?", (now, EXPIRED_BATCH)))
         row = (token_hash, user_id, now, now + lifetime)
@@ -76,7 +76,7 @@ class WebSessionQueries:
         # A session that was dropped by the last statement is no longer alive, so nothing in memory may still say it is.
         self.forget_web_sessions(user_id)
 
-    async def web_session_user(self, token_hash: str) -> Optional[int]:
+    async def web_session_user(self, token_hash: str) -> int | None:
         """Returns the user ID a session belongs to, or None when it doesn't exist or has ended. Raises when the database can't be read, and the caller decides what that means."""
         now = time.monotonic()
         kept = self._web_kept.get(token_hash)
@@ -116,7 +116,7 @@ class WebSessionQueries:
         await self._write([("DELETE FROM web_sessions WHERE user_id = ?", [(user_id,)])])
         self.forget_web_sessions(user_id)
 
-    def forget_web_sessions(self, user_id: Optional[int] = None) -> None:
+    def forget_web_sessions(self, user_id: int | None = None) -> None:
         """Drops what is kept in memory about sessions and server lists, for one person or for everyone, so a login doesn't outlive the rows `delete_by_id` or a ban removed."""
         self._web_epoch += 1
         self.forget_web_servers(user_id)
@@ -133,7 +133,7 @@ class WebSessionQueries:
             if len(kept) != len(servers):
                 self._web_servers[user_id] = (stamp, kept, timer)
 
-    def remember_web_servers(self, user_id: int, servers: List[Dict[str, Any]]) -> None:
+    def remember_web_servers(self, user_id: int, servers: list[dict[str, Any]]) -> None:
         """Keeps the servers `user_id` owns or manages (what `auth.managed_servers` returns) for SERVERS_SECONDS, and drops them when the time is up even if nobody opens the dashboard again, since the Privacy Policy says an hour. Only the dashboard's "Add WordCounter" list reads it: it decides nothing about who may open or change a server."""
         self.forget_web_servers(user_id)
         while len(self._web_servers) >= SERVERS_LIMIT:
@@ -152,7 +152,7 @@ class WebSessionQueries:
         if kept is not None and kept[0] == stamp:
             del self._web_servers[user_id]
 
-    def web_servers(self, user_id: int) -> Optional[List[Dict[str, Any]]]:
+    def web_servers(self, user_id: int) -> list[dict[str, Any]] | None:
         """Returns the kept server list, or None when there isn't one (never loaded, expired, logged out or the bot restarted)."""
         kept = self._web_servers.get(user_id)
         if kept is None:
@@ -162,7 +162,7 @@ class WebSessionQueries:
             return None
         return kept[1]
 
-    def forget_web_servers(self, user_id: Optional[int] = None) -> None:
+    def forget_web_servers(self, user_id: int | None = None) -> None:
         """Drops one person's kept server list, or everyone's, and cancels the timers that would have dropped them."""
         for key in list(self._web_servers) if user_id is None else [user_id]:
             kept = self._web_servers.pop(key, None)

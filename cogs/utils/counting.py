@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, Iterable
+from collections.abc import Iterable
 import discord
 
 CUSTOM_EMOJI_PATTERN = re.compile(r"<a?:[a-zA-Z0-9_]{2,32}:\d+>")
@@ -56,12 +56,12 @@ def _keyword_pattern(keyword: str) -> re.Pattern[str]:
     return re.compile(left + re.escape(lowered) + right)
 
 
-def count_keywords(text: str, keywords: Iterable[str]) -> Dict[str, int]:
+def count_keywords(text: str, keywords: Iterable[str]) -> dict[str, int]:
     """Returns {keyword: hits} for each keyword that appears at least once, matched as a whole word without regard to case."""
     if not text:
         return {}
     lowered = text.lower()
-    counts: Dict[str, int] = {}
+    counts: dict[str, int] = {}
     for keyword in keywords:
         hits = len(_keyword_pattern(keyword).findall(lowered))
         if hits:
@@ -79,7 +79,7 @@ class MessageStats:
     words: int
     attachments: int
     emojis: int
-    keywords: Dict[str, int]
+    keywords: dict[str, int]
     messages: int = 1
 
     @classmethod

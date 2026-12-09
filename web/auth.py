@@ -4,7 +4,6 @@ The session is a signed cookie holding the Discord user's id, name and avatar an
 """
 
 from __future__ import annotations
-import asyncio
 import base64
 import hashlib
 import hmac
@@ -13,7 +12,8 @@ import logging
 import re
 import secrets
 import time
-from typing import Any, Collection, Dict, List, Optional, Tuple
+from typing import Any
+from collections.abc import Collection
 from urllib.parse import urlencode
 import aiohttp
 from cogs.utils.config import (
@@ -45,10 +45,10 @@ ADMINISTRATOR = 0x8
 # An icon hash is lowercase letters and digits, with an a_ in front when the icon moves. It goes into a URL, so anything else is left out.
 ICON_HASH = re.compile(r"[a-z0-9_]{1,64}")
 
-User = Dict[str, Any]
+User = dict[str, Any]
 
 
-def secret_keys() -> Tuple[str, ...]:
+def secret_keys() -> tuple[str, ...]:
     """(primary,) or (primary, previous) signing secrets for dual-key verification during rotation."""
     if not SESSION_SECRET:
         return ()
@@ -57,7 +57,7 @@ def secret_keys() -> Tuple[str, ...]:
     return (SESSION_SECRET,)
 
 
-def secret_status() -> Optional[str]:
+def secret_status() -> str | None:
     """Startup warning when SESSION_SECRET is unset or shorter than MIN_SECRET_LENGTH characters."""
     if not SESSION_SECRET_RAW:
         return "SESSION_SECRET isn't set: cookie signing is derived from API_TOKEN. Set a dedicated SESSION_SECRET of at least 32 random characters."
@@ -76,7 +76,7 @@ def _subkey(secret: str, purpose: str) -> bytes:
     return hmac.new(secret.encode("utf-8"), purpose.encode("ascii"), hashlib.sha256).digest()
 
 
-def _sign(value: str, purpose: str = "session-key", secret: Optional[str] = None) -> str:
+def _sign(value: str, purpose: str = "session-key", secret: str | None = None) -> str:
     master = SESSION_SECRET if secret is None else secret
     if not master:
         raise RuntimeError("SESSION_SECRET must be set to sign login cookies")
@@ -84,7 +84,7 @@ def _sign(value: str, purpose: str = "session-key", secret: Optional[str] = None
     return hmac.new(_subkey(master, purpose), value.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
 
 
-def _verify_any(value: str, signature: str, purpose: str, *, hex_len: Optional[int] = None) -> bool:
+def _verify_any(value: str, signature: str, purpose: str, *, hex_len: int | None = None) -> bool:
     for master in secret_keys():
         expected = _sign(value, purpose=purpose, secret=master)
         if hex_len is not None:
@@ -111,7 +111,7 @@ def sign_session(user: User, session_id: str) -> str:
     return f"{payload}.{_sign(payload, purpose='session-key')}"
 
 
-def _whole(value: Any, limit: int) -> Optional[int]:
+def _whole(value: Any, limit: int) -> int | None:
     """Returns `value` as an int from 0 up to `limit` - 1, when it is an int or a string of ASCII digits, otherwise None. A bool, a float (which can be infinity or not a number), a minus sign or digits like the Arabic ones are all refused, because Discord sends none of them and int() on some of them raises."""
     if isinstance(value, bool):
         return None
@@ -124,7 +124,7 @@ def _whole(value: Any, limit: int) -> Optional[int]:
     return value
 
 
-def read_session(token: Optional[str]) -> Optional[User]:
+def read_session(token: str | None) -> User | None:
     """Returns the user from a session cookie whose signature matches (primary or previous rotation key), which is under SESSION_MAX_AGE (30 days) old and has a session id. A missing cookie, a wrong signature, bad contents, an old one or one from before sessions were kept in the table gives None. This only reads the cookie: `check_session` also asks whether the session still exists."""
     if not token or "." not in token or not secret_keys():
         return None
@@ -147,7 +147,7 @@ def read_session(token: Optional[str]) -> Optional[User]:
     return data
 
 
-async def check_session(db: Any, token: Optional[str]) -> Tuple[Optional[User], bool, bool]:
+async def check_session(db: Any, token: str | None) -> tuple[User | None, bool, bool]:
     """Returns (the user, whether the session is known to be over, whether it couldn't be checked). The user is the one in a session cookie that is valid and whose session still exists, or None. A session that has ended gives (None, True, False), so the browser's cookie can be cleared. A valid cookie whose session the database can't be asked about gives (None, False, True): nobody is let in on a guess, nobody's cookie is thrown away over a blip, and the page can say the database is down instead of sending a signed-in person to log in again. Without a valid cookie the database isn't asked."""
     user = read_session(token)
     if user is None:
@@ -167,11 +167,11 @@ def csrf_token(user: User) -> str:
     return _sign(f"csrf:{user['id']}:{user['sid']}", purpose="csrf-key")
 
 
-def check_csrf(user: User, token: Optional[str]) -> bool:
+def check_csrf(user: User, token: str | None) -> bool:
     return isinstance(token, str) and bool(token) and _verify_any(f"csrf:{user['id']}:{user['sid']}", token, "csrf-key")
 
 
-def safe_next(path: Optional[str], default: str = "/dashboard") -> str:
+def safe_next(path: str | None, default: str = "/dashboard") -> str:
     """Returns `path` when it starts with a single `/` and has no backslash, space or control character, otherwise `default`. `//` and a backslash are refused because browsers read them as another site, and so is a tab or line break, because browsers drop those from a URL, which turns `/<tab>/host` into `//host`."""
     if not path or not path.startswith("/") or path.startswith("//") or "\\" in path:
         return default
@@ -185,7 +185,7 @@ def pkce_challenge(verifier: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
 
 
-def state_verifier(cookie_value: Optional[str]) -> Optional[str]:
+def state_verifier(cookie_value: str | None) -> str | None:
     """Extracts the PKCE code_verifier stored alongside the state nonce in STATE_COOKIE, or None if malformed."""
     if not cookie_value or "." not in cookie_value:
         return None
@@ -195,7 +195,7 @@ def state_verifier(cookie_value: Optional[str]) -> Optional[str]:
     return verifier
 
 
-def new_state(next_url: str, *, now: Optional[float] = None) -> Tuple[str, str]:
+def new_state(next_url: str, *, now: float | None = None) -> tuple[str, str]:
     """Returns (cookie value 'nonce.verifier', signed state 'nonce.issued.mac:next_url') enforcing server-side STATE_MAX_AGE expiry and binding PKCE to this browser's STATE_COOKIE."""
     clean_next = safe_next(next_url)
     nonce = secrets.token_urlsafe(16)
@@ -205,7 +205,7 @@ def new_state(next_url: str, *, now: Optional[float] = None) -> Tuple[str, str]:
     return f"{nonce}.{verifier}", f"{nonce}.{issued}.{mac}:{clean_next}"
 
 
-def check_state(state: Optional[str], cookie_value: Optional[str], *, now: Optional[float] = None) -> Optional[str]:
+def check_state(state: str | None, cookie_value: str | None, *, now: float | None = None) -> str | None:
     """Returns the safe next page when `state` matches `cookie_value`'s nonce, has a valid HMAC signature, and was issued within STATE_MAX_AGE seconds; otherwise None."""
     if not state or not cookie_value or ":" not in state or not secret_keys():
         return None
@@ -229,7 +229,7 @@ def check_state(state: Optional[str], cookie_value: Optional[str], *, now: Optio
     return safe_next(next_url)
 
 
-def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: Optional[str] = None) -> str:
+def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: str | None = None) -> str:
     # The default value asks Discord to skip its consent screen when it can. If Discord answers with one of CONSENT_ERRORS, the callback builds this URL again with "consent".
     query = {
         "client_id": client_id,
@@ -245,7 +245,7 @@ def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: 
     return f"https://discord.com/oauth2/authorize?{urlencode(query)}"
 
 
-def avatar_url(raw: Dict[str, Any]) -> str:
+def avatar_url(raw: dict[str, Any]) -> str:
     user_id = _whole(raw.get("id"), 2**63)
     avatar = raw.get("avatar")
     if user_id and isinstance(avatar, str) and ICON_HASH.fullmatch(avatar):
@@ -255,7 +255,7 @@ def avatar_url(raw: Dict[str, Any]) -> str:
     return f"https://cdn.discordapp.com/embed/avatars/{idx}.png"
 
 
-def managed_servers(raw: Any) -> Optional[List[Dict[str, Any]]]:
+def managed_servers(raw: Any) -> list[dict[str, Any]] | None:
     """Cuts Discord's /users/@me/guilds answer down to the servers the person owns or has Manage Server or Administrator in, as [{id, name, icon_url}] sorted by name, or None when the answer isn't a list at all (which means "not loaded", not "manages nothing"). An entry that isn't shaped as expected is skipped, because the answer is only read, never trusted: the id has to be a positive 63-bit number as the database needs, the permissions a non-negative 64-bit one, and the icon hash is checked before it goes into a URL."""
     if not isinstance(raw, list):
         return None
@@ -289,8 +289,8 @@ def managed_servers(raw: Any) -> Optional[List[Dict[str, Any]]]:
 
 
 async def fetch_login(
-    code: str, client_id: int, banned: Collection[int] = (), code_verifier: Optional[str] = None
-) -> Tuple[Optional[User], Optional[List[Dict[str, Any]]]]:
+    code: str, client_id: int, banned: Collection[int] = (), code_verifier: str | None = None
+) -> tuple[User | None, list[dict[str, Any]] | None]:
     """Trades the OAuth `code` for a token, reads the Discord user and the servers they manage, and returns (user, servers).
 
     The user is {id, username, name, avatar_url}, or None when the login failed. The servers are `managed_servers` of the list, or None when Discord didn't give a list (an error, a timeout or an answer that isn't a list), which doesn't fail the login: the dashboard just offers to load it again. A person in `banned` gets None for the servers without asking Discord, since nothing is kept for them.
@@ -309,7 +309,7 @@ async def fetch_login(
     if code_verifier:
         form["code_verifier"] = code_verifier
     session = get_session()
-    headers: Dict[str, str] = {}
+    headers: dict[str, str] = {}
     try:
         async with session.post(f"{API}/oauth2/token", data=form) as resp:
             if resp.status != 200:
@@ -326,7 +326,7 @@ async def fetch_login(
                 log.warning("Discord /users/@me failed with status %s", resp.status)
                 return None, None
             raw = await resp.json()
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+    except (TimeoutError, aiohttp.ClientError, ValueError) as error:
         log.warning("Discord login failed: %s", error)
         return None, None
     user_id = _whole(raw.get("id"), 2**63) if isinstance(raw, dict) else None
@@ -343,13 +343,13 @@ async def fetch_login(
     }
     if int(user["id"]) in banned:
         return user, None
-    servers: Optional[List[Dict[str, Any]]] = None
+    servers: list[dict[str, Any]] | None = None
     try:
         async with session.get(f"{API}/users/@me/guilds", headers=headers) as resp:
             if resp.status == 200:
                 servers = managed_servers(await resp.json())
             else:
                 log.warning("Discord /users/@me/guilds failed with status %s", resp.status)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+    except (TimeoutError, aiohttp.ClientError, ValueError) as error:
         log.warning("Discord /users/@me/guilds failed: %s", error)
     return user, servers

@@ -18,7 +18,7 @@ import logging
 import logging.handlers
 import queue
 import sys
-from typing import Any, Optional, Set
+from typing import Any
 import discord
 from discord.ext import commands
 from cogs.utils import blacklist, expired, nettrace, people, resilience, runtime, startup
@@ -42,7 +42,7 @@ console_handler.setLevel(logging.INFO)
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
 root_logger.handlers.clear()
-log_queue: "queue.SimpleQueue[logging.LogRecord]" = queue.SimpleQueue()
+log_queue: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
 root_logger.addHandler(logging.handlers.QueueHandler(log_queue))
 log_listener = logging.handlers.QueueListener(log_queue, file_handler, console_handler, respect_handler_level=True)
 log_listener.start()
@@ -78,11 +78,11 @@ class MyBot(commands.Bot):
         # When this process started, in Unix seconds, for the stats panel's "Online since".
         self.started_at = time.time()
         # Banned user and server IDs. Their events and interactions are stopped before the cogs, so cogs check it only for work they start themselves, or for events when they set acts_on_blacklisted.
-        self.blacklisted: Set[int] = set()
+        self.blacklisted: set[int] = set()
         self._told_ready = False
         self._shutting_down = False
         # Set by runtime.run_bot when SIGTERM or SIGINT asks the bot to stop, which ends a start-up wait for the database.
-        self.stopping: Optional[asyncio.Event] = None
+        self.stopping: asyncio.Event | None = None
         # Whether setup_hook has wrapped the interaction parser; it runs again when a failed login is retried.
         self._installed = False
 

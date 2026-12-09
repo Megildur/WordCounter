@@ -9,7 +9,7 @@ import asyncio
 import os
 import sys
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -282,7 +282,7 @@ async def still_uncounted(db, conn):
 
     def message(guild_id, author_id, content):
         sent[0] += 1
-        when = datetime.now(timezone.utc) + timedelta(milliseconds=sent[0])
+        when = datetime.now(UTC) + timedelta(milliseconds=sent[0])
         return SimpleNamespace(
             id=discord.utils.time_snowflake(when),
             created_at=when,

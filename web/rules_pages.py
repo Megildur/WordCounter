@@ -6,7 +6,8 @@ They read and save through the same database calls as /settings in Discord (`get
 from __future__ import annotations
 import re
 from dataclasses import replace
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any
+from collections.abc import Iterable, Sequence
 from urllib.parse import quote, urlencode
 
 import discord
@@ -50,7 +51,7 @@ from web.dashboard import (
 routes = web.RouteTableDef()
 
 # Each settings page: its title, the setting groups it shows (rules.GROUPS), its introduction, and the lists it edits.
-PAGES: Dict[str, Tuple[str, Tuple[str, ...], str, Tuple[str, ...]]] = {
+PAGES: dict[str, tuple[str, tuple[str, ...], str, tuple[str, ...]]] = {
     "counted": (
         "What's counted",
         ("counted", "words"),
@@ -95,8 +96,8 @@ def shown(name: str, value: Any) -> str:
 
 
 def setting_fields(
-    settings: GuildRules, group: str, typed=None, errors: Optional[Dict[str, str]] = None
-) -> List[Dict[str, Any]]:
+    settings: GuildRules, group: str, typed=None, errors: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """The fields of one settings group for the template, holding what was typed when the form comes back with a problem."""
     fields = []
     for setting in SETTINGS:
@@ -105,7 +106,7 @@ def setting_fields(
         value = getattr(settings, setting.name)
         if typed is not None:
             value = setting.name in typed if setting.kind == "bool" else typed.get(setting.name, value)
-        choices: Sequence[Tuple[Any, str]] = setting.choices
+        choices: Sequence[tuple[Any, str]] = setting.choices
         kind = setting.kind
         if setting.name == "utc_offset":
             kind = "choice"
@@ -134,10 +135,10 @@ def setting_fields(
     return fields
 
 
-def find_people(guild: discord.Guild, text: str) -> Tuple[List[int], List[str]]:
+def find_people(guild: discord.Guild, text: str) -> tuple[list[int], list[str]]:
     """Reads members typed as user IDs, mentions or usernames, separated by commas, spaces or new lines. Returns (their ids, what couldn't be found). An ID is taken as it is, so someone who has left can still be listed."""
-    found: List[int] = []
-    unknown: List[str] = []
+    found: list[int] = []
+    unknown: list[str] = []
     for token in re.split(r"[,\s]+", text or ""):
         token = token.strip()
         if not token:
@@ -157,7 +158,7 @@ def find_people(guild: discord.Guild, text: str) -> Tuple[List[int], List[str]]:
     return list(dict.fromkeys(found)), unknown
 
 
-def role_options(guild: discord.Guild, picked: Iterable[int]) -> List[Dict[str, Any]]:
+def role_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:
     """The server's roles, highest first and without @everyone, ticked when picked."""
     chosen = set(picked)
     roles = sorted(
@@ -166,13 +167,13 @@ def role_options(guild: discord.Guild, picked: Iterable[int]) -> List[Dict[str, 
     return [{"id": role.id, "label": f"@{role.name}", "checked": role.id in chosen} for role in roles]
 
 
-def people_options(guild: discord.Guild, picked: Iterable[int], bot: Any) -> List[Dict[str, Any]]:
+def people_options(guild: discord.Guild, picked: Iterable[int], bot: Any) -> list[dict[str, Any]]:
     return [
         {"id": user_id, "label": person(guild, user_id, bot)["name"], "checked": True} for user_id in sorted(picked)
     ]
 
 
-def channel_options(guild: discord.Guild, picked: Iterable[int], include_categories: bool) -> List[Dict[str, Any]]:
+def channel_options(guild: discord.Guild, picked: Iterable[int], include_categories: bool) -> list[dict[str, Any]]:
     """`channel_groups` with each option ticked when picked, and a picked channel that no longer exists kept at the end so it can be unticked."""
     chosen = set(picked)
     groups = channel_groups(guild, include_categories=include_categories)
@@ -192,7 +193,7 @@ def channel_options(guild: discord.Guild, picked: Iterable[int], include_categor
     return groups
 
 
-def picked_roles(guild: discord.Guild, form, field: str, errors: Dict[str, str]) -> List[int]:
+def picked_roles(guild: discord.Guild, form, field: str, errors: dict[str, str]) -> list[int]:
     ids = [whole_number(value) for value in form.getall(field, [])]
     roles = [role_id for role_id in ids if role_id and guild.get_role(role_id) is not None]
     if len(roles) != len(ids):
@@ -202,7 +203,7 @@ def picked_roles(guild: discord.Guild, form, field: str, errors: Dict[str, str])
     return roles
 
 
-def picked_people(guild: discord.Guild, form, kept_field: str, added_field: str, errors: Dict[str, str]) -> List[int]:
+def picked_people(guild: discord.Guild, form, kept_field: str, added_field: str, errors: dict[str, str]) -> list[int]:
     kept = (
         [user_id for user_id in (whole_number(value) for value in form.getall(kept_field, [])) if user_id]
         if kept_field
@@ -220,8 +221,8 @@ def picked_people(guild: discord.Guild, form, kept_field: str, added_field: str,
 
 
 def picked_channels(
-    guild: discord.Guild, form, field: str, include_categories: bool, errors: Dict[str, str], known: Iterable[int] = ()
-) -> List[int]:
+    guild: discord.Guild, form, field: str, include_categories: bool, errors: dict[str, str], known: Iterable[int] = ()
+) -> list[int]:
     """The channels ticked, each checked to be in this server. One already saved that has since been deleted may stay ticked (`known`), so saving doesn't fail over it."""
     allowed = set(known)
     ids = [whole_number(value) for value in form.getall(field, [])]
@@ -233,7 +234,7 @@ def picked_channels(
     return channels
 
 
-def problem(request: web.Request, errors: Dict[str, str], show_again) -> web.Response:
+def problem(request: web.Request, errors: dict[str, str], show_again) -> web.Response:
     """Answers a form that had problems: JSON with each problem by its field for the dashboard's script, otherwise the page again (`show_again(notice)`) with what was typed."""
     general = errors.get("_")
     message = general or ("Check the highlighted setting." if len(errors) == 1 else "Check the highlighted settings.")
@@ -280,7 +281,7 @@ def rules_page(
         if typed is not None
         else None
     )
-    context: Dict[str, Any] = {
+    context: dict[str, Any] = {
         "page": page,
         "title": title,
         "intro": intro,
@@ -330,8 +331,8 @@ async def rules_post(request: web.Request) -> web.Response:
     form = await post_form(request)
     rules = await db.get_rules(guild.id)
     _, groups, _, lists = PAGES[page]
-    changes: Dict[str, Any] = {}
-    errors: Dict[str, str] = {}
+    changes: dict[str, Any] = {}
+    errors: dict[str, str] = {}
     for setting in SETTINGS:
         if setting.group not in groups:
             continue
@@ -340,7 +341,7 @@ async def rules_post(request: web.Request) -> web.Response:
             changes[setting.name] = setting_value(setting, raw)
         except ValueError as error:
             errors[setting.name] = str(error)
-    saved_lists: Dict[str, List[int]] = {}
+    saved_lists: dict[str, list[int]] = {}
     if "ignored_roles" in lists:
         saved_lists["ignored_roles"] = picked_roles(guild, form, "ignored_role", errors)
         saved_lists["ignored_users"] = picked_people(guild, form, "ignored_user", "add_users", errors)
@@ -367,18 +368,18 @@ async def rules_post(request: web.Request) -> web.Response:
 # Keyword rules.
 
 
-def keyword_url(guild_id: int, keyword: Optional[str]) -> str:
+def keyword_url(guild_id: int, keyword: str | None) -> str:
     return f"/dashboard/{guild_id}/keywords" + (
         f"?{urlencode({'keyword': keyword}, quote_via=quote)}#rule" if keyword else ""
     )
 
 
-def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule, typed=None) -> Dict[str, Any]:
+def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule, typed=None) -> dict[str, Any]:
     """The rule builder's fields for one keyword, holding what was typed when the form comes back with a problem."""
     bot = request.app["bot"]
     if typed is not None:
 
-        def ids(field: str) -> List[int]:
+        def ids(field: str) -> list[int]:
             return [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]
 
         new_people_mode = typed.get("people_mode", rule.people_mode)
@@ -429,7 +430,7 @@ def keywords_page(
     request: web.Request,
     guild: discord.Guild,
     rules: ServerRules,
-    selected: Optional[str],
+    selected: str | None,
     typed=None,
     errors=None,
     notice=None,
@@ -462,7 +463,7 @@ def keywords_page(
     )
 
 
-def whole_field(form, name: str, low: int, high: int, label: str, errors: Dict[str, str]) -> Optional[int]:
+def whole_field(form, name: str, low: int, high: int, label: str, errors: dict[str, str]) -> int | None:
     try:
         number = int(str(form.get(name, "")).replace(",", "").strip())
     except ValueError:
@@ -522,7 +523,7 @@ async def keywords_post(request: web.Request) -> web.Response:
         return done(guild.id, "keywords", "keyword_removed")
     if action != "rule":
         return done(guild.id, "keywords", "bad_action")
-    errors: Dict[str, str] = {}
+    errors: dict[str, str] = {}
     step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
     cooldown = whole_field(form, "alert_cooldown", *ALERT_COOLDOWN_RANGE, "The cooldown", errors)
     alert_channel = whole_number(form.get("alert_channel")) or 0
@@ -589,7 +590,7 @@ async def keywords_post(request: web.Request) -> web.Response:
 # Quick setups.
 
 
-def preset_preview(rules: ServerRules, key: str) -> Dict[str, Any]:
+def preset_preview(rules: ServerRules, key: str) -> dict[str, Any]:
     """What a quick setup would change from where the server is now: each setting's label with its value now and after, and how many keywords move to its channel mode."""
     title, text, changes, channel_mode = PRESETS[key]
     settings = rules.settings

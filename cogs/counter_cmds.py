@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -123,7 +123,7 @@ class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
         max_length=2000,
     )
 
-    def __init__(self, menu_view: SettingsMenuView, current_keywords: List[str]) -> None:
+    def __init__(self, menu_view: SettingsMenuView, current_keywords: list[str]) -> None:
         super().__init__()
         self.menu_view = menu_view
         # Cut to the input's 2000 character limit. Saving a list longer than that loses the keywords that were cut off, and a keyword cut in half is saved as a new one.
@@ -160,11 +160,11 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
     def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int) -> None:
         super().__init__(bot, guild, author_id, denied_message="Only the admin who opened these settings can use them.")
-        self.selected_reset_user_id: Optional[int] = None
-        self.selected_reset_channel_id: Optional[int] = None
-        self.watched_ids: Set[int] = set()
-        self.ignored_ids: Set[int] = set()
-        self.keywords: List[str] = []
+        self.selected_reset_user_id: int | None = None
+        self.selected_reset_channel_id: int | None = None
+        self.watched_ids: set[int] = set()
+        self.ignored_ids: set[int] = set()
+        self.keywords: list[str] = []
 
     async def load_state(self) -> None:
         self.watched_ids, self.ignored_ids = await self.bot.db.get_guild_tracking_config(self.guild.id)
@@ -673,15 +673,12 @@ class LeaderboardPaginator(ButtonPaginator):
         bot: commands.Bot,
         guild: discord.Guild,
         author_id: int,
-        channel: Optional[
-            Union[
-                discord.TextChannel,
-                discord.ForumChannel,
-                discord.VoiceChannel,
-                discord.StageChannel,
-                discord.CategoryChannel,
-            ]
-        ] = None,
+        channel: discord.TextChannel
+        | discord.ForumChannel
+        | discord.VoiceChannel
+        | discord.StageChannel
+        | discord.CategoryChannel
+        | None = None,
         timeframe: str = "all",
         utc_offset: int = 0,
         include_left: bool = True,
@@ -700,10 +697,10 @@ class LeaderboardPaginator(ButtonPaginator):
         self.note = ""
         self.category = "words"
         self.entry_count = 0
-        self.podium: Optional[bytes] = None
-        self.history: List[Tuple[str, str]] = []
+        self.podium: bytes | None = None
+        self.history: list[tuple[str, str]] = []
         self._history_loaded = False
-        self._history_channel_id: Optional[int] = None
+        self._history_channel_id: int | None = None
 
     async def load(self, category: str) -> None:
         self.category = category
@@ -729,7 +726,7 @@ class LeaderboardPaginator(ButtonPaginator):
         simple = self.window.kind == "all" and not self.is_category
         self.note = ""
         if category == "keywords":
-            entries: List = (
+            entries: list = (
                 await self.bot.db.get_keyword_leaders(self.guild.id, channel_id)
                 if simple
                 else await lookup.keyword_leaders(self.bot.db, self.guild.id, self.channel_ids, self.window)
@@ -771,7 +768,7 @@ class LeaderboardPaginator(ButtonPaginator):
         self.set_pages([entries[i : i + size] for i in range(0, len(entries), size)] or [[]])
         self.podium = await self._draw_podium(entries[:3]) if category != "keywords" and entries else None
 
-    async def _draw_podium(self, top: List[Tuple[int, int]]) -> bytes:
+    async def _draw_podium(self, top: list[tuple[int, int]]) -> bytes:
         names = await display_names(self.bot, self.guild, [uid for uid, _ in top])
         people = [self.guild.get_member(uid) or self.bot.get_user(uid) for uid, _ in top]
         faces = await asyncio.gather(*(cards.avatar(person) for person in people))
@@ -779,7 +776,7 @@ class LeaderboardPaginator(ButtonPaginator):
         # Pillow is synchronous, so the picture is drawn in a thread.
         return await asyncio.to_thread(cards.podium, entries)
 
-    async def get_page_kwargs(self, page: Any, skip_formatting: bool = False) -> Dict[str, Any]:
+    async def get_page_kwargs(self, page: Any, skip_formatting: bool = False) -> dict[str, Any]:
         kwargs = await super().get_page_kwargs(page, skip_formatting)
         # A new File for every send or edit, because a File can only be sent once. Only the first page carries the picture.
         if self.podium and self.current_page == 0:
@@ -791,13 +788,13 @@ class LeaderboardPaginator(ButtonPaginator):
         if not interaction.response.is_done():
             await acknowledge(interaction, "a leaderboard button press")
 
-    async def format_page(self, chunk: List) -> discord.ui.Container:
+    async def format_page(self, chunk: list) -> discord.ui.Container:
         where = (
             (f"the {self.channel.name} category" if self.is_category else self.channel.mention)
             if self.channel
             else "this server"
         )
-        fields: List[Tuple[str, str]] = []
+        fields: list[tuple[str, str]] = []
         if self.category == "keywords":
             description = f"Who says each keyword most in {where}"
             if not chunk:
@@ -845,7 +842,7 @@ class LeaderboardPaginator(ButtonPaginator):
         )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
 
-    def extra_rows(self) -> List[discord.ui.ActionRow]:
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
         return tab_rows(LEADERBOARDS, self.category, self._switch_to)
 
     def _switch_to(self, category: str) -> Callback:
@@ -866,7 +863,7 @@ class UpdateNoteView(discord.ui.LayoutView):
         self.bot = bot
         self.draw()
 
-    def draw(self, done: Optional[str] = None) -> None:
+    def draw(self, done: str | None = None) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         if done:
@@ -899,11 +896,11 @@ class Counter_Cmds(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         # (server, member) pairs whose update note is being sent right now, so two commands finishing together send it once. Who has seen it is saved in the database (`update_notice_seen`).
-        self.update_note_sending: Set[Tuple[int, int]] = set()
+        self.update_note_sending: set[tuple[int, int]] = set()
 
     @commands.Cog.listener()
     async def on_app_command_completion(
-        self, interaction: discord.Interaction, command: Union[app_commands.Command, app_commands.ContextMenu]
+        self, interaction: discord.Interaction, command: app_commands.Command | app_commands.ContextMenu
     ) -> None:
         """After any command finishes, sends the update note privately to a member who can manage the server (and so run /analyze_chat), once, while the server still has it. It is saved as seen only once it was sent, so a member it couldn't reach gets it after their next command, and a restart never shows it again to one it reached. /settings shows the note itself, so using it counts as seen."""
         if interaction.guild is None or manager_check_error(interaction):
@@ -979,18 +976,15 @@ class Counter_Cmds(commands.Cog):
     async def leaderboard(
         self,
         interaction: discord.Interaction,
-        channel: Optional[
-            Union[
-                discord.TextChannel,
-                discord.ForumChannel,
-                discord.VoiceChannel,
-                discord.StageChannel,
-                discord.CategoryChannel,
-            ]
-        ] = None,
-        metric: Optional[str] = None,
-        timeframe: Optional[str] = None,
-        private: Optional[bool] = None,
+        channel: discord.TextChannel
+        | discord.ForumChannel
+        | discord.VoiceChannel
+        | discord.StageChannel
+        | discord.CategoryChannel
+        | None = None,
+        metric: str | None = None,
+        timeframe: str | None = None,
+        private: bool | None = None,
     ) -> None:
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)

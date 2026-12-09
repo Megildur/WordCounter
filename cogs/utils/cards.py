@@ -12,7 +12,7 @@ import math
 import re
 import threading
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from collections.abc import Sequence
 import aiohttp
 import discord
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -58,10 +58,10 @@ BOT_STATS_TITLE = (89, 5)
 LIVE_GREEN = (34, 197, 94)
 
 # Whether the font has a glyph for a character, per (bold, character). Stops growing at 5000 entries.
-_glyphs: Dict[Tuple[bool, str], bool] = {}
+_glyphs: dict[tuple[bool, str], bool] = {}
 _glyph_lock = threading.Lock()
-_base_images: Dict[str, Image.Image] = {}
-_scaled_images: Dict[str, Image.Image] = {}
+_base_images: dict[str, Image.Image] = {}
+_scaled_images: dict[str, Image.Image] = {}
 _image_lock = threading.Lock()
 
 
@@ -83,7 +83,7 @@ _FONT_CACHE_SIZE = 32
 
 
 def font(bold: bool, size: int) -> ImageFont.FreeTypeFont:
-    cache: "OrderedDict[Tuple[bool, int], ImageFont.FreeTypeFont]" = getattr(_thread_fonts, "fonts", None)
+    cache: OrderedDict[tuple[bool, int], ImageFont.FreeTypeFont] = getattr(_thread_fonts, "fonts", None)
     if cache is None:
         cache = OrderedDict()
         _thread_fonts.fonts = cache
@@ -104,7 +104,7 @@ def font(bold: bool, size: int) -> ImageFont.FreeTypeFont:
     return face
 
 
-def _glyph(face: ImageFont.FreeTypeFont, char: str) -> Tuple[Tuple[int, int], bytes]:
+def _glyph(face: ImageFont.FreeTypeFont, char: str) -> tuple[tuple[int, int], bytes]:
     left, top, right, bottom = face.getbbox(char)
     size = (max(right - left, 0), max(bottom - top, 0))
     if size[0] == 0 or size[1] == 0:
@@ -114,8 +114,8 @@ def _glyph(face: ImageFont.FreeTypeFont, char: str) -> Tuple[Tuple[int, int], by
     return size, image.tobytes()
 
 
-def _missing_glyph(bold: bool) -> Tuple[Tuple[int, int], bytes]:
-    missing: Dict[bool, Tuple[Tuple[int, int], bytes]] = getattr(_thread_fonts, "missing", None)
+def _missing_glyph(bold: bool) -> tuple[tuple[int, int], bytes]:
+    missing: dict[bool, tuple[tuple[int, int], bytes]] = getattr(_thread_fonts, "missing", None)
     if missing is None:
         missing = {}
         _thread_fonts.missing = missing
@@ -151,7 +151,7 @@ def drawable(text: str, bold: bool = True) -> str:
     return re.sub(r"\s+", " ", kept).strip()
 
 
-def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> Tuple[ImageFont.FreeTypeFont, str]:
+def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> tuple[ImageFont.FreeTypeFont, str]:
     """Returns (font, text) so the text fits in `width` pixels: tries sizes from `start` down to `minimum` in steps of 4, then cuts the text and adds "..." at the smallest size."""
     size = start
     while size > minimum:
@@ -167,7 +167,7 @@ def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> Tup
     return face, text.rstrip() + "..."
 
 
-def square_picture(data: Optional[bytes], size: int) -> Image.Image:
+def square_picture(data: bytes | None, size: int) -> Image.Image:
     """Crops an avatar to a size by size square, using the first frame of an animated one. A missing or unreadable picture becomes a plain navy tile."""
     if data:
         try:
@@ -208,23 +208,23 @@ def gallery(filename: str, description: str) -> discord.ui.MediaGallery:
     return discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{filename}", description=description[:1024]))
 
 
-async def avatar(user: Optional[discord.abc.User], size: int = 128) -> Optional[bytes]:
+async def avatar(user: discord.abc.User | None, size: int = 128) -> bytes | None:
     """Returns the bytes of a user's avatar image as PNG, or None when there is no user, Discord answers with an HTTP/network error, or the download takes longer than AVATAR_WAIT seconds. The card draws a plain tile when it gets None."""
     if user is None:
         return None
     try:
         return await asyncio.wait_for(user.display_avatar.with_format("png").with_size(size).read(), AVATAR_WAIT)
-    except asyncio.TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, ValueError:
+    except TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, ValueError:
         return None
 
 
 def _label(
-    draw: ImageDraw.ImageDraw, xy: Tuple[int, int], text: str, face: ImageFont.FreeTypeFont, fill, anchor: str
+    draw: ImageDraw.ImageDraw, xy: tuple[int, int], text: str, face: ImageFont.FreeTypeFont, fill, anchor: str
 ) -> None:
     draw.text(xy, text, font=face, fill=fill, anchor=anchor, stroke_width=2, stroke_fill=INK)
 
 
-def podium(entries: Sequence[Tuple[str, Optional[bytes], str]]) -> bytes:
+def podium(entries: Sequence[tuple[str, bytes | None, str]]) -> bytes:
     """Draws the top three onto the podium art and returns PNG bytes. `entries` holds (name, avatar bytes or None, caption) in rank order, and only the first three are used."""
     card = _base_image("podium.png")
     draw = ImageDraw.Draw(card)
@@ -251,7 +251,7 @@ def podium(entries: Sequence[Tuple[str, Optional[bytes], str]]) -> bytes:
 
 
 def stats_card(
-    name: str, server: str, face: Optional[bytes], words: int, messages: int, attachments: int, emojis: int
+    name: str, server: str, face: bytes | None, words: int, messages: int, attachments: int, emojis: int
 ) -> bytes:
     """Draws a member's stats card and returns PNG bytes: their avatar, name and the server's name, the word count on the flip counter, and chips for messages, attachments and emojis."""
     small = _base_image("stats.png")
@@ -277,7 +277,7 @@ def stats_card(
     return png_bytes(card)
 
 
-def bot_stats_card(tiles: Sequence[Tuple[str, str, str]]) -> bytes:
+def bot_stats_card(tiles: Sequence[tuple[str, str, str]]) -> bytes:
     """Draws the live stats panel's card and returns PNG bytes: the title with its LIVE tag and, on each of the six plaques, a label, a big number and a short caption. `tiles` is (label, value, caption) in reading order."""
     card = scaled("bot_stats.png")
     draw = ImageDraw.Draw(card)
@@ -318,7 +318,7 @@ def jar_level(units: int) -> int:
     return max(1, min(JAR_LEVELS - 1, math.ceil(math.log2(units + 1))))
 
 
-def jar_card(name: str, face: Optional[bytes], headline: str, lines: Sequence[str], debt: bool, units: int) -> bytes:
+def jar_card(name: str, face: bytes | None, headline: str, lines: Sequence[str], debt: bool, units: int) -> bytes:
     """Draws a member's swear jar card and returns PNG bytes: the debt or saved jar picture at the level for `units`, their avatar and name, a headline and up to three detail lines."""
     card = scaled(f"jar_{'debt' if debt else 'saved'}_{jar_level(units)}.png")
     left, top, right, bottom = JAR_PANEL

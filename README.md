@@ -195,7 +195,7 @@ python tests/run_all.py
 It prints each failing check and the totals, and exits with an error if any failed. GitHub Actions (`.github/workflows/ci.yml`) runs them on Python 3.14 for every push to `development` or `main` and every pull request, after installing `requirements.txt` and compiling the code.
 
 ### Formatting and linting
-The code is formatted and checked with [Ruff](https://docs.astral.sh/ruff/), pinned in `requirements-dev.txt` (a tool for working on the code; the bot doesn't need it to run). The settings are in `ruff.toml`: lines up to 120 characters, double quotes, Python 3.14 syntax, and only the lint rules that find bugs (unused or undefined names, bugbear, blocking calls in async code, logging mistakes). Before committing, run from the repo root:
+The code is formatted and checked with [Ruff](https://docs.astral.sh/ruff/), pinned in `requirements-dev.txt` (a tool for working on the code; the bot doesn't need it to run). The settings are in `ruff.toml`: lines up to 120 characters, double quotes, Python 3.14 syntax, the lint rules that find bugs (unused or undefined names, bugbear, blocking calls in async code, logging mistakes), and pyupgrade, which keeps the code in Python 3.14's own syntax (`list[int]`, `X | None`, `TimeoutError`, `datetime.UTC`). Before committing, run from the repo root:
 ```bash
 pip install -r requirements-dev.txt
 ruff format .

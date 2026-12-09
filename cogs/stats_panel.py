@@ -9,7 +9,6 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from typing import Optional, Set, Tuple
 import discord
 from discord.ext import commands, tasks
 from cogs.utils import cards, people, resilience
@@ -32,13 +31,13 @@ class Figures:
     people: int  # each person once, however many servers they share with the bot, bots left out
     people_complete: bool  # false while some server's member list isn't fully loaded, so `people` is a floor
     commands: int  # slash commands, the same count as the home page
-    words: Optional[int]  # None while the database can't be read
-    messages: Optional[int]
-    latency_ms: Optional[int]  # to Discord's gateway, None while it's disconnected
-    started_at: Optional[int]  # when the bot started, in Unix seconds
+    words: int | None  # None while the database can't be read
+    messages: int | None
+    latency_ms: int | None  # to Discord's gateway, None while it's disconnected
+    started_at: int | None  # when the bot started, in Unix seconds
 
 
-def short(number: Optional[int]) -> str:
+def short(number: int | None) -> str:
     """A count with thousands separators, written short from a billion up, or a dash when it isn't known."""
     if number is None:
         return "–"
@@ -48,7 +47,7 @@ def short(number: Optional[int]) -> str:
     return f"{number:,}"
 
 
-def latency_text(latency_ms: Optional[int]) -> str:
+def latency_text(latency_ms: int | None) -> str:
     return f"{latency_ms} ms" if latency_ms is not None else "offline"
 
 
@@ -65,13 +64,13 @@ def up_for(seconds: int) -> str:
     return " ".join(parts)
 
 
-def missing_in(channel: discord.abc.GuildChannel) -> Tuple[str, ...]:
+def missing_in(channel: discord.abc.GuildChannel) -> tuple[str, ...]:
     """The names of what the bot lacks in `channel` to post the panel, or nothing."""
     permissions = channel.permissions_for(channel.guild.me)
     return tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS if not getattr(permissions, name))
 
 
-def tiles_of(figures: Figures) -> Tuple[Tuple[str, str, str], ...]:
+def tiles_of(figures: Figures) -> tuple[tuple[str, str, str], ...]:
     """(label, value, caption) for the card's six plaques, in reading order."""
     return (
         ("Servers", short(figures.servers), "WordCounter is in"),
@@ -120,7 +119,7 @@ class StatsPanel(commands.Cog):
         self.bot = bot
         # Held per panel mutation or edit so channel/guild events or /owner stats_panel can run between panels during a pass.
         self.lock = asyncio.Lock()
-        self._mutated: Set[int] = set()
+        self._mutated: set[int] = set()
         self.updates.start()
 
     def cog_unload(self) -> None:
@@ -146,7 +145,7 @@ class StatsPanel(commands.Cog):
             started_at=int(self.bot.started_at) if getattr(self.bot, "started_at", None) else None,
         )
 
-    async def _draw(self) -> Tuple[Figures, bytes]:
+    async def _draw(self) -> tuple[Figures, bytes]:
         """The numbers as they are now, and the card that shows them."""
         now = await self.figures()
         return now, await asyncio.to_thread(cards.bot_stats_card, tiles_of(now))
@@ -156,7 +155,7 @@ class StatsPanel(commands.Cog):
             view=panel_view(now, int(time.time())), file=cards.picture_file(picture, cards.BOT_STATS_FILE)
         )
 
-    async def _delete_message(self, channel: Optional[discord.abc.GuildChannel], message_id: int) -> None:
+    async def _delete_message(self, channel: discord.abc.GuildChannel | None, message_id: int) -> None:
         if channel is None:
             return
         try:
@@ -172,7 +171,7 @@ class StatsPanel(commands.Cog):
         headers = getattr(getattr(error, "response", None), "headers", None) or {}
         return str(headers.get("Retry-After", "not sent"))
 
-    async def refresh(self, panel: Tuple[int, int, int], now: Figures, picture: bytes) -> bool:
+    async def refresh(self, panel: tuple[int, int, int], now: Figures, picture: bytes) -> bool:
         """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again."""
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
@@ -284,7 +283,7 @@ class StatsPanel(commands.Cog):
                 log.warning("Could not forget the stats panel of server %s", guild.id, exc_info=True)
 
     async def owner_panel(
-        self, interaction: discord.Interaction, channel: Optional[discord.TextChannel], remove: bool
+        self, interaction: discord.Interaction, channel: discord.TextChannel | None, remove: bool
     ) -> None:
         """Post the panel in `channel`, move it there, take it down, or say where it is."""
         guild = interaction.guild
@@ -324,7 +323,7 @@ class StatsPanel(commands.Cog):
     ) -> None:
         await interaction.followup.send(view=create_v2_view(title, body, color=color), ephemeral=True)
 
-    async def _where(self, interaction: discord.Interaction, current: Optional[Tuple[int, int, int]]) -> None:
+    async def _where(self, interaction: discord.Interaction, current: tuple[int, int, int] | None) -> None:
         if current is None:
             await self._say(
                 interaction, "No stats panel here", "Pick a channel in **channel** to post one.", NEUTRAL_COLOR
@@ -339,7 +338,7 @@ class StatsPanel(commands.Cog):
             NEUTRAL_COLOR,
         )
 
-    async def _remove(self, interaction: discord.Interaction, current: Optional[Tuple[int, int, int]]) -> None:
+    async def _remove(self, interaction: discord.Interaction, current: tuple[int, int, int] | None) -> None:
         if current is None:
             await self._say(interaction, "Nothing to remove", "This server has no stats panel.", NEUTRAL_COLOR)
             return
@@ -349,7 +348,7 @@ class StatsPanel(commands.Cog):
         await self._say(interaction, "Stats panel removed", "It's deleted and won't be posted again.")
 
     async def _post(
-        self, interaction: discord.Interaction, current: Optional[Tuple[int, int, int]], channel: discord.TextChannel
+        self, interaction: discord.Interaction, current: tuple[int, int, int] | None, channel: discord.TextChannel
     ) -> None:
         missing = missing_in(channel)
         if missing:

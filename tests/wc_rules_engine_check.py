@@ -9,7 +9,7 @@ import os
 import random
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -281,8 +281,8 @@ def settings_values():
         "only counting settings move rules_at",
     )
     check(
-        R.day_number(datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc), 60) == 20270101
-        and R.day_number(datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc), -60) == 20251231,
+        R.day_number(datetime(2026, 12, 31, 23, 30, tzinfo=UTC), 60) == 20270101
+        and R.day_number(datetime(2026, 1, 1, 0, 30, tzinfo=UTC), -60) == 20251231,
         "day in the server's time zone",
     )
 

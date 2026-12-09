@@ -4,7 +4,6 @@ Anyone can use it, anywhere, and it always answers privately. It reads the kept 
 """
 
 from __future__ import annotations
-from typing import List, Optional
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -21,7 +20,7 @@ def _servers(count: int, other: bool) -> str:
     return f"{count:,} {'other ' if other else ''}server{'' if count == 1 else 's'}"
 
 
-def kept_data_view(entries: List[stored_data.KeptEntry], guild_id: Optional[int]) -> discord.ui.LayoutView:
+def kept_data_view(entries: list[stored_data.KeptEntry], guild_id: int | None) -> discord.ui.LayoutView:
     """The private reply of /kept_data for `entries` (from `kept_entries`), used in the server `guild_id` (None in DMs)."""
     here = [entry for entry in entries if guild_id is not None and entry.guild_id == guild_id]
     elsewhere = [entry for entry in entries if entry not in here]

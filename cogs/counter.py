@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -35,9 +35,9 @@ from cogs.utils.database import DAILY_KEEP_DAYS
 from cogs.utils.rules import Place, ServerRules, day_number
 from paginator import ButtonPaginator
 
-MonthRecord = Dict[str, Any]
+MonthRecord = dict[str, Any]
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
-OverallStats = Tuple[int, int, int, int, List[Tuple[str, int]]]
+OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
 
 class UserStatsPaginator(ButtonPaginator):
@@ -52,7 +52,7 @@ class UserStatsPaginator(ButtonPaginator):
         member: discord.Member,
         author_id: int,
         overall: OverallStats,
-        months: List[MonthRecord],
+        months: list[MonthRecord],
     ) -> None:
         # No monthly rows still gives one page, of None, which format_page shows as the all-time totals alone.
         super().__init__(months or [None], author_id=author_id)
@@ -62,9 +62,9 @@ class UserStatsPaginator(ButtonPaginator):
         self.overall = overall
         self.months = months
 
-    def format_page(self, month: Optional[MonthRecord]) -> discord.ui.Container:
+    def format_page(self, month: MonthRecord | None) -> discord.ui.Container:
         words, messages, attachments, emojis, keywords = self.overall
-        fields: List[Tuple[str, str]] = [("All time", activity_line(words, messages, attachments, emojis))]
+        fields: list[tuple[str, str]] = [("All time", activity_line(words, messages, attachments, emojis))]
         if keywords:
             fields.append(("Keywords", keyword_summary(keywords)))
 
@@ -106,7 +106,7 @@ class UserStatsPaginator(ButtonPaginator):
         )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
 
-    def extra_rows(self) -> List[discord.ui.ActionRow]:
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
         if len(self.months) < 2:
             return []
         # A select holds at most 25 options, so it lists a window of months around the current page.
@@ -152,7 +152,7 @@ class Counter(commands.Cog):
         self.bot.tree.remove_command(self.user_stats_menu.name, type=self.user_stats_menu.type)
 
     async def _send_user_stats(
-        self, interaction: discord.Interaction, user: discord.Member, private: Optional[bool] = None
+        self, interaction: discord.Interaction, user: discord.Member, private: bool | None = None
     ) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
@@ -214,11 +214,11 @@ class Counter(commands.Cog):
         user="The member to show statistics for (you, if left out)", private="Only you see the stats"
     )
     async def user_stats_slash(
-        self, interaction: discord.Interaction, user: Optional[discord.Member] = None, private: Optional[bool] = None
+        self, interaction: discord.Interaction, user: discord.Member | None = None, private: bool | None = None
     ) -> None:
         await self._send_user_stats(interaction, user or interaction.user, private)
 
-    async def _context(self, message: discord.Message) -> Optional[Tuple[ServerRules, Place]]:
+    async def _context(self, message: discord.Message) -> tuple[ServerRules, Place] | None:
         """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, WordCounter's own message, tracking off).
 
         Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel. Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.

@@ -11,7 +11,7 @@ import contextlib
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from types import SimpleNamespace
 from unittest import mock
 
@@ -26,8 +26,8 @@ from cogs.utils.counting import MessageStats  # noqa: E402
 
 FAILS = []
 DOWN = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
-NOV = datetime(2026, 11, 3, tzinfo=timezone.utc)
-OCT = datetime(2026, 10, 3, tzinfo=timezone.utc)
+NOV = datetime(2026, 11, 3, tzinfo=UTC)
+OCT = datetime(2026, 10, 3, tzinfo=UTC)
 
 
 def check(cond, msg):

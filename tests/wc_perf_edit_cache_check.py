@@ -1,7 +1,7 @@
 """Checks Counter.on_message_edit early return and per-guild forget_kept isolation."""
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import os
 import sys
 import types
@@ -30,7 +30,7 @@ def _msg(content="hello world", att_ids=(1,), sticker_ids=(2,), guild_id=10, cha
         author=types.SimpleNamespace(id=author_id, bot=bot),
         webhook_id=None,
         id=999,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
         is_system=lambda: False,
     )
 

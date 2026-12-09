@@ -5,14 +5,14 @@ The home page, the start-up log and the live stats panel all use this, so the nu
 
 from __future__ import annotations
 import time
-from typing import Any, Optional, Tuple
+from typing import Any
 
 # The count walks every cached member, which is slow with a very large cache, and a busy home page asks for it on every visit.
 CACHE_SECONDS = 60
-_cache: Optional[Tuple[float, int]] = None
+_cache: tuple[float, int] | None = None
 
 
-def unique_users(bot: Any) -> Tuple[int, bool]:
+def unique_users(bot: Any) -> tuple[int, bool]:
     """Returns (people, complete): how many different non-bot members share a server with the bot, and whether every server's member list is fully loaded. While one isn't, the count is a floor and isn't kept, so the next ask counts again."""
     global _cache
     guilds = list(getattr(bot, "guilds", None) or ())

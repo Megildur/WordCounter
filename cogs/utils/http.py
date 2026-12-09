@@ -3,12 +3,11 @@
 from __future__ import annotations
 import logging
 import os
-from typing import Optional
 import aiohttp
 
 log = logging.getLogger(__name__)
 
-_session: Optional[aiohttp.ClientSession] = None
+_session: aiohttp.ClientSession | None = None
 
 
 def make_connector(*, limit: int = 30, ttl_dns_cache: float = 300.0) -> aiohttp.TCPConnector:

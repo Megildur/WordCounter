@@ -8,7 +8,7 @@ import asyncio
 import os
 import sys
 import types
-from datetime import date, datetime, timezone
+from datetime import date, datetime, UTC
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -19,7 +19,7 @@ from cogs.utils import lookup as L  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 
 FAILS = []
-NOW = datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
 
 
 def check(cond, msg):
@@ -31,14 +31,14 @@ def check(cond, msg):
 def windows():
     check(L.window("today", 0, NOW) == L.Window("days", 20261208, 20261208, "Today"), "today")
     check(
-        L.window("today", -360, datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)).low == 20261207,
+        L.window("today", -360, datetime(2026, 12, 8, 5, 0, tzinfo=UTC)).low == 20261207,
         "today in a time zone behind UTC",
     )
     check(
         L.window("7d", 0, NOW).low == 20261202 and L.window("30d", 0, NOW).low == 20261109, "7 and 30 days count today"
     )
     check((L.window("month", 0, NOW).kind, L.window("month", 0, NOW).low) == ("months", 202612), "this month")
-    jan = datetime(2027, 1, 3, tzinfo=timezone.utc)
+    jan = datetime(2027, 1, 3, tzinfo=UTC)
     check(L.window("last_month", 0, jan).low == 202612, "last month across a new year")
     check((L.window("year", 0, NOW).low, L.window("year", 0, NOW).high) == (202601, 202612), "this year")
     check(L.window("all", 0, NOW).kind == "all", "all time")
@@ -116,7 +116,7 @@ def guild(channels):
 
 async def counted(db, guild_id, rules, text, channel_id, user_id, tracked=True):
     # Counted now, since a lookup's time frames are measured from the real clock.
-    when = datetime.now(timezone.utc)
+    when = datetime.now(UTC)
     place = R.Place(channel_id, frozenset({channel_id, 50}), "text", tracked, True)
     stats = rules.measure(text, 0, 0, place, R.Author(user_id))
     if stats is None:

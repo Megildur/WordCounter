@@ -10,7 +10,7 @@ import json
 import time
 import zipfile
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any
 from cogs.utils.mysql import TABLE_OPTIONS
 
 BLACKLIST_TABLE = "blacklist"
@@ -50,7 +50,7 @@ class KeptRows:
 
 
 # The exclusions a user's data deletion keeps. A keyword's member list is kept only while the keyword leaves its members out (people_mode 'ignore'): an "only these members" list is a choice to count them, which a deletion request ends.
-KEPT_ROWS: Dict[str, KeptRows] = {
+KEPT_ROWS: dict[str, KeptRows] = {
     kept.table: kept
     for kept in (
         KeptRows(
@@ -72,7 +72,7 @@ KEPT_ROWS: Dict[str, KeptRows] = {
 }
 
 
-def deleted_rows(table: str, columns: List[str]) -> Tuple[str, int]:
+def deleted_rows(table: str, columns: list[str]) -> tuple[str, int]:
     """The WHERE condition of the rows of `table` that deleting an ID removes, given its `_id` columns, and how many `?` it takes (each is the ID). It is every row with the ID in any of them, except the KEPT_ROWS a user's ID alone names."""
     kept = KEPT_ROWS.get(table)
     if kept is None or kept.column not in columns:
@@ -90,13 +90,13 @@ class IdList:
     # A text column that holds a JSON object, as json.dumps writes it.
     column: str
     # The columns that make a row unique, so one row can be updated alone.
-    keys: Tuple[str, ...]
+    keys: tuple[str, ...]
     # The names in that object whose value is a JSON list of user ids.
-    lists: Tuple[str, ...]
+    lists: tuple[str, ...]
 
 
 # User ids kept inside JSON text, which the integer search can't see. The row belongs to a server, so deleting a user takes only their id out of these lists and keeps the row. `CrawlRun.state()` in cogs/analyze_chat.py writes this format and reads it back when a run resumes, so a change there must change it here too.
-ID_LISTS: Tuple[IdList, ...] = (IdList("analysis_runs", "totals", ("guild_id",), ("credited", "swear_members")),)
+ID_LISTS: tuple[IdList, ...] = (IdList("analysis_runs", "totals", ("guild_id",), ("credited", "swear_members")),)
 
 
 @dataclass
@@ -105,17 +105,17 @@ class Table:
 
     name: str
     count: int
-    matched: List[str]
+    matched: list[str]
     kept: int = 0
-    listed: List[str] = field(default_factory=list)
-    columns: List[str] = field(default_factory=list)
-    rows: List[Tuple[Any, ...]] = field(default_factory=list)
+    listed: list[str] = field(default_factory=list)
+    columns: list[str] = field(default_factory=list)
+    rows: list[tuple[Any, ...]] = field(default_factory=list)
 
 
 @dataclass
 class Found:
     target_id: int
-    tables: List[Table]
+    tables: list[Table]
     # Whether the tables carry their rows, which only the export needs.
     has_rows: bool = False
 
@@ -133,7 +133,7 @@ class Found:
         """Whether a deletion would still remove or change anything: every row found but those it keeps (KEPT_ROWS)."""
         return any(table.count > table.kept for table in self.tables)
 
-    def kept(self) -> Dict[str, int]:
+    def kept(self) -> dict[str, int]:
         """{table: rows} of what a deletion keeps (KEPT_ROWS)."""
         return {table.name: table.kept for table in self.tables if table.kept}
 
@@ -142,12 +142,12 @@ class Found:
 class Deleted:
     """What `delete_by_id` did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS)."""
 
-    removed: Dict[str, int] = field(default_factory=dict)
-    cleared: Dict[str, int] = field(default_factory=dict)
-    kept: Dict[str, int] = field(default_factory=dict)
+    removed: dict[str, int] = field(default_factory=dict)
+    cleared: dict[str, int] = field(default_factory=dict)
+    kept: dict[str, int] = field(default_factory=dict)
 
 
-def kept_text(kept: Dict[str, int]) -> str:
+def kept_text(kept: dict[str, int]) -> str:
     """Names what a deletion kept, as "2 \"don't count this member\" entries and 1 keyword that leaves this member out", or "" for nothing."""
     parts = []
     for table, count in kept.items():
@@ -163,7 +163,7 @@ class KeptEntry:
 
     guild_id: int
     table: str
-    keyword: Optional[str] = None
+    keyword: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,7 +172,7 @@ class BlacklistEntry:
 
     target_id: int
     kind: str
-    reason: Optional[str]
+    reason: str | None
     added_by: int
     added_at: float
 
@@ -199,7 +199,7 @@ def report(found: Found, heading: str) -> str:
     """Renders what was found as plain text for the export file: the heading, a summary line, then each table's rows. `found` must come from `find_by_id(..., rows=True)`: a count-only result raises instead of exporting empty tables."""
     if not found.has_rows:
         raise ValueError("report() needs find_by_id(..., rows=True), which reads the rows")
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = datetime.datetime.now(datetime.UTC)
     lines = [heading, f"Exported {now:%Y-%m-%d %H:%M} UTC: {summary(found)}.", ""]
     for table in found.tables:
         lines.append(f"== {table.name}: {_plural(table.count, 'row')} ==")
@@ -219,7 +219,7 @@ def report(found: Found, heading: str) -> str:
     return "\n".join(lines)
 
 
-def pack(text: str, stem: str) -> Optional[Tuple[str, bytes]]:
+def pack(text: str, stem: str) -> tuple[str, bytes] | None:
     """Returns (file name, bytes) for an export: a .txt if it fits UPLOAD_LIMIT, otherwise a .zip, or None if even the zip is too big."""
     data = text.encode("utf-8")
     if len(data) <= UPLOAD_LIMIT:
@@ -235,7 +235,7 @@ def _text(value: Any) -> str:
     return bytes(value).decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else str(value)
 
 
-def _object(raw: Any) -> Optional[Dict[str, Any]]:
+def _object(raw: Any) -> dict[str, Any] | None:
     """The JSON object in a stored column, or None when there is none or it isn't an object, which `CrawlRun` couldn't read either."""
     if not raw:
         return None
@@ -246,7 +246,7 @@ def _object(raw: Any) -> Optional[Dict[str, Any]]:
     return value if isinstance(value, dict) else None
 
 
-def _holding(raw: Any, entry: IdList, target_id: int) -> List[str]:
+def _holding(raw: Any, entry: IdList, target_id: int) -> list[str]:
     """The names of the entry's lists that have the id as one whole item, so 12 never matches 123."""
     data = _object(raw) or {}
     return [
@@ -257,14 +257,14 @@ def _holding(raw: Any, entry: IdList, target_id: int) -> List[str]:
 
 
 class StoredDataQueries:
-    async def _schema_columns(self) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+    async def _schema_columns(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
         """Returns ({table: integer _id columns}, {table: all columns in ordinal order}) for the database. The caller must have a block open."""
         cursor = await self.db.execute(
             """SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"""
         )
-        id_cols: Dict[str, List[str]] = {}
-        all_cols: Dict[str, List[str]] = {}
+        id_cols: dict[str, list[str]] = {}
+        all_cols: dict[str, list[str]] = {}
         for table, column, kind in await cursor.fetchall():
             # The blacklist is kept on purpose (see KEPT_POLICY), and db_meta is internal bookkeeping.
             if table in (BLACKLIST_TABLE, META_TABLE):
@@ -274,12 +274,12 @@ class StoredDataQueries:
                 id_cols.setdefault(table, []).append(column)
         return id_cols, all_cols
 
-    async def _id_columns(self) -> Dict[str, List[str]]:
+    async def _id_columns(self) -> dict[str, list[str]]:
         """Returns {table: its integer columns whose names end in _id} for the whole database. The caller must have a block open."""
         id_cols, _ = await self._schema_columns()
         return id_cols
 
-    async def _listing_rows(self, entry: IdList, target_id: int, id_columns: List[str]) -> List[Tuple[Any, ...]]:
+    async def _listing_rows(self, entry: IdList, target_id: int, id_columns: list[str]) -> list[tuple[Any, ...]]:
         """The rows of an ID_LISTS table that list the id, as the key columns followed by the JSON column. The LIKE only narrows the search, because it also finds an id that merely contains these digits, so every row is checked with `_holding`. A row the integer search already found (a server's own run) is left out, so it counts once. The caller must have a block open."""
         picks = ", ".join(f"`{column}`" for column in (*entry.keys, entry.column))
         # A NULL integer column would turn the whole condition into NULL and hide the row, hence the COALESCE. The percent signs are in the argument, because the session doubles any in the SQL text.
@@ -294,7 +294,7 @@ class StoredDataQueries:
     async def find_by_id(self, target_id: int, *, rows: bool = False) -> Found:
         """Returns every table that holds `target_id` in any `_id` column, or in a list of ID_LISTS, for a user id or a server id, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory."""
         await self.ensure_connected()
-        tables: List[Table] = []
+        tables: list[Table] = []
         # The waiting counts are written first, so they are found too.
         await self.flush_activity()
         async with self.db_session:
@@ -316,7 +316,7 @@ class StoredDataQueries:
                     )
                 )
             outcomes = await self.db.run_many(statements) if names else []
-            matching: List[Tuple[str, Table]] = []
+            matching: list[tuple[str, Table]] = []
             for name, outcome in zip(names, outcomes):
                 columns = id_columns[name]
                 total, *per_column = outcome.rows[0]
@@ -368,7 +368,7 @@ class StoredDataQueries:
                 tables.append(table)
         return Found(target_id, tables, has_rows=rows)
 
-    async def _take_out(self, entry: IdList, target_id: int, id_columns: List[str]) -> int:
+    async def _take_out(self, entry: IdList, target_id: int, id_columns: list[str]) -> int:
         """Takes the id out of every list of an ID_LISTS table that holds it and keeps the rows, which belong to a server. Everything else in the JSON stays as it was. Returns how many rows changed. The write names the JSON as it was read, so a row another connection changed in between isn't overwritten (it is then left as it is and not counted). The caller must have a block open."""
         changed = 0
         where = " AND ".join(f"`{key}` = ?" for key in entry.keys)
@@ -457,7 +457,7 @@ class StoredDataQueries:
                 forget_seen(target_id)
         return deleted
 
-    async def kept_entries(self, user_id: int) -> List[KeptEntry]:
+    async def kept_entries(self, user_id: int) -> list[KeptEntry]:
         """Every kept exclusion that names the user (KEPT_ROWS), whether or not they asked for a deletion, sorted by server, for /kept_data."""
         await self.ensure_connected()
         kinds = list(KEPT_ROWS.values())
@@ -478,14 +478,14 @@ class StoredDataQueries:
         ]
         return sorted(entries, key=lambda entry: (entry.guild_id, entry.table, entry.keyword or ""))
 
-    async def blacklisted_ids(self) -> Set[int]:
+    async def blacklisted_ids(self) -> set[int]:
         """Returns every banned user and server id, which main.py loads into bot.blacklisted at startup."""
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute("SELECT target_id FROM blacklist")
             return {row[0] for row in await cursor.fetchall()}
 
-    async def blacklist_entry(self, target_id: int) -> Optional[BlacklistEntry]:
+    async def blacklist_entry(self, target_id: int) -> BlacklistEntry | None:
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute(
@@ -494,7 +494,7 @@ class StoredDataQueries:
             row = await cursor.fetchone()
         return BlacklistEntry(*row) if row else None
 
-    async def blacklist_entries(self) -> List[BlacklistEntry]:
+    async def blacklist_entries(self) -> list[BlacklistEntry]:
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute(
@@ -502,7 +502,7 @@ class StoredDataQueries:
             )
             return [BlacklistEntry(*row) for row in await cursor.fetchall()]
 
-    async def add_to_blacklist(self, target_id: int, kind: str, reason: Optional[str], added_by: int) -> None:
+    async def add_to_blacklist(self, target_id: int, kind: str, reason: str | None, added_by: int) -> None:
         # Banning an id that is already banned only changes the reason. Who added it and when stay as they were.
         await self._write(
             [

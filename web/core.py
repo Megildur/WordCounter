@@ -13,7 +13,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional, Tuple
+from typing import Any
 from urllib.parse import urlsplit
 import jinja2
 from aiohttp import web
@@ -175,10 +175,10 @@ class RateLimit:
 
     def __init__(self, limit: int, window: float, max_keys: int = 20_000) -> None:
         self.limit, self.window, self.max_keys = limit, window, max_keys
-        self.hits: "OrderedDict[Any, Deque[float]]" = OrderedDict()
+        self.hits: OrderedDict[Any, deque[float]] = OrderedDict()
         self._swept = float("-inf")
 
-    def wait(self, key: Any, now: Optional[float] = None) -> float:
+    def wait(self, key: Any, now: float | None = None) -> float:
         now = time.monotonic() if now is None else now
         if key in self.hits:
             self.hits.move_to_end(key)
@@ -246,7 +246,7 @@ def _icon_version() -> str:
     return _files_version(IMG / name for name in ICON_FILES)
 
 
-def _image_size(data: bytes) -> Optional[Tuple[int, int]]:
+def _image_size(data: bytes) -> tuple[int, int] | None:
     """Returns (width, height) read from a PNG or WebP header, or None for any other data."""
     if data.startswith(PNG_SIGNATURE) and len(data) >= 24:
         return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
@@ -265,9 +265,9 @@ def _image_size(data: bytes) -> Optional[Tuple[int, int]]:
     return None
 
 
-def _showcase() -> Dict[str, Dict[str, Any]]:
+def _showcase() -> dict[str, dict[str, Any]]:
     """Returns {name: {src, width, height}} for the PNG and WebP screenshots in static/img/showcase, with a content hash on each URL. The folder can be empty, and the templates then show text only for a name with no file."""
-    found: Dict[str, Dict[str, Any]] = {}
+    found: dict[str, dict[str, Any]] = {}
     if not SHOWCASE_DIR.is_dir():
         return found
     for path in sorted(SHOWCASE_DIR.iterdir()):
@@ -330,8 +330,8 @@ def _ensure_assets() -> None:
         _assets_loaded = True
 
 
-def _build_static_manifest() -> Dict[str, Path]:
-    manifest: Dict[str, Path] = {}
+def _build_static_manifest() -> dict[str, Path]:
+    manifest: dict[str, Path] = {}
     if not STATIC_DIR.is_dir():
         return manifest
     for path in STATIC_DIR.rglob("*"):
@@ -373,7 +373,7 @@ def client_id(bot) -> int:
     return getattr(bot, "application_id", None) or (bot.user.id if getattr(bot, "user", None) else DEFAULT_CLIENT_ID)
 
 
-def current_user(request: web.Request) -> Optional[auth.User]:
+def current_user(request: web.Request) -> auth.User | None:
     """The signed-in person. On the pages that act for someone (PRIVATE_PATHS) `site_middleware` has already checked that their session still exists. On a public page only the cookie is read, which is enough to show their name in the header, since nothing there changes anything."""
     if "user" in request:
         return request["user"]
@@ -384,7 +384,7 @@ def redirect(location: str) -> web.Response:
     return web.Response(status=302, headers={"Location": location})
 
 
-def _alert(code: Optional[str], user: Optional[auth.User]) -> Optional[Dict[str, str]]:
+def _alert(code: str | None, user: auth.User | None) -> dict[str, str] | None:
     if code == "login_success":
         name = user.get("name") if user else None
         return {"type": "success", "message": f"Signed in as {name}." if name else "Signed in."}
@@ -399,7 +399,7 @@ def render(
     template: str,
     active_page: str = "",
     status: int = 200,
-    notice: Optional[Dict[str, str]] = None,
+    notice: dict[str, str] | None = None,
     **context: Any,
 ) -> web.Response:
     """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the flash message (`notice` when given, such as a form's error shown again with what was typed, otherwise the one for `?msg=`), the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
@@ -425,7 +425,7 @@ def error_page(request: web.Request, status: int, title: str, message: str) -> w
 
 
 STATIC_DIR = (ROOT / "static").resolve()
-_STATIC_FILES: Dict[str, Path] = {}
+_STATIC_FILES: dict[str, Path] = {}
 _static_manifest_ready = False
 
 
@@ -467,7 +467,7 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _origin_tuple(raw: str) -> Optional[Tuple[str, str, int]]:
+def _origin_tuple(raw: str) -> tuple[str, str, int] | None:
     """Normalizes an http/https URL or Origin header to (scheme, lowercase host, port), or None if invalid."""
     if not raw:
         return None
@@ -485,7 +485,7 @@ def _origin_tuple(raw: str) -> Optional[Tuple[str, str, int]]:
     return scheme, host, port
 
 
-def _parse_networks(raw: str) -> Tuple[Any, ...]:
+def _parse_networks(raw: str) -> tuple[Any, ...]:
     networks = []
     for part in raw.split(","):
         text = part.strip()
@@ -557,7 +557,7 @@ _origin_refused = 0
 _origin_noted = time.monotonic()
 
 
-def _ip(text: Optional[str]) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+def _ip(text: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         address = ipaddress.ip_address((text or "").strip().strip("[]"))
     except ValueError:
@@ -595,7 +595,7 @@ def origin_verified(request: web.Request) -> bool:
     return given is not None and auth._same(given, ORIGIN_SECRET)
 
 
-def client_address(request: web.Request) -> Optional[str]:
+def client_address(request: web.Request) -> str | None:
     """The visitor's address, or None when it can't be trusted, and nothing is limited by address then. In `cloudflare` mode CF-Connecting-IP counts on a connection from Cloudflare's ranges or one carrying the verified X-Origin-Secret in `enforce` mode (a host such as Wispbyte connects through its own front, so the connecting address is the same for every visitor); a custom header name counts only from peers in TRUSTED_PROXY_RANGES. Anything else is None rather than the connecting address, because that address can be one shared by every visitor, and counting by it would lock them all out together."""
     if not CLIENT_IP_HEADER:
         return None
@@ -669,7 +669,7 @@ def limit_by_address(request: web.Request) -> None:
         raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, int(wait) + 1))})
 
 
-def limit_write(user_id: int, guild_id: Optional[int] = None) -> None:
+def limit_write(user_id: int, guild_id: int | None = None) -> None:
     """Enforces per-user (30/60s) and per-guild (60/60s) budgets on mutating dashboard POSTs."""
     wait = USER_WRITE_LIMIT.wait(user_id)
     if wait:

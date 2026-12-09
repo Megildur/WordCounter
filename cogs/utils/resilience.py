@@ -17,7 +17,8 @@ import random
 import socket
 import ssl
 import time
-from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterable, List, Optional, TypeVar
+from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 
 import aiohttp
 import discord
@@ -86,7 +87,7 @@ clock: Callable[[], float] = time.monotonic
 def tls_setting_error(error: BaseException) -> bool:
     """Whether a TLS handshake that no wait can fix is anywhere in `error`'s chain: a certificate that doesn't check out (ssl.SSLCertVerificationError, for a wrong CA or a host name it wasn't issued for) or any other ssl.SSLError, such as a server that answers without TLS. ssl.SSLEOFError and ssl.SSLZeroReturnError are a connection cut in the middle of the handshake, which a later try can get past, so they don't count. Both `__cause__` and `__context__` are followed, each error once, so a chain that loops back on itself ends."""
     seen = set()
-    pending: List[Optional[BaseException]] = [error]
+    pending: list[BaseException | None] = [error]
     while pending:
         current = pending.pop()
         if current is None or id(current) in seen:
@@ -182,7 +183,7 @@ class Backoff:
         self.tries = 0
 
 
-async def sleep_or_stop(delay: float, stop: Optional[asyncio.Event] = None) -> bool:
+async def sleep_or_stop(delay: float, stop: asyncio.Event | None = None) -> bool:
     """Waits `delay` seconds, or until `stop` is set if that comes first, and returns whether it was `stop`. Cancelling the task ends the wait at once too."""
     if stop is None:
         await asyncio.sleep(delay)
@@ -191,7 +192,7 @@ async def sleep_or_stop(delay: float, stop: Optional[asyncio.Event] = None) -> b
         return True
     try:
         await asyncio.wait_for(stop.wait(), delay)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return False
     return True
 
@@ -205,7 +206,7 @@ class OutageTracker:
         *,
         summary_every: float = SUMMARY_SECONDS,
         quiet_after: float = QUIET_SECONDS,
-        logger: Optional[logging.Logger] = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         self.name = name
         self.summary_every = summary_every
@@ -275,7 +276,7 @@ class OutageTracker:
         self.failures = 0
 
 
-_trackers: Dict[str, OutageTracker] = {}
+_trackers: dict[str, OutageTracker] = {}
 
 
 def tracker(name: str) -> OutageTracker:
@@ -286,7 +287,7 @@ def tracker(name: str) -> OutageTracker:
     return found
 
 
-def offline() -> List[str]:
+def offline() -> list[str]:
     """The names of the dependencies in an outage now."""
     return [name for name, found in _trackers.items() if found.offline]
 
@@ -321,7 +322,7 @@ class OutageLogFilter(logging.Filter):
         return False
 
 
-def install_outage_log_filter(handlers: Optional[Iterable[logging.Handler]] = None) -> None:
+def install_outage_log_filter(handlers: Iterable[logging.Handler] | None = None) -> None:
     """Adds OutageLogFilter to the root logger's handlers (or to `handlers`), once each. A filter on a handler sees the records of every logger that reaches it, while a filter on a logger sees only that logger's own. Found by class name, so a reloaded module doesn't add a second one."""
     for handler in logging.getLogger().handlers if handlers is None else handlers:
         if not any(type(existing).__name__ == "OutageLogFilter" for existing in handler.filters):
@@ -329,7 +330,7 @@ def install_outage_log_filter(handlers: Optional[Iterable[logging.Handler]] = No
 
 
 async def kept_while_down(
-    read: Callable[[], Awaitable[T]], kept: Optional[T], where: str, dependency: str = "database"
+    read: Callable[[], Awaitable[T]], kept: T | None, where: str, dependency: str = "database"
 ) -> T:
     """Returns `await read()`, or `kept` (an older copy of the same thing) when the read can't reach `dependency`: at once while that is known to be in an outage, and when the read fails with a transient error, which is counted on the outage. Without a kept copy the read's error is raised as before. For settings every message reads, so an outage doesn't stop every message from being counted: the copy is at most as old as the outage, and the first read after it reads afresh."""
     outage = tracker(dependency)
@@ -348,7 +349,7 @@ class _LoopState:
     __slots__ = ("failed", "backoff", "resume_at")
 
     def __init__(self) -> None:
-        self.failed: Optional[str] = None
+        self.failed: str | None = None
         self.backoff = Backoff()
         self.resume_at = 0.0
 
@@ -393,7 +394,7 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
 
 
 async def start_with_retry(
-    bot: Any, token: str, stop: Optional[asyncio.Event] = None, *, backoff: Optional[Backoff] = None
+    bot: Any, token: str, stop: asyncio.Event | None = None, *, backoff: Backoff | None = None
 ) -> None:
     """What `bot.start(token)` does, except that a login that fails because Discord or the internet can't be reached is tried again after a growing wait (Backoff, 2 s up to 60 s), until it works or `stop` is set. A wrong token or intents that aren't allowed (FATAL_LOGIN_ERRORS), and every other error, are raised at once and end the run. Once logged in, `bot.connect` reconnects by itself for as long as the bot runs."""
     backoff = backoff or Backoff()

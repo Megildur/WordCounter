@@ -63,7 +63,7 @@ async def main():
         answers.append(None)
         after_none = await D._profile_user(bot)
         clock[0] += D.FAILURE_TTL + 1
-        answers.append(asyncio.TimeoutError())
+        answers.append(TimeoutError())
         after_timeout = await D._profile_user(bot)
         check(
             after_none is found and after_timeout is found and len(calls) == 4,

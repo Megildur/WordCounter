@@ -12,7 +12,8 @@ import logging
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any
+from collections.abc import Awaitable, Callable, Sequence
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -108,7 +109,7 @@ WORDS_PER_PAGE = 60
 OFFLOAD_LENGTH = 1000
 
 
-async def _find_swears(matcher: SwearMatcher, text: str) -> List[int]:
+async def _find_swears(matcher: SwearMatcher, text: str) -> list[int]:
     if len(text) > OFFLOAD_LENGTH:
         return await asyncio.to_thread(matcher.find, text)
     return matcher.find(text)
@@ -140,20 +141,20 @@ class JarState:
     `matcher` is None while the jar is off. `rules` maps channel ids to "include" or "exclude", `watched` and `ignored` come from the tracking settings, and `live_since` is a snowflake for when the jar was last turned on, to compare with message ids. `loaded_at` is a monotonic time.
     """
 
-    settings: Dict[str, Any]
-    matcher: Optional[SwearMatcher] = None
-    rules: Dict[int, str] = field(default_factory=dict)
-    watched: Set[int] = field(default_factory=set)
-    ignored: Set[int] = field(default_factory=set)
+    settings: dict[str, Any]
+    matcher: SwearMatcher | None = None
+    rules: dict[int, str] = field(default_factory=dict)
+    watched: set[int] = field(default_factory=set)
+    ignored: set[int] = field(default_factory=set)
     live_since: int = 0
     loaded_at: float = field(default_factory=time.monotonic)
 
 
-def role_mention(role_id: Optional[int], empty: str) -> str:
+def role_mention(role_id: int | None, empty: str) -> str:
     return f"<@&{role_id}>" if role_id else empty
 
 
-def safe_money(settings: Dict[str, Any], units: int) -> str:
+def safe_money(settings: dict[str, Any], units: int) -> str:
     """Formats a jar amount for Discord text with any masked links or markdown in custom token names escaped."""
     return safe_name(money(settings, units))
 
@@ -165,7 +166,7 @@ def word_list(words: Sequence[str], limit: int = 25) -> str:
     return shown or "None"
 
 
-def wallet_fields(settings: Dict[str, Any], data: Dict[str, Any]) -> List[Tuple[str, str]]:
+def wallet_fields(settings: dict[str, Any], data: dict[str, Any]) -> list[tuple[str, str]]:
     balance = data["balance"]
     fields = [
         ("Debt" if balance < 0 else "Wallet", f"**{safe_money(settings, balance)}**"),
@@ -179,7 +180,7 @@ def wallet_fields(settings: Dict[str, Any], data: Dict[str, Any]) -> List[Tuple[
     return fields
 
 
-def earning_footer(settings: Dict[str, Any]) -> str:
+def earning_footer(settings: dict[str, Any]) -> str:
     return f"A clean active day ({ACTIVE_DAY_MESSAGES}+ messages, no swears) pays back {safe_name(unit_label(settings))}. Streak bonuses at 7 and 30 days."
 
 
@@ -189,11 +190,11 @@ class FormModal(discord.ui.Modal):
     def __init__(
         self,
         title: str,
-        fields: Sequence[Tuple[str, str, str, int]],
-        handler: Callable[[discord.Interaction, List[str]], Awaitable[None]],
+        fields: Sequence[tuple[str, str, str, int]],
+        handler: Callable[[discord.Interaction, list[str]], Awaitable[None]],
     ) -> None:
         super().__init__(title=title)
-        self.inputs: List[discord.ui.TextInput] = []
+        self.inputs: list[discord.ui.TextInput] = []
         for label, default, placeholder, max_length in fields:
             item = discord.ui.TextInput(
                 label=label,
@@ -225,7 +226,7 @@ class FormModal(discord.ui.Modal):
 
 
 class JarTopPaginator(ButtonPaginator):
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, settings: Dict[str, Any]) -> None:
+    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, settings: dict[str, Any]) -> None:
         super().__init__([], author_id=author_id)
         self.denied_message = "Only the person who ran /swearjar top can use these buttons."
         self.bot = bot
@@ -248,7 +249,7 @@ class JarTopPaginator(ButtonPaginator):
             return f"{value:,} day(s)"
         return safe_money(self.settings, value)
 
-    async def format_page(self, chunk: List[Tuple[int, int]]) -> discord.ui.Container:
+    async def format_page(self, chunk: list[tuple[int, int]]) -> discord.ui.Container:
         names = await member_names(self.bot, self.guild, [uid for uid, _ in chunk])
         lines = [
             f"{rank_prefix(rank)} **{names[uid]}** · {self._value(value)}"
@@ -261,7 +262,7 @@ class JarTopPaginator(ButtonPaginator):
             color=BRAND_COLOR,
         )
 
-    def extra_rows(self) -> List[discord.ui.ActionRow]:
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
         return tab_rows(TOP_TABS, self.kind, self._switch_to)
 
     async def acknowledge_press(self, interaction: discord.Interaction) -> None:
@@ -289,11 +290,11 @@ class JarSettingsView(SectionMenu):
             cog.bot, guild, author_id, denied_message="Only the admin who opened these settings can use them."
         )
         self.cog = cog
-        self.settings: Dict[str, Any] = {}
-        self.overrides: List[Tuple[str, int, bool]] = []
-        self.rules: Dict[int, str] = {}
-        self.goal: Optional[Dict[str, Any]] = None
-        self.reset_user_id: Optional[int] = None
+        self.settings: dict[str, Any] = {}
+        self.overrides: list[tuple[str, int, bool]] = []
+        self.rules: dict[int, str] = {}
+        self.goal: dict[str, Any] | None = None
+        self.reset_user_id: int | None = None
 
     async def load_state(self) -> None:
         db = self.bot.db
@@ -317,7 +318,7 @@ class JarSettingsView(SectionMenu):
     def _money(self, units: int) -> str:
         return safe_money(self.settings, units)
 
-    def _rule_ids(self, rule: str) -> List[int]:
+    def _rule_ids(self, rule: str) -> list[int]:
         return sorted(cid for cid, value in self.rules.items() if value == rule)
 
     def _goal_line(self) -> str:
@@ -482,7 +483,7 @@ class JarSettingsView(SectionMenu):
     def _populate_channels_tab(self, container: discord.ui.Container) -> None:
         includes, excludes = self._rule_ids("include"), self._rule_ids("exclude")
 
-        def listed(ids: List[int]) -> str:
+        def listed(ids: list[int]) -> str:
             return summarize_channels(self.guild, ids, limit=40, sep=", ", empty="None")
 
         container.add_item(
@@ -725,7 +726,7 @@ class JarSettingsView(SectionMenu):
             )
         )
 
-    async def _save_currency(self, interaction: discord.Interaction, values: List[str], mode: str) -> None:
+    async def _save_currency(self, interaction: discord.Interaction, values: list[str], mode: str) -> None:
         if mode == "money":
             cents = parse_unit_cents(values[0]) if values else None
             if cents is None:
@@ -746,7 +747,7 @@ class JarSettingsView(SectionMenu):
         fields = [(f"{TIER_NAMES[tier]} (units)", str(price), "", 6) for tier, price in prices(self.settings).items()]
         await interaction.response.send_modal(FormModal("Tier prices", fields, self._save_prices))
 
-    async def _save_prices(self, interaction: discord.Interaction, values: List[str]) -> None:
+    async def _save_prices(self, interaction: discord.Interaction, values: list[str]) -> None:
         new_prices = parse_prices(values)
         if new_prices is None:
             self._done("Each price has to be a whole number of units from 1 to 1000.", WARNING_COLOR)
@@ -766,8 +767,8 @@ class JarSettingsView(SectionMenu):
 
         return callback
 
-    def _words_handler(self, action: str) -> Callable[[discord.Interaction, List[str]], Awaitable[None]]:
-        async def handler(interaction: discord.Interaction, values: List[str]) -> None:
+    def _words_handler(self, action: str) -> Callable[[discord.Interaction, list[str]], Awaitable[None]]:
+        async def handler(interaction: discord.Interaction, values: list[str]) -> None:
             tier = parse_tier(values[1]) if action != "remove" else None
             if action != "remove" and tier is None:
                 self._done("The tier has to be 1, 2 or 3.", WARNING_COLOR)
@@ -777,7 +778,7 @@ class JarSettingsView(SectionMenu):
 
         return handler
 
-    async def _apply_words(self, action: str, words: List[str], tier: Optional[int]) -> str:
+    async def _apply_words(self, action: str, words: list[str], tier: int | None) -> str:
         changes, forget, skipped = word_changes(action, words, tier, self.overrides)
         if changes:
             await self.bot.db.jar_set_words(self.guild.id, changes)
@@ -839,7 +840,7 @@ class JarSettingsView(SectionMenu):
 
         return callback
 
-    def _on_rule(self, rule: Optional[str]) -> Callback:
+    def _on_rule(self, rule: str | None) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
             ids = self._selected_ids(interaction)
@@ -901,7 +902,7 @@ class JarSettingsView(SectionMenu):
         ]
         await interaction.response.send_modal(FormModal("Swear jar goal", fields, self._save_goal))
 
-    def _default_goal_channel_id(self, channel: Any) -> Optional[int]:
+    def _default_goal_channel_id(self, channel: Any) -> int | None:
         """Returns an announcement text channel ID for `channel` (or its parent text channel when invoked in a thread) if the bot can view and send there."""
         me = self.guild.me
         if me is None or channel is None:
@@ -912,7 +913,7 @@ class JarSettingsView(SectionMenu):
         perms = candidate.permissions_for(me)
         return candidate.id if perms.view_channel and perms.send_messages else None
 
-    async def _save_goal(self, interaction: discord.Interaction, values: List[str]) -> None:
+    async def _save_goal(self, interaction: discord.Interaction, values: list[str]) -> None:
         label, amount = values
         target = parse_amount(self.settings, amount)
         if not label or target is None:
@@ -1020,19 +1021,19 @@ class SwearJar(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.states: Dict[int, JarState] = {}
+        self.states: dict[int, JarState] = {}
         # A state being built, per server: every message that arrives meanwhile waits for it instead of building its own (`state`).
-        self._building: Dict[int, "asyncio.Future[JarState]"] = {}
+        self._building: dict[int, asyncio.Future[JarState]] = {}
         # Times of each member's recent fined messages, for the spam rule. In memory only.
-        self.recent: Dict[Tuple[int, int], Deque[float]] = defaultdict(deque)
+        self.recent: dict[tuple[int, int], deque[float]] = defaultdict(deque)
         # When each member's doubled fines end. In memory only, so a restart clears it: the spam rule reads this, and jar_members.spam_until is a copy for the wallet display.
-        self.spam_until: Dict[Tuple[int, int], float] = {}
+        self.spam_until: dict[tuple[int, int], float] = {}
         # Messages per (guild, user, UTC day) that aren't saved yet. upkeep writes them to jar_days every minute, so counting a message doesn't touch the database.
-        self.day_counts: Dict[Tuple[int, int, int], int] = defaultdict(int)
+        self.day_counts: dict[tuple[int, int, int], int] = defaultdict(int)
         # IDs whose data was just deleted by the owner commands, with the monotonic time their refusal ends.
-        self._forgotten: Dict[int, float] = {}
+        self._forgotten: dict[int, float] = {}
         # (guild_id, user_id) pairs whose jar was just reset for that member in one server, with the monotonic time their refusal ends.
-        self._forgotten_pairs: Dict[Tuple[int, int], float] = {}
+        self._forgotten_pairs: dict[tuple[int, int], float] = {}
         # When the daily pass last finished (time.monotonic()); -inf, so the first upkeep runs it.
         self.last_daily = float("-inf")
         self._pruned_day = 0
@@ -1117,9 +1118,9 @@ class SwearJar(commands.Cog):
             self._building[guild_id] = building
 
             def done(
-                finished: "asyncio.Future[JarState]",
+                finished: asyncio.Future[JarState],
                 guild_id: int = guild_id,
-                building: "asyncio.Future[JarState]" = building,
+                building: asyncio.Future[JarState] = building,
             ) -> None:
                 if self._building.get(guild_id) is building:
                     del self._building[guild_id]
@@ -1172,7 +1173,7 @@ class SwearJar(commands.Cog):
             self.states[guild_id] = state
         return state
 
-    def _checks(self, guild: discord.Guild, channel: Any, state: JarState) -> Tuple[bool, int]:
+    def _checks(self, guild: discord.Guild, channel: Any, state: JarState) -> tuple[bool, int]:
         return jar_checks(
             guild, channel, state.watched, state.ignored, state.rules, bool(state.settings["skip_age_restricted"])
         )
@@ -1211,7 +1212,7 @@ class SwearJar(commands.Cog):
         if tiers:
             await self._fine(after, channel_id, state, tiers)
 
-    def _register_fine(self, key: Tuple[int, int], now: float) -> bool:
+    def _register_fine(self, key: tuple[int, int], now: float) -> bool:
         """Adds a fined message to the member's recent list and returns True if this fine is doubled. More than SPAM_LIMIT fines within SPAM_WINDOW seconds starts a penalty of SPAM_PENALTY seconds, and the message that trips it is already doubled."""
         recent = self.recent[key]
         recent.append(now)
@@ -1226,7 +1227,7 @@ class SwearJar(commands.Cog):
         message: discord.Message,
         channel_id: int,
         state: JarState,
-        tiers: List[int],
+        tiers: list[int],
     ) -> None:
         """Charges a swearing message (or the increase from an edit) atomically and replies to it."""
         swears, amount = fine_for(tiers, prices(state.settings))
@@ -1277,7 +1278,7 @@ class SwearJar(commands.Cog):
         return True
 
     async def _answer(
-        self, message: discord.Message, settings: Dict[str, Any], amount: int, balance: int, spam: bool
+        self, message: discord.Message, settings: dict[str, Any], amount: int, balance: int, spam: bool
     ) -> None:
         if settings["delete_mode"]:
             doubled = f" That's doubled: {SPAM_NOTE}" if spam else ""
@@ -1294,7 +1295,7 @@ class SwearJar(commands.Cog):
     async def _set_role(
         self,
         guild: discord.Guild,
-        role_id: Optional[int],
+        role_id: int | None,
         *,
         add: Sequence[discord.Member] = (),
         remove: Sequence[discord.Member] = (),
@@ -1312,7 +1313,7 @@ class SwearJar(commands.Cog):
                 with contextlib.suppress(discord.HTTPException):
                     await member.remove_roles(role, reason="Swear jar")
 
-    async def _announce_goal(self, guild: discord.Guild, settings: Dict[str, Any], goal: Dict[str, Any]) -> None:
+    async def _announce_goal(self, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any]) -> None:
         """Posts the goal reached message in the goal's channel. It stays quiet if there is no channel or the bot can't send in it."""
         channel = guild.get_channel(goal["channel_id"] or 0)
         if not isinstance(channel, discord.TextChannel) or guild.me is None:
@@ -1333,7 +1334,7 @@ class SwearJar(commands.Cog):
                 view=view, allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False)
             )
 
-    def _count_day(self, key: Tuple[int, int, int], n: int = 1) -> None:
+    def _count_day(self, key: tuple[int, int, int], n: int = 1) -> None:
         """Adds `n` messages to a (guild, user, day) count, keeping at most MAX_DAY_COUNTS of them."""
         if key not in self.day_counts and len(self.day_counts) >= MAX_DAY_COUNTS:
             oldest = min(day for _, _, day in self.day_counts)
@@ -1432,7 +1433,7 @@ class SwearJar(commands.Cog):
             # Saved even when no role is set, so each new week is only looked at once.
             await db.jar_update(guild.id, rotated_week=week)
 
-    async def _rotate_potty_role(self, guild: discord.Guild, settings: Dict[str, Any], today: int) -> None:
+    async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
         """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, nobody holds it."""
         role = guild.get_role(settings["potty_role_id"] or 0)
         if role is None or role_problem(guild, role):
@@ -1458,8 +1459,8 @@ class SwearJar(commands.Cog):
         )
 
     async def _enabled_settings(
-        self, interaction: discord.Interaction, deferred: Optional[bool] = None
-    ) -> Optional[Dict[str, Any]]:
+        self, interaction: discord.Interaction, deferred: bool | None = None
+    ) -> dict[str, Any] | None:
         """Returns the server's jar settings, or None after answering privately that the command can't run here (not in a server, or the jar is off).
 
         `deferred` is None before the interaction is answered, True after a public defer and False after `defer(ephemeral=True)`. Reading the settings can be slow, so a command defers first and passes it.
@@ -1477,7 +1478,7 @@ class SwearJar(commands.Cog):
             await private_followup(interaction, problem, public_defer=deferred)
         return None
 
-    async def _member_data(self, guild_id: int, user_id: int) -> Dict[str, Any]:
+    async def _member_data(self, guild_id: int, user_id: int) -> dict[str, Any]:
         return await self.bot.db.jar_member(guild_id, user_id, week_start(utc_day()))
 
     @jar.command(
@@ -1489,7 +1490,7 @@ class SwearJar(commands.Cog):
         },
     )
     @app_commands.describe(member="Whose wallet to show (yours if you leave it empty)")
-    async def wallet(self, interaction: discord.Interaction, member: Optional[discord.Member] = None) -> None:
+    async def wallet(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
         # The checks that need no database run before the defer, so their errors can be private without extra steps.
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)

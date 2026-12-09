@@ -4,7 +4,7 @@ The page shows the jar's settings, words, channel rules, roles and goal. One POS
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Optional
+from typing import Any
 import discord
 from aiohttp import web
 from cogs.utils.jar import (
@@ -57,7 +57,7 @@ RULE_ACTIONS = {"rule_include": "include", "rule_exclude": "exclude"}
 ROLE_COLUMNS = ("potty_role_id", "clean_role_id")
 
 
-def word_lists(settings: Dict[str, Any], overrides: List[Override], tab: str) -> Dict[str, Any]:
+def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) -> dict[str, Any]:
     """Builds what the Words tab shows for one language tab: each tier's price and words, the removed words, the tab and language switches, and the totals. `total` counts the words of languages that are on plus the server's own."""
     listed = listed_words(overrides, tab)
     tiers = [
@@ -88,10 +88,10 @@ def word_lists(settings: Dict[str, Any], overrides: List[Override], tab: str) ->
 
 def role_options(
     guild: discord.Guild,
-    member: Optional[discord.Member] = None,
+    member: discord.Member | None = None,
     *,
     single_holder: bool = False,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     roles = sorted(
         (role for role in guild.roles if role_problem(guild, role, member, single_holder=single_holder) is None),
         key=lambda role: -role.position,
@@ -101,11 +101,11 @@ def role_options(
 
 def current_role_info(
     guild: discord.Guild,
-    role_id: Optional[int],
-    member: Optional[discord.Member] = None,
+    role_id: int | None,
+    member: discord.Member | None = None,
     *,
     single_holder: bool = False,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Describes an already-configured role so the UI can display and preserve it even when it is currently absent from `role_options`."""
     if not role_id:
         return None
@@ -133,12 +133,12 @@ def _can_mention(guild: discord.Guild, channel: Any) -> bool:
     return me.guild_permissions.mention_everyone
 
 
-def goal_channels(guild: discord.Guild) -> List[Dict[str, Any]]:
+def goal_channels(guild: discord.Guild) -> list[dict[str, Any]]:
     channels = [channel for channel in guild.text_channels if _can_post(guild, channel)]
     return [{"id": channel.id, "label": f"#{channel.name}"} for channel in channels]
 
 
-def goal_view(settings: Dict[str, Any], goal: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def goal_view(settings: dict[str, Any], goal: dict[str, Any] | None) -> dict[str, Any] | None:
     if goal is None:
         return None
     return {
@@ -197,7 +197,7 @@ async def swearjar(request: web.Request) -> web.Response:
     )
 
 
-async def _fines(db, guild: discord.Guild, settings: Dict[str, Any], form) -> str:
+async def _fines(db, guild: discord.Guild, settings: dict[str, Any], form) -> str:
     currency = form.get("currency") if form.get("currency") in ("money", "tokens") else settings["currency"]
     new_prices = parse_prices([str(form.get(f"tier{n}", "")) for n in (1, 2, 3)])
     if currency == "money":
@@ -216,7 +216,7 @@ async def _fines(db, guild: discord.Guild, settings: Dict[str, Any], form) -> st
 async def _words(db, guild: discord.Guild, action: str, form) -> str:
     overrides = await db.jar_word_overrides(guild.id)
     tier = parse_tier(str(form.get("tier", ""))) if action in ("add", "tier") else None
-    skipped: List[str] = []
+    skipped: list[str] = []
     if action == "add":
         if tier is None:
             return "bad_tier"
@@ -242,10 +242,8 @@ async def _words(db, guild: discord.Guild, action: str, form) -> str:
     return "words_skipped" if skipped else WORD_RESULTS[action]
 
 
-async def _roles(
-    db, guild: discord.Guild, settings: Dict[str, Any], form, member: Optional[discord.Member] = None
-) -> str:
-    updates: Dict[str, Optional[int]] = {}
+async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, member: discord.Member | None = None) -> str:
+    updates: dict[str, int | None] = {}
     for column in ROLE_COLUMNS:
         raw = form.get(column)
         # Missing field or explicit "keep" preserves the currently saved role (prevents saving one role from silently wiping an unassignable other role).
@@ -265,7 +263,7 @@ async def _roles(
     return "roles_saved"
 
 
-async def _goal_update(db, guild: discord.Guild, goal: Optional[Dict[str, Any]], form) -> str:
+async def _goal_update(db, guild: discord.Guild, goal: dict[str, Any] | None, form) -> str:
     """Updates an active goal's announcement channel and @everyone ping without resetting progress."""
     if not goal or goal.get("completed_at"):
         return "bad_goal"
@@ -285,7 +283,7 @@ async def _goal_update(db, guild: discord.Guild, goal: Optional[Dict[str, Any]],
     return "goal_updated"
 
 
-async def _goal(db, guild: discord.Guild, settings: Dict[str, Any], goal: Optional[Dict[str, Any]], form) -> str:
+async def _goal(db, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any] | None, form) -> str:
     label = str(form.get("label", "")).strip()[:100]
     target = parse_amount(settings, str(form.get("amount", "")))
     if not label or target is None:

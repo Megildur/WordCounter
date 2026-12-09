@@ -4,7 +4,6 @@ Words are grouped by language (English, Polish) and by tier: 1 mild, 2 explicit,
 """
 
 from __future__ import annotations
-from typing import Dict, FrozenSet, Tuple
 
 MILD = 1
 EXPLICIT = 2
@@ -12,7 +11,7 @@ SLUR = 3
 
 TIER_NAMES = {MILD: "Mild", EXPLICIT: "Explicit", SLUR: "Slurs and custom words"}
 
-ENGLISH: Dict[int, Tuple[str, ...]] = {
+ENGLISH: dict[int, tuple[str, ...]] = {
     MILD: (
         "crap*",
         "damn*",
@@ -171,7 +170,7 @@ ENGLISH: Dict[int, Tuple[str, ...]] = {
     ),
 }
 
-POLISH: Dict[int, Tuple[str, ...]] = {
+POLISH: dict[int, tuple[str, ...]] = {
     MILD: (
         "cholera",
         "cholery",
@@ -317,9 +316,9 @@ POLISH: Dict[int, Tuple[str, ...]] = {
 }
 
 # Harmless words that a pattern would still hit, like a food or a painter's name. A match that is exactly one of these is not fined.
-SAFE_WORDS: FrozenSet[str] = frozenset({"shiitake", "shiitakes", "pissarro", "crappie", "crappies"})
+SAFE_WORDS: frozenset[str] = frozenset({"shiitake", "shiitakes", "pissarro", "crappie", "crappies"})
 
 # Language code to (display name, that language's words by tier).
-LANGUAGES: Dict[str, Tuple[str, Dict[int, Tuple[str, ...]]]] = {"en": ("English", ENGLISH), "pl": ("Polish", POLISH)}
+LANGUAGES: dict[str, tuple[str, dict[int, tuple[str, ...]]]] = {"en": ("English", ENGLISH), "pl": ("Polish", POLISH)}
 # The jar_settings column that turns each language on, keyed by the same language code as LANGUAGES.
-LANGUAGE_COLUMNS: Dict[str, str] = {"en": "english", "pl": "polish"}
+LANGUAGE_COLUMNS: dict[str, str] = {"en": "english", "pl": "polish"}

@@ -316,7 +316,7 @@ async def keep_warm_against_recycle():
     keep_warm.fresh(conn)
     try:
         got = await asyncio.wait_for(pool.acquire(), 0.2)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         got = None
     check(
         got is conn, "a connection marked fresh after a ping is handed out again by asyncmy's pool past the recycle age"

@@ -7,15 +7,11 @@ from __future__ import annotations
 import asyncio
 from typing import (
     Any,
-    Dict,
     Generic,
-    List,
-    Optional,
     TYPE_CHECKING,
-    Sequence,
     TypeVar,
-    Union,
 )
+from collections.abc import Sequence
 
 import discord
 from discord.abc import Messageable
@@ -26,17 +22,17 @@ if TYPE_CHECKING:
     Interaction = discord.Interaction[Any]
     Context = commands.Context[Any]
 
-Page = Union[
-    discord.ui.Container,
-    Sequence[discord.ui.Container],
-    str,
-    Sequence[str],
-    discord.File,
-    Sequence[discord.File],
-    discord.Attachment,
-    Sequence[discord.Attachment],
-    dict[str, Any],
-]
+Page = (
+    discord.ui.Container
+    | Sequence[discord.ui.Container]
+    | str
+    | Sequence[str]
+    | discord.File
+    | Sequence[discord.File]
+    | discord.Attachment
+    | Sequence[discord.Attachment]
+    | dict[str, Any]
+)
 
 PageT_co = TypeVar("PageT_co", bound=Page, covariant=True)
 
@@ -47,7 +43,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
     A page can be a container, a string, a file or attachment, or a list of those. `format_page` turns a page into what is shown, and `extra_rows` adds rows such as a select or link buttons under the navigation row. Build it, then call `start` with the interaction or channel to send to.
     """
 
-    message: Optional[Union[discord.Message, discord.WebhookMessage]] = None
+    message: discord.Message | discord.WebhookMessage | None = None
     previous_label = "Previous"
     next_label = "Next"
 
@@ -55,11 +51,11 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self,
         pages: Sequence[PageT_co],
         *,
-        author_id: Optional[int] = None,
-        timeout: Optional[float] = 180.0,
+        author_id: int | None = None,
+        timeout: float | None = 180.0,
         per_page: int = 1,
         loop: bool = False,
-        custom_buttons: Optional[List[discord.ui.Button]] = None,
+        custom_buttons: list[discord.ui.Button] | None = None,
     ) -> None:
         super().__init__(
             author_id=author_id,
@@ -69,7 +65,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.current_page: int = 0
         self.per_page: int = per_page
         self.loop: bool = loop
-        self.custom_buttons: Optional[List[discord.ui.Button]] = custom_buttons
+        self.custom_buttons: list[discord.ui.Button] | None = custom_buttons
         self._update_lock = asyncio.Lock()
         self.set_pages(pages)
 
@@ -80,7 +76,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.max_pages: int = max(1, total_pages + bool(left_over))
         self.current_page = min(self.current_page, self.max_pages - 1)
 
-    def extra_rows(self) -> List[discord.ui.ActionRow]:
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
         if not self.custom_buttons:
             return []
         return [discord.ui.ActionRow(*self.custom_buttons[:5])]
@@ -146,7 +142,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.message = None
         super().stop()
 
-    def get_page(self, page_number: int) -> Union[PageT_co, Sequence[PageT_co]]:
+    def get_page(self, page_number: int) -> PageT_co | Sequence[PageT_co]:
         if page_number < 0 or page_number >= self.max_pages:
             self.current_page = 0
             page_number = 0
@@ -157,7 +153,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         base = page_number * self.per_page
         return self.pages[base : base + self.per_page]
 
-    def format_page(self, page: Union[PageT_co, Sequence[PageT_co]]) -> Union[PageT_co, Sequence[PageT_co]]:
+    def format_page(self, page: PageT_co | Sequence[PageT_co]) -> PageT_co | Sequence[PageT_co]:
         return page
 
     def _clone_container(self, container: discord.ui.Container) -> discord.ui.Container:
@@ -168,7 +164,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         return cloned
 
     async def _extract_containers_and_files(
-        self, page_item: Any, containers: List[discord.ui.Container], files: List[discord.File]
+        self, page_item: Any, containers: list[discord.ui.Container], files: list[discord.File]
     ) -> None:
         if isinstance(page_item, discord.ui.Container):
             containers.append(self._clone_container(page_item))
@@ -187,8 +183,8 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             )
 
     async def get_page_kwargs(
-        self, page: Union[PageT_co, Sequence[PageT_co]], skip_formatting: bool = False
-    ) -> Dict[str, Any]:
+        self, page: PageT_co | Sequence[PageT_co], skip_formatting: bool = False
+    ) -> dict[str, Any]:
         """Builds the keyword arguments to send or edit with: this view, rebuilt around the page, plus any files.
 
         The navigation row and `extra_rows` go at the bottom of the last container. A page that formats to a dict is used as the arguments as they are.
@@ -198,8 +194,8 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             return formatted_page
 
         self.clear_items()
-        containers: List[discord.ui.Container] = []
-        files: List[discord.File] = []
+        containers: list[discord.ui.Container] = []
+        files: list[discord.File] = []
         await self._extract_containers_and_files(formatted_page, containers, files)
         if not containers:
             containers.append(
@@ -218,7 +214,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             self.add_item(container)
         self._assign_steady_ids()
 
-        kwargs: Dict[str, Any] = {"view": self}
+        kwargs: dict[str, Any] = {"view": self}
         if files:
             kwargs["files"] = files
         return kwargs
@@ -257,8 +253,8 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             file.reset()
 
     async def start(
-        self, obj: Union[Interaction, Messageable], **send_kwargs: Any
-    ) -> Optional[Union[discord.Message, discord.WebhookMessage]]:
+        self, obj: Interaction | Messageable, **send_kwargs: Any
+    ) -> discord.Message | discord.WebhookMessage | None:
         kwargs = await self.get_page_kwargs(self.get_page(self.current_page))
         # One page and no extra rows leaves nothing to press, so stop listening now instead of waiting for the timeout.
         if self.max_pages < 2 and not self.extra_rows():

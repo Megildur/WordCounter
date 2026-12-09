@@ -10,7 +10,8 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import groupby
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, SAFE_WORDS
 
 # The most swears one message can add to the fines and to the swear counts. fine_for keeps the priciest ones.
@@ -49,7 +50,7 @@ EDGE = "\"'`()[]{}<>.,;:?!~"
 SEPARATOR = "[ ._-]"
 CUSTOM_WORD = re.compile(r"[^\W\d_][\w' -]*\*?", re.UNICODE)
 
-Override = Tuple[str, int, bool]
+Override = tuple[str, int, bool]
 
 
 @dataclass(frozen=True)
@@ -166,9 +167,9 @@ def _wild_match(token: str, entry: Entry) -> bool:
     return any(_same(token[start : start + size], entry.letters) for start in range(len(token) - size + 1))
 
 
-def _without_overlaps(spans: List[Tuple[int, int, int]]) -> List[int]:
+def _without_overlaps(spans: list[tuple[int, int, int]]) -> list[int]:
     """Takes (start, end, tier) matches and returns the tiers of the ones kept. A match that overlaps the last kept one doesn't count again and only raises its tier if it is higher, so a word caught by two patterns is counted once."""
-    chosen: List[Tuple[int, int, int]] = []
+    chosen: list[tuple[int, int, int]] = []
     for start, end, tier in sorted(spans, key=lambda span: (span[0], -span[2])):
         if chosen and start < chosen[-1][1]:
             if tier > chosen[-1][2]:
@@ -186,8 +187,8 @@ class SwearMatcher:
 
     def __init__(self, entries: Sequence[Entry]) -> None:
         self.entries = tuple(entries)
-        normal: Dict[int, List[str]] = defaultdict(list)
-        spelled: Dict[int, List[str]] = defaultdict(list)
+        normal: dict[int, list[str]] = defaultdict(list)
+        spelled: dict[int, list[str]] = defaultdict(list)
         for entry in self.entries:
             (spelled if entry.kind == "spelling" else normal)[entry.tier].append(entry_pattern(entry))
         # One regex per tier. The lookarounds stop a match from starting or ending inside a longer word.
@@ -199,7 +200,7 @@ class SwearMatcher:
         # The entries a censored token like f*ck can match: single words that aren't spelling entries.
         self.starrable = tuple(entry for entry in self.entries if entry.kind != "spelling" and " " not in entry.letters)
 
-    def find(self, text: str) -> List[int]:
+    def find(self, text: str) -> list[int]:
         if not text:
             return []
         normalized = normalize(text)
@@ -216,7 +217,7 @@ class SwearMatcher:
             for tier, pattern in self.spelled.items():
                 tiers.extend([tier] * len(pattern.findall(raw)))
         # Censored words like f*ck are checked token by token, because the patterns don't treat a * as a letter. Deduplicated per message and capped to prevent worst-case event-loop CPU spikes.
-        star_cache: Dict[str, Optional[int]] = {}
+        star_cache: dict[str, int | None] = {}
         for token in normalized.split():
             token = token.strip("*")
             if "*" in token and token.replace("*", "").isalpha():
@@ -231,12 +232,12 @@ class SwearMatcher:
                     tiers.append(tier)
         return tiers
 
-    def _star_tier(self, token: str) -> Optional[int]:
+    def _star_tier(self, token: str) -> int | None:
         matches = [entry.tier for entry in self.starrable if _wild_match(token, entry)]
         return min(matches) if matches else None
 
 
-def fine_for(tiers: Iterable[int], prices: Mapping[int, int]) -> Tuple[int, int]:
+def fine_for(tiers: Iterable[int], prices: Mapping[int, int]) -> tuple[int, int]:
     """Returns (how many swears are fined, their total price in units) for the tiers found in one message.
 
     Only the MAX_FINED_PER_MESSAGE priciest swears count. `prices` maps each tier to its price in units.
@@ -245,7 +246,7 @@ def fine_for(tiers: Iterable[int], prices: Mapping[int, int]) -> Tuple[int, int]
     return len(counted), sum(counted)
 
 
-DEFAULT_ENTRIES: Tuple[Entry, ...] = tuple(
+DEFAULT_ENTRIES: tuple[Entry, ...] = tuple(
     replace(parse_entry(raw, tier), language=code)
     for code, (_, words) in LANGUAGES.items()
     for tier, raws in words.items()
@@ -253,14 +254,14 @@ DEFAULT_ENTRIES: Tuple[Entry, ...] = tuple(
 )
 DEFAULT_KEYS = {entry.key for entry in DEFAULT_ENTRIES}
 DEFAULT_LANGUAGE = {entry.key: entry.language for entry in DEFAULT_ENTRIES}
-ALL_LANGUAGES: Tuple[str, ...] = tuple(LANGUAGES)
+ALL_LANGUAGES: tuple[str, ...] = tuple(LANGUAGES)
 
 
-def languages_for(settings: Mapping[str, Any]) -> Tuple[str, ...]:
+def languages_for(settings: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(code for code, column in LANGUAGE_COLUMNS.items() if settings.get(column))
 
 
-def build_entries(overrides: Iterable[Override], languages: Iterable[str] = ALL_LANGUAGES) -> List[Entry]:
+def build_entries(overrides: Iterable[Override], languages: Iterable[str] = ALL_LANGUAGES) -> list[Entry]:
     """Returns the entries a server's matcher is built from.
 
     `overrides` are the server's jar_words rows as (key, tier, removed). A removed row hides a default word. Any other row moves a default word to another tier, or adds a word of the server's own. Default words of languages that are turned off are left out.
@@ -278,18 +279,18 @@ def build_entries(overrides: Iterable[Override], languages: Iterable[str] = ALL_
 
 
 @lru_cache(maxsize=64)
-def matcher_for(overrides: Tuple[Override, ...], languages: Tuple[str, ...] = ALL_LANGUAGES) -> SwearMatcher:
+def matcher_for(overrides: tuple[Override, ...], languages: tuple[str, ...] = ALL_LANGUAGES) -> SwearMatcher:
     """Returns the matcher for a word list, built once and kept for the 64 most recently used lists. `overrides` is a tuple so it can be a cache key."""
     return SwearMatcher(build_entries(overrides, languages))
 
 
-def default_keys_for(word: str) -> List[str]:
+def default_keys_for(word: str) -> list[str]:
     """Returns the keys of the default entries that spell the same as `word`, ignoring accents, leetspeak and the ~ = * markers. Empty if it isn't a default word."""
     folded = _apply_leet(fold(word.strip().lstrip("~=").rstrip("*")))
     return [entry.key for entry in DEFAULT_ENTRIES if _apply_leet(fold(entry.word)) == folded]
 
 
-def custom_key(word: str) -> Optional[str]:
+def custom_key(word: str) -> str | None:
     """Returns a server's own word cleaned up as a list key, or None if it is empty, longer than WORD_LIMIT or has characters a word can't have."""
     cleaned = " ".join(word.strip().lower().split())
     if not cleaned or len(cleaned) > WORD_LIMIT or not CUSTOM_WORD.fullmatch(cleaned):

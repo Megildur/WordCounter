@@ -10,7 +10,8 @@ import logging
 import os
 import re
 import time
-from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 import weakref
 import discord
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -43,10 +44,10 @@ SELECT_TYPES = (
 def make_button(
     label: str,
     style: discord.ButtonStyle = discord.ButtonStyle.secondary,
-    callback: Optional[Callback] = None,
+    callback: Callback | None = None,
     *,
     disabled: bool = False,
-    url: Optional[str] = None,
+    url: str | None = None,
 ) -> discord.ui.Button:
     """Builds a button. With `url` it is a link button, which has no callback and ignores `style` and `disabled`."""
     if url:
@@ -70,14 +71,12 @@ NAME_WAIT = 1.5
 NAME_CACHE_LIMIT = 5000
 FETCH_CONCURRENCY = 4
 # Names fetched from Discord for people no cache knows: user id to (time fetched, name). Entries last NAME_TTL seconds and evict oldest first beyond NAME_CACHE_LIMIT.
-_fetched_names: "OrderedDict[int, Tuple[float, str]]" = OrderedDict()
+_fetched_names: OrderedDict[int, tuple[float, str]] = OrderedDict()
 # In-flight user lookups keyed by user id so concurrent callers share one Discord fetch.
-_fetching: Dict[int, asyncio.Task] = {}
+_fetching: dict[int, asyncio.Task] = {}
 # Keeps the lookup tasks referenced until they finish, since asyncio only holds weak references to running tasks.
-_name_lookups: Set[asyncio.Task] = set()
-_fetch_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
-    weakref.WeakKeyDictionary()
-)
+_name_lookups: set[asyncio.Task] = set()
+_fetch_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
 
 
 def _fetch_semaphore() -> asyncio.Semaphore:
@@ -89,7 +88,7 @@ def _fetch_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-def _cached_name(user_id: int) -> Optional[str]:
+def _cached_name(user_id: int) -> str | None:
     entry = _fetched_names.get(user_id)
     if entry is None:
         return None
@@ -130,18 +129,18 @@ def safe_name(name: str) -> str:
     return discord.utils.escape_mentions(escaped)
 
 
-async def member_names(client: discord.Client, guild: discord.Guild, user_ids: Iterable[int]) -> Dict[int, str]:
+async def member_names(client: discord.Client, guild: discord.Guild, user_ids: Iterable[int]) -> dict[int, str]:
     """Same as `display_names`, with each name passed through `safe_name` so it can go straight into a message."""
     return {user_id: safe_name(name) for user_id, name in (await display_names(client, guild, user_ids)).items()}
 
 
-async def display_names(client: discord.Client, guild: discord.Guild, user_ids: Iterable[int]) -> Dict[int, str]:
+async def display_names(client: discord.Client, guild: discord.Guild, user_ids: Iterable[int]) -> dict[int, str]:
     """Returns {user id: display name} for every id.
 
     Looks in the guild's members, then the bot's user cache, then the fetched-name cache, and fetches the rest from Discord together, waiting at most NAME_WAIT seconds in all. Anyone still unknown is called "Former member". Fetches that miss the wait keep running and fill the cache for next time.
     """
-    names: Dict[int, str] = {}
-    missing: List[int] = []
+    names: dict[int, str] = {}
+    missing: list[int] = []
     for user_id in dict.fromkeys(user_ids):
         member = guild.get_member(user_id)
         user = member or client.get_user(user_id)
@@ -154,7 +153,7 @@ async def display_names(client: discord.Client, guild: discord.Guild, user_ids: 
         else:
             missing.append(user_id)
     if missing:
-        lookups: List[asyncio.Task] = []
+        lookups: list[asyncio.Task] = []
         for user_id in missing:
             task = _fetching.get(user_id)
             if task is None or task.done():
@@ -212,7 +211,7 @@ def code_span(text: str) -> str:
     return "`" + text.replace("`", "ˋ") + "`"
 
 
-def keyword_summary(counts: Iterable[Tuple[str, int]]) -> str:
+def keyword_summary(counts: Iterable[tuple[str, int]]) -> str:
     return " · ".join(f"{code_span(keyword)} {count:,}" for keyword, count in counts)
 
 
@@ -227,7 +226,7 @@ def is_member_timed_out(member: Any) -> bool:
         return False
 
 
-def manager_check_error(interaction: discord.Interaction) -> Optional[str]:
+def manager_check_error(interaction: discord.Interaction) -> str | None:
     """Returns why the user can't manage this server's settings (not in a server, timed out, or no Manage Server permission), or None when they can."""
     if interaction.guild is None:
         return SERVER_ONLY_MESSAGE
@@ -263,7 +262,7 @@ def summarize_channels(
 
 def fit_container_text(container: discord.ui.Container, budget: int = TEXT_BUDGET) -> None:
     """Clips TextDisplay contents inside `container` so their total stays within Discord's 4,000-character Components v2 ceiling."""
-    displays: List[discord.ui.TextDisplay] = []
+    displays: list[discord.ui.TextDisplay] = []
     for child in container.children:
         if isinstance(child, discord.ui.TextDisplay):
             displays.append(child)
@@ -287,11 +286,11 @@ def create_v2_container(
     title: str,
     description: str = "",
     *,
-    fields: Optional[Sequence[Tuple[str, str]]] = None,
-    footer: Optional[str] = None,
-    thumbnail_url: Optional[str] = None,
-    color: Optional[Union[discord.Colour, int]] = BRAND_COLOR,
-    action_rows: Optional[Sequence[discord.ui.ActionRow]] = None,
+    fields: Sequence[tuple[str, str]] | None = None,
+    footer: str | None = None,
+    thumbnail_url: str | None = None,
+    color: discord.Colour | int | None = BRAND_COLOR,
+    action_rows: Sequence[discord.ui.ActionRow] | None = None,
 ) -> discord.ui.Container:
     """Builds the standard reply container: a header with a title and description (and an optional thumbnail), then the fields, a footer line and any action rows, each part under a separator.
 
@@ -331,12 +330,12 @@ def create_v2_view(
     title: str,
     description: str = "",
     *,
-    fields: Optional[Sequence[Tuple[str, str]]] = None,
-    footer: Optional[str] = None,
-    thumbnail_url: Optional[str] = None,
-    color: Optional[Union[discord.Colour, int]] = BRAND_COLOR,
-    action_rows: Optional[Sequence[discord.ui.ActionRow]] = None,
-    timeout: Optional[float] = 180.0,
+    fields: Sequence[tuple[str, str]] | None = None,
+    footer: str | None = None,
+    thumbnail_url: str | None = None,
+    color: discord.Colour | int | None = BRAND_COLOR,
+    action_rows: Sequence[discord.ui.ActionRow] | None = None,
+    timeout: float | None = 180.0,
 ) -> discord.ui.LayoutView:
     """Wraps `create_v2_container` in a LayoutView. A view with no action rows is stopped at once, since nothing in it can be pressed."""
     view = discord.ui.LayoutView(timeout=timeout)
@@ -357,7 +356,7 @@ def create_v2_view(
 
 
 def error_view(
-    description: str, title: str = "Something went wrong", footer: Optional[str] = None
+    description: str, title: str = "Something went wrong", footer: str | None = None
 ) -> discord.ui.LayoutView:
     return create_v2_view(title=title, description=description, footer=footer, color=ERROR_COLOR)
 
@@ -377,14 +376,14 @@ class SteadyIds:
     """
 
     id_scope: str = ""
-    _steady_prefix: Optional[str] = None
+    _steady_prefix: str | None = None
 
     def steady_ids_from(self, other: Any) -> None:
         prefix = getattr(other, "_steady_prefix", None)
         if prefix:
             self._steady_prefix = prefix
 
-    def to_components(self) -> List[Dict[str, Any]]:
+    def to_components(self) -> list[dict[str, Any]]:
         self._assign_steady_ids()
         return super().to_components()  # type: ignore[misc]
 
@@ -394,7 +393,7 @@ class SteadyIds:
         base = f"{self._steady_prefix}:{type(self).__name__}"
         if self.id_scope:
             base += f":{re.sub(r'[^A-Za-z0-9_]+', '_', str(self.id_scope))[:30]}"
-        seen: Dict[str, int] = {}
+        seen: dict[str, int] = {}
         for item in self.walk_children():  # type: ignore[attr-defined]
             # Link buttons aren't dispatchable; a provided id is already steady.
             if not item.is_dispatchable() or getattr(item, "_provided_custom_id", True):
@@ -426,9 +425,9 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
     def __init__(
         self,
         *,
-        author_id: Optional[int],
+        author_id: int | None,
         denied_message: str = "Only the person who opened this can use it.",
-        timeout: Optional[float] = 180.0,
+        timeout: float | None = 180.0,
         needs_manager: bool = False,
     ) -> None:
         super().__init__(timeout=timeout)
@@ -448,7 +447,7 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
         return True
 
 
-def tab_rows(tabs: Dict[str, str], current: str, switch_to: Callable[[str], Callback]) -> List[discord.ui.ActionRow]:
+def tab_rows(tabs: dict[str, str], current: str, switch_to: Callable[[str], Callback]) -> list[discord.ui.ActionRow]:
     """Builds rows of tab buttons from {key: label}, five to a row as Discord allows. The current tab is highlighted and disabled, and `switch_to(key)` supplies each button's callback."""
     buttons = [
         make_button(
@@ -464,9 +463,9 @@ def tab_rows(tabs: Dict[str, str], current: str, switch_to: Callable[[str], Call
 
 def channel_family(
     guild: discord.Guild,
-    channel_or_id: Union[discord.abc.GuildChannel, discord.Thread, int],
-    thread_parent_map: Optional[Dict[int, int]] = None,
-) -> Tuple[int, Set[int]]:
+    channel_or_id: discord.abc.GuildChannel | discord.Thread | int,
+    thread_parent_map: dict[int, int] | None = None,
+) -> tuple[int, set[int]]:
     """Returns (effective channel id, related ids) for a channel or an id.
 
     For a thread the effective id is its parent channel. The related ids are the channel, its parent and the category, which is what the watch and ignore lists are matched against. `thread_parent_map` gives the parents of threads the guild cache doesn't hold, which `/analyze_chat` learns from message history.
@@ -478,8 +477,8 @@ def channel_family(
         channel = channel_or_id
         channel_id = channel.id
 
-    parent_id: Optional[int] = None
-    category_id: Optional[int] = None
+    parent_id: int | None = None
+    category_id: int | None = None
     effective_id = channel_id
 
     if isinstance(channel, discord.Thread):
@@ -499,11 +498,11 @@ def channel_family(
 
 def check_channel_with_config(
     guild: discord.Guild,
-    channel_or_id: Union[discord.abc.GuildChannel, discord.Thread, int],
-    watched_ids: Set[int],
-    ignored_ids: Set[int],
-    thread_parent_map: Optional[Dict[int, int]] = None,
-) -> Tuple[bool, int]:
+    channel_or_id: discord.abc.GuildChannel | discord.Thread | int,
+    watched_ids: set[int],
+    ignored_ids: set[int],
+    thread_parent_map: dict[int, int] | None = None,
+) -> tuple[bool, int]:
     """Returns (is it tracked, the effective channel id the counts are stored under).
 
     Nothing is tracked while the watch list is empty. The ignore list beats the watch list. Channel id 1 in the watch list stands for the whole server.
@@ -520,10 +519,10 @@ def check_channel_with_config(
 
 def place_of(
     guild: discord.Guild,
-    channel_or_id: Union[discord.abc.GuildChannel, discord.Thread, int],
-    watched_ids: Set[int],
-    ignored_ids: Set[int],
-    thread_parent_map: Optional[Dict[int, int]] = None,
+    channel_or_id: discord.abc.GuildChannel | discord.Thread | int,
+    watched_ids: set[int],
+    ignored_ids: set[int],
+    thread_parent_map: dict[int, int] | None = None,
 ) -> Place:
     """Where a message was sent, for the counting rules (`rules.Place`): the channel its counts go under, the ids a rule can name (channel, parent, category), the kind of channel, whether the server's channel rules count there, and whether tracking is on at all."""
     tracked, effective_id = check_channel_with_config(guild, channel_or_id, watched_ids, ignored_ids, thread_parent_map)
@@ -549,15 +548,13 @@ def place_of(
     return Place(effective_id, frozenset(related), kind, tracked, bool(watched_ids))
 
 
-def author_of(user: Union[discord.Member, discord.User, discord.abc.User], webhook: bool = False) -> Author:
+def author_of(user: discord.Member | discord.User | discord.abc.User, webhook: bool = False) -> Author:
     """Who sent a message, for the counting rules: their id, role ids (none outside the member cache) and whether they are a bot or a webhook."""
     roles = getattr(user, "roles", None) or ()
     return Author(user.id, frozenset(role.id for role in roles), bool(getattr(user, "bot", False)), webhook)
 
 
-async def reply_privately(
-    bot: Any, interaction: discord.Interaction, private: Optional[bool] = None
-) -> Tuple[bool, str]:
+async def reply_privately(bot: Any, interaction: discord.Interaction, private: bool | None = None) -> tuple[bool, str]:
     """Decides whether a lookup answers only the person who asked, and returns (private, why) where `why` is a line to show when it was made private for them.
 
     The person's own choice wins, then the server's `private_replies` setting. When the server picked command channels and this isn't one of them (or a thread or channel inside one), the answer is always private and `why` points to them; members with Manage Server are never confined. When the rules can't be read, the person's choice or a public answer is used, so a database outage never stops a lookup.

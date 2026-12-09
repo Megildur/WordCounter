@@ -4,7 +4,6 @@ One row per server: the channel and the message the bot keeps up to date, and wh
 """
 
 from __future__ import annotations
-from typing import List, Optional, Tuple
 from cogs.utils.mysql import TABLE_OPTIONS
 
 STATS_PANEL_SCHEMA = tuple(
@@ -18,11 +17,11 @@ STATS_PANEL_SCHEMA = tuple(
 )
 
 # A panel as (guild_id, channel_id, message_id).
-Panel = Tuple[int, int, int]
+Panel = tuple[int, int, int]
 
 
 class StatsPanelQueries:
-    async def stats_panels(self) -> List[Panel]:
+    async def stats_panels(self) -> list[Panel]:
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute(
@@ -31,7 +30,7 @@ class StatsPanelQueries:
             rows = await cursor.fetchall()
         return [(int(guild_id), int(channel_id), int(message_id)) for guild_id, channel_id, message_id in rows]
 
-    async def stats_panel(self, guild_id: int) -> Optional[Panel]:
+    async def stats_panel(self, guild_id: int) -> Panel | None:
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute(

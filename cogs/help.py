@@ -8,7 +8,6 @@ import asyncio
 import io
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -46,7 +45,7 @@ AD_DETAILS = (
 AD_COOLDOWNS = commands.CooldownMapping.from_cooldown(1, AD_COOLDOWN, lambda interaction: interaction.channel_id)
 
 # (file in assets/, filename it is attached under, alt text).
-Picture = Tuple[str, str, str]
+Picture = tuple[str, str, str]
 HELP_BANNER: Picture = (
     "help.png",
     "wordcounter_help.png",
@@ -81,7 +80,7 @@ AD_FEATURES = (
 )
 
 # (page title, description, [(field name, field text)]). Each page becomes one container after the welcome page.
-HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
+HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
     (
         "Stats and leaderboards",
         "Any number WordCounter keeps, for the whole server, a channel or a member.",
@@ -211,7 +210,7 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
 ]
 
 
-_BANNER_BYTES: Dict[str, bytes] = {}
+_BANNER_BYTES: dict[str, bytes] = {}
 
 
 def _load_banner_bytes(name: str) -> bytes:
@@ -229,7 +228,7 @@ def preload_banners() -> None:
         _load_banner_bytes(name)
 
 
-def ad_refusal(interaction: discord.Interaction) -> Optional[Tuple[str, str]]:
+def ad_refusal(interaction: discord.Interaction) -> tuple[str, str] | None:
     """Why /ad can't post its card in this server channel, as (title, text), or None when it can.
 
     WordCounter posts the card itself, so the invoker must be able to post it there too (Send Messages, or Send Messages in Threads in a thread, and Attach Files for the poster): a timed-out or read-only member can't use /ad to get past the channel's lock. Then WordCounter needs View Channel and the same send permission. Both are read from the permissions Discord sends with the interaction, channel overrides included.
@@ -301,7 +300,7 @@ def gallery(picture: Picture) -> discord.ui.MediaGallery:
 
 def link_buttons(
     bot: commands.Bot, invite_label: str = "Add to server", support_label: str = "Support server"
-) -> List[discord.ui.Button]:
+) -> list[discord.ui.Button]:
     client_id = bot.user.id if bot.user else None
     return [
         make_button(invite_label, url=invite_url(client_id)),
@@ -374,7 +373,7 @@ def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
     return view
 
 
-def welcome_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
+def welcome_channel(guild: discord.Guild) -> discord.TextChannel | None:
     """Returns where to post the welcome: the system channel, otherwise the first text channel by position, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None."""
     me = guild.me
     if me is None:

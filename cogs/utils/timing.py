@@ -6,7 +6,6 @@ Discord gives a bot 3 seconds to answer an interaction. An answer that lands at 
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Optional
 import discord
 from discord.ext import commands
 
@@ -22,7 +21,7 @@ INTERACTION_LATE = 2.0
 class Timing(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._watcher: Optional[asyncio.Task] = None
+        self._watcher: asyncio.Task | None = None
 
     async def cog_load(self) -> None:
         self._watcher = asyncio.get_running_loop().create_task(self._watch_loop())

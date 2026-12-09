@@ -6,7 +6,8 @@ A `WireConnection` is a real `asyncmy.Connection` (so `type(conn) is Connection`
 """
 
 import asyncio
-from typing import Any, Callable, List, Optional
+from typing import Any
+from collections.abc import Callable
 
 from asyncmy import errors
 from asyncmy.connection import Connection, MySQLResult, _MySQLProtocol
@@ -50,12 +51,12 @@ class Wire:
     """What one fake connection was sent, in order (each query as the text it was, each command such as COMMIT as its word)."""
 
     def __init__(self) -> None:
-        self.trips: List[str] = []
+        self.trips: list[str] = []
         self.delay = 0.0
 
 
 def make_connection(
-    answer: Optional[Callable[[str], Any]] = None, columns=("v",), loop=None, read_timeout: Optional[float] = None
+    answer: Callable[[str], Any] | None = None, columns=("v",), loop=None, read_timeout: float | None = None
 ) -> Connection:
     """A connected asyncmy Connection, autocommit on, answering through `answer`; `conn.wire.trips` lists every round trip, and `conn.wire.delay` makes each answer that slow (past `read_timeout` it fails as asyncmy's does)."""
     conn = Connection(host="127.0.0.1", user="test", password="", autocommit=True, read_timeout=read_timeout)
@@ -65,7 +66,7 @@ def make_connection(
     conn._transport = _Transport(conn._proto)
     wire = Wire()
     conn.wire = wire
-    pending: List[MySQLResult] = []
+    pending: list[MySQLResult] = []
     answer = answer or _default_answer
 
     def result_for(statement: str) -> MySQLResult:
@@ -178,10 +179,10 @@ asyncmy_pool.connect = _wire_connect
 
 
 def make_pool(
-    connections: List[Connection],
+    connections: list[Connection],
     recycle: int = 170,
-    opener: Optional[Callable[[], Connection]] = None,
-    maxsize: Optional[int] = None,
+    opener: Callable[[], Connection] | None = None,
+    maxsize: int | None = None,
 ) -> Pool:
     """A real asyncmy Pool holding `connections` as its free ones. When it needs a new one it calls `opener` (a test makes a fresh `make_connection()` there); with none, opening fails as an unreachable server does."""
     pool = Pool(minsize=0, maxsize=maxsize or max(1, len(connections)), pool_recycle=recycle, wire_opener=opener)

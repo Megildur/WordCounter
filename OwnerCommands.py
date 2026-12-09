@@ -10,7 +10,7 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Literal
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -50,11 +50,11 @@ BLACKLIST_CHARACTERS = 3500
 COGS_DIR = Path(__file__).resolve().parent / "cogs"
 # Autocomplete asks on every keystroke, so the cogs on disk are listed (in a worker thread) at most this often for it; /owner ext and /owner cogs list them afresh.
 EXTENSION_CACHE_SECONDS = 30.0
-_extension_cache: Tuple[float, List[str]] = (0.0, [])
+_extension_cache: tuple[float, list[str]] = (0.0, [])
 BAD_ID = "That isn't a Discord ID. Turn on Developer Mode in Discord's settings, then right-click the user or server and pick Copy ID."
 
 
-def snowflake(raw: str) -> Optional[int]:
+def snowflake(raw: str) -> int | None:
     """Returns the Discord ID in `raw` as an int, or None if it isn't one. A pasted mention such as <@123> is accepted, and the ID must be 15 to 20 digits that fit in 64 bits."""
     digits = raw.strip().strip("<@!#&>")
     if not (digits.isascii() and digits.isdigit()) or not 15 <= len(digits) <= 20:
@@ -73,7 +73,7 @@ class Target:
 
     id: int
     kind: str
-    name: Optional[str]
+    name: str | None
 
     @property
     def what(self) -> str:
@@ -122,9 +122,7 @@ def deleted_text(deleted: stored_data.Deleted) -> str:
     return text
 
 
-def kept_view(
-    target: Target, kept: Dict[str, int], banned: Optional[stored_data.BlacklistEntry]
-) -> discord.ui.LayoutView:
+def kept_view(target: Target, kept: dict[str, int], banned: stored_data.BlacklistEntry | None) -> discord.ui.LayoutView:
     """Builds the notice about what remains after a deletion: nothing, or the kept records (a ban, and the servers' choices not to count a user: KEPT_ROWS) together with the Privacy Policy's text (`stored_data.KEPT_POLICY`)."""
     view = discord.ui.LayoutView()
     lines = [f"- {stored_data.kept_text({table: count})}, {KEPT_WHY}" for table, count in kept.items()]
@@ -169,14 +167,14 @@ class DataConfirmView(AuthorOnlyView):
         found: stored_data.Found,
         *,
         ban: bool = False,
-        reason: Optional[str] = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(author_id=author_id, timeout=600)
         self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
         # Guards against a rapid double-click firing _confirm or _cancel twice before Discord disables the button.
         self._busy = False
         # The command sets this after sending the panel, so on_timeout can edit that response.
-        self.interaction: Optional[discord.Interaction] = None
+        self.interaction: discord.Interaction | None = None
         who = f"{target.label[0].upper()}{target.label[1:]}"
         if ban:
             title = f"Blacklist this {target.what}?"
@@ -300,11 +298,11 @@ class DataConfirmView(AuthorOnlyView):
             log.debug("Could not disable a timed-out confirm panel: %s", error)
 
 
-def _cog_files() -> List[str]:
+def _cog_files() -> list[str]:
     return sorted(f"cogs.{path.stem}" for path in COGS_DIR.glob("*.py"))
 
 
-async def cog_extensions(*, fresh: bool = False) -> List[str]:
+async def cog_extensions(*, fresh: bool = False) -> list[str]:
     """The cogs in the cogs folder as extension names, listed in a worker thread. Without `fresh`, a listing made in the last EXTENSION_CACHE_SECONDS is reused."""
     global _extension_cache
     listed_at, names = _extension_cache
@@ -314,9 +312,9 @@ async def cog_extensions(*, fresh: bool = False) -> List[str]:
     return list(names)
 
 
-def blacklist_pages(lines: List[str]) -> List[List[str]]:
+def blacklist_pages(lines: list[str]) -> list[list[str]]:
     """The blacklist's lines in pages of at most BLACKLIST_PAGE lines and BLACKLIST_CHARACTERS characters (one line longer than that still gets a page of its own)."""
-    chunks: List[List[str]] = [[]]
+    chunks: list[list[str]] = [[]]
     size = 0
     for line in lines:
         if chunks[-1] and (len(chunks[-1]) == BLACKLIST_PAGE or size + len(line) > BLACKLIST_CHARACTERS):
@@ -327,7 +325,7 @@ def blacklist_pages(lines: List[str]) -> List[List[str]]:
     return chunks
 
 
-def code_list(names: List[str], limit: int = 1500) -> str:
+def code_list(names: list[str], limit: int = 1500) -> str:
     """Joins names as inline code, cut at `limit` characters on a comma and ended with an ellipsis, so a long list still fits in a message."""
     text = ", ".join(f"`{name}`" for name in names)
     return text if len(text) <= limit else text[:limit].rsplit(",", 1)[0] + ", …"
@@ -340,7 +338,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    async def all_extensions(self, *, fresh: bool = False) -> List[str]:
+    async def all_extensions(self, *, fresh: bool = False) -> list[str]:
         """Every extension /owner ext and /owner cogs may name: the cogs on disk (see cog_extensions), the core ones and whatever is loaded."""
         found = set(await cog_extensions(fresh=fresh))
         return sorted(found | set(CORE_EXTENSIONS) | set(self.bot.extensions))
@@ -470,7 +468,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         await interaction.followup.send(view=view, ephemeral=True)
 
     @ext.autocomplete("extension")
-    async def ext_autocomplete(self, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
+    async def ext_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         guild = interaction.guild
         if (
             guild is None
@@ -524,7 +522,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         remove="Take the panel down",
     )
     async def stats_panel(
-        self, interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None, remove: bool = False
+        self, interaction: discord.Interaction, channel: discord.TextChannel | None = None, remove: bool = False
     ) -> None:
         if not await self._admin_only(interaction):
             return
@@ -552,7 +550,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         )
         return False
 
-    async def _user_name(self, user_id: int) -> Optional[str]:
+    async def _user_name(self, user_id: int) -> str | None:
         """Returns the user's name, None when no such user exists, or "" when Discord couldn't be asked, so None and "" mean different things."""
         user = self.bot.get_user(user_id)
         if user is not None:
@@ -564,7 +562,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         except discord.HTTPException:
             return ""
 
-    async def _target(self, kind: str, raw: str) -> Tuple[Optional[Target], str]:
+    async def _target(self, kind: str, raw: str) -> tuple[Target | None, str]:
         """Checks an ID and returns (Target, "") or (None, the reason it was refused).
 
         WordCounter's own ID is refused. An ID of the wrong kind is refused when it can be told apart: a Server ID that is really a user's, or a User ID that no user has. A server the bot isn't in is accepted without a name.
@@ -729,9 +727,9 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         self,
         interaction: discord.Interaction,
         action: Literal["Add", "Remove", "List"],
-        kind: Optional[Kind] = None,
-        target_id: Optional[str] = None,
-        reason: Optional[app_commands.Range[str, 1, 500]] = None,
+        kind: Kind | None = None,
+        target_id: str | None = None,
+        reason: app_commands.Range[str, 1, 500] | None = None,
     ) -> None:
         if not await self._admin_only(interaction):
             return

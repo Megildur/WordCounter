@@ -9,8 +9,9 @@ from collections import OrderedDict
 import logging
 import math
 import time
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from datetime import datetime, UTC
+from typing import Any
+from collections.abc import Callable
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
@@ -48,7 +49,7 @@ REQUESTS = RateLimit(90, 30.0)
 LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
 
 
-def whole_number(value: Any) -> Optional[int]:
+def whole_number(value: Any) -> int | None:
     """Returns the ID or page number in a query or form value as an int, or None when it isn't one. str.isdigit() also accepts characters like a superscript two, which int() refuses, and int() refuses a very long run of digits, so either would have been a server error. IDs fit in 63 bits, the size of the database's BIGINT."""
     text = str(value or "")
     if not (text.isascii() and text.isdigit()) or len(text) > 19:
@@ -63,7 +64,7 @@ def page_url(path: str, anchor: str = "", **query: Any) -> str:
     return path + (f"?{urlencode(filled)}" if filled else "") + (f"#{anchor}" if anchor else "")
 
 
-def leaderboard_url(guild_id: int, metric: str, channel_id: Optional[int] = None, page: Optional[int] = None) -> str:
+def leaderboard_url(guild_id: int, metric: str, channel_id: int | None = None, page: int | None = None) -> str:
     return page_url(f"/dashboard/{guild_id}/leaderboard", metric=metric, channel=channel_id, page=page)
 
 
@@ -71,7 +72,7 @@ def leaderboard_url(guild_id: int, metric: str, channel_id: Optional[int] = None
 ENV.globals["leaderboard_url"] = leaderboard_url
 
 
-def paginate(items: List[Any], requested: Any) -> Tuple[List[Any], int, int]:
+def paginate(items: list[Any], requested: Any) -> tuple[list[Any], int, int]:
     """Returns (the items on the requested page, the page number, the page count). A page number outside the range is clamped to it. Pages hold PAGE_SIZE items."""
     pages = max(1, math.ceil(len(items) / PAGE_SIZE))
     page = min(max(1, whole_number(requested) or 1), pages)
@@ -95,17 +96,17 @@ def require_user(request: web.Request) -> auth.User:
     return user
 
 
-def icon_url(guild: discord.Guild) -> Optional[str]:
+def icon_url(guild: discord.Guild) -> str | None:
     return guild.icon.with_size(128).url if guild.icon else None
 
 
 # (server id, user id) to when Discord answered that they aren't in the server, asked because its member list isn't fully cached. A refresh, or a link to many server ids, then doesn't ask Discord each time. Only that answer is kept: a found member could have lost a permission, and an error could be passing.
-_asked: "OrderedDict[Tuple[int, int], float]" = OrderedDict()
+_asked: OrderedDict[tuple[int, int], float] = OrderedDict()
 ASKED_SECONDS = 20.0
 ASKED_LIMIT = 2000
 
 
-async def find_member(guild: discord.Guild, user_id: int) -> Optional[discord.Member]:
+async def find_member(guild: discord.Guild, user_id: int) -> discord.Member | None:
     member = guild.get_member(user_id)
     # Only ask Discord when the member list isn't fully cached. A fully cached list already shows the person isn't in the server.
     if member is None and not guild.chunked:
@@ -139,7 +140,7 @@ def manages(member: discord.Member) -> bool:
     return not member.is_timed_out() and member.guild_permissions.manage_guild
 
 
-async def member_access(request: web.Request) -> Tuple[discord.Guild, discord.Member, bool]:
+async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Member, bool]:
     """Checks the signed-in person may see this server's dashboard, and returns (guild, their member, whether they may use the manager pages).
 
     The bot not being in the server, or the person not being in it, gives the same 404 as any missing page. A banned server gives a 403. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and keeps the answer on the request, so a handler that calls it again gets the same answer without another look-up, and the manager-only pages then check the flag themselves too.
@@ -180,7 +181,7 @@ def manager_only(request: web.Request) -> web.Response:
     )
 
 
-def _csrf_fallback_path(request: web.Request, guild_id: Optional[int]) -> str:
+def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
     """Safe GET target after a failed CSRF check so POST-only dashboard routes never redirect into a 405 Method Not Allowed."""
     resource = request.match_info.route.resource
     if resource is not None and any(route.method == "GET" for route in resource):
@@ -220,7 +221,7 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
     return await handler(request)
 
 
-def person(guild: discord.Guild, user_id: int, bot: Any = None) -> Dict[str, Any]:
+def person(guild: discord.Guild, user_id: int, bot: Any = None) -> dict[str, Any]:
     """Name and avatar for a row in a list, checking guild cache, bot user cache, and fetched-name cache before falling back to "Former member"."""
     member = guild.get_member(user_id)
     if member is not None:
@@ -257,8 +258,8 @@ def channel_label(guild: discord.Guild, channel_id: int) -> str:
 
 
 def channel_groups(
-    guild: discord.Guild, include_categories: bool, exclude: Tuple[int, ...] = ()
-) -> List[Dict[str, Any]]:
+    guild: discord.Guild, include_categories: bool, exclude: tuple[int, ...] = ()
+) -> list[dict[str, Any]]:
     """Groups the server's trackable channels by category for a channel picker, as a list of {label, options}.
 
     With `include_categories` each category also gets a "whole category" option at the top of its group. Ids in `exclude`, such as ones already listed, are left out.
@@ -278,8 +279,8 @@ def channel_groups(
 
 
 def channel_menu(
-    groups: List[Dict[str, Any]], selected: Optional[int], link: Callable[[Optional[int]], str], empty_label: str
-) -> Dict[str, Any]:
+    groups: list[dict[str, Any]], selected: int | None, link: Callable[[int | None], str], empty_label: str
+) -> dict[str, Any]:
     """Builds a channel picker out of links, so it works without the dashboard's script. Each option's `url` (from `link(channel id)`) reloads the page with that channel chosen, and the first option, `empty_label`, clears the choice."""
     return {
         "current": next(
@@ -303,7 +304,7 @@ def channel_menu(
     }
 
 
-def valid_channel(guild: discord.Guild, value: Any, include_categories: bool) -> Optional[int]:
+def valid_channel(guild: discord.Guild, value: Any, include_categories: bool) -> int | None:
     """Returns the channel id when it exists in this server and is a type the dashboard allows, otherwise None. Query and form values come from the browser, so they are checked before use."""
     channel = guild.get_channel(whole_number(value) or 0)
     allowed = LISTABLE_TYPES if include_categories else TRACKABLE_CHANNEL_TYPES
@@ -312,9 +313,9 @@ def valid_channel(guild: discord.Guild, value: Any, include_categories: bool) ->
 
 def _shape_member_stats(
     guild: discord.Guild,
-    full_stats: Tuple[int, int, int, int, List[Tuple[str, int]]],
-    monthly: List[Dict[str, Any]],
-) -> Dict[str, Any]:
+    full_stats: tuple[int, int, int, int, list[tuple[str, int]]],
+    monthly: list[dict[str, Any]],
+) -> dict[str, Any]:
     words, messages, attachments, emojis, keywords = full_stats
     months = []
     for month in monthly:
@@ -337,7 +338,7 @@ def _shape_member_stats(
     }
 
 
-def _shape_jar_summary(settings: Dict[str, Any], data: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) -> dict[str, Any] | None:
     if not settings["enabled"] or data is None:
         return None
     balance = data["balance"]
@@ -351,20 +352,20 @@ def _shape_jar_summary(settings: Dict[str, Any], data: Optional[Dict[str, Any]])
         "swears": data["swears"],
         "week": money(settings, data["week_fines"]),
         "days_to_clear": days_to_clear(-balance, data["streak"]) if balance < 0 else 0,
-        "spam_until": datetime.fromtimestamp(spam_until, timezone.utc).strftime("%H:%M UTC") if spam_until else None,
+        "spam_until": datetime.fromtimestamp(spam_until, UTC).strftime("%H:%M UTC") if spam_until else None,
         "spam_note": SPAM_NOTE,
         "unit": unit_label(settings),
     }
 
 
-async def member_stats(bot, guild: discord.Guild, user_id: int) -> Dict[str, Any]:
+async def member_stats(bot, guild: discord.Guild, user_id: int) -> dict[str, Any]:
     """One member's totals, keywords and monthly history shaped for the templates, months newest first with each month's channels sorted by words. `empty` is True when nothing is recorded."""
     full_stats = await bot.db.get_user_full_stats(guild.id, user_id)
     monthly = await bot.db.get_user_monthly_breakdown(guild.id, user_id)
     return _shape_member_stats(guild, full_stats, monthly)
 
 
-async def jar_summary(bot, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+async def jar_summary(bot, guild_id: int, user_id: int) -> dict[str, Any] | None:
     """The swear jar numbers for one member, or None when the jar is off in this server."""
     settings = await bot.db.jar_settings(guild_id)
     if not settings["enabled"]:
@@ -380,7 +381,7 @@ def refresh_jar(request: web.Request, guild_id: int) -> None:
         cog.invalidate(guild_id)
 
 
-def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> Dict[str, Any]:
+def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> dict[str, Any]:
     return {
         "guild": {"id": guild.id, "name": guild.name, "icon_url": icon_url(guild)},
         "can_manage": can_manage,
@@ -390,7 +391,7 @@ def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> Dict[str,
 
 async def confirmed_and_free(
     request: web.Request, form, guild: discord.Guild, running_only: bool = False
-) -> Optional[str]:
+) -> str | None:
     """Returns the `?msg=` code for why a destructive action must not run, or None when it may.
 
     "confirm_needed" means the confirmation box wasn't ticked. "busy" means an analysis is running or, unless `running_only` is set, a saved run exists.
@@ -401,12 +402,12 @@ async def confirmed_and_free(
     return "busy" if (running if running_only else busy) else None
 
 
-def sent_token(request: web.Request, form) -> Optional[str]:
+def sent_token(request: web.Request, form) -> str | None:
     """The CSRF token a POST carries: the form's `csrf` field, or the `X-CSRF-Token` header the dashboard's script also sends."""
     return form.get("csrf") or request.headers.get("X-CSRF-Token")
 
 
-async def read_form(request: web.Request) -> Tuple[Any, bool]:
+async def read_form(request: web.Request) -> tuple[Any, bool]:
     """Returns the POSTed form and whether its CSRF token (sent_token) is valid for the signed-in user. Handlers must check the flag before changing anything."""
     user = require_user(request)
     form = await post_form(request)
@@ -503,7 +504,7 @@ async def leaderboard(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     metric = request.query.get("metric") if request.query.get("metric") in LEADERBOARDS else "words"
     channel_id = valid_channel(guild, request.query.get("channel"), include_categories=False)
-    context: Dict[str, Any] = {
+    context: dict[str, Any] = {
         "metric": metric,
         "labels": LEADERBOARDS,
         "channel_id": channel_id,
@@ -601,7 +602,7 @@ async def members(request: web.Request) -> web.Response:
         shown, page, pages = paginate(found, request.query.get("page"))
         shown_ids = [m.id for m in shown]
         # Numeric ID searches also surface former members who have recorded server stats.
-        extra_former_id: Optional[int] = None
+        extra_former_id: int | None = None
         query_id = whole_number(query)
         if not shown and query_id is not None and query_id not in active_ids:
             shown_ids = [query_id]

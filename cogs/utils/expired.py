@@ -6,7 +6,7 @@ A menu stops listening when its view times out, when the bot restarts, or when a
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Any, Optional, Set
+from typing import Any
 import discord
 from cogs.utils.components import NEUTRAL_COLOR, create_v2_view
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 # Interaction types: a press on a button or select, and a submitted form.
 COMPONENT, MODAL_SUBMIT = 3, 5
 # asyncio only keeps weak references to tasks, so the answers are held here until they finish.
-_TASKS: Set[asyncio.Task] = set()
+_TASKS: set[asyncio.Task] = set()
 
 
 def expired_view() -> discord.ui.LayoutView:
@@ -28,7 +28,7 @@ def expired_view() -> discord.ui.LayoutView:
     )
 
 
-def listening(state: Any, data: dict) -> Optional[bool]:
+def listening(state: Any, data: dict) -> bool | None:
     """Whether a view, a form or a button class is registered for the press in this raw INTERACTION_CREATE payload. None when that can't be told, which callers treat as "listening"."""
     try:
         store = state._view_store

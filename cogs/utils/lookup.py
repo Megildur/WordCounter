@@ -9,8 +9,9 @@ from collections import OrderedDict
 import re
 import time
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from datetime import date, datetime, timedelta, UTC
+from typing import Any
+from collections.abc import Sequence
 
 from cogs.utils.rules import TIMEFRAMES
 
@@ -20,14 +21,14 @@ SHARING_SERVERS = (
 )
 
 # Words, messages, attachments and emojis: (per-channel table, its column, per-member table, its column, monthly column).
-METRICS: Dict[str, Tuple[str, str, str, str, str]] = {
+METRICS: dict[str, tuple[str, str, str, str, str]] = {
     "words": ("counters", "count", "server", "count", "words"),
     "messages": ("message_channels", "messages", "message_user", "messages", "messages"),
     "attachments": ("attachments_channels", "count", "attachments_users", "count", "attachments"),
     "emojis": ("emojis_channels", "count", "emojis_users", "count", "emojis"),
 }
 # Swears (the swear jar's leaderboard) are kept as all-time totals only, so they have no monthly column; a time frame is refused for them.
-ALL_TIME_ONLY: Dict[str, Tuple[str, str, str, str]] = {"swears": ("swears_channels", "count", "swears_users", "count")}
+ALL_TIME_ONLY: dict[str, tuple[str, str, str, str]] = {"swears": ("swears_channels", "count", "swears_users", "count")}
 METRIC_LABELS = {"words": "Words", "messages": "Messages", "attachments": "Attachments", "emojis": "Emojis"}
 # A metric is a key of METRICS, or this prefix and a keyword.
 KEYWORD_PREFIX = "kw:"
@@ -41,7 +42,7 @@ GLOBAL_SECONDS = 600.0
 MAX_GLOBAL_KEPT = 1000
 # The most members or channels a ranking holds.
 RANK_LIMIT = 1000
-_global_kept: "OrderedDict[str, Tuple[float, int, int]]" = OrderedDict()
+_global_kept: OrderedDict[str, tuple[float, int, int]] = OrderedDict()
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -60,17 +61,17 @@ class Window:
 class Query:
     guild_id: int
     metric: str = "words"
-    channel_ids: Tuple[int, ...] = ()
-    user_id: Optional[int] = None
+    channel_ids: tuple[int, ...] = ()
+    user_id: int | None = None
     timeframe: str = "all"
-    start: Optional[date] = None
-    end: Optional[date] = None
+    start: date | None = None
+    end: date | None = None
     scope: str = "server"
     view: str = "total"
     utc_offset: int = 0
 
     @property
-    def keyword(self) -> Optional[str]:
+    def keyword(self) -> str | None:
         return self.metric[len(KEYWORD_PREFIX) :] if self.metric.startswith(KEYWORD_PREFIX) else None
 
 
@@ -79,7 +80,7 @@ class Result:
     query: Query
     window: Window
     total: int = 0
-    rows: List[Tuple[int, int]] = field(default_factory=list)
+    rows: list[tuple[int, int]] = field(default_factory=list)
     servers: int = 0
     note: str = ""
     refused: str = ""
@@ -103,7 +104,7 @@ def unit(metric: str, count: int) -> str:
 DATE_PATTERN = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 
 
-def parse_day(text: Optional[str]) -> Optional[date]:
+def parse_day(text: str | None) -> date | None:
     """Reads a date typed as YYYY-MM-DD (or with / or ., and the month and day with one digit or two). Raises ValueError with a sentence for the person."""
     if not text:
         return None
@@ -116,7 +117,7 @@ def parse_day(text: Optional[str]) -> Optional[date]:
         raise ValueError(f"“{text[:20]}” isn't a date. Write it as YYYY-MM-DD, like 2026-12-08.") from None
 
 
-def _months_back(year: int, month: int, back: int) -> Tuple[int, int]:
+def _months_back(year: int, month: int, back: int) -> tuple[int, int]:
     index = year * 12 + (month - 1) - back
     return index // 12, index % 12 + 1
 
@@ -124,12 +125,12 @@ def _months_back(year: int, month: int, back: int) -> Tuple[int, int]:
 def window(
     timeframe: str,
     utc_offset: int = 0,
-    now: Optional[datetime] = None,
-    start: Optional[date] = None,
-    end: Optional[date] = None,
+    now: datetime | None = None,
+    start: date | None = None,
+    end: date | None = None,
 ) -> Window:
     """The rows a time frame reads, as of `now` in the server's time zone. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. Raises ValueError for a start in the future or an end before its start."""
-    local = (now or datetime.now(timezone.utc)) + timedelta(minutes=utc_offset)
+    local = (now or datetime.now(UTC)) + timedelta(minutes=utc_offset)
     today = local.date()
 
     def day(value: date) -> int:
@@ -172,11 +173,11 @@ def window(
     return Window("all")
 
 
-def plan(query: Query, win: Window) -> Tuple[str, str, List[str], List[Any], bool]:
+def plan(query: Query, win: Window) -> tuple[str, str, list[str], list[Any], bool]:
     """Returns (table, value column, WHERE clauses, parameters, has a channel column) for a server lookup. Table and column names come from METRICS and fixed names only, never from what someone typed."""
     keyword = query.keyword
     where = ["guild_id = ?"]
-    params: List[Any] = [query.guild_id]
+    params: list[Any] = [query.guild_id]
     needs_channel = bool(query.channel_ids) or query.view == "channels"
     if win.kind == "days" and query.metric not in ALL_TIME_ONLY:
         table, column = ("daily_keywords", "count") if keyword is not None else ("daily_counts", "count")
@@ -223,7 +224,7 @@ def plan(query: Query, win: Window) -> Tuple[str, str, List[str], List[Any], boo
     return table, column, where, params, has_channel
 
 
-def statements(query: Query, win: Window) -> List[Tuple[str, Tuple[Any, ...]]]:
+def statements(query: Query, win: Window) -> list[tuple[str, tuple[Any, ...]]]:
     """The SQL of a server lookup: the total, then the ranking its view asks for."""
     table, column, where, params, _ = plan(query, win)
     clause = " AND ".join(where)
@@ -239,7 +240,7 @@ def statements(query: Query, win: Window) -> List[Tuple[str, Tuple[Any, ...]]]:
     return out
 
 
-def global_statement(metric: str) -> Tuple[str, Tuple[Any, ...]]:
+def global_statement(metric: str) -> tuple[str, tuple[Any, ...]]:
     """The SQL of a global lookup: how many sharing servers have the count, and its sum. A server shares unless it turned `contribute_global` off. A keyword is matched in any case, since each server keeps its own spelling."""
     sharing = SHARING_SERVERS
     if metric.startswith(KEYWORD_PREFIX):
@@ -327,8 +328,8 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
 
 
 async def keyword_leaders(
-    db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: Optional[int] = None
-) -> List[Tuple[str, List[Tuple[int, int]]]]:
+    db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: int | None = None
+) -> list[tuple[str, list[tuple[int, int]]]]:
     """Every keyword's members, biggest first, for the leaderboard's keyword tab over any channels and time frame (or for one member, for the Keyword Counts menu): [(keyword, [(user_id, count)])] sorted by keyword."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
         win.kind, "keyword_channel" if channel_ids else "keyword_user"
@@ -357,7 +358,7 @@ async def keyword_leaders(
                 )
             ]
         )
-    per_keyword: Dict[str, Dict[int, int]] = {}
+    per_keyword: dict[str, dict[int, int]] = {}
     for keyword, user_id, amount in outcome.rows:
         if amount and int(amount) > 0:
             per_keyword.setdefault(keyword, {})[int(user_id)] = int(amount)
@@ -367,7 +368,7 @@ async def keyword_leaders(
     ]
 
 
-def expand_channels(guild: Any, channel_id: Optional[int]) -> Tuple[Tuple[int, ...], str]:
+def expand_channels(guild: Any, channel_id: int | None) -> tuple[tuple[int, ...], str]:
     """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it; threads count under their channel), or ((), 'the whole server') for none."""
     if channel_id is None:
         return (), "the whole server"

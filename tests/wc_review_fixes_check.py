@@ -18,6 +18,7 @@ import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
+from datetime import UTC
 
 FAILS = []
 GUILD_ID = 1
@@ -359,10 +360,10 @@ async def private_reasons():
 
 def dates():
     """Typed dates: a start in the future says so, week forms aren't dates, one-digit months and days are."""
-    from datetime import date, datetime, timezone
+    from datetime import date, datetime
     from cogs.utils import lookup as L
 
-    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 8, 12, tzinfo=UTC)
     try:
         L.window("all", now=now, start=date(2027, 1, 1))
         check(False, "a start date in the future is refused")
@@ -507,7 +508,7 @@ def help_time_frames():
 
 async def edits_and_deletes():
     """The live counter's edits and deletes: a delete takes a message's counts out, not when the server stops following deletes, and an edit of a message older than a counting change leaves it alone."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
     from cogs import counter as CT
     from cogs.utils import config as CFG
 
@@ -522,7 +523,7 @@ async def edits_and_deletes():
     def message(content):
         sent[0] += 1
         # Sent now, after tracking began, a millisecond apart so each has its own id.
-        when = datetime.now(timezone.utc) + timedelta(milliseconds=sent[0])
+        when = datetime.now(UTC) + timedelta(milliseconds=sent[0])
         return SimpleNamespace(
             id=discord.utils.time_snowflake(when),
             created_at=when,
@@ -663,7 +664,7 @@ async def scoped_forgetting():
 
 async def daily_floor_after_time_zone_change():
     """An edit or delete files its day under the server's time zone at that moment, so after a time zone change it can take a message's counts off the neighbouring day (review finding 10, left as is). Such a decrement stops at zero and empties the row, and never leaves a day below zero."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
     from cogs import counter as CT
     from cogs.utils import config as CFG
     from cogs.utils import database as D
@@ -681,14 +682,14 @@ async def daily_floor_after_time_zone_change():
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
     sent = [0]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     minutes = now.hour * 60 + now.minute
     # A time zone a few minutes past the day's edge, so the same moment falls on the day before (or after), within the setting's -720 to 840 minutes.
     shift = -(minutes + 5) if minutes <= 715 else 1440 - minutes + 5
 
     def message(content):
         sent[0] += 1
-        when = datetime.now(timezone.utc) + timedelta(milliseconds=sent[0])
+        when = datetime.now(UTC) + timedelta(milliseconds=sent[0])
         return SimpleNamespace(
             id=discord.utils.time_snowflake(when),
             created_at=when,

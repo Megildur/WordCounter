@@ -150,7 +150,7 @@ async def database_wait():
         outcome = "returned"
     except asyncio.CancelledError:
         outcome = "cancelled"
-    except asyncio.TimeoutError:
+    except TimeoutError:
         outcome = "still waiting"
     check(
         outcome == "cancelled" and time.monotonic() - began < 1.0 and db.waiting_at_start is False,

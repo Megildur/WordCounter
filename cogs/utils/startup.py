@@ -6,7 +6,6 @@ Discord sends interactions as soon as the bot connects, before the caches are fi
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Set
 import discord
 from cogs.utils.components import WARNING_COLOR, create_v2_view
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -14,7 +13,7 @@ from cogs.utils.resilience import DISCORD_REST_ERRORS
 log = logging.getLogger(__name__)
 
 # asyncio only keeps weak references to tasks, so the answers are held here until they finish.
-_TASKS: Set[asyncio.Task] = set()
+_TASKS: set[asyncio.Task] = set()
 
 
 def starting_up_view() -> discord.ui.LayoutView:

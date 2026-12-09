@@ -6,7 +6,7 @@ Fetches the developer's Discord user, cached for an hour (a failed fetch is trie
 from __future__ import annotations
 import asyncio
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 import aiohttp
 import discord
 from cogs.utils.config import DEVELOPER_ID, DEVELOPER_INVITE_URL
@@ -20,10 +20,10 @@ FAILURE_TTL = 60
 FETCH_TIMEOUT = 3
 
 # The last fetched user, the monotonic time of the last attempt (-inf means never, so the first page view fetches) and whether that attempt found the user.
-_cache: Dict[str, Any] = {"user": None, "at": float("-inf"), "found": False}
+_cache: dict[str, Any] = {"user": None, "at": float("-inf"), "found": False}
 
 
-async def _profile_user(bot) -> Optional[discord.User]:
+async def _profile_user(bot) -> discord.User | None:
     """Returns the developer's Discord user, fetched at most once per PROFILE_TTL after a fetch that worked and once per FAILURE_TTL after one that didn't, or None until a fetch has worked (a failed fetch keeps the user found before).
 
     The time is stamped before the fetch, so a slow or failing Discord isn't tried again on every page view. The fetch gets FETCH_TIMEOUT seconds, so the home page never waits long.
@@ -36,19 +36,19 @@ async def _profile_user(bot) -> Optional[discord.User]:
     _cache["found"] = False
     try:
         user = await asyncio.wait_for(fetch_user(DEVELOPER_ID), FETCH_TIMEOUT)
-    except discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientError, OSError:
+    except TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError:
         user = None
     if user is not None:
         _cache["user"], _cache["found"] = user, True
     return _cache["user"]
 
 
-def _member(bot) -> Optional[discord.Member]:
+def _member(bot) -> discord.Member | None:
     """Finds the developer as a member of any server the bot is in. Status and activities come from a member, not from a fetched user."""
     return next((member for guild in bot.guilds if (member := guild.get_member(DEVELOPER_ID)) is not None), None)
 
 
-def _activities(member: Optional[discord.Member]) -> Tuple[Optional[str], Optional[str]]:
+def _activities(member: discord.Member | None) -> tuple[str | None, str | None]:
     if member is None:
         return None, None
     custom = next((a for a in member.activities if isinstance(a, discord.CustomActivity)), None)
@@ -57,7 +57,7 @@ def _activities(member: Optional[discord.Member]) -> Tuple[Optional[str], Option
     return text, f"{spotify.title} by {spotify.artist}" if spotify else None
 
 
-async def developer_profile(bot) -> Dict[str, Any]:
+async def developer_profile(bot) -> dict[str, Any]:
     """Returns the fields the home page shows for the developer, using fixed defaults for the name, status text and avatar when Discord data isn't available."""
     member = _member(bot)
     user = await _profile_user(bot)
