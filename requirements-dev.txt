@@ -1,0 +1,2 @@
+# Tools for working on the code, not needed to run the bot: pip install -r requirements-dev.txt
+ruff==0.17.6

@@ -1,0 +1,39 @@
+# Ruff formats the code and checks it for bugs (README, "Formatting and linting").
+required-version = "==0.17.6"
+# The bot supports Python 3.12 and newer, so Ruff never writes syntax that only a later Python reads.
+target-version = "py312"
+line-length = 120
+
+[format]
+quote-style = "double"
+# Each file keeps the line endings it has: CRLF in a Windows checkout, LF in git and on Linux.
+line-ending = "auto"
+
+[lint]
+# The rules that find bugs rather than style: Pyflakes, pycodestyle's statement and syntax errors, bugbear, async blocking, Pylint's errors, leftover debugger calls, logging mistakes, and asyncio tasks that can be garbage-collected mid-run.
+select = ["E4", "E7", "E9", "F", "B", "ASYNC", "PLE", "T10", "LOG", "G010", "RUF006", "RUF013", "RUF017", "RUF024"]
+ignore = [
+    # Imports after a sys.path change or a guarded import are deliberate.
+    "E402",
+    # A short lambda bound to a name and the letter l as a name are style, not bugs.
+    "E731",
+    "E741",
+    # Star imports are used on purpose where a module re-exports another's names.
+    "F403",
+    "F405",
+    # zip(strict=True) would raise where the code relies on zip stopping at the shorter list.
+    "B905",
+    # raise ... from inside except changes only the traceback's wording.
+    "B904",
+    # A loop variable the body doesn't read is style.
+    "B007",
+    # A timeout parameter on an async function is part of the bot's own API.
+    "ASYNC109",
+    # Small reads of local files inside async code are accepted; network and process calls are still checked.
+    "ASYNC230",
+    "ASYNC240",
+]
+
+[lint.per-file-ignores]
+# Tests define closures inside loops that run in the same pass, and block on purpose while driving the event loop.
+"tests/**" = ["B023", "ASYNC"]

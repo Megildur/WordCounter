@@ -194,6 +194,15 @@ python tests/run_all.py
 ```
 It prints each failing check and the totals, and exits with an error if any failed. GitHub Actions (`.github/workflows/ci.yml`) runs them on Python 3.14 for every push to `development` or `main` and every pull request, after installing `requirements.txt` and compiling the code.
 
+### Formatting and linting
+The code is formatted and checked with [Ruff](https://docs.astral.sh/ruff/), pinned in `requirements-dev.txt` (a tool for working on the code; the bot doesn't need it to run). The settings are in `ruff.toml`: lines up to 120 characters, double quotes, Python 3.12 syntax, and only the lint rules that find bugs (unused or undefined names, bugbear, blocking calls in async code, logging mistakes). Before committing, run from the repo root:
+```bash
+pip install -r requirements-dev.txt
+ruff format .
+ruff check .
+```
+`ruff check --fix .` fixes what it safely can. The formatter never splits or wraps strings and comments, so text stays one piece.
+
 ## Support
 
 Questions, bug reports and ideas go in the [support server](https://discord.gg/prUsgFHvRS), or by email to [support@wordcounter.dev](mailto:support@wordcounter.dev).
