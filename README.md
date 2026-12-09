@@ -201,7 +201,7 @@ pip install -r requirements-dev.txt
 ruff format .
 ruff check .
 ```
-`ruff check --fix .` fixes what it safely can. The formatter never splits or wraps strings and comments, so text stays one piece. CI runs both checks on every push and fails if a file isn't formatted or a rule is broken. The commit that first formatted the code is listed in `.git-blame-ignore-revs`, which GitHub's blame view skips; to skip it locally too, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
+`ruff check --fix .` fixes what it safely can. The formatter never splits or wraps strings and comments, so text stays one piece. CI runs both checks on every push and fails if a file isn't formatted or a rule is broken. The commits that only reformatted the code are listed in `.git-blame-ignore-revs`, which GitHub's blame view skips; to skip them locally too, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
 
 ## Support
 
