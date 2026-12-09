@@ -46,12 +46,12 @@ def translate(sql: str) -> str:
     return sql
 
 
-# asyncmy escapes a tuple as a list of values but refuses a list, set or bytearray (PyMySQL took them), so the fake refuses them too and a call that passes one fails in the tests.
+# asyncmy escapes a tuple as a list of values and also takes a list, set or bytearray, but WordCounter passes only tuples so every call reads the same and none depends on how the driver treats the others; the fake refuses them so a call that passes one fails in the tests.
 REFUSED_VALUES = (list, set, frozenset, bytearray)
 
 
 def check_values(args):
-    """Raises what asyncmy raises for a value it can't escape."""
+    """Raises a TypeError for a value WordCounter never passes (a list, set or bytearray)."""
     values = args.values() if isinstance(args, dict) else (args or ())
     for value in values:
         if isinstance(value, REFUSED_VALUES):

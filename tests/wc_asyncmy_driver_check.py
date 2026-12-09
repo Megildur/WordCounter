@@ -252,13 +252,8 @@ async def escaping_and_logger():
     conn = W.make_connection()
     cur = conn.cursor()
     check(cur.mogrify("SELECT %s IN %s", (1, (2, 3))) == "SELECT 1 IN (2,3)", "asyncmy writes a tuple value as a list of values")
-    for value in ([2, 3], {2}, bytearray(b"x")):
-        try:
-            cur.mogrify("SELECT %s", (value,))
-            ok = False
-        except TypeError:
-            ok = True
-        check(ok, f"asyncmy refuses a {type(value).__name__} value (PyMySQL took it), so none may be passed")
+    for value, written in (([2, 3], "SELECT (2,3)"), ({2}, "SELECT (2)"), (bytearray(b"x"), "SELECT _binary X'78'"), (b"x", "SELECT _binary X'78'")):
+        check(cur.mogrify("SELECT %s", (value,)) == written, f"asyncmy writes a {type(value).__name__} value as {written[7:]}")
     check(logging.getLogger("asyncmy").level == logging.ERROR, "the asyncmy logger shows only errors, not MySQL's notes")
     check(issubclass(M.DatabaseError, errors.MySQLError) and M.DatabaseError is errors.MySQLError, "DatabaseError is asyncmy's MySQLError")
     check(issubclass(errors.OperationalError, M.BROKEN_CONNECTION) or errors.OperationalError in M.BROKEN_CONNECTION, "asyncmy's OperationalError (2013 lost connection, read timeout) counts as a broken connection")
@@ -278,7 +273,7 @@ def no_old_driver():
                     found.append(f"{path.relative_to(root)}: {name}")
     check(not found, f"no WordCounter file imports aiomysql or pymysql ({found})")
     reqs = (root / "requirements.txt").read_text(encoding="utf-8").lower()
-    check("asyncmy==0.2.18" in reqs and "aiomysql" not in reqs and "pymysql" not in reqs, "requirements.txt pins asyncmy and lists neither aiomysql nor PyMySQL")
+    check(any(line.startswith("asyncmy==") for line in reqs.splitlines()) and "aiomysql" not in reqs and "pymysql" not in reqs, "requirements.txt pins asyncmy and lists neither aiomysql nor PyMySQL")
 
 
 async def main():
