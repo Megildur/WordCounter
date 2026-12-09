@@ -185,6 +185,11 @@ async def main() -> None:
         check(set(body["errors"]) == {"ignored_role", "add_users"}, f"an unknown role and an unknown member are both named ({body['errors']})")
         bad_id_html = await post("/dashboard/1/rules/who", who + [("ignored_user", "not-an-id"), ("ignored_user", "43"), ("add_users", "nobody")], as_json=False)
         check(bad_id_html.status == 400 and "Couldn&#39;t find nobody" in await bad_id_html.text(), "non-numeric ignored_user values on a no-script error re-render return 400 cleanly without crashing")
+        for typed_id in ("1234567890123456²", "99999999999999999999", "<@1234567890123456²>"):
+            odd = await post("/dashboard/1/rules/who", who + [("add_users", typed_id)])
+            check(odd.status == 422 and "add_users" in (await odd.json())["errors"], f"a typed member {typed_id!r} that isn't an ID that fits the database is named as not found, not a server error")
+        odd_lookup = await client.get("/dashboard/1/count?member=1234567890123456%C2%B2", headers=boss_h)
+        check(odd_lookup.status == 200 and "find that member" in await odd_lookup.text(), "the count lookup explains a member typed with a superscript digit instead of failing")
         fine = await post("/dashboard/1/rules/who", who + [("ignored_role", "301"), ("add_users", "spammer, 123456789012345678")])
         settings = (await rules()).settings
         check((await fine.json())["ok"] and settings.ignored_roles == {301} and settings.ignored_users == {44, 123456789012345678} and settings.ignore_prefixes == "! ?", "roles, members by name and by ID, and prefixes save")

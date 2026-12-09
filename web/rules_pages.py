@@ -92,8 +92,10 @@ def find_people(guild: discord.Guild, text: str) -> Tuple[List[int], List[str]]:
             continue
         mention = MENTION.match(token)
         digits = mention.group(1) if mention else token
-        if digits.isdigit() and 15 <= len(digits) <= 20:
-            found.append(int(digits))
+        # whole_number, not str.isdigit: a digit like a superscript two would make int() fail, and a 20-digit number doesn't fit the database's BIGINT, so either was a server error.
+        number = whole_number(digits) if 15 <= len(digits) <= 20 else None
+        if number is not None:
+            found.append(number)
             continue
         member = guild.get_member_named(token.lstrip("@"))
         if member is None:
