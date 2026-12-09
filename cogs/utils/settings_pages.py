@@ -445,7 +445,8 @@ class RulesPages:
     async def _save_rule(self, interaction: discord.Interaction, rule: KeywordRule) -> None:
         if not interaction.response.is_done():
             await interaction.response.defer()
-        problem = await self.bot.db.save_keyword_rule(self.guild.id, rule)
+        # The rule as this menu last showed it, so only what was changed here is saved and a change made meanwhile on the website stays.
+        problem = await self.bot.db.save_keyword_rule(self.guild.id, rule, base=self.rules.keyword(rule.keyword))
         if problem:
             self.status_banner = (problem, WARNING_COLOR)
         else:

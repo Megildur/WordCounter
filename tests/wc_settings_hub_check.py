@@ -176,6 +176,20 @@ async def handlers(db):
     check((await rules()).keyword("gg").case_sensitive, "exact case saves")
     await find(menu, discord.ui.Select, "How it matches").callback(interaction(["contains"]))
     check((await rules()).keyword("gg").match_mode == "contains", "the match mode saves")
+    # A change saved on the website while this page is open stays when the menu saves something else, and a save from an older copy never dates the rule back.
+    shown = (await rules()).keyword("gg")
+    check(await db.save_keyword_rule(GUILD_ID, R.replace(shown, alert_mode="every")) is None, "the website saves an alert change while the menu is open")
+    await find(menu, discord.ui.Button, "Once per message: Off").callback(interaction())
+    gg = (await rules()).keyword("gg")
+    check(gg.once_per_message and gg.alert_mode == "every", f"a /settings save keeps the change made meanwhile on the website ({gg.alert_mode})")
+    stale = gg
+    await asyncio.sleep(0.01)
+    await db.save_keyword_rule(GUILD_ID, R.replace(stale, match_mode="word"))
+    await asyncio.sleep(0.01)
+    await db.save_keyword_rule(GUILD_ID, R.replace(stale, match_mode="contains"))
+    dated = (await rules()).keyword("gg").rules_at
+    await db.save_keyword_rule(GUILD_ID, R.replace(stale, alert_step=500))
+    check((await rules()).keyword("gg").rules_at == dated > stale.rules_at, "a save from an older copy keeps the rule's newer rules_at")
 
     await find(menu, discord.ui.Button, "Channels").callback(interaction())
     before = (await rules()).keyword("gg").channel_mode

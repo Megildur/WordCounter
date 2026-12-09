@@ -12,7 +12,7 @@ import contextvars
 import re
 import time
 import weakref
-from dataclasses import replace
+from dataclasses import fields, replace
 from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
@@ -1742,19 +1742,26 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             forget_global()
         return updated
 
-    async def save_keyword_rule(self, guild_id: int, rule: KeywordRule) -> Optional[str]:
-        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now."""
+    async def save_keyword_rule(self, guild_id: int, rule: KeywordRule, base: Optional[KeywordRule] = None) -> Optional[str]:
+        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu), only the fields changed from it are written, onto the rule as it is saved now, so a change saved meanwhile elsewhere, such as on the website, isn't undone. Without it (a website form, which sends every field) the whole rule is written."""
         problems = validate_keyword_rule(rule)
         if problems:
             return " ".join(problems)
-        # Read fresh and written under the server's lock, like save_settings, so a save at the same moment can't be undone by this one's older view.
+        # Read fresh and written under the server's lock, like save_settings, so two saves never interleave.
         async with self._guild_lock(guild_id):
-            return await self._save_keyword_rule_held(guild_id, rule)
+            return await self._save_keyword_rule_held(guild_id, rule, base)
 
-    async def _save_keyword_rule_held(self, guild_id: int, rule: KeywordRule) -> Optional[str]:
+    async def _save_keyword_rule_held(self, guild_id: int, rule: KeywordRule, base: Optional[KeywordRule] = None) -> Optional[str]:
         current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).keyword(rule.keyword)
         if current is None:
             return f"{rule.keyword} isn't tracked any more."
+        if base is not None:
+            rule = replace(current, **{item.name: getattr(rule, item.name) for item in fields(KeywordRule) if item.name not in ("keyword", "rules_at") and getattr(rule, item.name) != getattr(base, item.name)})
+            problems = validate_keyword_rule(rule)
+            if problems:
+                return " ".join(problems)
+        # A caller's copy may be older than a matching change saved since; writing its `rules_at` back would date the rule too early, and edits and deletes of messages from between would be counted against it.
+        rule = replace(rule, rules_at=current.rules_at)
         # Leaving a people filter for "everyone" drops its member and role lists so excluded IDs never linger in keyword_users or resurface if the mode later changes to "only".
         if rule.people_mode == "everyone":
             rule = replace(rule, roles=frozenset(), users=frozenset())
