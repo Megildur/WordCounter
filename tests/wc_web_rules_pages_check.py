@@ -148,6 +148,8 @@ async def main() -> None:
         source = await script.text()
         check(not re.search(r"\bform\.(action|method)\b", source), "the script never reads form.action or form.method, which a field of that name hides")
         check(source.index("await swap(reply.location)") < source.index("setBusy(form, false)"), "the script keeps the form busy until the in-place swap finishes")
+        switch_back = source[source.index("function syncPeopleSwitch"):source.index("document.addEventListener(\"change\"")]
+        check("box.checked = box.defaultChecked" in switch_back and source.count("delete part.dataset.peopleSwitched") == 2, "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch")
 
         # Manage Server and the CSRF token.
         check((await client.get("/dashboard/1/rules/counted", headers=pleb_h)).status == 403, "a member without Manage Server can't open a rules page")

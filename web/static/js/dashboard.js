@@ -210,6 +210,7 @@
       clearErrors(form);
       showWhen(form);
       for (const note of form.querySelectorAll("[data-people-cleared]")) note.hidden = true;
+      for (const part of form.querySelectorAll("[data-saved-people-mode]")) delete part.dataset.peopleSwitched;
     }
     refreshBar();
     toast("Changes discarded.", "success");
@@ -286,8 +287,14 @@
     const switching = (saved === "ignore" && next === "only") || (saved === "only" && next === "ignore");
     const note = part.querySelector("[data-people-cleared]");
     if (note) note.hidden = !switching;
+    const boxes = part.querySelectorAll('input[name="user"], input[name="role"]');
     if (switching) {
-      for (const box of part.querySelectorAll('input[name="user"], input[name="role"]')) box.checked = false;
+      for (const box of boxes) box.checked = false;
+      part.dataset.peopleSwitched = "1";
+    } else if (part.dataset.peopleSwitched) {
+      // Back from a switch: the saved ticks come back, so saving the saved choice again doesn't quietly drop the members and roles it lists.
+      for (const box of boxes) box.checked = box.defaultChecked;
+      delete part.dataset.peopleSwitched;
     }
   }
 
