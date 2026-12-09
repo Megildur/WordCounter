@@ -1,6 +1,7 @@
-"""Fails when a `from module import name` (relative or absolute, on any number of lines) names something the repo's own module no longer binds. Ruff's unused-import fix removes an import a module only passes on to others, and nothing but this or a crash at load time shows it (2026-12-09, Botzilla: removing re-exports broke ten imports and 76 tests). A module with a star import or a module-level __getattr__ is taken to provide any name. Checks the tracked .py files of the current directory's repo."""
+"""Fails when a `from module import name` (relative or absolute, on any number of lines) names something the repo's own module no longer binds. Ruff's unused-import fix removes an import a module only passes on to others, and nothing but this or a crash at load time shows it (2026-12-09, Botzilla: removing re-exports broke ten imports and 76 tests, and emptying tests/voice_fakes.py broke the two TTS tests that star-import it). A file that star-imports a repo module must get from it every name it reads and doesn't bind itself. A module with a star import of its own or a module-level __getattr__ is taken to provide any name. Checks the tracked .py files of the current directory's repo."""
 
 import ast
+import builtins
 import subprocess
 import sys
 
@@ -11,12 +12,16 @@ def module_name(path):
 
 
 def bound_names(tree):
-    names, anything = set(), False
+    names, anything = {"__file__", "__name__", "__doc__", "__spec__", "__package__", "__builtins__"}, False
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             names.add(node.name)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 anything |= alias.name == "*"
@@ -47,12 +52,28 @@ def main():
                 target = f"{base}.{node.module}" if node.module else base
             else:
                 target = node.module
+            if target not in provides and not node.level:
+                # A test puts its own folder on sys.path, so `from voice_fakes import *` means tests/voice_fakes.py.
+                target = f"{path.rpartition('/')[0].replace('/', '.')}.{target}"
             if target not in provides:
                 continue
             names, anything = provides[target]
+            if anything:
+                continue
+            if [alias.name for alias in node.names] == ["*"]:
+                # Every name the file reads that it doesn't bind itself must come from the star-imported module.
+                own, _ = bound_names(tree)
+                used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+                for name in sorted(used - own - set(dir(builtins))):
+                    checked += 1
+                    if name not in names:
+                        broken.append(
+                            f"{path}:{node.lineno} reads {name}, which the star import from {target} no longer provides"
+                        )
+                continue
             for alias in node.names:
                 checked += 1
-                if alias.name == "*" or anything or alias.name in names or f"{target}.{alias.name}" in modules:
+                if alias.name in names or f"{target}.{alias.name}" in modules:
                     continue
                 broken.append(f"{path}:{node.lineno} imports {alias.name} from {target}, which doesn't define it")
     print(f"{checked} imported names checked, {len(broken)} missing")
