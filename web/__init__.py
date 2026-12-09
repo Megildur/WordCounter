@@ -19,13 +19,17 @@ WEB_SHUTDOWN_SECONDS = 5.0
 
 class ErrorAccessLogger(AbstractAccessLogger):
     """Logs only responses with a 5xx status, so the log isn't filled by every page view."""
+
     def log(self, request, response, time) -> None:
         if response.status >= 500:
-            self.logger.warning("%s %s returned %s in %.0f ms", request.method, request.path, response.status, time * 1000)
+            self.logger.warning(
+                "%s %s returned %s in %.0f ms", request.method, request.path, response.status, time * 1000
+            )
 
 
 class ProbeFilter(logging.Filter):
     """Cleans up aiohttp's own server log. It drops the "Pause on PRI/Upgrade" error, so scanner requests that trigger it aren't logged as errors, and it takes the visitor's address out of lines like "Error handling request from <address>", because the Privacy Policy says the log doesn't record who visited."""
+
     def filter(self, record: logging.LogRecord) -> bool:
         error = record.exc_info[1] if record.exc_info else None
         if "Pause on PRI/Upgrade" in str(error):

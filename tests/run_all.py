@@ -3,6 +3,7 @@
 A check fails when it exits with an error or prints a line starting with FAIL. None of them needs a .env file, the network or a database. Run from the repo root (CI runs it the same way):
     python tests/run_all.py
 """
+
 import os
 import re
 import subprocess
@@ -23,10 +24,22 @@ def main() -> int:
     began = time.monotonic()
     for path in files:
         try:
-            done = subprocess.run([sys.executable, str(path)], cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_SECONDS)
+            done = subprocess.run(
+                [sys.executable, str(path)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TIMEOUT_SECONDS,
+            )
             output = done.stdout + done.stderr
             ok = done.returncode == 0 and not FAILED_LINE.search(output)
-            reason = next((line for line in output.splitlines() if FAILED_LINE.match(line)), None) or (output.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+            reason = (
+                next((line for line in output.splitlines() if FAILED_LINE.match(line)), None)
+                or (output.strip().splitlines() or [f"exit {done.returncode}"])[-1]
+            )
         except subprocess.TimeoutExpired:
             ok, reason = False, f"timed out after {TIMEOUT_SECONDS} s"
         if ok:

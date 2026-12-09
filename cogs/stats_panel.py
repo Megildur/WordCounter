@@ -42,7 +42,7 @@ def short(number: Optional[int]) -> str:
     """A count with thousands separators, written short from a billion up, or a dash when it isn't known."""
     if number is None:
         return "–"
-    for size, suffix in ((10 ** 12, "T"), (10 ** 9, "B")):
+    for size, suffix in ((10**12, "T"), (10**9, "B")):
         if number >= size:
             return f"{number / size:.1f}{suffix}"
     return f"{number:,}"
@@ -75,7 +75,11 @@ def tiles_of(figures: Figures) -> Tuple[Tuple[str, str, str], ...]:
     """(label, value, caption) for the card's six plaques, in reading order."""
     return (
         ("Servers", short(figures.servers), "WordCounter is in"),
-        ("Unique users", short(figures.people), "each person once" if figures.people_complete else "each person, at least"),
+        (
+            "Unique users",
+            short(figures.people),
+            "each person once" if figures.people_complete else "each person, at least",
+        ),
         ("Commands", short(figures.commands), "slash commands"),
         ("Words", short(figures.words), "counted so far"),
         ("Messages", short(figures.messages), "counted so far"),
@@ -98,14 +102,16 @@ def panel_view(figures: Figures, updated_at: int) -> discord.ui.LayoutView:
         lines.append(f"**Online for:** {up_for(updated_at - figures.started_at)}, since <t:{figures.started_at}:F>")
     description = f"WordCounter's live numbers: {short(figures.servers)} servers, {short(figures.people)} unique users, {short(figures.words)} words counted. The flip counter floats above Earth beside six lit plaques."
     view = discord.ui.LayoutView(timeout=None)
-    view.add_item(discord.ui.Container(
-        discord.ui.TextDisplay("## WordCounter live stats"),
-        cards.gallery(cards.BOT_STATS_FILE, description),
-        discord.ui.TextDisplay("\n".join(lines)),
-        discord.ui.Separator(),
-        discord.ui.TextDisplay(f"-# Updated <t:{updated_at}:R>, and again every {UPDATE_MINUTES} minutes."),
-        accent_colour=BRAND_COLOR,
-    ))
+    view.add_item(
+        discord.ui.Container(
+            discord.ui.TextDisplay("## WordCounter live stats"),
+            cards.gallery(cards.BOT_STATS_FILE, description),
+            discord.ui.TextDisplay("\n".join(lines)),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(f"-# Updated <t:{updated_at}:R>, and again every {UPDATE_MINUTES} minutes."),
+            accent_colour=BRAND_COLOR,
+        )
+    )
     return view
 
 
@@ -146,7 +152,9 @@ class StatsPanel(commands.Cog):
         return now, await asyncio.to_thread(cards.bot_stats_card, tiles_of(now))
 
     async def _send(self, channel: discord.abc.Messageable, now: Figures, picture: bytes) -> discord.Message:
-        return await channel.send(view=panel_view(now, int(time.time())), file=cards.picture_file(picture, cards.BOT_STATS_FILE))
+        return await channel.send(
+            view=panel_view(now, int(time.time())), file=cards.picture_file(picture, cards.BOT_STATS_FILE)
+        )
 
     async def _delete_message(self, channel: Optional[discord.abc.GuildChannel], message_id: int) -> None:
         if channel is None:
@@ -185,13 +193,20 @@ class StatsPanel(commands.Cog):
             return True
         try:
             await channel.get_partial_message(message_id).edit(
-                view=panel_view(now, int(time.time())), attachments=[cards.picture_file(picture, cards.BOT_STATS_FILE)],
+                view=panel_view(now, int(time.time())),
+                attachments=[cards.picture_file(picture, cards.BOT_STATS_FILE)],
             )
             return True
         except discord.NotFound:
             pass
         except discord.HTTPException as error:
-            log.warning("Could not update the stats panel in channel %s (status %s, Retry-After: %s)", channel_id, error.status, self._retry_after(error), exc_info=True)
+            log.warning(
+                "Could not update the stats panel in channel %s (status %s, Retry-After: %s)",
+                channel_id,
+                error.status,
+                self._retry_after(error),
+                exc_info=True,
+            )
             return error.status != 429
         except resilience.NETWORK_ERRORS as error:
             # Discord can't be reached, so the other panels would fail too: this pass stops and the next one tries again.
@@ -204,7 +219,13 @@ class StatsPanel(commands.Cog):
         try:
             message = await self._send(channel, now, picture)
         except discord.HTTPException as error:
-            log.warning("Could not post the stats panel in channel %s (status %s, Retry-After: %s)", channel_id, error.status, self._retry_after(error), exc_info=True)
+            log.warning(
+                "Could not post the stats panel in channel %s (status %s, Retry-After: %s)",
+                channel_id,
+                error.status,
+                self._retry_after(error),
+                exc_info=True,
+            )
             return error.status != 429
         except resilience.NETWORK_ERRORS as error:
             resilience.tracker("network").record_failure(error, "posting a stats panel")
@@ -262,14 +283,21 @@ class StatsPanel(commands.Cog):
             except Exception:
                 log.warning("Could not forget the stats panel of server %s", guild.id, exc_info=True)
 
-    async def owner_panel(self, interaction: discord.Interaction, channel: Optional[discord.TextChannel], remove: bool) -> None:
+    async def owner_panel(
+        self, interaction: discord.Interaction, channel: Optional[discord.TextChannel], remove: bool
+    ) -> None:
         """Post the panel in `channel`, move it there, take it down, or say where it is."""
         guild = interaction.guild
         if guild is None:
             return
         if remove and channel is not None:
             await interaction.response.send_message(
-                view=create_v2_view("Pick one", "Use **channel** to post or move the panel, or **remove** to take it down, not both.", color=NEUTRAL_COLOR), ephemeral=True,
+                view=create_v2_view(
+                    "Pick one",
+                    "Use **channel** to post or move the panel, or **remove** to take it down, not both.",
+                    color=NEUTRAL_COLOR,
+                ),
+                ephemeral=True,
             )
             return
         await interaction.response.defer(ephemeral=True)
@@ -284,19 +312,29 @@ class StatsPanel(commands.Cog):
                     await self._post(interaction, current, channel)
             except (DatabaseError, OSError):
                 log.warning("The stats panel command couldn't use the database", exc_info=True)
-                await interaction.followup.send(view=create_v2_view("Couldn't do that", "The database didn't answer. Try again in a moment.", color=ERROR_COLOR), ephemeral=True)
+                await interaction.followup.send(
+                    view=create_v2_view(
+                        "Couldn't do that", "The database didn't answer. Try again in a moment.", color=ERROR_COLOR
+                    ),
+                    ephemeral=True,
+                )
 
-    async def _say(self, interaction: discord.Interaction, title: str, body: str, color: discord.Colour = BRAND_COLOR) -> None:
+    async def _say(
+        self, interaction: discord.Interaction, title: str, body: str, color: discord.Colour = BRAND_COLOR
+    ) -> None:
         await interaction.followup.send(view=create_v2_view(title, body, color=color), ephemeral=True)
 
     async def _where(self, interaction: discord.Interaction, current: Optional[Tuple[int, int, int]]) -> None:
         if current is None:
-            await self._say(interaction, "No stats panel here", "Pick a channel in **channel** to post one.", NEUTRAL_COLOR)
+            await self._say(
+                interaction, "No stats panel here", "Pick a channel in **channel** to post one.", NEUTRAL_COLOR
+            )
             return
         guild_id, channel_id, message_id = current
         link = f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
         await self._say(
-            interaction, "Stats panel",
+            interaction,
+            "Stats panel",
             f"It's in <#{channel_id}> ([the message](<{link}>)) and updates every {UPDATE_MINUTES} minutes. Pick another channel in **channel** to move it, or turn on **remove** to take it down.",
             NEUTRAL_COLOR,
         )
@@ -310,17 +348,29 @@ class StatsPanel(commands.Cog):
         await self._delete_message(self.bot.get_channel(current[1]), current[2])
         await self._say(interaction, "Stats panel removed", "It's deleted and won't be posted again.")
 
-    async def _post(self, interaction: discord.Interaction, current: Optional[Tuple[int, int, int]], channel: discord.TextChannel) -> None:
+    async def _post(
+        self, interaction: discord.Interaction, current: Optional[Tuple[int, int, int]], channel: discord.TextChannel
+    ) -> None:
         missing = missing_in(channel)
         if missing:
-            await self._say(interaction, "Can't post there", f"WordCounter needs {' and '.join(f'**{name}**' for name in missing)} in {channel.mention}.", ERROR_COLOR)
+            await self._say(
+                interaction,
+                "Can't post there",
+                f"WordCounter needs {' and '.join(f'**{name}**' for name in missing)} in {channel.mention}.",
+                ERROR_COLOR,
+            )
             return
         now, picture = await self._draw()
         try:
             message = await self._send(channel, now, picture)
         except discord.HTTPException:
             log.warning("Could not post the stats panel in channel %s", channel.id, exc_info=True)
-            await self._say(interaction, "Can't post there", "Discord didn't accept the message. Check WordCounter's permissions in the channel.", ERROR_COLOR)
+            await self._say(
+                interaction,
+                "Can't post there",
+                "Discord didn't accept the message. Check WordCounter's permissions in the channel.",
+                ERROR_COLOR,
+            )
             return
         try:
             await self.bot.db.save_stats_panel(channel.guild.id, channel.id, message.id)
@@ -329,12 +379,19 @@ class StatsPanel(commands.Cog):
             # A panel nobody updates is worse than saying it failed, and the old one, if there was one, is still there.
             log.warning("Could not save the stats panel", exc_info=True)
             await self._delete_message(channel, message.id)
-            await self._say(interaction, "Couldn't save it", "WordCounter took the new panel down again. The old one, if there was one, is still there. Try again in a moment.", ERROR_COLOR)
+            await self._say(
+                interaction,
+                "Couldn't save it",
+                "WordCounter took the new panel down again. The old one, if there was one, is still there. Try again in a moment.",
+                ERROR_COLOR,
+            )
             return
         if current is not None:
             await self._delete_message(self.bot.get_channel(current[1]), current[2])
         verb = "Moved to" if current is not None and current[1] != channel.id else "Posted in"
-        await self._say(interaction, "Stats panel is live", f"{verb} {channel.mention}. It updates every {UPDATE_MINUTES} minutes.")
+        await self._say(
+            interaction, "Stats panel is live", f"{verb} {channel.mention}. It updates every {UPDATE_MINUTES} minutes."
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

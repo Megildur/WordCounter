@@ -70,6 +70,7 @@ async def test_keywords_budget_and_web() -> None:
     app = {"bot": SimpleNamespace(db=db, blacklisted=set(), get_cog=lambda _: None)}
 
     import web.dashboard as dash
+
     orig_member_access = dash.member_access
     orig_read_form = dash.read_form
     try:
@@ -136,7 +137,9 @@ async def test_swear_jar_goal_and_perms() -> None:
     guild.me = me
     parent = MagicMock(spec=discord.TextChannel)
     parent.id = 777
-    parent.permissions_for.return_value = discord.Permissions(view_channel=True, send_messages=True, mention_everyone=False)
+    parent.permissions_for.return_value = discord.Permissions(
+        view_channel=True, send_messages=True, mention_everyone=False
+    )
     thread = MagicMock(spec=discord.Thread)
     thread.parent = parent
     inter.channel = thread
@@ -181,7 +184,9 @@ async def test_analyze_chat_fixes() -> None:
     cog.forgotten.add(42)
     cog._search = AsyncMock()
     try:
-        await cog._search_window(guild, 42, 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), [], Progress())
+        await cog._search_window(
+            guild, 42, 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), [], Progress()
+        )
         raise AssertionError("Expected AnalysisCancelled")
     except AnalysisCancelled:
         pass

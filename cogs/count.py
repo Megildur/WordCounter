@@ -40,7 +40,14 @@ from cogs.utils.counting import NOTHING
 from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, not_counted_reason
 
 PER_PAGE = 10
-LookupChannel = Union[discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel, discord.CategoryChannel, discord.Thread]
+LookupChannel = Union[
+    discord.TextChannel,
+    discord.VoiceChannel,
+    discord.ForumChannel,
+    discord.StageChannel,
+    discord.CategoryChannel,
+    discord.Thread,
+]
 
 
 # The most characters Discord takes in an autocomplete choice's name and value.
@@ -50,10 +57,14 @@ CHOICE_LIMIT = 100
 def resolve_metric(rules: ServerRules, text: str) -> Optional[str]:
     """Turns what was typed or picked into a lookup metric: an autocomplete value as it is, a metric's name, or a tracked keyword in any case. A keyword's autocomplete value is cut to Discord's CHOICE_LIMIT characters, so a cut value stands for the one keyword it starts. None when it is neither, or when a cut value starts more than one keyword."""
     cleaned = (text or "").strip()
-    if cleaned in lookup.METRICS or (cleaned.startswith(lookup.KEYWORD_PREFIX) and rules.keyword(cleaned[len(lookup.KEYWORD_PREFIX):])):
+    if cleaned in lookup.METRICS or (
+        cleaned.startswith(lookup.KEYWORD_PREFIX) and rules.keyword(cleaned[len(lookup.KEYWORD_PREFIX) :])
+    ):
         return cleaned
     if cleaned.startswith(lookup.KEYWORD_PREFIX) and len(cleaned) == CHOICE_LIMIT:
-        started = [rule.keyword for rule in rules.keywords if (lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT] == cleaned]
+        started = [
+            rule.keyword for rule in rules.keywords if (lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT] == cleaned
+        ]
         if len(started) == 1:
             return lookup.KEYWORD_PREFIX + started[0]
     lowered = cleaned.casefold()
@@ -77,8 +88,24 @@ def effective_channel(guild: discord.Guild, channel: Optional[discord.abc.GuildC
 class CountView(AuthorOnlyView):
     """The /count card. The person who asked can switch between the whole server, the channel it was asked in and (when the server offers it) every server, pick a time frame and a ranking, and page through rankings."""
 
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, query: lookup.Query, *, place_label: str, here_id: Optional[int], show_global: bool, member_label: str = "", extra_note: str = "", include_left: bool = True) -> None:
-        super().__init__(author_id=author_id, denied_message="Only the person who asked can change this lookup. Run /count for your own.")
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild: discord.Guild,
+        author_id: int,
+        query: lookup.Query,
+        *,
+        place_label: str,
+        here_id: Optional[int],
+        show_global: bool,
+        member_label: str = "",
+        extra_note: str = "",
+        include_left: bool = True,
+    ) -> None:
+        super().__init__(
+            author_id=author_id,
+            denied_message="Only the person who asked can change this lookup. Run /count for your own.",
+        )
         self.bot, self.guild, self.query = bot, guild, query
         self.place_label, self.here_id, self.show_global = place_label, here_id, show_global
         self.member_label, self.extra_note, self.include_left = member_label, extra_note, include_left
@@ -89,12 +116,14 @@ class CountView(AuthorOnlyView):
     async def load(self) -> None:
         self.result = await lookup.run(self.bot.db, self.query)
         if not self.include_left and self.query.view == "members":
-            self.result.rows = [(uid, amount) for uid, amount in self.result.rows if self.guild.get_member(uid) is not None]
+            self.result.rows = [
+                (uid, amount) for uid, amount in self.result.rows if self.guild.get_member(uid) is not None
+            ]
         self.page = 0
         self.build()
 
     def _rows_text(self) -> str:
-        rows = self.result.rows[self.page * PER_PAGE:(self.page + 1) * PER_PAGE]
+        rows = self.result.rows[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]
         lines = []
         for rank, (key, amount) in enumerate(rows, start=self.page * PER_PAGE + 1):
             if self.query.view == "members":
@@ -111,7 +140,9 @@ class CountView(AuthorOnlyView):
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         title = f"### {lookup.metric_label(query.metric)} · {result.window.label}"
         if query.scope == "global":
-            where = "across every server that shares its numbers" + (f" ({result.servers:,} servers)" if result.servers else "")
+            where = "across every server that shares its numbers" + (
+                f" ({result.servers:,} servers)" if result.servers else ""
+            )
         else:
             where = f"in {self.place_label}"
         who = f" by {self.member_label}" if self.member_label else ""
@@ -129,35 +160,72 @@ class CountView(AuthorOnlyView):
         pages = max(1, -(-len(result.rows) // PER_PAGE)) if query.view != "total" else 1
         page_text = f"Page {self.page + 1} of {pages} · " if pages > 1 else ""
         container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(clip_text(f"-# {footer}{page_text}{safe_name(self.guild.name)}", 600)))
+        container.add_item(
+            discord.ui.TextDisplay(clip_text(f"-# {footer}{page_text}{safe_name(self.guild.name)}", 600))
+        )
 
         scope_buttons = [
-            make_button("Whole server", discord.ButtonStyle.primary if query.scope == "server" and not query.channel_ids else discord.ButtonStyle.secondary, self._to_server, disabled=query.scope == "server" and not query.channel_ids),
+            make_button(
+                "Whole server",
+                discord.ButtonStyle.primary
+                if query.scope == "server" and not query.channel_ids
+                else discord.ButtonStyle.secondary,
+                self._to_server,
+                disabled=query.scope == "server" and not query.channel_ids,
+            ),
         ]
         if self.here_id is not None:
             here = query.scope == "server" and query.channel_ids == (self.here_id,)
-            scope_buttons.append(make_button("This channel", discord.ButtonStyle.primary if here else discord.ButtonStyle.secondary, self._to_here, disabled=here))
+            scope_buttons.append(
+                make_button(
+                    "This channel",
+                    discord.ButtonStyle.primary if here else discord.ButtonStyle.secondary,
+                    self._to_here,
+                    disabled=here,
+                )
+            )
         if self.show_global or query.scope == "global":
-            scope_buttons.append(make_button("Global", discord.ButtonStyle.primary if query.scope == "global" else discord.ButtonStyle.secondary, self._to_global, disabled=query.scope == "global"))
+            scope_buttons.append(
+                make_button(
+                    "Global",
+                    discord.ButtonStyle.primary if query.scope == "global" else discord.ButtonStyle.secondary,
+                    self._to_global,
+                    disabled=query.scope == "global",
+                )
+            )
         container.add_item(discord.ui.ActionRow(*scope_buttons))
 
         if query.scope == "server":
-            timeframe = discord.ui.Select(placeholder="Time frame", options=[
-                discord.SelectOption(label=label, value=key, default=query.timeframe == key and query.start is None and query.end is None) for key, label in TIMEFRAMES.items()
-            ])
+            timeframe = discord.ui.Select(
+                placeholder="Time frame",
+                options=[
+                    discord.SelectOption(
+                        label=label,
+                        value=key,
+                        default=query.timeframe == key and query.start is None and query.end is None,
+                    )
+                    for key, label in TIMEFRAMES.items()
+                ],
+            )
             timeframe.callback = self._on_timeframe
             container.add_item(discord.ui.ActionRow(timeframe))
-            ranking = discord.ui.Select(placeholder="Show", options=[
-                discord.SelectOption(label=label, value=key, default=query.view == key) for key, label in lookup.VIEWS.items()
-                if not (key == "members" and query.user_id is not None)
-            ])
+            ranking = discord.ui.Select(
+                placeholder="Show",
+                options=[
+                    discord.SelectOption(label=label, value=key, default=query.view == key)
+                    for key, label in lookup.VIEWS.items()
+                    if not (key == "members" and query.user_id is not None)
+                ],
+            )
             ranking.callback = self._on_view
             container.add_item(discord.ui.ActionRow(ranking))
         if pages > 1:
-            container.add_item(discord.ui.ActionRow(
-                make_button("Previous", discord.ButtonStyle.secondary, self._previous, disabled=self.page == 0),
-                make_button("Next", discord.ButtonStyle.secondary, self._next, disabled=self.page >= pages - 1),
-            ))
+            container.add_item(
+                discord.ui.ActionRow(
+                    make_button("Previous", discord.ButtonStyle.secondary, self._previous, disabled=self.page == 0),
+                    make_button("Next", discord.ButtonStyle.secondary, self._next, disabled=self.page >= pages - 1),
+                )
+            )
         self.add_item(container)
 
     async def _redraw(self, interaction: discord.Interaction, query: Optional[lookup.Query] = None) -> None:
@@ -185,7 +253,9 @@ class CountView(AuthorOnlyView):
         await self._redraw(interaction, replace(self.query, scope="global"))
 
     async def _on_timeframe(self, interaction: discord.Interaction) -> None:
-        await self._redraw(interaction, replace(self.query, timeframe=interaction.data["values"][0], start=None, end=None))
+        await self._redraw(
+            interaction, replace(self.query, timeframe=interaction.data["values"][0], start=None, end=None)
+        )
 
     async def _on_view(self, interaction: discord.Interaction) -> None:
         await self._redraw(interaction, replace(self.query, view=interaction.data["values"][0]))
@@ -211,10 +281,16 @@ class CountView(AuthorOnlyView):
             pass
 
 
-async def metric_choices(bot: commands.Bot, interaction: discord.Interaction, current: str) -> List[app_commands.Choice[str]]:
+async def metric_choices(
+    bot: commands.Bot, interaction: discord.Interaction, current: str
+) -> List[app_commands.Choice[str]]:
     """Autocomplete for 'what': the four metrics, then the server's keywords, filtered by what has been typed. Discord shows 25 at most."""
     typed = (current or "").casefold()
-    choices = [app_commands.Choice(name=label, value=metric) for metric, label in lookup.METRIC_LABELS.items() if typed in label.casefold()]
+    choices = [
+        app_commands.Choice(name=label, value=metric)
+        for metric, label in lookup.METRIC_LABELS.items()
+        if typed in label.casefold()
+    ]
     if interaction.guild_id is not None:
         try:
             rules = await bot.db.get_rules(interaction.guild_id)
@@ -222,14 +298,28 @@ async def metric_choices(bot: commands.Bot, interaction: discord.Interaction, cu
             rules = ServerRules()
         for rule in rules.keywords:
             if typed in rule.keyword.casefold():
-                choices.append(app_commands.Choice(name=f"Keyword: {rule.keyword}"[:CHOICE_LIMIT], value=(lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT]))
+                choices.append(
+                    app_commands.Choice(
+                        name=f"Keyword: {rule.keyword}"[:CHOICE_LIMIT],
+                        value=(lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT],
+                    )
+                )
     return choices[:25]
 
 
 class KeywordCountsView(AuthorOnlyView):
     """A member's count of every keyword, for the whole server or the channel it was opened in, over a time frame the person picks."""
 
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, member: Union[discord.Member, discord.User], here_id: Optional[int], utc_offset: int, timeframe: str) -> None:
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild: discord.Guild,
+        author_id: int,
+        member: Union[discord.Member, discord.User],
+        here_id: Optional[int],
+        utc_offset: int,
+        timeframe: str,
+    ) -> None:
         super().__init__(author_id=author_id, denied_message="Only the person who opened this can change it.")
         self.bot, self.guild, self.member, self.here_id = bot, guild, member, here_id
         self.utc_offset, self.timeframe, self.here = utc_offset, timeframe, False
@@ -245,18 +335,47 @@ class KeywordCountsView(AuthorOnlyView):
     def build(self, win: lookup.Window) -> None:
         self.clear_items()
         where = f"<#{self.here_id}>" if self.here else "this server"
-        counts = sorted(((keyword, users[0][1]) for keyword, users in self.rows if users), key=lambda item: (-item[1], item[0]))
-        lines = "\n".join(f"- {code_span(keyword)}: **{amount:,}**" for keyword, amount in counts[:40]) or "None of the tracked keywords yet."
+        counts = sorted(
+            ((keyword, users[0][1]) for keyword, users in self.rows if users), key=lambda item: (-item[1], item[0])
+        )
+        lines = (
+            "\n".join(f"- {code_span(keyword)}: **{amount:,}**" for keyword, amount in counts[:40])
+            or "None of the tracked keywords yet."
+        )
         if len(counts) > 40:
             lines += f"\n…and {len(counts) - 40} more"
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
-        container.add_item(discord.ui.TextDisplay(clip_text(f"### Keyword counts · {win.label}\n{self.member.mention} in {where}\n\n{lines}", 3500)))
+        container.add_item(
+            discord.ui.TextDisplay(
+                clip_text(f"### Keyword counts · {win.label}\n{self.member.mention} in {where}\n\n{lines}", 3500)
+            )
+        )
         container.add_item(discord.ui.Separator())
-        buttons = [make_button("Whole server", discord.ButtonStyle.primary if not self.here else discord.ButtonStyle.secondary, self._server, disabled=not self.here)]
+        buttons = [
+            make_button(
+                "Whole server",
+                discord.ButtonStyle.primary if not self.here else discord.ButtonStyle.secondary,
+                self._server,
+                disabled=not self.here,
+            )
+        ]
         if self.here_id is not None:
-            buttons.append(make_button("This channel", discord.ButtonStyle.primary if self.here else discord.ButtonStyle.secondary, self._channel, disabled=self.here))
+            buttons.append(
+                make_button(
+                    "This channel",
+                    discord.ButtonStyle.primary if self.here else discord.ButtonStyle.secondary,
+                    self._channel,
+                    disabled=self.here,
+                )
+            )
         container.add_item(discord.ui.ActionRow(*buttons))
-        timeframe = discord.ui.Select(placeholder="Time frame", options=[discord.SelectOption(label=label, value=key, default=key == self.timeframe) for key, label in TIMEFRAMES.items()])
+        timeframe = discord.ui.Select(
+            placeholder="Time frame",
+            options=[
+                discord.SelectOption(label=label, value=key, default=key == self.timeframe)
+                for key, label in TIMEFRAMES.items()
+            ],
+        )
         timeframe.callback = self._on_timeframe
         container.add_item(discord.ui.ActionRow(timeframe))
         self.add_item(container)
@@ -296,7 +415,12 @@ def message_words(content: str) -> List[str]:
     seen: dict = {}
     for piece in (content or "").split():
         word = piece.strip(".,!?;:\"'()[]{}*_~<>")
-        if word and len(word) <= 100 and not word.lower().startswith(("http://", "https://")) and word.casefold() not in seen:
+        if (
+            word
+            and len(word) <= 100
+            and not word.lower().startswith(("http://", "https://"))
+            and word.casefold() not in seen
+        ):
             seen[word.casefold()] = word
     return list(seen.values())[:25]
 
@@ -308,8 +432,17 @@ class TrackWordView(AuthorOnlyView):
         super().__init__(author_id=author_id, needs_manager=True)
         self.bot, self.guild = bot, guild
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
-        container.add_item(discord.ui.TextDisplay("### Track a word\nPick the words to count from now on. Each starts as a whole-word keyword, any case, wherever the server counts. Change how one is counted in `/settings` › Keywords."))
-        select = discord.ui.Select(placeholder="Words to track", min_values=1, max_values=len(words), options=[discord.SelectOption(label=word[:100], value=word[:100]) for word in words])
+        container.add_item(
+            discord.ui.TextDisplay(
+                "### Track a word\nPick the words to count from now on. Each starts as a whole-word keyword, any case, wherever the server counts. Change how one is counted in `/settings` › Keywords."
+            )
+        )
+        select = discord.ui.Select(
+            placeholder="Words to track",
+            min_values=1,
+            max_values=len(words),
+            options=[discord.SelectOption(label=word[:100], value=word[:100]) for word in words],
+        )
         select.callback = self._on_pick
         container.add_item(discord.ui.ActionRow(select))
         self.add_item(container)
@@ -323,7 +456,11 @@ class TrackWordView(AuthorOnlyView):
         if skipped:
             parts.append("Already tracked: " + ", ".join(code_span(word) for word in skipped) + ".")
         self.clear_items()
-        self.add_item(discord.ui.Container(discord.ui.TextDisplay("### Track a word\n" + " ".join(parts)), accent_colour=SUCCESS_COLOR))
+        self.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay("### Track a word\n" + " ".join(parts)), accent_colour=SUCCESS_COLOR
+            )
+        )
         self.stop()
         await interaction.edit_original_response(view=self)
 
@@ -331,7 +468,15 @@ class TrackWordView(AuthorOnlyView):
 def showing_everything(rules: ServerRules) -> ServerRules:
     """The server's rules with every kind of count on and nobody and nothing left out (ignored roles and members, command prefixes, bots), so Message Stats shows what a message holds even when it isn't counted; its status line says why it isn't. How words are counted stays the server's."""
     every_count = {setting.name: True for setting in SETTINGS if setting.group == "counted"}
-    settings = replace(rules.settings, **every_count, count_bots=True, count_webhooks=True, ignore_prefixes="", ignored_roles=frozenset(), ignored_users=frozenset())
+    settings = replace(
+        rules.settings,
+        **every_count,
+        count_bots=True,
+        count_webhooks=True,
+        ignore_prefixes="",
+        ignored_roles=frozenset(),
+        ignored_users=frozenset(),
+    )
     return ServerRules(settings, rules.keywords)
 
 
@@ -343,18 +488,24 @@ class Menus:
         self.message_stats = app_commands.ContextMenu(
             name="Message Stats",
             callback=self.message_stats_callback,
-            extras={"details": "Right-click a message, then Apps > Message Stats, to see how many words it has, what it holds by the server's rules (words as the server counts them, attachments, emojis and the tracked keywords in it), and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or every kind of count turned off)."},
+            extras={
+                "details": "Right-click a message, then Apps > Message Stats, to see how many words it has, what it holds by the server's rules (words as the server counts them, attachments, emojis and the tracked keywords in it), and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or every kind of count turned off)."
+            },
         )
         self.track_word = app_commands.ContextMenu(
             name="Track a Word",
             callback=self.track_word_callback,
-            extras={"details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. Only for members with Manage Server."},
+            extras={
+                "details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. Only for members with Manage Server."
+            },
         )
         self.track_word.default_permissions = discord.Permissions(manage_guild=True)
         self.keyword_counts = app_commands.ContextMenu(
             name="Keyword Counts",
             callback=self.keyword_counts_callback,
-            extras={"details": "Right-click a member, then Apps > Keyword Counts, to see how many times they said each tracked keyword, in the whole server or the channel you're in, over any time frame."},
+            extras={
+                "details": "Right-click a member, then Apps > Keyword Counts, to see how many times they said each tracked keyword, in the whole server or the channel you're in, over any time frame."
+            },
         )
         for menu in (self.message_stats, self.track_word, self.keyword_counts):
             cog.bot.tree.add_command(menu)
@@ -375,7 +526,16 @@ class Menus:
         place = place_of(interaction.guild, message.channel, watched, ignored)
         author = author_of(message.author, message.webhook_id is not None)
         # What the message holds by the server's rules, as if it were counted, then whether it is. Its plain word count (every word between spaces) is shown too, as Message Word Count showed it.
-        shown = showing_everything(rules).measure(message.content, len(message.attachments), len(message.stickers), Place(place.channel_id, place.related, "text", True, True), Author(author.user_id, author.role_ids)) or NOTHING
+        shown = (
+            showing_everything(rules).measure(
+                message.content,
+                len(message.attachments),
+                len(message.stickers),
+                Place(place.channel_id, place.related, "text", True, True),
+                Author(author.user_id, author.role_ids),
+            )
+            or NOTHING
+        )
         written = len((message.content or "").split())
         is_system = getattr(message, "is_system", None)
         bot_user = getattr(bot, "user", None)
@@ -385,13 +545,25 @@ class Menus:
             reason = "WordCounter never counts its own messages."
         else:
             reason = not_counted_reason(rules, author, message.content, place)
-        keywords = "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items())) or "None"
+        keywords = (
+            "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items()))
+            or "None"
+        )
         status = f"Not added to this server's stats: {reason}" if reason else "Added to this server's stats."
         fields = [
-            ("By this server's rules", f"**{shown.words:,}** words · **{shown.attachments:,}** attachments · **{shown.emojis:,}** emojis"),
+            (
+                "By this server's rules",
+                f"**{shown.words:,}** words · **{shown.attachments:,}** attachments · **{shown.emojis:,}** emojis",
+            ),
             ("Tracked keywords in it", keywords),
         ]
-        view = create_v2_view("Message stats", f"This message from {message.author.mention} has **{written:,}** words. {status}", fields=fields, footer=why or None, color=BRAND_COLOR)
+        view = create_v2_view(
+            "Message stats",
+            f"This message from {message.author.mention} has **{written:,}** words. {status}",
+            fields=fields,
+            footer=why or None,
+            color=BRAND_COLOR,
+        )
         await interaction.followup.send(view=view)
 
     async def track_word_callback(self, interaction: discord.Interaction, message: discord.Message) -> None:
@@ -404,11 +576,17 @@ class Menus:
             return
         words = message_words(message.content)
         if not words:
-            await interaction.response.send_message(view=error_view("This message has no words to track."), ephemeral=True)
+            await interaction.response.send_message(
+                view=error_view("This message has no words to track."), ephemeral=True
+            )
             return
-        await interaction.response.send_message(view=TrackWordView(self.cog.bot, interaction.guild, interaction.user.id, words), ephemeral=True)
+        await interaction.response.send_message(
+            view=TrackWordView(self.cog.bot, interaction.guild, interaction.user.id, words), ephemeral=True
+        )
 
-    async def keyword_counts_callback(self, interaction: discord.Interaction, member: Union[discord.Member, discord.User]) -> None:
+    async def keyword_counts_callback(
+        self, interaction: discord.Interaction, member: Union[discord.Member, discord.User]
+    ) -> None:
         bot = self.cog.bot
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
@@ -419,7 +597,15 @@ class Menus:
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
         settings = (await bot.db.get_rules(interaction.guild.id)).settings
-        view = KeywordCountsView(bot, interaction.guild, interaction.user.id, member, effective_channel(interaction.guild, interaction.channel), settings.utc_offset, settings.default_timeframe)
+        view = KeywordCountsView(
+            bot,
+            interaction.guild,
+            interaction.user.id,
+            member,
+            effective_channel(interaction.guild, interaction.channel),
+            settings.utc_offset,
+            settings.default_timeframe,
+        )
         await view.load()
         view.message = await interaction.followup.send(view=view, wait=True)
         await explain_private(interaction, why)
@@ -480,7 +666,12 @@ class Count(commands.Cog):
             rules = ServerRules()
         metric = resolve_metric(rules, what)
         if metric is None:
-            await interaction.response.send_message(view=error_view(f"{code_span(what[:100])} isn't a stat or a tracked keyword here. Pick one from the list as you type, or ask staff to track it in `/settings`."), ephemeral=True)
+            await interaction.response.send_message(
+                view=error_view(
+                    f"{code_span(what[:100])} isn't a stat or a tracked keyword here. Pick one from the list as you type, or ask staff to track it in `/settings`."
+                ),
+                ephemeral=True,
+            )
             return
         try:
             start_day, end_day = lookup.parse_day(start), lookup.parse_day(end)
@@ -494,21 +685,38 @@ class Count(commands.Cog):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
 
-        channel_id = effective_channel(guild, channel) if not isinstance(channel, discord.CategoryChannel) else (channel.id if channel else None)
+        channel_id = (
+            effective_channel(guild, channel)
+            if not isinstance(channel, discord.CategoryChannel)
+            else (channel.id if channel else None)
+        )
         channel_ids, place_label = lookup.expand_channels(guild, channel_id)
         notes = [why] if why else []
         if isinstance(channel, discord.Thread):
             notes.append("Threads count under their channel, so this is the whole channel.")
         query = lookup.Query(
-            guild.id, metric, channel_ids, member.id if member else None,
-            timeframe or rules.settings.default_timeframe, start_day, end_day,
-            scope or "server", show or "total", rules.settings.utc_offset,
+            guild.id,
+            metric,
+            channel_ids,
+            member.id if member else None,
+            timeframe or rules.settings.default_timeframe,
+            start_day,
+            end_day,
+            scope or "server",
+            show or "total",
+            rules.settings.utc_offset,
         )
         view = CountView(
-            self.bot, guild, interaction.user.id, query,
-            place_label=place_label, here_id=effective_channel(guild, interaction.channel),
-            show_global=rules.settings.show_global, member_label=member.mention if member else "",
-            extra_note=" ".join(notes), include_left=rules.settings.include_left,
+            self.bot,
+            guild,
+            interaction.user.id,
+            query,
+            place_label=place_label,
+            here_id=effective_channel(guild, interaction.channel),
+            show_global=rules.settings.show_global,
+            member_label=member.mention if member else "",
+            extra_note=" ".join(notes),
+            include_left=rules.settings.include_left,
         )
         try:
             await view.load()

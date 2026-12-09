@@ -35,7 +35,11 @@ class KeywordAlerts:
 
     def heard(self, message: discord.Message, rules: ServerRules, hits: Mapping[str, int]) -> None:
         """Starts the alerts for the keywords a new message counted, if any keyword has one."""
-        wanted = [(rule, hits[rule.keyword]) for rule in rules.keywords if rule.keyword in hits and (rule.alert_mode != "off" or rule.alert_reaction)]
+        wanted = [
+            (rule, hits[rule.keyword])
+            for rule in rules.keywords
+            if rule.keyword in hits and (rule.alert_mode != "off" or rule.alert_reaction)
+        ]
         if not wanted:
             return
         task = asyncio.get_running_loop().create_task(self._run(message, wanted))
@@ -103,7 +107,9 @@ class KeywordAlerts:
             self.last_reply.move_to_end(key)
             while len(self.last_reply) > MAX_KEPT:
                 self.last_reply.popitem(last=False)
-            text = f"{message.author.mention} said {code_span(rule.keyword)}. That's **{after:,}** times in this server."
+            text = (
+                f"{message.author.mention} said {code_span(rule.keyword)}. That's **{after:,}** times in this server."
+            )
             title = "Keyword counted"
         channel = guild.get_channel_or_thread(rule.alert_channel_id) if rule.alert_channel_id else message.channel
         if channel is None:
@@ -112,4 +118,6 @@ class KeywordAlerts:
         # Posting inside a thread or forum post requires Send Messages in Threads rather than Send Messages.
         if not (perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages):
             return
-        await channel.send(view=create_v2_view(title, text, color=BRAND_COLOR), allowed_mentions=discord.AllowedMentions.none())
+        await channel.send(
+            view=create_v2_view(title, text, color=BRAND_COLOR), allowed_mentions=discord.AllowedMentions.none()
+        )

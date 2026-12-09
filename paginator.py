@@ -46,6 +46,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
 
     A page can be a container, a string, a file or attachment, or a list of those. `format_page` turns a page into what is shown, and `extra_rows` adds rows such as a select or link buttons under the navigation row. Build it, then call `start` with the interaction or channel to send to.
     """
+
     message: Optional[Union[discord.Message, discord.WebhookMessage]] = None
     previous_label = "Previous"
     next_label = "Next"

@@ -2,6 +2,7 @@
 
 The host's MySQL drops a connection that has been idle for 180 seconds (its wait_timeout), and the pool replaces one idle for RECYCLE_SECONDS (mysql.py) when it hands it out, so after a quiet few minutes the next message would wait for a new connection, about four round trips to a server about 90 ms away. So every EVERY_SECONDS the connections waiting in the pool are each sent a ping, one round trip that nobody waits on, and one that doesn't answer is closed so the pool makes a fresh one when it's needed. During a database outage it also tells the outage tracker when the database answers again: a ping that answers ends the outage, and with no connection left to ping it opens one (`probe`), so a quiet bot still notices. Botzilla's Source/Utils/KeepWarm.py does the same for its pool.
 """
+
 import asyncio
 import logging
 from typing import Any, Callable, Optional

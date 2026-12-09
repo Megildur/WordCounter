@@ -21,10 +21,27 @@ MAX_STAR_TOKENS = 40
 
 LEET = {"@": "a", "4": "a", "$": "s", "5": "s", "1": "i", "!": "i", "|": "i", "3": "e", "0": "o", "7": "t"}
 # Cyrillic lookalikes and special Latin letters that accent stripping doesn't break down, mapped to plain Latin ones so a word can't hide behind them.
-CONFUSABLES = str.maketrans({
-    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "к": "k", "і": "i", "ј": "j",
-    "ѕ": "s", "ԁ": "d", "ł": "l", "ß": "ss", "ø": "o", "æ": "ae", "đ": "d",
-})
+CONFUSABLES = str.maketrans(
+    {
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "у": "y",
+        "х": "x",
+        "к": "k",
+        "і": "i",
+        "ј": "j",
+        "ѕ": "s",
+        "ԁ": "d",
+        "ł": "l",
+        "ß": "ss",
+        "ø": "o",
+        "æ": "ae",
+        "đ": "d",
+    }
+)
 INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"))
 # Custom emoji, mentions, channel links, timestamps and URLs. They are removed before matching so a name inside one isn't fined.
 NOISE = re.compile(r"<a?:\w+:\d+>|<[@#][!&]?\d+>|<t:\d+(?::\w)?>|https?://\S+")
@@ -41,6 +58,7 @@ class Entry:
 
     `key` is the word as typed, with its marker, and is what jar_words stores. `word` is the key without the marker, `kind` is exact, prefix, anywhere or spelling, and `letters` is what gets matched (folded with leetspeak normalized, except for spelling entries).
     """
+
     key: str
     word: str
     kind: str
@@ -139,10 +157,13 @@ def _wild_match(token: str, entry: Entry) -> bool:
     """Matches a censored token such as f*ck against an entry the same way the entry's kind would match plain text."""
     size = len(entry.letters)
     if entry.kind == "exact":
-        return any(token.endswith(suffix) and _same(token[: len(token) - len(suffix)], entry.letters) for suffix in ("", "s", "es"))
+        return any(
+            token.endswith(suffix) and _same(token[: len(token) - len(suffix)], entry.letters)
+            for suffix in ("", "s", "es")
+        )
     if entry.kind == "prefix":
         return len(token) >= size and _same(token[:size], entry.letters)
-    return any(_same(token[start:start + size], entry.letters) for start in range(len(token) - size + 1))
+    return any(_same(token[start : start + size], entry.letters) for start in range(len(token) - size + 1))
 
 
 def _without_overlaps(spans: List[Tuple[int, int, int]]) -> List[int]:
@@ -162,6 +183,7 @@ class SwearMatcher:
 
     `find` returns one tier per swear in a text. It doesn't apply the cap of MAX_FINED_PER_MESSAGE, which fine_for does. Build it with matcher_for, which caches.
     """
+
     def __init__(self, entries: Sequence[Entry]) -> None:
         self.entries = tuple(entries)
         normal: Dict[int, List[str]] = defaultdict(list)
@@ -169,7 +191,9 @@ class SwearMatcher:
         for entry in self.entries:
             (spelled if entry.kind == "spelling" else normal)[entry.tier].append(entry_pattern(entry))
         # One regex per tier. The lookarounds stop a match from starting or ending inside a longer word.
-        self.patterns = {tier: re.compile(rf"(?<![a-z0-9])(?:{'|'.join(parts)})(?![a-z0-9])") for tier, parts in normal.items()}
+        self.patterns = {
+            tier: re.compile(rf"(?<![a-z0-9])(?:{'|'.join(parts)})(?![a-z0-9])") for tier, parts in normal.items()
+        }
         # Spelling entries depend on accents, so they are matched on the raw text instead and get their own patterns.
         self.spelled = {tier: re.compile(rf"(?<!\w)(?:{'|'.join(parts)})(?!\w)") for tier, parts in spelled.items()}
         # The entries a censored token like f*ck can match: single words that aren't spelling entries.
@@ -271,4 +295,3 @@ def custom_key(word: str) -> Optional[str]:
     if not cleaned or len(cleaned) > WORD_LIMIT or not CUSTOM_WORD.fullmatch(cleaned):
         return None
     return cleaned
-

@@ -43,6 +43,7 @@ OverallStats = Tuple[int, int, int, int, List[Tuple[str, int]]]
 
 class UserStatsPaginator(ButtonPaginator):
     """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one."""
+
     previous_label = "Newer"
     next_label = "Older"
 
@@ -101,7 +102,9 @@ class UserStatsPaginator(ButtonPaginator):
             color=BRAND_COLOR,
         )
         # The card is attached once when the stats are first sent; later pages are edits that keep it, so each page only points at it by filename.
-        picture = cards.gallery(cards.STATS_FILE, f"{self.member.display_name}'s stats card: {words:,} words on WordCounter's flip counter")
+        picture = cards.gallery(
+            cards.STATS_FILE, f"{self.member.display_name}'s stats card: {words:,} words on WordCounter's flip counter"
+        )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
 
     def extra_rows(self) -> List[discord.ui.ActionRow]:
@@ -136,9 +139,7 @@ class Counter(commands.Cog):
             callback=self.user_stats,
             extras={
                 "details": "Right-click a member, then Apps > User Stats, for the same stats card, totals and monthly pages as /stats user.",
-                "bot_perms": (
-                    "Attach Files, for the stats card"
-                ),
+                "bot_perms": ("Attach Files, for the stats card"),
             },
         )
         self.bot.tree.add_command(self.user_stats_menu)
@@ -151,7 +152,9 @@ class Counter(commands.Cog):
         self.prune_daily.cancel()
         self.bot.tree.remove_command(self.user_stats_menu.name, type=self.user_stats_menu.type)
 
-    async def _send_user_stats(self, interaction: discord.Interaction, user: discord.Member, private: Optional[bool] = None) -> None:
+    async def _send_user_stats(
+        self, interaction: discord.Interaction, user: discord.Member, private: Optional[bool] = None
+    ) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
@@ -172,7 +175,9 @@ class Counter(commands.Cog):
         if not any(overall):
             await private_followup(
                 interaction,
-                error_view(f"{'You have' if user.id == interaction.user.id else user.mention + ' has'} no recorded activity in this server yet."),
+                error_view(
+                    f"{'You have' if user.id == interaction.user.id else user.mention + ' has'} no recorded activity in this server yet."
+                ),
                 public_defer=not hidden,
             )
             return
@@ -180,11 +185,18 @@ class Counter(commands.Cog):
         words, messages, attachments, emojis, _ = overall
         # Pillow drawing blocks, so it runs in a thread to keep the bot's event loop free.
         picture = await asyncio.to_thread(
-            cards.stats_card, user.display_name, interaction.guild.name, await cards.avatar(user, 256),
-            words, messages, attachments, emojis,
+            cards.stats_card,
+            user.display_name,
+            interaction.guild.name,
+            await cards.avatar(user, 256),
+            words,
+            messages,
+            attachments,
+            emojis,
         )
         await UserStatsPaginator(interaction.guild, user, interaction.user.id, overall, months).start(
-            interaction, file=cards.picture_file(picture, cards.STATS_FILE),
+            interaction,
+            file=cards.picture_file(picture, cards.STATS_FILE),
         )
         await explain_private(interaction, why)
 
@@ -196,13 +208,15 @@ class Counter(commands.Cog):
         description="Show detailed statistics for a user",
         extras={
             "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
-            "bot_perms": (
-                "Attach Files, for the stats card"
-            ),
+            "bot_perms": ("Attach Files, for the stats card"),
         },
     )
-    @app_commands.describe(user="The member to show statistics for (you, if left out)", private="Only you see the stats")
-    async def user_stats_slash(self, interaction: discord.Interaction, user: Optional[discord.Member] = None, private: Optional[bool] = None) -> None:
+    @app_commands.describe(
+        user="The member to show statistics for (you, if left out)", private="Only you see the stats"
+    )
+    async def user_stats_slash(
+        self, interaction: discord.Interaction, user: Optional[discord.Member] = None, private: Optional[bool] = None
+    ) -> None:
         await self._send_user_stats(interaction, user or interaction.user, private)
 
     async def _context(self, message: discord.Message) -> Optional[Tuple[ServerRules, Place]]:
@@ -222,11 +236,22 @@ class Counter(commands.Cog):
     @staticmethod
     def _stats(rules: ServerRules, place: Place, message: discord.Message) -> MessageStats:
         """What the message counts for by the server's rules; NOTHING when it counts for nothing."""
-        return rules.measure(message.content, len(message.attachments), len(message.stickers), place, author_of(message.author, message.webhook_id is not None)) or NOTHING
+        return (
+            rules.measure(
+                message.content,
+                len(message.attachments),
+                len(message.stickers),
+                place,
+                author_of(message.author, message.webhook_id is not None),
+            )
+            or NOTHING
+        )
 
     async def _was_counted(self, message: discord.Message, channel_id: int) -> bool:
         """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member since (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages."""
-        periods, resets, analyzed, analyzed_at = await self.bot.db.get_member_coverage(message.guild.id, message.author.id)
+        periods, resets, analyzed, analyzed_at = await self.bot.db.get_member_coverage(
+            message.guild.id, message.author.id
+        )
         coverage = LiveCoverage(periods, resets, message.id)
         reset_marker = coverage.reset_marker(message.author.id, channel_id)
         if message.id < reset_marker:
@@ -240,7 +265,11 @@ class Counter(commands.Cog):
         """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules was counted under other rules, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
         if message.id < rules.settings.rules_at:
             return NOTHING
-        keywords = {keyword: hits for keyword, hits in stats.keywords.items() if message.id >= getattr(rules.keyword(keyword), "rules_at", 0)}
+        keywords = {
+            keyword: hits
+            for keyword, hits in stats.keywords.items()
+            if message.id >= getattr(rules.keyword(keyword), "rules_at", 0)
+        }
         return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
 
     async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> None:
@@ -265,7 +294,16 @@ class Counter(commands.Cog):
         stats = self._stats(rules, place, message)
         if stats == NOTHING:
             return
-        await self._apply(message, rules, place.channel_id, words=stats.words, messages=stats.messages, attachments=stats.attachments, emojis=stats.emojis, keywords=stats.keywords)
+        await self._apply(
+            message,
+            rules,
+            place.channel_id,
+            words=stats.words,
+            messages=stats.messages,
+            attachments=stats.attachments,
+            emojis=stats.emojis,
+            keywords=stats.keywords,
+        )
         if stats.keywords:
             self.alerts.heard(message, rules, stats.keywords)
 
@@ -277,11 +315,20 @@ class Counter(commands.Cog):
             return
         rules, place = context
         stats = self._still_under_rules(rules, message, self._stats(rules, place, message))
-        if stats == NOTHING or not rules.settings.follow_deletes or not await self._was_counted(message, place.channel_id):
+        if (
+            stats == NOTHING
+            or not rules.settings.follow_deletes
+            or not await self._was_counted(message, place.channel_id)
+        ):
             return
         await self._apply(
-            message, rules, place.channel_id,
-            words=-stats.words, messages=-stats.messages, attachments=-stats.attachments, emojis=-stats.emojis,
+            message,
+            rules,
+            place.channel_id,
+            words=-stats.words,
+            messages=-stats.messages,
+            attachments=-stats.attachments,
+            emojis=-stats.emojis,
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
 
@@ -304,22 +351,29 @@ class Counter(commands.Cog):
         if old == new or not rules.settings.follow_edits or not await self._was_counted(before, place.channel_id):
             return
         await self._apply(
-            before, rules, place.channel_id,
+            before,
+            rules,
+            place.channel_id,
             words=new.words - old.words,
             attachments=new.attachments - old.attachments,
             emojis=new.emojis - old.emojis,
-            keywords={k: new.keywords.get(k, 0) - old.keywords.get(k, 0) for k in old.keywords.keys() | new.keywords.keys()},
+            keywords={
+                k: new.keywords.get(k, 0) - old.keywords.get(k, 0) for k in old.keywords.keys() | new.keywords.keys()
+            },
         )
 
     @tasks.loop(hours=6)
     @resilience.keep_running
     async def prune_daily(self) -> None:
         """Deletes daily counts older than DAILY_KEEP_DAYS (a day more, for servers ahead of UTC); months and all-time totals keep them."""
-        await self.bot.db.prune_daily(day_number(discord.utils.utcnow() - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0))
+        await self.bot.db.prune_daily(
+            day_number(discord.utils.utcnow() - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0)
+        )
 
     @prune_daily.before_loop
     async def _before_prune(self) -> None:
         await self.bot.wait_until_ready()
+
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Counter(bot))

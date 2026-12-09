@@ -75,6 +75,8 @@ def _base_image(name: str) -> Image.Image:
     with _image_lock:
         cached = _base_images.setdefault(name, decoded)
         return cached.copy()
+
+
 # FreeType faces hold mutable per-glyph C state and are not safe to share across worker threads, so each thread keeps its own bounded font cache and missing-glyph reference.
 _thread_fonts = threading.local()
 _FONT_CACHE_SIZE = 32
@@ -216,7 +218,9 @@ async def avatar(user: Optional[discord.abc.User], size: int = 128) -> Optional[
         return None
 
 
-def _label(draw: ImageDraw.ImageDraw, xy: Tuple[int, int], text: str, face: ImageFont.FreeTypeFont, fill, anchor: str) -> None:
+def _label(
+    draw: ImageDraw.ImageDraw, xy: Tuple[int, int], text: str, face: ImageFont.FreeTypeFont, fill, anchor: str
+) -> None:
     draw.text(xy, text, font=face, fill=fill, anchor=anchor, stroke_width=2, stroke_fill=INK)
 
 
@@ -246,12 +250,14 @@ def podium(entries: Sequence[Tuple[str, Optional[bytes], str]]) -> bytes:
     return png_bytes(card)
 
 
-def stats_card(name: str, server: str, face: Optional[bytes], words: int, messages: int, attachments: int, emojis: int) -> bytes:
+def stats_card(
+    name: str, server: str, face: Optional[bytes], words: int, messages: int, attachments: int, emojis: int
+) -> bytes:
     """Draws a member's stats card and returns PNG bytes: their avatar, name and the server's name, the word count on the flip counter, and chips for messages, attachments and emojis."""
     small = _base_image("stats.png")
     digits = _base_image("digits.png")
     # The flip counter has STATS_DIGITS digits, so a bigger word count shows as all nines.
-    shown = str(min(words, 10 ** STATS_DIGITS - 1)).rjust(STATS_DIGITS, "0")
+    shown = str(min(words, 10**STATS_DIGITS - 1)).rjust(STATS_DIGITS, "0")
     for i, digit in enumerate(shown):
         tile = digits.crop((int(digit) * 10, 0, int(digit) * 10 + 9, 13))
         small.alpha_composite(tile, (STATS_CARD_X + STATS_CARD_STEP * i, STATS_CARD_Y))
@@ -282,7 +288,13 @@ def bot_stats_card(tiles: Sequence[Tuple[str, str, str]]) -> bytes:
     tag_font = font(True, 22)
     pill_x = left + int(title_font.getlength("WordCounter")) + 22
     pill_top = 7 * SCALE + 2
-    draw.rounded_rectangle([pill_x, pill_top, pill_x + int(tag_font.getlength("LIVE")) + 50, pill_top + 36], radius=18, fill=LIVE_GREEN, outline=INK, width=3)
+    draw.rounded_rectangle(
+        [pill_x, pill_top, pill_x + int(tag_font.getlength("LIVE")) + 50, pill_top + 36],
+        radius=18,
+        fill=LIVE_GREEN,
+        outline=INK,
+        width=3,
+    )
     draw.ellipse([pill_x + 13, pill_top + 12, pill_x + 25, pill_top + 24], fill=WHITE)
     draw.text((pill_x + 34, pill_top + 18), "LIVE", font=tag_font, fill=WHITE, anchor="lm")
     width, height, gap = BOT_STATS_TILE
@@ -314,7 +326,9 @@ def jar_card(name: str, face: Optional[bytes], headline: str, lines: Sequence[st
     ax, ay = (left + 6) * SCALE, (top + 6) * SCALE
     card.alpha_composite(square_picture(face, size * SCALE), (ax, ay))
     draw = ImageDraw.Draw(card)
-    draw.rectangle([ax - SCALE, ay - SCALE, ax + size * SCALE + SCALE - 1, ay + size * SCALE + SCALE - 1], outline=INK, width=SCALE)
+    draw.rectangle(
+        [ax - SCALE, ay - SCALE, ax + size * SCALE + SCALE - 1, ay + size * SCALE + SCALE - 1], outline=INK, width=SCALE
+    )
     text_x = left + 6 + size + 6
     width = (right - 6 - text_x) * SCALE
     name_font, name = fit_font(drawable(name) or "Member", True, 36, 22, width)

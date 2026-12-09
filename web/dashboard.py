@@ -20,7 +20,20 @@ from cogs.utils.resilience import NETWORK_ERRORS
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
 from cogs.utils.server_settings import LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
 from web import auth
-from web.core import ENV, Banned, RateLimit, Refused, client_id, current_user, error_page, limit_write, post_form, redirect, render, sent_from_other_site
+from web.core import (
+    ENV,
+    Banned,
+    RateLimit,
+    Refused,
+    client_id,
+    current_user,
+    error_page,
+    limit_write,
+    post_form,
+    redirect,
+    render,
+    sent_from_other_site,
+)
 
 routes = web.RouteTableDef()
 log = logging.getLogger(__name__)
@@ -41,7 +54,7 @@ def whole_number(value: Any) -> Optional[int]:
     if not (text.isascii() and text.isdigit()) or len(text) > 19:
         return None
     number = int(text)
-    return number if number < 2 ** 63 else None
+    return number if number < 2**63 else None
 
 
 def page_url(path: str, anchor: str = "", **query: Any) -> str:
@@ -63,7 +76,7 @@ def paginate(items: List[Any], requested: Any) -> Tuple[List[Any], int, int]:
     pages = max(1, math.ceil(len(items) / PAGE_SIZE))
     page = min(max(1, whole_number(requested) or 1), pages)
     start = (page - 1) * PAGE_SIZE
-    return items[start:start + PAGE_SIZE], page, pages
+    return items[start : start + PAGE_SIZE], page, pages
 
 
 def require_user(request: web.Request) -> auth.User:
@@ -147,15 +160,24 @@ async def member_access(request: web.Request) -> Tuple[discord.Guild, discord.Me
         raise Banned(text="This server has been banned from using WordCounter, so its dashboard is closed.")
     manager = manages(member)
     # Only for the words on the "managers only" page: someone with a role that gives Manage Server who is timed out is told why they are shut out.
-    request["timed_out"] = not manager and member.is_timed_out() and any(role.permissions.manage_guild for role in member.roles)
+    request["timed_out"] = (
+        not manager and member.is_timed_out() and any(role.permissions.manage_guild for role in member.roles)
+    )
     request["access"] = guild, member, manager
     return request["access"]
 
 
 def manager_only(request: web.Request) -> web.Response:
     if request.get("timed_out"):
-        return error_page(request, 403, "Timed out", "Discord takes a member's permissions away while they're timed out, so the manager pages open again when your timeout ends.")
-    return error_page(request, 403, "Managers only", "You need the Manage Server permission in this server to see this.")
+        return error_page(
+            request,
+            403,
+            "Timed out",
+            "Discord takes a member's permissions away while they're timed out, so the manager pages open again when your timeout ends.",
+        )
+    return error_page(
+        request, 403, "Managers only", "You need the Manage Server permission in this server to see this."
+    )
 
 
 def _csrf_fallback_path(request: web.Request, guild_id: Optional[int]) -> str:
@@ -234,7 +256,9 @@ def channel_label(guild: discord.Guild, channel_id: int) -> str:
     return f"#{channel.name}"
 
 
-def channel_groups(guild: discord.Guild, include_categories: bool, exclude: Tuple[int, ...] = ()) -> List[Dict[str, Any]]:
+def channel_groups(
+    guild: discord.Guild, include_categories: bool, exclude: Tuple[int, ...] = ()
+) -> List[Dict[str, Any]]:
     """Groups the server's trackable channels by category for a channel picker, as a list of {label, options}.
 
     With `include_categories` each category also gets a "whole category" option at the top of its group. Ids in `exclude`, such as ones already listed, are left out.
@@ -253,15 +277,26 @@ def channel_groups(guild: discord.Guild, include_categories: bool, exclude: Tupl
     return groups
 
 
-def channel_menu(groups: List[Dict[str, Any]], selected: Optional[int], link: Callable[[Optional[int]], str], empty_label: str) -> Dict[str, Any]:
+def channel_menu(
+    groups: List[Dict[str, Any]], selected: Optional[int], link: Callable[[Optional[int]], str], empty_label: str
+) -> Dict[str, Any]:
     """Builds a channel picker out of links, so it works without the dashboard's script. Each option's `url` (from `link(channel id)`) reloads the page with that channel chosen, and the first option, `empty_label`, clears the choice."""
     return {
-        "current": next((option["label"] for group in groups for option in group["options"] if option["id"] == selected), empty_label),
+        "current": next(
+            (option["label"] for group in groups for option in group["options"] if option["id"] == selected),
+            empty_label,
+        ),
         "selected": selected,
-        "groups": [{"label": None, "options": [{"label": empty_label, "url": link(None), "selected": selected is None}]}] + [
+        "groups": [
+            {"label": None, "options": [{"label": empty_label, "url": link(None), "selected": selected is None}]}
+        ]
+        + [
             {
                 "label": group["label"],
-                "options": [{"label": option["label"], "url": link(option["id"]), "selected": option["id"] == selected} for option in group["options"]],
+                "options": [
+                    {"label": option["label"], "url": link(option["id"]), "selected": option["id"] == selected}
+                    for option in group["options"]
+                ],
             }
             for group in groups
         ],
@@ -284,14 +319,16 @@ def _shape_member_stats(
     months = []
     for month in monthly:
         channels = sorted(month["channels"].items(), key=lambda item: item[1]["words"], reverse=True)
-        months.append({
-            **month,
-            "keywords": sorted(((k, v) for k, v in month["keywords"].items() if v > 0), key=lambda item: -item[1]),
-            "channels": [
-                {"label": channel_label(guild, channel_id), **data, "keywords": sorted(data["keywords"].items())}
-                for channel_id, data in channels
-            ],
-        })
+        months.append(
+            {
+                **month,
+                "keywords": sorted(((k, v) for k, v in month["keywords"].items() if v > 0), key=lambda item: -item[1]),
+                "channels": [
+                    {"label": channel_label(guild, channel_id), **data, "keywords": sorted(data["keywords"].items())}
+                    for channel_id, data in channels
+                ],
+            }
+        )
     return {
         "totals": {"words": words, "messages": messages, "attachments": attachments, "emojis": emojis},
         "keywords": sorted(keywords, key=lambda item: -item[1]),
@@ -344,10 +381,16 @@ def refresh_jar(request: web.Request, guild_id: int) -> None:
 
 
 def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> Dict[str, Any]:
-    return {"guild": {"id": guild.id, "name": guild.name, "icon_url": icon_url(guild)}, "can_manage": can_manage, "tab": tab}
+    return {
+        "guild": {"id": guild.id, "name": guild.name, "icon_url": icon_url(guild)},
+        "can_manage": can_manage,
+        "tab": tab,
+    }
 
 
-async def confirmed_and_free(request: web.Request, form, guild: discord.Guild, running_only: bool = False) -> Optional[str]:
+async def confirmed_and_free(
+    request: web.Request, form, guild: discord.Guild, running_only: bool = False
+) -> Optional[str]:
     """Returns the `?msg=` code for why a destructive action must not run, or None when it may.
 
     "confirm_needed" means the confirmation box wasn't ticked. "busy" means an analysis is running or, unless `running_only` is set, a saved run exists.
@@ -410,18 +453,22 @@ async def dashboard(request: web.Request) -> web.Response:
             continue
         member = resolved_members.get(guild.id)
         if member is not None:
-            servers.append({
-                "id": guild.id,
-                "name": guild.name,
-                "icon_url": icon_url(guild),
-                "manager": manages(member),
-            })
+            servers.append(
+                {
+                    "id": guild.id,
+                    "name": guild.name,
+                    "icon_url": icon_url(guild),
+                    "manager": manages(member),
+                }
+            )
     invitable = [
         {**server, "invite_url": guild_invite_url(server["id"], client_id(bot))}
         for server in managed or ()
         if bot.get_guild(server["id"]) is None and server["id"] not in bot.blacklisted
     ]
-    return render(request, "dashboard.html", "dashboard", servers=servers, invitable=invitable, loaded=managed is not None)
+    return render(
+        request, "dashboard.html", "dashboard", servers=servers, invitable=invitable, loaded=managed is not None
+    )
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}")
@@ -467,7 +514,10 @@ async def leaderboard(request: web.Request) -> web.Response:
         context["keyword_leaders"] = [
             {
                 "keyword": keyword,
-                "rows": [{"rank": rank, "count": count, **person(guild, uid, bot)} for rank, (uid, count) in enumerate(users[:KEYWORD_TOP], start=1)],
+                "rows": [
+                    {"rank": rank, "count": count, **person(guild, uid, bot)}
+                    for rank, (uid, count) in enumerate(users[:KEYWORD_TOP], start=1)
+                ],
                 "total": len(users),
             }
             for keyword, users in await bot.db.get_keyword_leaders(guild.id, channel_id)
@@ -475,18 +525,25 @@ async def leaderboard(request: web.Request) -> web.Response:
     else:
         if hasattr(bot.db, "get_leaderboard_page"):
             page = max(1, whole_number(request.query.get("page")) or 1)
-            shown, total = await bot.db.get_leaderboard_page(metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE)
+            shown, total = await bot.db.get_leaderboard_page(
+                metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE
+            )
             pages = max(1, math.ceil(total / PAGE_SIZE))
             if page > pages:
                 page = pages
-                shown, total = await bot.db.get_leaderboard_page(metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE)
+                shown, total = await bot.db.get_leaderboard_page(
+                    metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE
+                )
         else:
             rows = await bot.db.get_leaderboard(metric, guild.id, channel_id)
             shown, page, pages = paginate(rows, request.query.get("page"))
             total = len(rows)
         start = (page - 1) * PAGE_SIZE
         context.update(
-            rows=[{"rank": start + index, "count": count, **person(guild, uid, bot)} for index, (uid, count) in enumerate(shown, start=1)],
+            rows=[
+                {"rank": start + index, "count": count, **person(guild, uid, bot)}
+                for index, (uid, count) in enumerate(shown, start=1)
+            ],
             page=page,
             pages=pages,
             total=total,
@@ -494,9 +551,14 @@ async def leaderboard(request: web.Request) -> web.Response:
 
     context["history"] = await bot.db.get_channel_monthly_breakdown(guild.id, channel_id) if channel_id else []
     context["channel_menu"] = channel_menu(
-        channel_groups(guild, include_categories=False), channel_id, lambda cid: leaderboard_url(guild.id, metric, cid), "Whole server"
+        channel_groups(guild, include_categories=False),
+        channel_id,
+        lambda cid: leaderboard_url(guild.id, metric, cid),
+        "Whole server",
     )
-    return render(request, "server_leaderboard.html", "dashboard", **context, **guild_context(guild, can_manage, "leaderboard"))
+    return render(
+        request, "server_leaderboard.html", "dashboard", **context, **guild_context(guild, can_manage, "leaderboard")
+    )
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members")
@@ -531,7 +593,8 @@ async def members(request: web.Request) -> web.Response:
             (
                 m
                 for m in guild.members
-                if not m.bot and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
+                if not m.bot
+                and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
             ),
             key=lambda m: m.display_name.casefold(),
         )
@@ -549,10 +612,19 @@ async def members(request: web.Request) -> web.Response:
             words = dict(await db.get_leaderboard("words", guild.id, None))
             messages = dict(await db.get_leaderboard("messages", guild.id, None))
         if extra_former_id is not None and (extra_former_id in words or extra_former_id in messages):
-            rows = [{**person(guild, extra_former_id, bot), "words": words.get(extra_former_id, 0), "messages": messages.get(extra_former_id, 0)}]
+            rows = [
+                {
+                    **person(guild, extra_former_id, bot),
+                    "words": words.get(extra_former_id, 0),
+                    "messages": messages.get(extra_former_id, 0),
+                }
+            ]
             total = 1
         else:
-            rows = [{**person(guild, m.id, bot), "words": words.get(m.id, 0), "messages": messages.get(m.id, 0)} for m in shown]
+            rows = [
+                {**person(guild, m.id, bot), "words": words.get(m.id, 0), "messages": messages.get(m.id, 0)}
+                for m in shown
+            ]
             total = len(found)
 
     def link(number: int) -> str:
@@ -635,7 +707,9 @@ async def member_action(request: web.Request) -> web.Response:
         # Per-member swear jar reset waits only for a running analysis (matching /swearjar and Discord), while count resets also wait for an interrupted analysis.
         result = await confirmed_and_free(request, form, guild, running_only=(action == "reset_jar"))
         if result is None and action == "reset_member":
-            await db.reset_counts(guild.id, member_id, valid_channel(guild, form.get("channel"), include_categories=False))
+            await db.reset_counts(
+                guild.id, member_id, valid_channel(guild, form.get("channel"), include_categories=False)
+            )
             result = "counts_reset"
         elif result is None and action == "reanalyze_member":
             await db.allow_reanalysis(guild.id, member_id)
@@ -701,7 +775,11 @@ async def settings_action(request: web.Request) -> web.Response:
         watched, _ = await db.get_guild_tracking_config(guild.id)
         whole = 1 in watched
         if action == "mode" and form.get("mode") in ("whole", "specific"):
-            await (db.enable_whole_server(guild.id) if form.get("mode") == "whole" else db.switch_to_specific_mode(guild.id))
+            await (
+                db.enable_whole_server(guild.id)
+                if form.get("mode") == "whole"
+                else db.switch_to_specific_mode(guild.id)
+            )
             result = "mode_saved"
         elif action == "add_channels":
             # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
@@ -730,7 +808,9 @@ async def settings_action(request: web.Request) -> web.Response:
                 await db.disable_server_tracking(guild.id)
         elif action == "reset_channel":
             channel_id = valid_channel(guild, form.get("channel"), include_categories=False)
-            result = await confirmed_and_free(request, form, guild) or ("counts_reset" if channel_id else "nothing_selected")
+            result = await confirmed_and_free(request, form, guild) or (
+                "counts_reset" if channel_id else "nothing_selected"
+            )
             if result == "counts_reset":
                 await db.reset_counts(guild.id, None, channel_id)
         elif action == "reanalyze_all":
@@ -739,7 +819,11 @@ async def settings_action(request: web.Request) -> web.Response:
                 await db.allow_reanalysis(guild.id)
         elif action == "reset_server":
             what = form.get("what")
-            result = "bad_reset" if what not in WIPES else await confirmed_and_free(request, form, guild, running_only=True) or f"reset_{what}"
+            result = (
+                "bad_reset"
+                if what not in WIPES
+                else await confirmed_and_free(request, form, guild, running_only=True) or f"reset_{what}"
+            )
             if what in WIPES and result == f"reset_{what}":
                 counts, jar, _ = WIPES[what]
                 cog = request.app["bot"].get_cog("SwearJar") if jar else None

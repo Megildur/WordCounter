@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_lock_timing_check.py
 """
+
 import asyncio
 import os
 import re
@@ -84,7 +85,10 @@ class Owner:
 
 async def main():
     lines = []
-    with mock.patch.object(M, "LOCK_SLOW_SECONDS", 0.0), mock.patch.object(M.log, "warning", lambda text, *a: lines.append(text % a)):
+    with (
+        mock.patch.object(M, "LOCK_SLOW_SECONDS", 0.0),
+        mock.patch.object(M.log, "warning", lambda text, *a: lines.append(text % a)),
+    ):
         owner = Owner(slow_acquire=0.15)
         sessions = M.SessionPool(owner)
         async with sessions as db:
@@ -99,7 +103,10 @@ async def main():
         ping = re.search(r"ping ([\d.]+) s", line)
         check(ping is not None and 0.1 <= float(ping.group(1)) < 0.5, "the ping's time is in it, apart from the wait")
         check("; 2 round trips)" in line, "the block's own round trips are counted")
-        check("beginning with: SELECT started, ended FROM tracking_periods" in line, "it names the block's first statement")
+        check(
+            "beginning with: SELECT started, ended FROM tracking_periods" in line,
+            "it names the block's first statement",
+        )
         check(SLOW_LINE.match(line) is not None, "it starts the way a log watcher counts it")
 
         # The next block on the same connection straight after: no wait, no ping, and its counts start again from nothing.
@@ -108,8 +115,10 @@ async def main():
         async with sessions:
             pass
         line = next((line for line in lines if line.startswith("A database block held its connection for")), "")
-        check("waited 0.00 s" in line and "ping 0.00 s" in line and "; 0 round trips)" in line and "no statement" in line,
-              f"a block right after another isn't pinged and its counts start at nothing ({line[-90:]})")
+        check(
+            "waited 0.00 s" in line and "ping 0.00 s" in line and "; 0 round trips)" in line and "no statement" in line,
+            f"a block right after another isn't pinged and its counts start at nothing ({line[-90:]})",
+        )
         check(owner.pool.released == 2 and sessions.session is None, "both blocks gave their connection back")
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
 

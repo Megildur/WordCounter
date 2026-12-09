@@ -76,8 +76,13 @@ def word_lists(settings: Dict[str, Any], overrides: List[Override], tab: str) ->
         "tab": tab,
         "tab_name": tab_name(tab),
         "tab_off": tab in LANGUAGES and tab not in on,
-        "tabs": [{"key": key, "name": tab_name(key), "count": counts[key], "off": key in LANGUAGES and key not in on} for key in WORD_TABS],
-        "languages": [{"code": code, "name": name, "on": code in on, "size": sizes[code]} for code, (name, _) in LANGUAGES.items()],
+        "tabs": [
+            {"key": key, "name": tab_name(key), "count": counts[key], "off": key in LANGUAGES and key not in on}
+            for key in WORD_TABS
+        ],
+        "languages": [
+            {"code": code, "name": name, "on": code in on, "size": sizes[code]} for code, (name, _) in LANGUAGES.items()
+        ],
     }
 
 
@@ -199,7 +204,9 @@ async def _fines(db, guild: discord.Guild, settings: Dict[str, Any], form) -> st
         cents = parse_unit_cents(str(form.get("unit", "")))
         extra = {"unit_cents": cents} if cents else None
     else:
-        extra = parse_tokens(str(form.get("token_name", "")), str(form.get("token_plural", "")), str(form.get("tokens_per_unit", "")))
+        extra = parse_tokens(
+            str(form.get("token_name", "")), str(form.get("token_plural", "")), str(form.get("tokens_per_unit", ""))
+        )
     if new_prices is None or extra is None:
         return "bad_fines"
     await db.jar_update(guild.id, currency=currency, **new_prices, **extra)
@@ -213,7 +220,9 @@ async def _words(db, guild: discord.Guild, action: str, form) -> str:
     if action == "add":
         if tier is None:
             return "bad_tier"
-        changes, forget, skipped = word_changes(action, parse_keywords(str(form.get("words", ""))[:2000]), tier, overrides)
+        changes, forget, skipped = word_changes(
+            action, parse_keywords(str(form.get("words", ""))[:2000]), tier, overrides
+        )
     else:
         # Words arrive as list keys, so only keys that are on the list (or, for back, that were removed) are accepted.
         if action == "back":
@@ -233,7 +242,9 @@ async def _words(db, guild: discord.Guild, action: str, form) -> str:
     return "words_skipped" if skipped else WORD_RESULTS[action]
 
 
-async def _roles(db, guild: discord.Guild, settings: Dict[str, Any], form, member: Optional[discord.Member] = None) -> str:
+async def _roles(
+    db, guild: discord.Guild, settings: Dict[str, Any], form, member: Optional[discord.Member] = None
+) -> str:
     updates: Dict[str, Optional[int]] = {}
     for column in ROLE_COLUMNS:
         raw = form.get(column)
@@ -244,7 +255,9 @@ async def _roles(db, guild: discord.Guild, settings: Dict[str, Any], form, membe
             updates[column] = None
             continue
         role_id = whole_number(raw)
-        if not role_id or role_problem(guild, guild.get_role(role_id), member, single_holder=(column == "potty_role_id")):
+        if not role_id or role_problem(
+            guild, guild.get_role(role_id), member, single_holder=(column == "potty_role_id")
+        ):
             return "role_problem"
         updates[column] = role_id
     if updates:
@@ -371,4 +384,6 @@ async def swearjar_action(request: web.Request) -> web.Response:
         # Drops the bot's cached jar state only when a recognized action ran.
         if result != "bad_action":
             refresh_jar(request, guild.id)
-    return redirect(f"/dashboard/{guild.id}/swearjar?msg={result}&lang={word_tab(form.get('tab') if csrf_ok else None)}")
+    return redirect(
+        f"/dashboard/{guild.id}/swearjar?msg={result}&lang={word_tab(form.get('tab') if csrf_ok else None)}"
+    )

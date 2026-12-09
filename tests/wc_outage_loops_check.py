@@ -5,6 +5,7 @@ Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database o
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_loops_check.py
 """
+
 import ast
 import asyncio
 import logging
@@ -57,7 +58,9 @@ def every_loop_kept_running():
                         total += 1
                         if i + 1 >= len(names) or not names[i + 1].endswith("keep_running"):
                             missing.append(f"{path.name}:{node.name}")
-    check(total >= 3 and not missing, f"every tasks.loop ({total}) has keep_running right under it ({missing or 'all'})")
+    check(
+        total >= 3 and not missing, f"every tasks.loop ({total}) has keep_running right under it ({missing or 'all'})"
+    )
 
 
 class Conn:
@@ -114,7 +117,10 @@ async def keep_warm_recovery():
     outage.record_failure(mysql_errors.OperationalError(2003, "down"), "test")
     pool = Pool([])
     await run_keeper(pool)
-    check(not outage.offline and pool.opened == 1, f"with no idle connection, the keeper opens one to ask, and its answer ends the outage ({pool.opened} opened)")
+    check(
+        not outage.offline and pool.opened == 1,
+        f"with no idle connection, the keeper opens one to ask, and its answer ends the outage ({pool.opened} opened)",
+    )
 
     resilience._trackers.clear()
     outage = resilience.tracker("database")
@@ -127,7 +133,10 @@ async def keep_warm_recovery():
         await run_keeper(pool, turns=5)
     finally:
         keep_warm.log.removeHandler(logged)
-    check(outage.offline and outage.failures >= 3 and not logged.records, f"while the database stays down each probe is counted on the outage, with nothing logged ({outage.failures} counted)")
+    check(
+        outage.offline and outage.failures >= 3 and not logged.records,
+        f"while the database stays down each probe is counted on the outage, with nothing logged ({outage.failures} counted)",
+    )
 
     resilience._trackers.clear()
     pool = Pool([])
@@ -197,13 +206,24 @@ async def flusher_backoff():
     logged = Collect()
     D.log.addHandler(logged)
     try:
-        with mock.patch.object(db, "flush_activity", flush_activity), mock.patch.object(D.asyncio, "sleep", sleep), mock.patch.object(D.resilience.Backoff, "next_delay", lambda self: next(steps)):
+        with (
+            mock.patch.object(db, "flush_activity", flush_activity),
+            mock.patch.object(D.asyncio, "sleep", sleep),
+            mock.patch.object(D.resilience.Backoff, "next_delay", lambda self: next(steps)),
+        ):
             await db._flush_regularly()
     finally:
         D.log.removeHandler(logged)
     normal = config.ACTIVITY_FLUSH_SECONDS
-    check(waits == [normal, 5.0, 10.0, 20.0, 40.0, 60.0, 60.0, normal], f"while the database is down the flusher waits longer each time up to a minute, then goes back to its pace ({waits})")
-    check(not [r for r in logged.records if r.levelno >= logging.WARNING] and resilience.tracker("database").failures == 6, f"those failures are counted on the outage, not logged ({len(logged.records)} lines)")
+    check(
+        waits == [normal, 5.0, 10.0, 20.0, 40.0, 60.0, 60.0, normal],
+        f"while the database is down the flusher waits longer each time up to a minute, then goes back to its pace ({waits})",
+    )
+    check(
+        not [r for r in logged.records if r.levelno >= logging.WARNING]
+        and resilience.tracker("database").failures == 6,
+        f"those failures are counted on the outage, not logged ({len(logged.records)} lines)",
+    )
     check(not db._activity, "the counts it kept are written by the first write that works")
 
 
@@ -231,7 +251,10 @@ def compaction():
         buffer.add(month, [10, 1, 0, 2])
     buffer.add(month, [-3, 0, 0, 0])
     saved = buffer.compact()
-    check(buffer.ops[key] == [30, -4, 4] and buffer.ops[month] == [[50, 5, 0, 10], [-3, 0, 0, 0]], f"neighbouring additions merge and subtractions stay where they were ({buffer.ops[key]}, {buffer.ops[month]})")
+    check(
+        buffer.ops[key] == [30, -4, 4] and buffer.ops[month] == [[50, 5, 0, 10], [-3, 0, 0, 0]],
+        f"neighbouring additions merge and subtractions stay where they were ({buffer.ops[key]}, {buffer.ops[month]})",
+    )
     check(saved == 14 and buffer.count == 5, f"the count drops by what was merged ({saved} saved, {buffer.count} left)")
 
     rng = random.Random(7)
@@ -244,13 +267,19 @@ def compaction():
             buffer.add(key, change)
         buffer.compact()
         wrong += apply(changes, start) != apply(buffer.ops[key], start)
-        months = [[rng.randint(-3, 4) if rng.random() < 0.2 else rng.randint(0, 4) for _ in range(4)] for _ in range(rng.randint(1, 8))]
+        months = [
+            [rng.randint(-3, 4) if rng.random() < 0.2 else rng.randint(0, 4) for _ in range(4)]
+            for _ in range(rng.randint(1, 8))
+        ]
         buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
         for change in months:
             buffer.add(month, change)
         buffer.compact()
         wrong += apply(months, [2, 2, 2, 2]) != apply(buffer.ops[month], [2, 2, 2, 2])
-    check(wrong == 0, f"over 4,000 random sequences, the merged changes give exactly the counts the originals give ({wrong} differ)")
+    check(
+        wrong == 0,
+        f"over 4,000 random sequences, the merged changes give exactly the counts the originals give ({wrong} differ)",
+    )
 
     buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
     for i in range(100):
@@ -265,7 +294,10 @@ def compaction():
     first = buffer.make_room(100)
     buffer.add(("counters", (1, 2, 500)), 1)
     second = buffer.make_room(100)
-    check(not first and not second and len(calls) == 1, f"a buffer whose rows alone fill it has no room, and isn't walked again until a tenth more arrives ({len(calls)} walks)")
+    check(
+        not first and not second and len(calls) == 1,
+        f"a buffer whose rows alone fill it has no room, and isn't walked again until a tenth more arrives ({len(calls)} walks)",
+    )
     taken = buffer.take()
     check(buffer.compacted_at == 0 and len(taken) == 101, "taking the changes starts the count over")
 
@@ -273,23 +305,35 @@ def compaction():
     buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
     for i in range(100):
         buffer.add(("counters", (1 if i < 50 else 2, 10, i)), 1)
-    check(not buffer.make_room(100) and buffer.compacted_at == 100, "100 distinct rows fill the buffer and record compacted_at")
+    check(
+        not buffer.make_room(100) and buffer.compacted_at == 100,
+        "100 distinct rows fill the buffer and record compacted_at",
+    )
     buffer.forget(1)
     for _ in range(50):
         buffer.add(("counters", (2, 10, 50)), 1)
-    check(buffer.make_room(100) and buffer.count == 50,
-          f"after forget() frees room, new mergeable additions compact again when the limit is hit ({buffer.count} left, compacted_at={buffer.compacted_at})")
+    check(
+        buffer.make_room(100) and buffer.count == 50,
+        f"after forget() frees room, new mergeable additions compact again when the limit is hit ({buffer.count} left, compacted_at={buffer.compacted_at})",
+    )
 
 
 async def queue_keeps_counts_when_full():
     db = D.WordCounterDatabase(bot=None)
     started = []
-    with mock.patch.object(D, "ACTIVITY_LIMIT", 200), mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 2.0), mock.patch.object(db, "_flush_regularly", lambda: asyncio.sleep(0)):
+    with (
+        mock.patch.object(D, "ACTIVITY_LIMIT", 200),
+        mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 2.0),
+        mock.patch.object(db, "_flush_regularly", lambda: asyncio.sleep(0)),
+    ):
         for _ in range(500):
             await db.queue_activity(1, 2, 3, 2026, 11, words=4, messages=1)
     keys = {key for key in db._activity.ops if key[0] == "counters" or key[0] == "monthly_user_stats"}
     total_messages = sum(change[1] for change in db._activity.ops.get(("monthly_user_stats", (1, 2, 3, 2026, 11)), []))
-    check(total_messages == 500 and db._activity.count < 200, f"500 messages from one member while the database is down are all kept, merged, under a limit of 200 ({total_messages} kept, {db._activity.count} changes, {len(keys)} rows)")
+    check(
+        total_messages == 500 and db._activity.count < 200,
+        f"500 messages from one member while the database is down are all kept, merged, under a limit of 200 ({total_messages} kept, {db._activity.count} changes, {len(keys)} rows)",
+    )
 
 
 async def main():

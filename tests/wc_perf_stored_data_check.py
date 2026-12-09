@@ -1,4 +1,5 @@
 """Checks WordCounter stored_data.find_by_id(rows=True) and delete_by_id round-trip batching."""
+
 import asyncio
 import json
 import os
@@ -102,27 +103,40 @@ async def main() -> int:
     db.ensure_connected = lambda: _ret(None)
 
     found = await db.find_by_id(42, rows=True)
-    check(len(session.batches) == 2, f"find_by_id(rows=True) uses 2 run_many batches across 26 tables ({len(session.batches)})")
-    check(len(session.batches[0]) == 26 and len(session.batches[1]) == 2,
-          f"second batch fetches SELECT * only for the 2 matching tables ({len(session.batches[1])})")
-    check(found.rows == 2 and [t.name for t in found.tables if t.name.startswith("t_")] == ["t_02", "t_17"],
-          f"find_by_id(rows=True) returns exact matching tables and rows ({found.rows})")
-    check(found.tables[0].columns == ["guild_id", "user_id", "val"] and found.tables[0].rows == [(1, 42, 99)],
-          "find_by_id(rows=True) preserves column order and row tuples")
+    check(
+        len(session.batches) == 2,
+        f"find_by_id(rows=True) uses 2 run_many batches across 26 tables ({len(session.batches)})",
+    )
+    check(
+        len(session.batches[0]) == 26 and len(session.batches[1]) == 2,
+        f"second batch fetches SELECT * only for the 2 matching tables ({len(session.batches[1])})",
+    )
+    check(
+        found.rows == 2 and [t.name for t in found.tables if t.name.startswith("t_")] == ["t_02", "t_17"],
+        f"find_by_id(rows=True) returns exact matching tables and rows ({found.rows})",
+    )
+    check(
+        found.tables[0].columns == ["guild_id", "user_id", "val"] and found.tables[0].rows == [(1, 42, 99)],
+        "find_by_id(rows=True) preserves column order and row tuples",
+    )
 
     # Empty ID export skips the second batch completely.
     session2 = FakeSession(make_tables())
     db.db_session = FakeLock(db, session2)
     empty_found = await db.find_by_id(12345, rows=True)
-    check(empty_found.empty and len(session2.batches) == 1,
-          f"find_by_id(rows=True) with 0 hits uses only 1 run_many batch ({len(session2.batches)})")
+    check(
+        empty_found.empty and len(session2.batches) == 1,
+        f"find_by_id(rows=True) with 0 hits uses only 1 run_many batch ({len(session2.batches)})",
+    )
 
     # delete_by_id counts in 1 batch and deletes only matching tables in 1 batch.
     session3 = FakeSession(make_tables())
     db.db_session = FakeLock(db, session3)
     deleted = await db.delete_by_id(42)
-    check(len(session3.batches) == 2 and len(session3.batches[0]) == 26 and len(session3.batches[1]) == 2,
-          f"delete_by_id uses 2 batches and deletes only the 2 matching tables ({len(session3.batches[1])})")
+    check(
+        len(session3.batches) == 2 and len(session3.batches[0]) == 26 and len(session3.batches[1]) == 2,
+        f"delete_by_id uses 2 batches and deletes only the 2 matching tables ({len(session3.batches[1])})",
+    )
     check(deleted.removed == {"t_02": 1, "t_17": 1}, f"delete_by_id removed counts accurate ({deleted.removed})")
 
     if FAILS:

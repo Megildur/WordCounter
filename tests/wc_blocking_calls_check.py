@@ -3,15 +3,60 @@ r"""Checks that no `async def` in WordCounter's runtime code (everything tracked
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_blocking_calls_check.py
 """
+
 import ast
 import pathlib
 import subprocess
 import sys
 
 FAILS = []
-BLOCKING = {"open", "time.sleep", "json.load", "json.dump", "os.listdir", "os.scandir", "os.walk", "os.stat", "os.remove", "os.rename", "os.replace", "os.makedirs", "os.mkdir", "os.unlink", "os.path.exists", "os.path.isfile", "os.path.isdir", "os.path.getsize", "os.path.getmtime", "Image.open"}
-BLOCKING_PREFIXES = ("shutil.", "subprocess.", "urllib.request.", "requests.", "http.client.", "sqlite3.", "socket.create_connection")
-PATH_METHODS = {"read_text", "write_text", "read_bytes", "write_bytes", "iterdir", "glob", "rglob", "exists", "is_file", "is_dir", "mkdir", "unlink", "rmdir", "touch"}
+BLOCKING = {
+    "open",
+    "time.sleep",
+    "json.load",
+    "json.dump",
+    "os.listdir",
+    "os.scandir",
+    "os.walk",
+    "os.stat",
+    "os.remove",
+    "os.rename",
+    "os.replace",
+    "os.makedirs",
+    "os.mkdir",
+    "os.unlink",
+    "os.path.exists",
+    "os.path.isfile",
+    "os.path.isdir",
+    "os.path.getsize",
+    "os.path.getmtime",
+    "Image.open",
+}
+BLOCKING_PREFIXES = (
+    "shutil.",
+    "subprocess.",
+    "urllib.request.",
+    "requests.",
+    "http.client.",
+    "sqlite3.",
+    "socket.create_connection",
+)
+PATH_METHODS = {
+    "read_text",
+    "write_text",
+    "read_bytes",
+    "write_bytes",
+    "iterdir",
+    "glob",
+    "rglob",
+    "exists",
+    "is_file",
+    "is_dir",
+    "mkdir",
+    "unlink",
+    "rmdir",
+    "touch",
+}
 
 
 def check(cond, msg):
@@ -43,7 +88,13 @@ class Scan(ast.NodeVisitor):
         if name.endswith(("to_thread", "run_in_executor")):
             # Its arguments are what runs in the thread.
             return
-        if self.inside and (name in BLOCKING or name.startswith(BLOCKING_PREFIXES) or (isinstance(node.func, ast.Attribute) and node.func.attr in PATH_METHODS and not name.startswith("self."))):
+        if self.inside and (
+            name in BLOCKING
+            or name.startswith(BLOCKING_PREFIXES)
+            or (
+                isinstance(node.func, ast.Attribute) and node.func.attr in PATH_METHODS and not name.startswith("self.")
+            )
+        ):
             self.found.append(f"{self.where}:{node.lineno} {name}")
         self.generic_visit(node)
 
@@ -63,7 +114,10 @@ def main():
     check(len(runtime) > 30, f"the scan reads every tracked runtime file ({len(runtime)})")
     check(not found, f"no async def blocks the event loop directly ({found})")
     mutation = "import os, asyncio\nasync def bad():\n    names = os.listdir('cogs')\n    ok = await asyncio.to_thread(os.listdir, 'cogs')\n    def in_thread():\n        return open('x').read()\n"
-    check(scan(mutation, "mutation") == ["mutation:3 os.listdir"], "mutation: a listing on the loop is caught, one passed to to_thread or made in a nested sync def isn't")
+    check(
+        scan(mutation, "mutation") == ["mutation:3 os.listdir"],
+        "mutation: a listing on the loop is caught, one passed to to_thread or made in a nested sync def isn't",
+    )
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0
 

@@ -15,7 +15,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from cogs.utils.rules import TIMEFRAMES
 
 # The same filter as database.SHARING_SERVERS, written out so this module doesn't import the database layer.
-SHARING_SERVERS = "guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE name = 'contribute_global' AND value = '0')"
+SHARING_SERVERS = (
+    "guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE name = 'contribute_global' AND value = '0')"
+)
 
 # Words, messages, attachments and emojis: (per-channel table, its column, per-member table, its column, monthly column).
 METRICS: Dict[str, Tuple[str, str, str, str, str]] = {
@@ -46,6 +48,7 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 @dataclass(frozen=True)
 class Window:
     """Which rows a time frame reads: `kind` is all, days (low and high are YYYYMMDD) or months (YYYYMM), with a label for people and a note when the window had to be changed (rounded to whole months)."""
+
     kind: str
     low: int = 0
     high: int = 0
@@ -68,7 +71,7 @@ class Query:
 
     @property
     def keyword(self) -> Optional[str]:
-        return self.metric[len(KEYWORD_PREFIX):] if self.metric.startswith(KEYWORD_PREFIX) else None
+        return self.metric[len(KEYWORD_PREFIX) :] if self.metric.startswith(KEYWORD_PREFIX) else None
 
 
 @dataclass
@@ -83,7 +86,9 @@ class Result:
 
 
 def metric_label(metric: str) -> str:
-    return f"“{metric[len(KEYWORD_PREFIX):]}”" if metric.startswith(KEYWORD_PREFIX) else METRIC_LABELS.get(metric, metric)
+    return (
+        f"“{metric[len(KEYWORD_PREFIX) :]}”" if metric.startswith(KEYWORD_PREFIX) else METRIC_LABELS.get(metric, metric)
+    )
 
 
 def unit(metric: str, count: int) -> str:
@@ -116,7 +121,13 @@ def _months_back(year: int, month: int, back: int) -> Tuple[int, int]:
     return index // 12, index % 12 + 1
 
 
-def window(timeframe: str, utc_offset: int = 0, now: Optional[datetime] = None, start: Optional[date] = None, end: Optional[date] = None) -> Window:
+def window(
+    timeframe: str,
+    utc_offset: int = 0,
+    now: Optional[datetime] = None,
+    start: Optional[date] = None,
+    end: Optional[date] = None,
+) -> Window:
     """The rows a time frame reads, as of `now` in the server's time zone. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. Raises ValueError for a start in the future or an end before its start."""
     local = (now or datetime.now(timezone.utc)) + timedelta(minutes=utc_offset)
     today = local.date()
@@ -134,14 +145,25 @@ def window(timeframe: str, utc_offset: int = 0, now: Optional[datetime] = None, 
         if start >= today - timedelta(days=DAILY_DAYS - 1):
             return Window("days", day(start), day(end), label)
         widened = f"{calendar.month_abbr[start.month]} {start.year} – {calendar.month_abbr[end.month]} {end.year}"
-        return Window("months", start.year * 100 + start.month, end.year * 100 + end.month, widened, f"Counts older than {DAILY_DAYS} days are kept per month, so this covers whole months: {widened}.")
+        return Window(
+            "months",
+            start.year * 100 + start.month,
+            end.year * 100 + end.month,
+            widened,
+            f"Counts older than {DAILY_DAYS} days are kept per month, so this covers whole months: {widened}.",
+        )
     if timeframe == "today":
         return Window("days", day(today), day(today), "Today")
     if timeframe in ("7d", "30d"):
         days = 7 if timeframe == "7d" else 30
         return Window("days", day(today - timedelta(days=days - 1)), day(today), TIMEFRAMES[timeframe])
     if timeframe == "month":
-        return Window("months", today.year * 100 + today.month, today.year * 100 + today.month, f"{calendar.month_name[today.month]} {today.year}")
+        return Window(
+            "months",
+            today.year * 100 + today.month,
+            today.year * 100 + today.month,
+            f"{calendar.month_name[today.month]} {today.year}",
+        )
     if timeframe == "last_month":
         year, month = _months_back(today.year, today.month, 1)
         return Window("months", year * 100 + month, year * 100 + month, f"{calendar.month_name[month]} {year}")
@@ -168,17 +190,27 @@ def plan(query: Query, win: Window) -> Tuple[str, str, List[str], List[Any], boo
         if win.kind != "all":
             raise ValueError("Swears are kept as all-time totals only.")
         channel_table, channel_column, user_table, user_column = ALL_TIME_ONLY[query.metric]
-        table, column, has_channel = (channel_table, channel_column, True) if needs_channel else (user_table, user_column, False)
+        table, column, has_channel = (
+            (channel_table, channel_column, True) if needs_channel else (user_table, user_column, False)
+        )
     elif win.kind == "months":
-        table, column = ("monthly_user_keywords", "count") if keyword is not None else ("monthly_user_stats", METRICS[query.metric][4])
+        table, column = (
+            ("monthly_user_keywords", "count")
+            if keyword is not None
+            else ("monthly_user_stats", METRICS[query.metric][4])
+        )
         where.append("year * 100 + month BETWEEN ? AND ?")
         params += [win.low, win.high]
         has_channel = True
     elif keyword is not None:
-        table, column, has_channel = ("keyword_channel", "count", True) if needs_channel else ("keyword_user", "count", False)
+        table, column, has_channel = (
+            ("keyword_channel", "count", True) if needs_channel else ("keyword_user", "count", False)
+        )
     else:
         channel_table, channel_column, user_table, user_column, _ = METRICS[query.metric]
-        table, column, has_channel = (channel_table, channel_column, True) if needs_channel else (user_table, user_column, False)
+        table, column, has_channel = (
+            (channel_table, channel_column, True) if needs_channel else (user_table, user_column, False)
+        )
     if keyword is not None:
         where.append("keyword = ?")
         params.append(keyword)
@@ -198,10 +230,12 @@ def statements(query: Query, win: Window) -> List[Tuple[str, Tuple[Any, ...]]]:
     out = [(f"SELECT COALESCE(SUM({column}), 0) FROM `{table}` WHERE {clause}", tuple(params))]
     if query.view in ("members", "channels"):
         key = "user_id" if query.view == "members" else "channel_id"
-        out.append((
-            f"SELECT {key}, SUM({column}) AS amount FROM `{table}` WHERE {clause} GROUP BY {key} HAVING amount > 0 ORDER BY amount DESC, {key} DESC LIMIT {RANK_LIMIT}",
-            tuple(params),
-        ))
+        out.append(
+            (
+                f"SELECT {key}, SUM({column}) AS amount FROM `{table}` WHERE {clause} GROUP BY {key} HAVING amount > 0 ORDER BY amount DESC, {key} DESC LIMIT {RANK_LIMIT}",
+                tuple(params),
+            )
+        )
     return out
 
 
@@ -209,7 +243,10 @@ def global_statement(metric: str) -> Tuple[str, Tuple[Any, ...]]:
     """The SQL of a global lookup: how many sharing servers have the count, and its sum. A server shares unless it turned `contribute_global` off. A keyword is matched in any case, since each server keeps its own spelling."""
     sharing = SHARING_SERVERS
     if metric.startswith(KEYWORD_PREFIX):
-        return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM(count), 0) FROM keyword_user WHERE LOWER(keyword) = LOWER(?) AND {sharing}", (metric[len(KEYWORD_PREFIX):],)
+        return (
+            f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM(count), 0) FROM keyword_user WHERE LOWER(keyword) = LOWER(?) AND {sharing}",
+            (metric[len(KEYWORD_PREFIX) :],),
+        )
     _, _, user_table, user_column, _ = METRICS[metric]
     return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM({user_column}), 0) FROM `{user_table}` WHERE {sharing}", ()
 
@@ -246,9 +283,13 @@ async def run(db: Any, query: Query) -> Result:
         earliest = _value(outcomes[-1])
         if earliest and earliest > win.low:
             first = date(earliest // 10000, earliest // 100 % 100, earliest % 100)
-            result.note = (result.note + " " if result.note else "") + f"Day-by-day counts here start on {first:%B %d, %Y}, so earlier days aren't included."
+            result.note = (
+                result.note + " " if result.note else ""
+            ) + f"Day-by-day counts here start on {first:%B %d, %Y}, so earlier days aren't included."
         elif not earliest:
-            result.note = (result.note + " " if result.note else "") + "Day-by-day counts haven't started here yet; all-time and monthly counts have every message."
+            result.note = (
+                result.note + " " if result.note else ""
+            ) + "Day-by-day counts haven't started here yet; all-time and monthly counts have every message."
     return result
 
 
@@ -256,7 +297,9 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     result = Result(replace(query, view="total", channel_ids=(), user_id=None), Window("all"))
     notes = []
     if win.kind != "all" or query.channel_ids or query.user_id is not None or query.view != "total":
-        notes.append("Global numbers are all-time totals for every server, so the time frame, channel, member and ranking were left out.")
+        notes.append(
+            "Global numbers are all-time totals for every server, so the time frame, channel, member and ranking were left out."
+        )
     # Only A to Z are folded: the database's LOWER() leaves letters like ß alone where casefold() makes it ss, so a wider fold would give one keyword another's cached count.
     cache_key = KEYWORD_PREFIX + query.keyword.translate(_ASCII_LOWER) if query.keyword is not None else query.metric
     kept = _global_kept.get(cache_key)
@@ -283,9 +326,13 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     return result
 
 
-async def keyword_leaders(db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: Optional[int] = None) -> List[Tuple[str, List[Tuple[int, int]]]]:
+async def keyword_leaders(
+    db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: Optional[int] = None
+) -> List[Tuple[str, List[Tuple[int, int]]]]:
     """Every keyword's members, biggest first, for the leaderboard's keyword tab over any channels and time frame (or for one member, for the Keyword Counts menu): [(keyword, [(user_id, count)])] sorted by keyword."""
-    table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(win.kind, "keyword_channel" if channel_ids else "keyword_user")
+    table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
+        win.kind, "keyword_channel" if channel_ids else "keyword_user"
+    )
     where, params = ["guild_id = ?"], [guild_id]
     if win.kind == "days":
         where.append("day BETWEEN ? AND ?")
@@ -302,12 +349,22 @@ async def keyword_leaders(db: Any, guild_id: int, channel_ids: Sequence[int], wi
     await db.ensure_connected()
     await db.flush_activity()
     async with db.db_session:
-        (outcome,) = await db.db.run_many([(f"SELECT keyword, user_id, SUM(count) FROM `{table}` WHERE {' AND '.join(where)} GROUP BY keyword, user_id", tuple(params))])
+        (outcome,) = await db.db.run_many(
+            [
+                (
+                    f"SELECT keyword, user_id, SUM(count) FROM `{table}` WHERE {' AND '.join(where)} GROUP BY keyword, user_id",
+                    tuple(params),
+                )
+            ]
+        )
     per_keyword: Dict[str, Dict[int, int]] = {}
     for keyword, user_id, amount in outcome.rows:
         if amount and int(amount) > 0:
             per_keyword.setdefault(keyword, {})[int(user_id)] = int(amount)
-    return [(keyword, sorted(users.items(), key=lambda item: (item[1], item[0]), reverse=True)) for keyword, users in sorted(per_keyword.items())]
+    return [
+        (keyword, sorted(users.items(), key=lambda item: (item[1], item[0]), reverse=True))
+        for keyword, users in sorted(per_keyword.items())
+    ]
 
 
 def expand_channels(guild: Any, channel_id: Optional[int]) -> Tuple[Tuple[int, ...], str]:
@@ -317,5 +374,7 @@ def expand_channels(guild: Any, channel_id: Optional[int]) -> Tuple[Tuple[int, .
     channel = guild.get_channel(channel_id)
     children = getattr(channel, "channels", None)
     if children is not None:
-        return tuple(child.id for child in children) or (channel_id,), f"the {getattr(channel, 'name', 'category')} category"
+        return tuple(child.id for child in children) or (
+            channel_id,
+        ), f"the {getattr(channel, 'name', 'category')} category"
     return (channel_id,), f"<#{channel_id}>"

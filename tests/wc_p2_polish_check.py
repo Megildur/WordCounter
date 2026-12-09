@@ -95,13 +95,22 @@ async def test_dashboard_former_members() -> None:
     guild.get_member.return_value = None
 
     bot = MagicMock()
-    bot.get_user.side_effect = lambda uid: SimpleNamespace(display_name="BotUser", display_avatar=SimpleNamespace(with_size=lambda _: SimpleNamespace(url="https://cdn/a.png"))) if uid == 888 else None
+    bot.get_user.side_effect = lambda uid: (
+        SimpleNamespace(
+            display_name="BotUser",
+            display_avatar=SimpleNamespace(with_size=lambda _: SimpleNamespace(url="https://cdn/a.png")),
+        )
+        if uid == 888
+        else None
+    )
     assert dashboard.person(guild, 888, bot)["name"] == "BotUser"
     assert dashboard.person(guild, 999111, bot)["name"] == "CachedFormer"
     assert dashboard.person(guild, 777, bot)["name"] == "Former member"
 
     db = MagicMock()
-    db.get_leaderboard = AsyncMock(side_effect=lambda metric, gid, cid: [(999111, 50)] if metric == "words" else [(999111, 10)])
+    db.get_leaderboard = AsyncMock(
+        side_effect=lambda metric, gid, cid: [(999111, 50)] if metric == "words" else [(999111, 10)]
+    )
     db.get_member_totals_for_ids = AsyncMock(return_value=({999111: 50}, {999111: 10}))
     db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}))
     bot.db = db
@@ -138,7 +147,9 @@ async def test_dashboard_former_members() -> None:
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "7. Set up website logins." in readme and "8. Sync slash commands." in readme
-    assert (ROOT / "cogs" / "swear_jar.py").read_text(encoding="utf-8").count("safe_money(settings, record['amount'])") == 1
+    assert (ROOT / "cogs" / "swear_jar.py").read_text(encoding="utf-8").count(
+        "safe_money(settings, record['amount'])"
+    ) == 1
     print("PASS test_dashboard_former_members")
 
 

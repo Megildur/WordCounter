@@ -16,7 +16,8 @@ from cogs.utils.mysql import TABLE_OPTIONS
 WEB_SESSION_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS web_sessions (
         token_hash CHAR(64) PRIMARY KEY, user_id BIGINT NOT NULL, created BIGINT NOT NULL, expires BIGINT NOT NULL,
-        KEY idx_web_sessions_user (user_id), KEY idx_web_sessions_expires (expires))""" + TABLE_OPTIONS,
+        KEY idx_web_sessions_user (user_id), KEY idx_web_sessions_expires (expires))"""
+    + TABLE_OPTIONS,
 )
 
 log = logging.getLogger(__name__)
@@ -25,7 +26,9 @@ log = logging.getLogger(__name__)
 KEEP_NEWEST = """DELETE FROM web_sessions WHERE user_id = ? AND token_hash NOT IN (
     SELECT token_hash FROM (SELECT token_hash FROM web_sessions WHERE user_id = ? ORDER BY created DESC, token_hash LIMIT ?) AS newest)"""
 INSERT_SESSION = "INSERT INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, ?, ?, ?)"
-INSERT_SESSION_IF_MISSING = "INSERT IGNORE INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, ?, ?, ?)"
+INSERT_SESSION_IF_MISSING = (
+    "INSERT IGNORE INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, ?, ?, ?)"
+)
 
 # How long a session found in the table is trusted without asking again, and how long one found missing is remembered. A session can't come back, so a missing one is remembered longer.
 ALIVE_SECONDS = 30.0
@@ -85,7 +88,9 @@ class WebSessionQueries:
         await self.ensure_connected()
         epoch = self._web_epoch
         async with self.db_session:
-            cursor = await self.db.execute("SELECT user_id FROM web_sessions WHERE token_hash = ? AND expires > ?", (token_hash, int(time.time())))
+            cursor = await self.db.execute(
+                "SELECT user_id FROM web_sessions WHERE token_hash = ? AND expires > ?", (token_hash, int(time.time()))
+            )
             row = await cursor.fetchone()
         owner = int(row[0]) if row else None
         # A look-up that began before a revoke or a deletion and ended after it may have read the row just before it went, so its answer is used once and not kept.

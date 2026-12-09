@@ -62,7 +62,11 @@ async def health(request: web.Request) -> web.Response:
     discord_ready = bool(bot is not None and callable(getattr(bot, "is_ready", None)) and bot.is_ready())
     database = await request.app[HEALTH].database_ok(bot) if bot is not None else False
     ok = discord_ready and database
-    body = {"status": "ok" if ok else "degraded", "discord": "ready" if discord_ready else "starting", "database": "ok" if database else "error"}
+    body = {
+        "status": "ok" if ok else "degraded",
+        "discord": "ready" if discord_ready else "starting",
+        "database": "ok" if database else "error",
+    }
     return web.json_response(body, status=200 if ok else 503, headers={"Cache-Control": "no-store"})
 
 

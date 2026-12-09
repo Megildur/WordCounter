@@ -3,6 +3,7 @@
 Counts go in through the real measure (`rules.ServerRules.measure`) and `apply_activity`, and come out through `lookup.run`, on SQLite. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_lookup_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -29,17 +30,28 @@ def check(cond, msg):
 
 def windows():
     check(L.window("today", 0, NOW) == L.Window("days", 20261208, 20261208, "Today"), "today")
-    check(L.window("today", -360, datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)).low == 20261207, "today in a time zone behind UTC")
-    check(L.window("7d", 0, NOW).low == 20261202 and L.window("30d", 0, NOW).low == 20261109, "7 and 30 days count today")
+    check(
+        L.window("today", -360, datetime(2026, 12, 8, 5, 0, tzinfo=timezone.utc)).low == 20261207,
+        "today in a time zone behind UTC",
+    )
+    check(
+        L.window("7d", 0, NOW).low == 20261202 and L.window("30d", 0, NOW).low == 20261109, "7 and 30 days count today"
+    )
     check((L.window("month", 0, NOW).kind, L.window("month", 0, NOW).low) == ("months", 202612), "this month")
     jan = datetime(2027, 1, 3, tzinfo=timezone.utc)
     check(L.window("last_month", 0, jan).low == 202612, "last month across a new year")
     check((L.window("year", 0, NOW).low, L.window("year", 0, NOW).high) == (202601, 202612), "this year")
     check(L.window("all", 0, NOW).kind == "all", "all time")
     recent = L.window("all", 0, NOW, date(2026, 11, 1), date(2026, 11, 30))
-    check(recent.kind == "days" and (recent.low, recent.high) == (20261101, 20261130) and not recent.note, "a recent custom window reads days")
+    check(
+        recent.kind == "days" and (recent.low, recent.high) == (20261101, 20261130) and not recent.note,
+        "a recent custom window reads days",
+    )
     old = L.window("all", 0, NOW, date(2026, 3, 15), date(2026, 5, 2))
-    check(old.kind == "months" and (old.low, old.high) == (202603, 202605) and "whole months" in old.note, "an old custom window is widened to months and says so")
+    check(
+        old.kind == "months" and (old.low, old.high) == (202603, 202605) and "whole months" in old.note,
+        "an old custom window is widened to months and says so",
+    )
     try:
         L.window("all", 0, NOW, date(2026, 5, 2), date(2026, 3, 1))
         check(False, "an end before the start is refused")
@@ -56,14 +68,22 @@ def windows():
 def tables():
     def table(query, win):
         return L.plan(query, win)[0]
+
     all_time, days, months = L.Window("all"), L.Window("days", 1, 2), L.Window("months", 1, 2)
     q = L.Query(1)
     check(table(q, all_time) == "server", "words, server, all time: the member totals")
     check(table(L.Query(1, channel_ids=(5,)), all_time) == "counters", "words in a channel: the channel table")
     check(table(L.Query(1, view="channels"), all_time) == "counters", "a channel ranking needs the channel table")
-    check(table(L.Query(1, "kw:bruh"), all_time) == "keyword_user" and table(L.Query(1, "kw:bruh", (5,)), all_time) == "keyword_channel", "keywords all time")
+    check(
+        table(L.Query(1, "kw:bruh"), all_time) == "keyword_user"
+        and table(L.Query(1, "kw:bruh", (5,)), all_time) == "keyword_channel",
+        "keywords all time",
+    )
     check(table(q, days) == "daily_counts" and table(L.Query(1, "kw:bruh"), days) == "daily_keywords", "days")
-    check(table(q, months) == "monthly_user_stats" and L.plan(L.Query(1, "emojis"), months)[1] == "emojis", "months read the metric's column")
+    check(
+        table(q, months) == "monthly_user_stats" and L.plan(L.Query(1, "emojis"), months)[1] == "emojis",
+        "months read the metric's column",
+    )
     check(table(L.Query(1, "swears"), all_time) == "swears_users", "swears all time")
     try:
         L.plan(L.Query(1, "swears"), days)
@@ -71,16 +91,23 @@ def tables():
     except ValueError:
         check(True, "swears refuse a time frame")
     sql = L.statements(L.Query(1, "kw:bruh", (5, 6), 7, view="members"), all_time)
-    check(len(sql) == 2 and "channel_id IN (?, ?)" in sql[0][0] and sql[0][1] == (1, "bruh", 5, 6, 7), f"filters become parameters ({sql[0]})")
+    check(
+        len(sql) == 2 and "channel_id IN (?, ?)" in sql[0][0] and sql[0][1] == (1, "bruh", 5, 6, 7),
+        f"filters become parameters ({sql[0]})",
+    )
     check("bruh" not in sql[0][0], "a keyword is never written into the SQL")
 
 
 def guild(channels):
     """A guild with channels and a category, enough for expand_channels and channel_family."""
-    category = types.SimpleNamespace(id=50, name="Chat", channels=[types.SimpleNamespace(id=5), types.SimpleNamespace(id=6)])
+    category = types.SimpleNamespace(
+        id=50, name="Chat", channels=[types.SimpleNamespace(id=5), types.SimpleNamespace(id=6)]
+    )
     by_id = {50: category, **{cid: types.SimpleNamespace(id=cid, category_id=50) for cid in channels}}
     return types.SimpleNamespace(
-        id=1, name="Guild", threads=[],
+        id=1,
+        name="Guild",
+        threads=[],
         get_channel=lambda cid: by_id.get(cid),
         get_channel_or_thread=lambda cid: by_id.get(cid),
         get_member=lambda uid: None,
@@ -95,8 +122,16 @@ async def counted(db, guild_id, rules, text, channel_id, user_id, tracked=True):
     if stats is None:
         return
     await db.apply_activity(
-        guild_id, user_id, channel_id, when.year, when.month,
-        words=stats.words, messages=stats.messages, attachments=stats.attachments, emojis=stats.emojis, keywords=stats.keywords,
+        guild_id,
+        user_id,
+        channel_id,
+        when.year,
+        when.month,
+        words=stats.words,
+        messages=stats.messages,
+        attachments=stats.attachments,
+        emojis=stats.emojis,
+        keywords=stats.keywords,
         day=R.day_number(when, rules.settings.utc_offset),
     )
 
@@ -109,7 +144,10 @@ async def end_to_end():
     await db.apply_preset(1, "keywords_only")
     await db.save_settings(1, {}, command_channels=[9])
     rules = await db.get_rules(1)
-    check(rules.keyword("bruh").channel_mode == "everywhere" and not rules.settings.track_words, "preset: keyword everywhere, nothing else")
+    check(
+        rules.keyword("bruh").channel_mode == "everywhere" and not rules.settings.track_words,
+        "preset: keyword everywhere, nothing else",
+    )
     await counted(db, 1, rules, "bruh bruh hello", 5, 100, tracked=False)
     await counted(db, 1, rules, "BRUH", 6, 101, tracked=False)
     await counted(db, 1, rules, "no keyword here", 6, 101, tracked=False)
@@ -121,9 +159,15 @@ async def end_to_end():
         return L.Query(1, "kw:bruh", **kw)
 
     result = await L.run(db, query(channel_ids=(5,)))
-    check(result.total == 2 and result.servers == 0 and not result.refused, f"one keyword in one channel the server doesn't otherwise count: {result.total}")
+    check(
+        result.total == 2 and result.servers == 0 and not result.refused,
+        f"one keyword in one channel the server doesn't otherwise count: {result.total}",
+    )
     check((await L.run(db, query())).total == 4, "the whole server")
-    check((await L.run(db, query(channel_ids=L.expand_channels(guild([5, 6]), 50)[0]))).total == 3, "a category is every channel in it")
+    check(
+        (await L.run(db, query(channel_ids=L.expand_channels(guild([5, 6]), 50)[0]))).total == 3,
+        "a category is every channel in it",
+    )
     check((await L.run(db, query(user_id=101))).total == 1, "one member")
     ranked = await L.run(db, query(view="members"))
     check(ranked.rows == [(100, 3), (101, 1)], f"top members ({ranked.rows})")
@@ -137,26 +181,43 @@ async def end_to_end():
 
     # Global: a server alone is under the five-server floor, so the keyword's global count stays private.
     globally = await L.run(db, query(scope="global", channel_ids=(5,)))
-    check(globally.refused and globally.total == 0 and "time frame, channel" in globally.note, "a keyword's global count needs five servers, and a global lookup says what it left out")
+    check(
+        globally.refused and globally.total == 0 and "time frame, channel" in globally.note,
+        "a keyword's global count needs five servers, and a global lookup says what it left out",
+    )
     for other in (2, 3, 4, 5):
         conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, 'bruh', 10)", (other,))
     L._global_kept.clear()
     check((await L.run(db, query(scope="global"))).total == 44, "five sharing servers: the global count shows")
     # Global keyword lookups share one case-insensitive cache entry and the cache stays bounded.
-    check((await L.run(db, L.Query(1, "kw:BRUH", scope="global"))).total == 44 and len(L._global_kept) == 1, "case variants of a global keyword lookup share one cache entry")
+    check(
+        (await L.run(db, L.Query(1, "kw:BRUH", scope="global"))).total == 44 and len(L._global_kept) == 1,
+        "case variants of a global keyword lookup share one cache entry",
+    )
     # The database's LOWER() keeps ß as it is, so "straße" and "STRASSE" are two keywords there and must not share a cached count.
     await L.run(db, L.Query(1, "kw:STRASSE", scope="global"))
     await L.run(db, L.Query(1, "kw:straße", scope="global"))
-    check(len(L._global_kept) == 3, f"a keyword with ß and one with ss keep their own global counts ({list(L._global_kept)})")
+    check(
+        len(L._global_kept) == 3,
+        f"a keyword with ß and one with ss keep their own global counts ({list(L._global_kept)})",
+    )
     for idx in range(L.MAX_GLOBAL_KEPT + 20):
         L._global_kept[f"kw:w{idx}"] = (0.0, 0, 0)
     await L.run(db, L.Query(1, "kw:overflow_probe", scope="global"))
-    check(len(L._global_kept) <= L.MAX_GLOBAL_KEPT, f"the global lookup cache is bounded ({len(L._global_kept)} <= {L.MAX_GLOBAL_KEPT})")
+    check(
+        len(L._global_kept) <= L.MAX_GLOBAL_KEPT,
+        f"the global lookup cache is bounded ({len(L._global_kept)} <= {L.MAX_GLOBAL_KEPT})",
+    )
     L._global_kept.clear()
-    check(not (await L.run(db, query(scope="global"))).refused, "the shared count is kept in memory before a server stops sharing")
+    check(
+        not (await L.run(db, query(scope="global"))).refused,
+        "the shared count is kept in memory before a server stops sharing",
+    )
     await db.save_settings(5, {"contribute_global": False})
     hidden = await L.run(db, query(scope="global"))
-    check(hidden.refused and hidden.servers == 4, "a server that doesn't share is left out (and the floor applies again)")
+    check(
+        hidden.refused and hidden.servers == 4, "a server that doesn't share is left out (and the floor applies again)"
+    )
     conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (5, 1, 1000), (2, 1, 7)")
     db._totals_kept = None
     _, global_words = await db.get_global_totals()
@@ -168,23 +229,40 @@ async def end_to_end():
     def interaction(channel_id, manager=False):
         channel = types.SimpleNamespace(id=channel_id, category_id=50)
         return types.SimpleNamespace(
-            guild=guild([5, 6, 9]), channel=channel,
+            guild=guild([5, 6, 9]),
+            channel=channel,
             user=types.SimpleNamespace(guild_permissions=types.SimpleNamespace(manage_guild=manager)),
         )
+
     private, why = await UI.reply_privately(bot, interaction(5))
     check(private and "<#9>" in why, "outside the command channels the answer is private and points to them")
     check(await UI.reply_privately(bot, interaction(9)) == (False, ""), "in the command channel it is public")
     check(await UI.reply_privately(bot, interaction(5, manager=True)) == (False, ""), "staff are never confined")
     check((await UI.reply_privately(bot, interaction(9), True))[0], "asking for private still works")
     await db.save_settings(1, {"private_replies": True}, command_channels=[])
-    check((await UI.reply_privately(bot, interaction(5)))[0] and not (await UI.reply_privately(bot, interaction(5), False))[0], "the private setting is the default, and a person can still choose public")
+    check(
+        (await UI.reply_privately(bot, interaction(5)))[0]
+        and not (await UI.reply_privately(bot, interaction(5), False))[0],
+        "the private setting is the default, and a person can still choose public",
+    )
 
     # What was typed.
     rules = await db.get_rules(1)
-    check(C.resolve_metric(rules, "BRUH") == "kw:bruh" and C.resolve_metric(rules, "Words") == "words" and C.resolve_metric(rules, "kw:bruh") == "kw:bruh", "metrics and keywords in any case")
-    check(C.resolve_metric(rules, "kw:nope") is None and C.resolve_metric(rules, "nope") is None, "untracked words are refused")
+    check(
+        C.resolve_metric(rules, "BRUH") == "kw:bruh"
+        and C.resolve_metric(rules, "Words") == "words"
+        and C.resolve_metric(rules, "kw:bruh") == "kw:bruh",
+        "metrics and keywords in any case",
+    )
+    check(
+        C.resolve_metric(rules, "kw:nope") is None and C.resolve_metric(rules, "nope") is None,
+        "untracked words are refused",
+    )
     words = C.message_words("Bruh, bruh! check https://x.y (lol) " + " ".join(f"w{i}" for i in range(40)))
-    check(words[:3] == ["Bruh", "check", "lol"] and len(words) == 25, f"Track a Word offers each word once, cleaned, without links, 25 at most ({words[:4]})")
+    check(
+        words[:3] == ["Bruh", "check", "lol"] and len(words) == 25,
+        f"Track a Word offers each word once, cleaned, without links, 25 at most ({words[:4]})",
+    )
 
 
 async def main():

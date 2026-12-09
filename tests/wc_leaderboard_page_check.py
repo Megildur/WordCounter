@@ -2,6 +2,7 @@
 
 It records the statements the real method sends, then runs them against SQLite tables full of ties, page by page, and checks that every member shows exactly once and in the same order as the whole list sorted the same way. It also checks that the order names user_id, since SQLite happens to keep ties in insert order where MySQL promises nothing.
 """
+
 import asyncio
 import os
 import sqlite3
@@ -23,7 +24,9 @@ def check(cond, msg):
 
 SQL = sqlite3.connect(":memory:")
 SQL.execute("CREATE TABLE server (guild_id INTEGER, user_id INTEGER, count INTEGER, PRIMARY KEY (guild_id, user_id))")
-SQL.execute("CREATE TABLE counters (guild_id INTEGER, user_id INTEGER, channel_id INTEGER, count INTEGER, PRIMARY KEY (guild_id, user_id, channel_id))")
+SQL.execute(
+    "CREATE TABLE counters (guild_id INTEGER, user_id INTEGER, channel_id INTEGER, count INTEGER, PRIMARY KEY (guild_id, user_id, channel_id))"
+)
 # 57 members: most on a handful of equal counts, inserted in a scrambled order.
 MEMBERS = [(7, (u * 37) % 101 + 1000, [5, 5, 5, 3, 3, 1, 1, 1, 1, 9][u % 10]) for u in range(57)]
 SQL.executemany("INSERT INTO server VALUES (?, ?, ?)", MEMBERS)
@@ -77,11 +80,16 @@ async def main() -> int:
             page += 1
         ids = [uid for uid, _ in seen]
         whole = sorted(((uid, n) for _, uid, n in MEMBERS), key=lambda r: (-r[1], -r[0]))
-        check(total == len(MEMBERS) and len(ids) == len(set(ids)) == len(MEMBERS),
-              f"{label}: every member shows exactly once over {page} pages ({len(ids)} shown, {len(set(ids))} distinct, total {total})")
+        check(
+            total == len(MEMBERS) and len(ids) == len(set(ids)) == len(MEMBERS),
+            f"{label}: every member shows exactly once over {page} pages ({len(ids)} shown, {len(set(ids))} distinct, total {total})",
+        )
         check(seen == whole, f"{label}: pages follow one total order, biggest count first and then user ID")
         orders = [sql.split("ORDER BY", 1)[1] for sql in lock.session.sent if "ORDER BY" in sql]
-        check(orders and all("user_id" in order for order in orders), f"{label}: the page query breaks ties by user_id ({orders[:1]})")
+        check(
+            orders and all("user_id" in order for order in orders),
+            f"{label}: the page query breaks ties by user_id ({orders[:1]})",
+        )
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")
         return 1

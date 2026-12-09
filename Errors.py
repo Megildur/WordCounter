@@ -15,7 +15,14 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import ActionRow, Container, LayoutView, Modal, Separator, TextDisplay
 from discord.ui.view import BaseView
-from cogs.utils.components import ERROR_COLOR, NEUTRAL_COLOR, AuthorOnlyView, error_view, is_member_timed_out, make_button
+from cogs.utils.components import (
+    ERROR_COLOR,
+    NEUTRAL_COLOR,
+    AuthorOnlyView,
+    error_view,
+    is_member_timed_out,
+    make_button,
+)
 from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 
@@ -32,7 +39,11 @@ class TracebackView(LayoutView):
         if file is None:
             container.add_item(TextDisplay(f"### Full traceback\n```py\n{traceback_str}\n```"))
         else:
-            container.add_item(TextDisplay(f"### Full traceback\nThe end of it is below. The whole thing is attached.\n```py\n{traceback_str[-1800:]}\n```"))
+            container.add_item(
+                TextDisplay(
+                    f"### Full traceback\nThe end of it is below. The whole thing is attached.\n```py\n{traceback_str[-1800:]}\n```"
+                )
+            )
             container.add_item(discord.ui.File(file))
         self.add_item(container)
         self.stop()
@@ -40,7 +51,15 @@ class TracebackView(LayoutView):
 
 class ErrorDisplayView(AuthorOnlyView):
     """The error message shown to the user, with a link to the support server and, when there is a traceback, a button that sends it privately. Only the person who hit the error can press it."""
-    def __init__(self, title: str, description: str, traceback_str: str = "", author_id: Optional[int] = None, reference: str = "") -> None:
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        traceback_str: str = "",
+        author_id: Optional[int] = None,
+        reference: str = "",
+    ) -> None:
         super().__init__(
             author_id=author_id,
             denied_message="Only the person who hit this error can see the traceback.",
@@ -63,7 +82,9 @@ class ErrorDisplayView(AuthorOnlyView):
     async def _on_show_traceback(self, interaction: discord.Interaction) -> None:
         if not await can_see_details(interaction):
             await interaction.response.send_message(
-                view=error_view("Only WordCounter's owner or an active administrator in an owner server can view tracebacks."),
+                view=error_view(
+                    "Only WordCounter's owner or an active administrator in an owner server can view tracebacks."
+                ),
                 ephemeral=True,
             )
             return
@@ -114,7 +135,11 @@ def format_error_details(error: BaseException, detailed: bool = False) -> Tuple[
     if isinstance(error, app_commands.CommandOnCooldown):
         return "Slow down", f"Try again in {error.retry_after:.1f}s.", full_traceback
     if isinstance(error, app_commands.CheckFailure):
-        return "Can't use that here", "This command isn't available here, or you don't meet its requirements.", full_traceback
+        return (
+            "Can't use that here",
+            "This command isn't available here, or you don't meet its requirements.",
+            full_traceback,
+        )
     if isinstance(original, discord.HTTPException):
         if original.status == 403:
             description = "Discord blocked the request. The bot is probably missing a permission or is below a role it needs to manage."
@@ -131,7 +156,11 @@ def format_error_details(error: BaseException, detailed: bool = False) -> Tuple[
         return "Discord API error", description, full_traceback
 
     if not detailed:
-        return "Something went wrong", "That couldn't be finished. The details were saved so the developer can look into it.", full_traceback
+        return (
+            "Something went wrong",
+            "That couldn't be finished. The details were saved so the developer can look into it.",
+            full_traceback,
+        )
     details = str(original).strip() or "No details were given."
     return "Something went wrong", f"`{type(original).__name__}`: {details}", full_traceback
 
@@ -146,7 +175,9 @@ async def drop_thinking_message(interaction: discord.Interaction) -> None:
         log.debug("Could not check whether the answer was still the thinking message", exc_info=True)
 
 
-async def handle_interaction_error(interaction: discord.Interaction, error: BaseException, context_name: str = "Command") -> None:
+async def handle_interaction_error(
+    interaction: discord.Interaction, error: BaseException, context_name: str = "Command"
+) -> None:
     """Logs an interaction error with the command, user, server and channel, then shows the user an `ErrorDisplayView`. Slash commands, context menus, components and modals all end up here."""
     detailed = await can_see_details(interaction)
     title, description, full_traceback = format_error_details(error, detailed)
@@ -161,7 +192,9 @@ async def handle_interaction_error(interaction: discord.Interaction, error: Base
         command_name = context_name
     guild_info = f"'{interaction.guild.name}' ({interaction.guild_id})" if interaction.guild else "DMs"
     channel_name = getattr(interaction.channel, "name", None)
-    channel_info = f"#{channel_name} ({interaction.channel_id})" if channel_name else f"channel {interaction.channel_id}"
+    channel_info = (
+        f"#{channel_name} ({interaction.channel_id})" if channel_name else f"channel {interaction.channel_id}"
+    )
     expected = isinstance(
         error,
         (
@@ -174,12 +207,26 @@ async def handle_interaction_error(interaction: discord.Interaction, error: Base
     if expected:
         log.info(
             "Blocked [%s] %s '%s' by %s (%s) in %s, %s: %s",
-            reference, context_name, command_name, interaction.user, interaction.user.id, guild_info, channel_info, description,
+            reference,
+            context_name,
+            command_name,
+            interaction.user,
+            interaction.user.id,
+            guild_info,
+            channel_info,
+            description,
         )
     else:
         log.error(
             "Error [%s] in %s '%s' by %s (%s) in %s, %s:\n%s",
-            reference, context_name, command_name, interaction.user, interaction.user.id, guild_info, channel_info, full_traceback,
+            reference,
+            context_name,
+            command_name,
+            interaction.user,
+            interaction.user.id,
+            guild_info,
+            channel_info,
+            full_traceback,
         )
 
     original = getattr(error, "original", error)
@@ -213,7 +260,9 @@ class ErrorHandler(commands.Cog):
         # These hooks replace `on_error` on the BaseView and Modal classes themselves, so every view and modal reports through here unless it defines its own `on_error`. `cog_unload` puts the originals back.
         self._old_view_error = BaseView.on_error
 
-        async def view_on_error(view: BaseView, interaction: discord.Interaction, error: Exception, item: discord.ui.Item) -> None:
+        async def view_on_error(
+            view: BaseView, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+        ) -> None:
             item_name = getattr(item, "label", None) or getattr(item, "custom_id", None) or type(item).__name__
             await handle_interaction_error(interaction, error, f"component '{item_name}' in {type(view).__name__}")
 
@@ -222,7 +271,9 @@ class ErrorHandler(commands.Cog):
         self._old_modal_error = Modal.on_error
 
         async def modal_on_error(modal: Modal, interaction: discord.Interaction, error: Exception) -> None:
-            await handle_interaction_error(interaction, error, f"modal '{getattr(modal, 'title', None) or type(modal).__name__}'")
+            await handle_interaction_error(
+                interaction, error, f"modal '{getattr(modal, 'title', None) or type(modal).__name__}'"
+            )
 
         Modal.on_error = modal_on_error
 

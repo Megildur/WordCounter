@@ -3,6 +3,7 @@ r"""Checks for WordCounter OAuth/session hardening: STATE_COOKIE cleanup on all 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_oauth_hardening_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +32,10 @@ def check(cond: bool, msg: str) -> None:
 
 
 def drops_cookie(resp, name: str) -> bool:
-    return any(line.startswith(f"{name}=") and ("Max-Age=0" in line or "1970" in line) for line in resp.headers.getall("Set-Cookie", []))
+    return any(
+        line.startswith(f"{name}=") and ("Max-Age=0" in line or "1970" in line)
+        for line in resp.headers.getall("Set-Cookie", [])
+    )
 
 
 async def main() -> None:
@@ -39,9 +43,15 @@ async def main() -> None:
 
     # 1. SESSION_SECRET warnings
     with mock.patch.object(auth, "SESSION_SECRET_RAW", ""):
-        check(auth.secret_status() is not None and "derived from API_TOKEN" in auth.secret_status(), "warns when SESSION_SECRET is unset")
+        check(
+            auth.secret_status() is not None and "derived from API_TOKEN" in auth.secret_status(),
+            "warns when SESSION_SECRET is unset",
+        )
     with mock.patch.object(auth, "SESSION_SECRET_RAW", "too-short"):
-        check(auth.secret_status() is not None and "at least 32" in auth.secret_status(), "warns when SESSION_SECRET < 32 chars")
+        check(
+            auth.secret_status() is not None and "at least 32" in auth.secret_status(),
+            "warns when SESSION_SECRET < 32 chars",
+        )
     with mock.patch.object(auth, "SESSION_SECRET_RAW", "s" * 40):
         check(auth.secret_status() is None, "silent when SESSION_SECRET >= 32 chars")
 
@@ -57,12 +67,18 @@ async def main() -> None:
         old_cookie = auth.sign_session(user, sid)
         old_csrf = auth.csrf_token({**user, "sid": sid})
         old_sc, old_st = auth.new_state("/dashboard")
-    with mock.patch.object(auth, "SESSION_SECRET", new_secret), mock.patch.object(auth, "SESSION_SECRET_PREVIOUS", old_secret):
+    with (
+        mock.patch.object(auth, "SESSION_SECRET", new_secret),
+        mock.patch.object(auth, "SESSION_SECRET_PREVIOUS", old_secret),
+    ):
         check(auth.read_session(old_cookie) is not None, "rotation accepts previous session cookie")
         check(auth.check_csrf({**user, "sid": sid}, old_csrf), "rotation accepts previous CSRF token")
         check(auth.check_state(old_st, old_sc) == "/dashboard", "rotation accepts previous OAuth state")
     with mock.patch.object(auth, "SESSION_SECRET", new_secret), mock.patch.object(auth, "SESSION_SECRET_PREVIOUS", ""):
-        check(auth.read_session(old_cookie) is None and not auth.check_csrf({**user, "sid": sid}, old_csrf), "dropping previous secret invalidates old tokens")
+        check(
+            auth.read_session(old_cookie) is None and not auth.check_csrf({**user, "sid": sid}, old_csrf),
+            "dropping previous secret invalidates old tokens",
+        )
 
     # 3. Server-side state TTL + tamper rejection + PKCE
     t0 = 1_700_000_000.0
@@ -91,7 +107,11 @@ async def main() -> None:
         forget_web_servers=mock.MagicMock(),
     )
     bot = types.SimpleNamespace(
-        db=db, guilds=[], blacklisted=set(), application_id=123456, user=types.SimpleNamespace(id=123456),
+        db=db,
+        guilds=[],
+        blacklisted=set(),
+        application_id=123456,
+        user=types.SimpleNamespace(id=123456),
         tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
     )
     app = wc_web.create_app(bot)
@@ -104,12 +124,23 @@ async def main() -> None:
             sc_val = sc.split("=", 1)[1].split(";")[0].strip('"')
             st_val = loc_q["state"][0]
             verifier = auth.state_verifier(sc_val)
-            check(loc_q.get("code_challenge") == [auth.pkce_challenge(verifier)] and loc_q.get("code_challenge_method") == ["S256"], "/login sends PKCE S256 challenge")
+            check(
+                loc_q.get("code_challenge") == [auth.pkce_challenge(verifier)]
+                and loc_q.get("code_challenge_method") == ["S256"],
+                "/login sends PKCE S256 challenge",
+            )
 
             # Consent retry preserves STATE_COOKIE & PKCE
-            r = await client.get(f"/callback?error=consent_required&state={st_val}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False)
+            r = await client.get(
+                f"/callback?error=consent_required&state={st_val}",
+                headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                allow_redirects=False,
+            )
             rq = parse_qs(urlsplit(r.headers["Location"]).query)
-            check(not drops_cookie(r, auth.STATE_COOKIE) and rq.get("code_challenge") == [auth.pkce_challenge(verifier)], "consent retry preserves STATE_COOKIE and PKCE challenge")
+            check(
+                not drops_cookie(r, auth.STATE_COOKIE) and rq.get("code_challenge") == [auth.pkce_challenge(verifier)],
+                "consent retry preserves STATE_COOKIE and PKCE challenge",
+            )
 
             # Every terminal error exit deletes STATE_COOKIE
             for qs, expected_msg in (
@@ -118,33 +149,68 @@ async def main() -> None:
                 (f"state={st_val}", "oauth_failed"),
                 ("code=abc&state=bad", "oauth_expired"),
             ):
-                r = await client.get(f"/callback?{qs}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False)
-                check(expected_msg in r.headers["Location"] and drops_cookie(r, auth.STATE_COOKIE), f"error exit {expected_msg} drops STATE_COOKIE")
+                r = await client.get(
+                    f"/callback?{qs}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False
+                )
+                check(
+                    expected_msg in r.headers["Location"] and drops_cookie(r, auth.STATE_COOKIE),
+                    f"error exit {expected_msg} drops STATE_COOKIE",
+                )
 
             # fetch_login failure drops STATE_COOKIE & receives code_verifier
             seen_v = []
+
             async def fail_login(code, cid, banned=(), code_verifier=None):
                 seen_v.append(code_verifier)
                 return None, None
+
             with mock.patch.object(auth, "fetch_login", fail_login):
-                r = await client.get(f"/callback?code=abc&state={st_val}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False)
-            check(seen_v == [verifier] and drops_cookie(r, auth.STATE_COOKIE), "fetch_login receives PKCE code_verifier and failure drops STATE_COOKIE")
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
+            check(
+                seen_v == [verifier] and drops_cookie(r, auth.STATE_COOKIE),
+                "fetch_login receives PKCE code_verifier and failure drops STATE_COOKIE",
+            )
 
             # create_web_session error drops STATE_COOKIE
-            with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), []))), \
-                    mock.patch.object(db, "create_web_session", mock.AsyncMock(side_effect=RuntimeError("db down"))):
-                r = await client.get(f"/callback?code=abc&state={st_val}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False)
-            check(r.headers["Location"] == "/?msg=oauth_failed" and drops_cookie(r, auth.STATE_COOKIE), "create_web_session failure drops STATE_COOKIE")
+            with (
+                mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), []))),
+                mock.patch.object(db, "create_web_session", mock.AsyncMock(side_effect=RuntimeError("db down"))),
+            ):
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
+            check(
+                r.headers["Location"] == "/?msg=oauth_failed" and drops_cookie(r, auth.STATE_COOKIE),
+                "create_web_session failure drops STATE_COOKIE",
+            )
 
             # Mid-login blacklist TOCTOU: user banned while create_web_session is in flight -> session revoked, no SESSION_COOKIE, STATE_COOKIE dropped
             sessions_db.clear()
             revoked.clear()
+
             async def create_then_ban(th, uid, life):
                 sessions_db[th] = uid
                 bot.blacklisted.add(uid)
-            with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), [{"id": 1, "name": "S", "icon_url": None}]))), \
-                    mock.patch.object(db, "create_web_session", create_then_ban):
-                r = await client.get(f"/callback?code=abc&state={st_val}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False)
+
+            with (
+                mock.patch.object(
+                    auth,
+                    "fetch_login",
+                    mock.AsyncMock(return_value=(dict(user), [{"id": 1, "name": "S", "icon_url": None}])),
+                ),
+                mock.patch.object(db, "create_web_session", create_then_ban),
+            ):
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
             has_sess = any(l.startswith(f"{auth.SESSION_COOKIE}=") for l in r.headers.getall("Set-Cookie", []))
             check(
                 r.headers["Location"] == "/?msg=login_banned"
@@ -167,7 +233,10 @@ async def main() -> None:
                     headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}; {auth.SESSION_COOKIE}={other_cookie}"},
                     allow_redirects=False,
                 )
-            check(other_hash not in sessions_db and r.headers["Location"] == "/dashboard?msg=login_success", "switching accounts revokes previous browser session")
+            check(
+                other_hash not in sessions_db and r.headers["Location"] == "/dashboard?msg=login_success",
+                "switching accounts revokes previous browser session",
+            )
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

@@ -39,6 +39,8 @@ MYSQL_USER = _env("MYSQL_USER")
 # The password is read as it is, without trimming.
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
 MYSQL_DB = _env("MYSQL_DB", "wordcounter")
+
+
 def _parse_pool_max(raw: str) -> int:
     """Clamps MYSQL_POOL_MAX to 1..15, falling back to 8 when unset or not a plain integer."""
     try:
@@ -52,6 +54,8 @@ MYSQL_POOL_MAX = _parse_pool_max(_env("MYSQL_POOL_MAX"))
 # TLS for the MySQL connections: disabled (the default), required, verify_ca or verify_identity (runtime.build_ssl_context), with MYSQL_SSL_CA the CA file the last two check the server's certificate against (the system's CAs when it is empty).
 MYSQL_SSL_MODE = _env("MYSQL_SSL_MODE", "disabled").lower()
 MYSQL_SSL_CA = _env("MYSQL_SSL_CA")
+
+
 def _parse_flush_seconds(raw: str) -> float:
     """Reads ACTIVITY_FLUSH_SECONDS: a negative number counts as 0, and anything that isn't a finite number (`inf`, `nan`, text) falls back to 2."""
     try:
@@ -70,7 +74,9 @@ DISCORD_CLIENT_SECRET = _env("DISCORD_CLIENT_SECRET")
 # Signs login cookies, CSRF tokens and OAuth states via isolated HMAC subkeys (at least 32 random characters). SESSION_SECRET_PREVIOUS allows zero-downtime key rotation. Without SESSION_SECRET it falls back to a hash of API_TOKEN with a startup warning.
 SESSION_SECRET_RAW = _env("SESSION_SECRET")
 SESSION_SECRET_PREVIOUS = _env("SESSION_SECRET_PREVIOUS")
-SESSION_SECRET = SESSION_SECRET_RAW or (hashlib.sha256(f"wordcounter-session:{API_TOKEN}".encode()).hexdigest() if API_TOKEN else "")
+SESSION_SECRET = SESSION_SECRET_RAW or (
+    hashlib.sha256(f"wordcounter-session:{API_TOKEN}".encode()).hexdigest() if API_TOKEN else ""
+)
 
 DEFAULT_CLIENT_ID = 1551875701748277299
 INVITE_PERMISSIONS = 277295131712

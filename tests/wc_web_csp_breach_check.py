@@ -3,6 +3,7 @@ r"""Checks for WordCounter zero-JS CSP parity and BREACH compression protection 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_csp_breach_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -55,7 +56,11 @@ async def main() -> None:
     for path in sorted(Path("web/templates").glob("*.html")):
         text = path.read_text(encoding="utf-8")
         tags = re.findall(r"<script\b[^>]*>.*?</script>", text, flags=re.IGNORECASE | re.DOTALL)
-        allowed = ['<script src="/static/js/dashboard.js?v={{ script_version }}" defer></script>'] if path.name == "server_base.html" else []
+        allowed = (
+            ['<script src="/static/js/dashboard.js?v={{ script_version }}" defer></script>']
+            if path.name == "server_base.html"
+            else []
+        )
         check(tags == allowed, f"{path.name}: script tags are exactly {allowed or 'none'}")
         check(not re.findall(r"\bon[a-z]+\s*=", text, flags=re.IGNORECASE), f"{path.name}: zero inline on*= handlers")
 
@@ -69,7 +74,10 @@ async def main() -> None:
         resp = await client.get("/privacy", headers={"Accept-Encoding": "gzip"})
         csp = resp.headers.get("Content-Security-Policy", "")
         check(
-            "script-src 'none'" in csp and "object-src 'none'" in csp and "connect-src 'self'" in csp and "default-src 'self'" in csp,
+            "script-src 'none'" in csp
+            and "object-src 'none'" in csp
+            and "connect-src 'self'" in csp
+            and "default-src 'self'" in csp,
             f"WordCounter enforces strict zero-JS CSP ({csp})",
         )
         check(resp.headers.get("Content-Encoding") == "gzip", "public unauthenticated HTML still compresses")

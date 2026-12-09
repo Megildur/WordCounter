@@ -1,4 +1,5 @@
 """Regression checks for WordCounter SectionMenu & ButtonPaginator steady custom_ids, click serialization, and safe deferred/10062 edits."""
+
 import asyncio
 import sys
 from pathlib import Path
@@ -26,7 +27,9 @@ class _FakeResponse:
 
     async def defer(self) -> None:
         if self._fail_defer_10062:
-            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), {"code": 10062, "message": "Unknown interaction"})
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), {"code": 10062, "message": "Unknown interaction"}
+            )
         self._done = True
         self.deferred += 1
 
@@ -56,7 +59,9 @@ class _FakeInteraction:
 
     async def edit_original_response(self, **kwargs) -> None:
         if self._fail_edit_10062:
-            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), {"code": 10062, "message": "Unknown interaction"})
+            raise discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), {"code": 10062, "message": "Unknown interaction"}
+            )
         self.edits += 1
 
 
@@ -96,9 +101,7 @@ class _DemoMenu(SectionMenu):
 def _custom_ids(view: discord.ui.LayoutView) -> list[str]:
     view.to_components()
     return [
-        item.custom_id
-        for item in view.walk_children()
-        if item.is_dispatchable() and getattr(item, "custom_id", None)
+        item.custom_id for item in view.walk_children() if item.is_dispatchable() and getattr(item, "custom_id", None)
     ]
 
 
@@ -176,7 +179,9 @@ async def main() -> None:
         failures.append(f"ButtonPaginator.update_page raised on already-deferred interaction: {exc!r}")
     else:
         if deferred_inter.edits != 1:
-            failures.append(f"ButtonPaginator.update_page expected 1 edit_original_response, got {deferred_inter.edits}")
+            failures.append(
+                f"ButtonPaginator.update_page expected 1 edit_original_response, got {deferred_inter.edits}"
+            )
         else:
             print("PASS ButtonPaginator.update_page handles already-deferred interaction")
 

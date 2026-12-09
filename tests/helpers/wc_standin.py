@@ -1,4 +1,5 @@
 """Stand-ins the offline checks share for WordCounter's SessionPool and the locks WordCounterDatabase makes in __init__."""
+
 import asyncio
 import contextvars
 import weakref

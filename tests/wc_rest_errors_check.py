@@ -5,6 +5,7 @@ discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrap
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rest_errors_check.py
 """
+
 import ast
 import asyncio
 import errno
@@ -43,10 +44,19 @@ def interaction(error, done=False):
         return False
 
     return SimpleNamespace(
-        command=None, data={"name": "stats"}, guild=None, guild_id=None, channel=None, channel_id=5, type=discord.InteractionType.application_command,
-        user=SimpleNamespace(id=7, timed_out_until=None, is_timed_out=lambda: False), permissions=SimpleNamespace(administrator=False),
-        client=SimpleNamespace(is_owner=is_owner), response=SimpleNamespace(is_done=lambda: done, send_message=fail, autocomplete=fail),
-        followup=SimpleNamespace(send=fail), delete_original_response=fail,
+        command=None,
+        data={"name": "stats"},
+        guild=None,
+        guild_id=None,
+        channel=None,
+        channel_id=5,
+        type=discord.InteractionType.application_command,
+        user=SimpleNamespace(id=7, timed_out_until=None, is_timed_out=lambda: False),
+        permissions=SimpleNamespace(administrator=False),
+        client=SimpleNamespace(is_owner=is_owner),
+        response=SimpleNamespace(is_done=lambda: done, send_message=fail, autocomplete=fail),
+        followup=SimpleNamespace(send=fail),
+        delete_original_response=fail,
     )
 
 
@@ -59,7 +69,10 @@ async def reporter():
                 escaped = None
             except BaseException as caught:
                 escaped = caught
-            check(escaped is None and warned.called, f"the error reporter survives {type(error).__name__} while showing the error ({'follow-up' if done else 'first reply'}) and logs one warning")
+            check(
+                escaped is None and warned.called,
+                f"the error reporter survives {type(error).__name__} while showing the error ({'follow-up' if done else 'first reply'}) and logs one warning",
+            )
 
 
 async def gates():
@@ -85,18 +98,33 @@ async def stats_panel():
         raise aiohttp.ServerDisconnectedError()
 
     channel = SimpleNamespace(id=2, get_partial_message=lambda message_id: SimpleNamespace(edit=edit))
-    cog.bot = SimpleNamespace(get_guild=lambda gid: SimpleNamespace(id=1, unavailable=False), get_channel=lambda cid: channel, is_ready=lambda: True)
-    figures = P.Figures(*([0] * len(P.Figures.__dataclass_fields__))) if hasattr(P.Figures, "__dataclass_fields__") else SimpleNamespace()
-    with mock.patch.object(P, "panel_view", lambda *a: None), mock.patch.object(P.cards, "picture_file", lambda *a: None):
+    cog.bot = SimpleNamespace(
+        get_guild=lambda gid: SimpleNamespace(id=1, unavailable=False),
+        get_channel=lambda cid: channel,
+        is_ready=lambda: True,
+    )
+    figures = (
+        P.Figures(*([0] * len(P.Figures.__dataclass_fields__)))
+        if hasattr(P.Figures, "__dataclass_fields__")
+        else SimpleNamespace()
+    )
+    with (
+        mock.patch.object(P, "panel_view", lambda *a: None),
+        mock.patch.object(P.cards, "picture_file", lambda *a: None),
+    ):
         try:
             outcome = await cog.refresh((1, 2, 3), figures, b"")
         except BaseException as caught:
             outcome = caught
-    check(outcome is False and resilience.tracker("network").offline, f"a panel update that can't reach Discord stops the pass instead of raising, counted on the network's outage ({outcome!r})")
+    check(
+        outcome is False and resilience.tracker("network").offline,
+        f"a panel update that can't reach Discord stops the pass instead of raising, counted on the network's outage ({outcome!r})",
+    )
 
 
 async def dashboard_lookup():
     for error in NETWORK:
+
         async def fetch_member(user_id, error=error):
             raise error
 
@@ -108,13 +136,23 @@ async def dashboard_lookup():
             raised = None
         except BaseException as caught:
             raised = caught
-        check(isinstance(raised, web.HTTPServiceUnavailable), f"the dashboard's member lookup answers 503 for {type(error).__name__} ({type(raised).__name__})")
+        check(
+            isinstance(raised, web.HTTPServiceUnavailable),
+            f"the dashboard's member lookup answers 503 for {type(error).__name__} ({type(raised).__name__})",
+        )
 
 
 def widened():
     expected = {
-        "Errors.py": 1, "Server_log.py": 1, "cogs/utils/components.py": 2, "cogs/utils/blacklist.py": 1, "cogs/utils/expired.py": 1, "cogs/utils/startup.py": 1,
-        "cogs/swear_jar.py": 2, "cogs/stats_panel.py": 1, "cogs/analyze_chat.py": 5,
+        "Errors.py": 1,
+        "Server_log.py": 1,
+        "cogs/utils/components.py": 2,
+        "cogs/utils/blacklist.py": 1,
+        "cogs/utils/expired.py": 1,
+        "cogs/utils/startup.py": 1,
+        "cogs/swear_jar.py": 2,
+        "cogs/stats_panel.py": 1,
+        "cogs/analyze_chat.py": 5,
     }
     wrong = {}
     for name, count in expected.items():

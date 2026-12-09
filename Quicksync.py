@@ -41,7 +41,9 @@ class QuickSync(commands.Cog):
             log.exception("Quicksync failed")
             await status.edit(view=error_view("Sync failed. The error is in the log."))
             return
-        await status.edit(view=create_v2_view("Commands synced", f"Synced to {count} allowed server(s).", color=SUCCESS_COLOR))
+        await status.edit(
+            view=create_v2_view("Commands synced", f"Synced to {count} allowed server(s).", color=SUCCESS_COLOR)
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

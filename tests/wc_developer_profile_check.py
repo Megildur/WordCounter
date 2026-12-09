@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_developer_profile_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -38,7 +39,10 @@ async def main():
 
     bot = SimpleNamespace(fetch_user=fetch_user)
     found = SimpleNamespace(name="dev")
-    with mock.patch.object(D.time, "monotonic", lambda: clock[0]), mock.patch.dict(D._cache, {"user": None, "at": float("-inf"), "found": False}):
+    with (
+        mock.patch.object(D.time, "monotonic", lambda: clock[0]),
+        mock.patch.dict(D._cache, {"user": None, "at": float("-inf"), "found": False}),
+    ):
         answers.append(aiohttp.ClientConnectionError("no route"))
         first = await D._profile_user(bot)
         clock[0] += D.FAILURE_TTL - 1
@@ -46,7 +50,10 @@ async def main():
         clock[0] += 2
         answers.append(found)
         retried = await D._profile_user(bot)
-        check(first is None and early is None and retried is found and len(calls) == 2, f"a failed fetch is tried again after FAILURE_TTL ({D.FAILURE_TTL} s), not before ({len(calls)} fetches)")
+        check(
+            first is None and early is None and retried is found and len(calls) == 2,
+            f"a failed fetch is tried again after FAILURE_TTL ({D.FAILURE_TTL} s), not before ({len(calls)} fetches)",
+        )
 
         clock[0] += D.FAILURE_TTL + 1
         kept = await D._profile_user(bot)
@@ -58,7 +65,10 @@ async def main():
         clock[0] += D.FAILURE_TTL + 1
         answers.append(asyncio.TimeoutError())
         after_timeout = await D._profile_user(bot)
-        check(after_none is found and after_timeout is found and len(calls) == 4, f"a fetch that finds nobody or times out keeps the user found before and is tried again a minute later ({len(calls)} fetches)")
+        check(
+            after_none is found and after_timeout is found and len(calls) == 4,
+            f"a fetch that finds nobody or times out keeps the user found before and is tried again a minute later ({len(calls)} fetches)",
+        )
 
     check(D.FAILURE_TTL == 60 and D.PROFILE_TTL == 3600, "the failure wait is a minute and the profile is kept an hour")
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")

@@ -6,6 +6,7 @@ If one of them fails, MySQL runs none after it and the error is raised here; the
 
 The server takes a query of at most its max_allowed_packet (16 MB on the host), so no query or statement made here is bigger than MAX_BYTES: `many_rows` cuts its rows into statements that size, and `run_many` sends its statements in as many round trips as that takes.
 """
+
 import decimal
 import re
 from dataclasses import dataclass
@@ -63,10 +64,13 @@ def close_connection(cursor: Any) -> None:
         except Exception:
             pass
 
+
 def _one_row(mark: str) -> "re.Pattern[str]":
     """An INSERT or REPLACE whose one VALUES group is all `mark` placeholders, with what comes after it (ON DUPLICATE KEY UPDATE): the shape asyncmy's executemany folds into one statement."""
     m = re.escape(mark)
-    return re.compile(r"^(\s*(?:INSERT|REPLACE)\b.+?\bVALUES\s*)(\(\s*%s(?:\s*,\s*%s)*\s*\))(.*)$" % (m, m), re.IGNORECASE | re.DOTALL)
+    return re.compile(
+        r"^(\s*(?:INSERT|REPLACE)\b.+?\bVALUES\s*)(\(\s*%s(?:\s*,\s*%s)*\s*\))(.*)$" % (m, m), re.IGNORECASE | re.DOTALL
+    )
 
 
 _ONE_ROW = {"%s": _one_row("%s"), "?": _one_row("?")}
@@ -100,7 +104,9 @@ def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> List
     for row in rows:
         cost = len(repr(row)) + len(group)
         if chunk and size + cost > MAX_BYTES:
-            statements.append((head + ", ".join([group] * len(chunk)) + tail, tuple(value for one in chunk for value in one)))
+            statements.append(
+                (head + ", ".join([group] * len(chunk)) + tail, tuple(value for one in chunk for value in one))
+            )
             chunk, size = [], 0
         chunk.append(row)
         size += cost

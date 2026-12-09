@@ -70,12 +70,16 @@ class ServerJoinLogger(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
         self.logger.info("Guild join: %s (%s), owner %s (%s)", guild.name, guild.id, guild.owner, guild.owner_id)
-        await self.send_webhook_message(guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=True))
+        await self.send_webhook_message(
+            guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=True)
+        )
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self.logger.info("Guild remove: %s (%s)", guild.name, guild.id)
-        await self.send_webhook_message(guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=False))
+        await self.send_webhook_message(
+            guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=False)
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

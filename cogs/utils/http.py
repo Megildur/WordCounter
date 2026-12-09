@@ -26,7 +26,9 @@ def get_session() -> aiohttp.ClientSession:
     """Returns the shared session, creating it on first use or after it was closed. Requests time out after 10 seconds, and at most 30 connections are open at once, as in Botzilla."""
     global _session
     if _session is None or _session.closed:
-        _session = aiohttp.ClientSession(connector=make_connector(limit=30, ttl_dns_cache=300.0), timeout=aiohttp.ClientTimeout(total=10))
+        _session = aiohttp.ClientSession(
+            connector=make_connector(limit=30, ttl_dns_cache=300.0), timeout=aiohttp.ClientTimeout(total=10)
+        )
     return _session
 
 

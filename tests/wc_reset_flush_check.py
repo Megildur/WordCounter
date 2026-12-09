@@ -3,6 +3,7 @@
 `_write` reads the flush's rows before it queues for `_flush_lock`, with no await in between, and a reset's delete takes that lock too, so a flush that has its counts is always queued ahead of a later reset's delete and the delete removes what it wrote. The mutation run puts a wait between reading and queueing, and the check must fail then. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_reset_flush_check.py
 """
+
 import ast
 import asyncio
 import os
@@ -38,7 +39,7 @@ class RecordingSession:
             if text.startswith("INSERT INTO jar_days"):
                 # One multi-row statement: the values come in fives (guild, user, day, messages, fined).
                 for i in range(0, len(params), 5):
-                    g, u, d, n, _ = params[i:i + 5]
+                    g, u, d, n, _ = params[i : i + 5]
                     self.days[(g, u, d)] = self.days.get((g, u, d), 0) + n
                 self.order.append("insert")
             elif text.startswith("DELETE FROM `jar_days`"):
@@ -75,7 +76,9 @@ class Store(S.SwearJarQueries):
 
 async def race(slow_connect, member):
     store = Store(slow_connect)
-    bot = types.SimpleNamespace(db=store, tree=types.SimpleNamespace(add_command=lambda c: None), get_cog=lambda name: None)
+    bot = types.SimpleNamespace(
+        db=store, tree=types.SimpleNamespace(add_command=lambda c: None), get_cog=lambda name: None
+    )
     jar = SJ.SwearJar(bot)
     jar.day_counts[(10, 20, 500)] = 5
     jar.day_counts[(10, 21, 500)] = 3
@@ -102,16 +105,23 @@ async def race(slow_connect, member):
 
 async def runtime_checks():
     days, order, left = await race(False, member=True)
-    check(days == {(10, 21, 500): 3} and order == ["insert", "delete"],
-          f"a member reset after a flush took its counts deletes what the flush wrote, and the other member's count stays ({days}, {order})")
+    check(
+        days == {(10, 21, 500): 3} and order == ["insert", "delete"],
+        f"a member reset after a flush took its counts deletes what the flush wrote, and the other member's count stays ({days}, {order})",
+    )
     check(not left, f"nothing is left in memory to flush back ({left})")
     days, order, left = await race(False, member=False)
-    check(days == {} and order == ["insert", "delete"], f"a whole-jar reset after a flush took its counts leaves no day rows ({days}, {order})")
+    check(
+        days == {} and order == ["insert", "delete"],
+        f"a whole-jar reset after a flush took its counts leaves no day rows ({days}, {order})",
+    )
 
     # Mutation: a wait before queueing lets the reset's delete go first, and the flush writes the wiped counts back.
     days, order, _ = await race(True, member=True)
-    check(order == ["delete", "insert"] and (10, 20, 500) in days,
-          f"mutation (a wait between reading the rows and queueing for the flush lock) brings the wiped count back, so the runtime check bites ({days}, {order})")
+    check(
+        order == ["delete", "insert"] and (10, 20, 500) in days,
+        f"mutation (a wait between reading the rows and queueing for the flush lock) brings the wiped count back, so the runtime check bites ({days}, {order})",
+    )
 
 
 def static_checks():
@@ -134,7 +144,7 @@ def static_checks():
             at = text.find(db_call, start)
             if at < 0:
                 break
-            window_before, window_after = text[max(0, at - 900):at], text[at:at + 600]
+            window_before, window_after = text[max(0, at - 900) : at], text[at : at + 600]
             if forget_call in window_before and forget_call in window_after:
                 found_ok = True
                 break
@@ -145,15 +155,26 @@ def static_checks():
 def session_lock_check():
     # The ordering needs `_write` to queue for the flush lock without suspending first: every await before it is one that doesn't suspend (planning, an open pool) or the server's lock, which a day-count write (no server) never takes.
     import inspect
+
     source = inspect.getsource(D.WordCounterDatabase._write)
     awaits = [line.strip() for line in source.splitlines() if "await " in line and not line.strip().startswith("#")]
     flush_at = next((i for i, line in enumerate(awaits) if "self._flush_lock" in line), None)
-    allowed = ("await planned.executemany(", "await self.ensure_connected()", "await held.enter_async_context(self._guild_lock(")
-    check(flush_at is not None and all(line.startswith(allowed) for line in awaits[:flush_at]), f"_write queues for the flush lock with nothing that suspends before it but the server's lock ({awaits[:flush_at + 1] if flush_at is not None else awaits})")
+    allowed = (
+        "await planned.executemany(",
+        "await self.ensure_connected()",
+        "await held.enter_async_context(self._guild_lock(",
+    )
+    check(
+        flush_at is not None and all(line.startswith(allowed) for line in awaits[:flush_at]),
+        f"_write queues for the flush lock with nothing that suspends before it but the server's lock ({awaits[: flush_at + 1] if flush_at is not None else awaits})",
+    )
     planned = inspect.getsource(D._Planned)
     check("await " not in planned, "planning the statements never suspends")
     ensure = inspect.getsource(D.WordCounterDatabase.ensure_connected)
-    check(ensure.count("await ") == 1 and "if self.pool is None:" in ensure, "ensure_connected only waits when the pool isn't open yet")
+    check(
+        ensure.count("await ") == 1 and "if self.pool is None:" in ensure,
+        "ensure_connected only waits when the pool isn't open yet",
+    )
 
 
 async def cancel_restores_buffer():
@@ -177,7 +198,10 @@ async def cancel_restores_buffer():
         await db.flush_into(CancelSession())
     except asyncio.CancelledError:
         cancelled = True
-    check(cancelled and db._activity.count == 1, f"a cancelled flush restores its batch even if rollback would cancel too (count={db._activity.count})")
+    check(
+        cancelled and db._activity.count == 1,
+        f"a cancelled flush restores its batch even if rollback would cancel too (count={db._activity.count})",
+    )
 
 
 async def failed_rollback_keeps_counts(old_rollback=False):
@@ -238,9 +262,15 @@ async def main():
     await runtime_checks()
     await cancel_restores_buffer()
     committed, waiting = await failed_rollback_keeps_counts()
-    check(not committed and waiting == 2, f"a failed rollback closes the connection, so the row-by-row retry commits nothing and both changes wait (committed {len(committed)}, waiting {waiting})")
+    check(
+        not committed and waiting == 2,
+        f"a failed rollback closes the connection, so the row-by-row retry commits nothing and both changes wait (committed {len(committed)}, waiting {waiting})",
+    )
     committed, waiting = await failed_rollback_keeps_counts(old_rollback=True)
-    check(len(committed) > 2, f"mutation (a rollback that swallows its failure and keeps the connection): the retry commits the refused batch's statements as well as each row's, so the check bites (committed {len(committed)})")
+    check(
+        len(committed) > 2,
+        f"mutation (a rollback that swallows its failure and keeps the connection): the retry commits the refused batch's statements as well as each row's, so the check bites (committed {len(committed)})",
+    )
     static_checks()
     session_lock_check()
 

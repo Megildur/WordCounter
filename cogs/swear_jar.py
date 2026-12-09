@@ -113,6 +113,7 @@ async def _find_swears(matcher: SwearMatcher, text: str) -> List[int]:
         return await asyncio.to_thread(matcher.find, text)
     return matcher.find(text)
 
+
 TOP_TABS = {"swears": "Swears", "debt": "Debt", "wallet": "Wallet", "streak": "Streak"}
 TOP_DESCRIPTIONS = {
     "swears": "Who swears the most",
@@ -138,6 +139,7 @@ class JarState:
 
     `matcher` is None while the jar is off. `rules` maps channel ids to "include" or "exclude", `watched` and `ignored` come from the tracking settings, and `live_since` is a snowflake for when the jar was last turned on, to compare with message ids. `loaded_at` is a monotonic time.
     """
+
     settings: Dict[str, Any]
     matcher: Optional[SwearMatcher] = None
     rules: Dict[int, str] = field(default_factory=dict)
@@ -183,6 +185,7 @@ def earning_footer(settings: Dict[str, Any]) -> str:
 
 class FormModal(discord.ui.Modal):
     """A modal built from (label, default, placeholder, max length) tuples. On submit it hands the stripped answers to `handler` in order. Fields that allow more than 200 characters become paragraph boxes."""
+
     def __init__(
         self,
         title: str,
@@ -236,7 +239,7 @@ class JarTopPaginator(ButtonPaginator):
         self.current_page = 0
         rows = await self.bot.db.jar_leaderboard(self.guild.id, kind)
         self.entry_count = len(rows)
-        self.set_pages([rows[i:i + 10] for i in range(0, len(rows), 10)] or [[]])
+        self.set_pages([rows[i : i + 10] for i in range(0, len(rows), 10)] or [[]])
 
     def _value(self, value: int) -> str:
         if self.kind == "swears":
@@ -282,7 +285,9 @@ class JarSettingsView(SectionMenu):
     closed_hint = "Run /swearjar settings to open them again."
 
     def __init__(self, cog: SwearJar, guild: discord.Guild, author_id: int) -> None:
-        super().__init__(cog.bot, guild, author_id, denied_message="Only the admin who opened these settings can use them.")
+        super().__init__(
+            cog.bot, guild, author_id, denied_message="Only the admin who opened these settings can use them."
+        )
         self.cog = cog
         self.settings: Dict[str, Any] = {}
         self.overrides: List[Tuple[str, int, bool]] = []
@@ -385,15 +390,26 @@ class JarSettingsView(SectionMenu):
         currency_select = discord.ui.Select(
             placeholder="Show fines as",
             options=[
-                discord.SelectOption(label="Money", value="money", description="Like $0.25 per unit", default=s["currency"] == "money"),
-                discord.SelectOption(label="Tokens", value="tokens", description="Your own server currency", default=s["currency"] == "tokens"),
+                discord.SelectOption(
+                    label="Money", value="money", description="Like $0.25 per unit", default=s["currency"] == "money"
+                ),
+                discord.SelectOption(
+                    label="Tokens",
+                    value="tokens",
+                    description="Your own server currency",
+                    default=s["currency"] == "tokens",
+                ),
             ],
         )
         currency_select.callback = self._on_currency
         container.add_item(discord.ui.ActionRow(currency_select))
         container.add_item(
             discord.ui.ActionRow(
-                make_button("Set money value" if s["currency"] == "money" else "Set token names", discord.ButtonStyle.primary, self._open_currency_modal),
+                make_button(
+                    "Set money value" if s["currency"] == "money" else "Set token names",
+                    discord.ButtonStyle.primary,
+                    self._open_currency_modal,
+                ),
                 make_button("Set tier prices", discord.ButtonStyle.primary, self._open_prices_modal),
             )
         )
@@ -401,23 +417,29 @@ class JarSettingsView(SectionMenu):
     def _populate_words_tab(self, container: discord.ui.Container) -> None:
         removed = [word for _, word, _ in removed_words(self.overrides)]
         moved = [f"{shown_word(key)} → {TIER_NAMES[tier]}" for key, tier in moved_words(self.overrides).items()]
-        custom = [f"{key} ({TIER_NAMES[tier]})" for key, tier, gone in self.overrides if not gone and key not in DEFAULT_KEYS]
+        custom = [
+            f"{key} ({TIER_NAMES[tier]})" for key, tier, gone in self.overrides if not gone and key not in DEFAULT_KEYS
+        ]
         counts = default_counts()
         sizes = " and ".join(f"**{counts[code]}** {name}" for code, (name, _) in LANGUAGES.items())
         container.add_item(
-            discord.ui.TextDisplay(f"### Words\nThe default list has {sizes} swear words and slurs in three tiers. Turn on the languages your server speaks: words in a language that's off aren't fined. Matching ignores case and accents, and catches leetspeak like `sh!t`, stretched letters and spacing like `f u c k`.")
+            discord.ui.TextDisplay(
+                f"### Words\nThe default list has {sizes} swear words and slurs in three tiers. Turn on the languages your server speaks: words in a language that's off aren't fined. Matching ignores case and accents, and catches leetspeak like `sh!t`, stretched letters and spacing like `f u c k`."
+            )
         )
         for code, (name, _) in LANGUAGES.items():
             on = bool(self.settings.get(LANGUAGE_COLUMNS[code]))
             note = "" if on or code == "en" else "\n-# Off unless you turn it on"
-            container.add_item(discord.ui.Section(
-                discord.ui.TextDisplay(f"**{name} swears:** {'On' if on else 'Off'}{note}"),
-                accessory=make_button(
-                    "Turn off" if on else "Turn on",
-                    discord.ButtonStyle.secondary if on else discord.ButtonStyle.success,
-                    self._toggle_language(code),
-                ),
-            ))
+            container.add_item(
+                discord.ui.Section(
+                    discord.ui.TextDisplay(f"**{name} swears:** {'On' if on else 'Off'}{note}"),
+                    accessory=make_button(
+                        "Turn off" if on else "Turn on",
+                        discord.ButtonStyle.secondary if on else discord.ButtonStyle.success,
+                        self._toggle_language(code),
+                    ),
+                )
+            )
         container.add_item(
             discord.ui.TextDisplay(
                 f"**Your words ({len(custom)}):** {word_list(custom)}\n"
@@ -443,9 +465,17 @@ class JarSettingsView(SectionMenu):
         )
         container.add_item(
             discord.ui.ActionRow(
-                *(make_button(f"View {name} words", discord.ButtonStyle.primary, self._view_list(code)) for code, (name, _) in LANGUAGES.items()),
+                *(
+                    make_button(f"View {name} words", discord.ButtonStyle.primary, self._view_list(code))
+                    for code, (name, _) in LANGUAGES.items()
+                ),
                 make_button("View your words", discord.ButtonStyle.primary, self._view_list(YOURS)),
-                make_button("Restore defaults", discord.ButtonStyle.danger, self._prompt("restore_words"), disabled=not self.overrides),
+                make_button(
+                    "Restore defaults",
+                    discord.ButtonStyle.danger,
+                    self._prompt("restore_words"),
+                    disabled=not self.overrides,
+                ),
             )
         )
 
@@ -464,9 +494,13 @@ class JarSettingsView(SectionMenu):
             )
         )
         channel_types = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
-        include_select = discord.ui.ChannelSelect(placeholder="Also listen here, even if tracking skips it", channel_types=channel_types, max_values=10)
+        include_select = discord.ui.ChannelSelect(
+            placeholder="Also listen here, even if tracking skips it", channel_types=channel_types, max_values=10
+        )
         include_select.callback = self._on_rule("include")
-        exclude_select = discord.ui.ChannelSelect(placeholder="Never listen here", channel_types=channel_types, max_values=10)
+        exclude_select = discord.ui.ChannelSelect(
+            placeholder="Never listen here", channel_types=channel_types, max_values=10
+        )
         exclude_select.callback = self._on_rule("exclude")
         container.add_item(discord.ui.ActionRow(include_select))
         container.add_item(discord.ui.ActionRow(exclude_select))
@@ -480,14 +514,22 @@ class JarSettingsView(SectionMenu):
                     name = f"#{channel.name}"
                 else:
                     name = f"Deleted channel {cid}"
-                options.append(discord.SelectOption(label=name[:100], value=str(cid), description="Also listens" if self.rules[cid] == "include" else "Never listens"))
+                options.append(
+                    discord.SelectOption(
+                        label=name[:100],
+                        value=str(cid),
+                        description="Also listens" if self.rules[cid] == "include" else "Never listens",
+                    )
+                )
             remove_select = discord.ui.Select(placeholder="Remove exceptions", options=options, max_values=len(options))
             remove_select.callback = self._on_rule(None)
             container.add_item(discord.ui.ActionRow(remove_select))
         container.add_item(
             discord.ui.ActionRow(
                 make_button(
-                    "Check age-restricted channels" if self.settings["skip_age_restricted"] else "Skip age-restricted channels",
+                    "Check age-restricted channels"
+                    if self.settings["skip_age_restricted"]
+                    else "Skip age-restricted channels",
                     discord.ButtonStyle.secondary,
                     self._toggle_age_restricted,
                 )
@@ -512,14 +554,26 @@ class JarSettingsView(SectionMenu):
                 placeholder=f"Pick the {name} role",
                 min_values=0,
                 max_values=1,
-                default_values=[discord.SelectDefaultValue(id=role.id, type=discord.SelectDefaultValueType.role)] if role else [],
+                default_values=[discord.SelectDefaultValue(id=role.id, type=discord.SelectDefaultValueType.role)]
+                if role
+                else [],
             )
             select.callback = self._on_role(column)
             container.add_item(discord.ui.ActionRow(select))
         container.add_item(
             discord.ui.ActionRow(
-                make_button("Clear Potty Mouth role", discord.ButtonStyle.secondary, self._clear_role("potty_role_id"), disabled=not s["potty_role_id"]),
-                make_button("Clear clean streak role", discord.ButtonStyle.secondary, self._clear_role("clean_role_id"), disabled=not s["clean_role_id"]),
+                make_button(
+                    "Clear Potty Mouth role",
+                    discord.ButtonStyle.secondary,
+                    self._clear_role("potty_role_id"),
+                    disabled=not s["potty_role_id"],
+                ),
+                make_button(
+                    "Clear clean streak role",
+                    discord.ButtonStyle.secondary,
+                    self._clear_role("clean_role_id"),
+                    disabled=not s["clean_role_id"],
+                ),
             )
         )
 
@@ -530,7 +584,9 @@ class JarSettingsView(SectionMenu):
             if goal is not None:
                 text += f"\n\n**Last goal:** {safe_name(goal['label'])}, reached <t:{int(goal['completed_at'])}:D>."
             container.add_item(discord.ui.TextDisplay(text))
-            container.add_item(discord.ui.ActionRow(make_button("Set a goal", discord.ButtonStyle.success, self._open_goal_modal)))
+            container.add_item(
+                discord.ui.ActionRow(make_button("Set a goal", discord.ButtonStyle.success, self._open_goal_modal))
+            )
             return
         percent = min(100, goal["progress"] * 100 // max(1, goal["target"]))
         channel = f"<#{goal['channel_id']}>" if goal["channel_id"] else "Nowhere yet. Pick a channel below."
@@ -543,7 +599,13 @@ class JarSettingsView(SectionMenu):
             )
         )
         if self.pending_confirmation == "end_goal":
-            self._confirmation(container, "**End this goal?**\nIts progress is deleted.", "End goal", discord.ButtonStyle.danger, self._end_goal)
+            self._confirmation(
+                container,
+                "**End this goal?**\nIts progress is deleted.",
+                "End goal",
+                discord.ButtonStyle.danger,
+                self._end_goal,
+            )
             return
         channel_select = discord.ui.ChannelSelect(
             placeholder="Channel to announce it in",
@@ -555,7 +617,11 @@ class JarSettingsView(SectionMenu):
         container.add_item(
             discord.ui.ActionRow(
                 make_button("Change goal", discord.ButtonStyle.primary, self._open_goal_modal),
-                make_button("Stop pinging @everyone" if goal["ping"] else "Ping @everyone", discord.ButtonStyle.secondary, self._toggle_goal_ping),
+                make_button(
+                    "Stop pinging @everyone" if goal["ping"] else "Ping @everyone",
+                    discord.ButtonStyle.secondary,
+                    self._toggle_goal_ping,
+                ),
                 make_button("End goal", discord.ButtonStyle.danger, self._prompt("end_goal")),
             )
         )
@@ -563,10 +629,18 @@ class JarSettingsView(SectionMenu):
     def _populate_reset_tab(self, container: discord.ui.Container) -> None:
         member = f"<@{self.reset_user_id}>" if self.reset_user_id else "Nobody picked"
         container.add_item(
-            discord.ui.TextDisplay(f"### Resets\nResetting deletes swear counts, fines, wallets and streaks. Settings, words and the goal stay. Past swears aren't counted again after a reset.\n\n**Member:** {member}")
+            discord.ui.TextDisplay(
+                f"### Resets\nResetting deletes swear counts, fines, wallets and streaks. Settings, words and the goal stay. Past swears aren't counted again after a reset.\n\n**Member:** {member}"
+            )
         )
         if self.pending_confirmation == "reset_member":
-            self._confirmation(container, f"**Reset <@{self.reset_user_id}>'s jar?**\nIt can't be undone.", "Reset member", discord.ButtonStyle.danger, self._reset(True))
+            self._confirmation(
+                container,
+                f"**Reset <@{self.reset_user_id}>'s jar?**\nIt can't be undone.",
+                "Reset member",
+                discord.ButtonStyle.danger,
+                self._reset(True),
+            )
             return
         if self.pending_confirmation == "reset_all":
             self._confirmation(
@@ -582,7 +656,12 @@ class JarSettingsView(SectionMenu):
         container.add_item(discord.ui.ActionRow(user_select))
         container.add_item(
             discord.ui.ActionRow(
-                make_button("Reset this member", discord.ButtonStyle.primary, self._prompt("reset_member"), disabled=self.reset_user_id is None),
+                make_button(
+                    "Reset this member",
+                    discord.ButtonStyle.primary,
+                    self._prompt("reset_member"),
+                    disabled=self.reset_user_id is None,
+                ),
                 make_button("Reset the whole jar", discord.ButtonStyle.danger, self._prompt("reset_all")),
             )
         )
@@ -639,7 +718,11 @@ class JarSettingsView(SectionMenu):
             ]
         # A modal has to be the first response to the click, so these openers can't defer first.
         await interaction.response.send_modal(
-            FormModal("Fine currency", fields, lambda inter, values, expected=mode: self._save_currency(inter, values, expected))
+            FormModal(
+                "Fine currency",
+                fields,
+                lambda inter, values, expected=mode: self._save_currency(inter, values, expected),
+            )
         )
 
     async def _save_currency(self, interaction: discord.Interaction, values: List[str], mode: str) -> None:
@@ -722,7 +805,9 @@ class JarSettingsView(SectionMenu):
             name = LANGUAGES[code][0]
             changed = await self.bot.db.jar_set_language(self.guild.id, column, turning_on)
             if not changed:
-                self._done(f"Keep at least one language on. Turn the other one on before turning {name} off.", WARNING_COLOR)
+                self._done(
+                    f"Keep at least one language on. Turn the other one on before turning {name} off.", WARNING_COLOR
+                )
             else:
                 self._done(f"{name} swears are fined now." if turning_on else f"{name} swears aren't fined any more.")
             await self.refresh_and_edit(interaction)
@@ -736,7 +821,9 @@ class JarSettingsView(SectionMenu):
             pages = []
             for tier, words in listed_words(self.overrides, tab).items():
                 for start in range(0, max(1, len(words)), WORDS_PER_PAGE):
-                    chunk = [f"{word} ({note})" if note else word for _, word, note in words[start:start + WORDS_PER_PAGE]]
+                    chunk = [
+                        f"{word} ({note})" if note else word for _, word, note in words[start : start + WORDS_PER_PAGE]
+                    ]
                     footer = f"{len(words)} word(s) in this tier · a * means endings count too, and *word* also counts inside longer words"
                     if off:
                         footer = f"{name} is off, so these aren't fined · " + footer
@@ -758,7 +845,13 @@ class JarSettingsView(SectionMenu):
             ids = self._selected_ids(interaction)
             await self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule)
             listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in ids)
-            self._done({"include": f"Also listening in {listed}.", "exclude": f"Never listening in {listed}.", None: f"Removed exceptions for {listed}."}[rule])
+            self._done(
+                {
+                    "include": f"Also listening in {listed}.",
+                    "exclude": f"Never listening in {listed}.",
+                    None: f"Removed exceptions for {listed}.",
+                }[rule]
+            )
             await self.refresh_and_edit(interaction)
 
         return callback
@@ -827,10 +920,20 @@ class JarSettingsView(SectionMenu):
         else:
             current = self.goal if self.goal and not self.goal["completed_at"] else None
             # Changing a goal keeps its announcement channel. A new goal defaults to the current text channel (or a thread's parent text channel) if WordCounter can post there.
-            channel_id = current["channel_id"] if current and current["channel_id"] else self._default_goal_channel_id(interaction.channel)
+            channel_id = (
+                current["channel_id"]
+                if current and current["channel_id"]
+                else self._default_goal_channel_id(interaction.channel)
+            )
             # Saving starts the goal again from zero progress, even when an admin only changes one that is running.
-            await self.bot.db.jar_set_goal(self.guild.id, label[:100], target, channel_id, bool(current and current["ping"]))
-            where = f"It's announced in <#{channel_id}>." if channel_id else "Pick a text channel below for its announcement."
+            await self.bot.db.jar_set_goal(
+                self.guild.id, label[:100], target, channel_id, bool(current and current["ping"])
+            )
+            where = (
+                f"It's announced in <#{channel_id}>."
+                if channel_id
+                else "Pick a text channel below for its announcement."
+            )
             self._done(f"Goal set: {safe_name(label[:100])}, {self._money(target)}. {where}")
         await self.refresh_and_edit(interaction)
 
@@ -838,7 +941,11 @@ class JarSettingsView(SectionMenu):
         await interaction.response.defer()
         ids = self._selected_ids(interaction)
         channel = self.guild.get_channel(ids[0]) if ids else None
-        perms = channel.permissions_for(self.guild.me) if isinstance(channel, discord.TextChannel) and self.guild.me is not None else None
+        perms = (
+            channel.permissions_for(self.guild.me)
+            if isinstance(channel, discord.TextChannel) and self.guild.me is not None
+            else None
+        )
         if perms is None or not (perms.view_channel and perms.send_messages):
             self._done("WordCounter can't send messages there. Pick another channel.", WARNING_COLOR)
         else:
@@ -998,7 +1105,9 @@ class SwearJar(commands.Cog):
         state = self.states.get(guild_id)
         if state is not None and time.monotonic() - state.loaded_at < STATE_TTL:
             return state
-        return await resilience.kept_while_down(lambda: self._shared_build(guild_id), state, "a server's swear jar settings")
+        return await resilience.kept_while_down(
+            lambda: self._shared_build(guild_id), state, "a server's swear jar settings"
+        )
 
     async def _shared_build(self, guild_id: int) -> JarState:
         """Builds the server's state once for everyone who asks while it is built."""
@@ -1007,7 +1116,11 @@ class SwearJar(commands.Cog):
             building = asyncio.ensure_future(self._build_state(guild_id))
             self._building[guild_id] = building
 
-            def done(finished: "asyncio.Future[JarState]", guild_id: int = guild_id, building: "asyncio.Future[JarState]" = building) -> None:
+            def done(
+                finished: "asyncio.Future[JarState]",
+                guild_id: int = guild_id,
+                building: "asyncio.Future[JarState]" = building,
+            ) -> None:
                 if self._building.get(guild_id) is building:
                     del self._building[guild_id]
                 # Fetched here so an error that every message stopped waiting for isn't reported as never retrieved.
@@ -1060,7 +1173,9 @@ class SwearJar(commands.Cog):
         return state
 
     def _checks(self, guild: discord.Guild, channel: Any, state: JarState) -> Tuple[bool, int]:
-        return jar_checks(guild, channel, state.watched, state.ignored, state.rules, bool(state.settings["skip_age_restricted"]))
+        return jar_checks(
+            guild, channel, state.watched, state.ignored, state.rules, bool(state.settings["skip_age_restricted"])
+        )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -1156,10 +1271,14 @@ class SwearJar(commands.Cog):
         # The notice names the author but pings nobody, and deletes itself after NOTICE_SECONDS.
         notice = create_v2_view("Message removed", description, color=WARNING_COLOR)
         with contextlib.suppress(DISCORD_REST_ERRORS):
-            await message.channel.send(view=notice, delete_after=NOTICE_SECONDS, allowed_mentions=discord.AllowedMentions.none())
+            await message.channel.send(
+                view=notice, delete_after=NOTICE_SECONDS, allowed_mentions=discord.AllowedMentions.none()
+            )
         return True
 
-    async def _answer(self, message: discord.Message, settings: Dict[str, Any], amount: int, balance: int, spam: bool) -> None:
+    async def _answer(
+        self, message: discord.Message, settings: Dict[str, Any], amount: int, balance: int, spam: bool
+    ) -> None:
         if settings["delete_mode"]:
             doubled = f" That's doubled: {SPAM_NOTE}" if spam else ""
             description = (
@@ -1210,7 +1329,9 @@ class SwearJar(commands.Cog):
             color=SUCCESS_COLOR,
         )
         with contextlib.suppress(discord.HTTPException):
-            await channel.send(view=view, allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False))
+            await channel.send(
+                view=view, allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False)
+            )
 
     def _count_day(self, key: Tuple[int, int, int], n: int = 1) -> None:
         """Adds `n` messages to a (guild, user, day) count, keeping at most MAX_DAY_COUNTS of them."""
@@ -1222,7 +1343,12 @@ class SwearJar(commands.Cog):
             dropped = [k for k in self.day_counts if k[2] == oldest]
             for k in dropped:
                 del self.day_counts[k]
-            log.warning("Swear jar day counts couldn't be saved and reached %d; dropped the %d from UTC day %d", MAX_DAY_COUNTS, len(dropped), oldest)
+            log.warning(
+                "Swear jar day counts couldn't be saved and reached %d; dropped the %d from UTC day %d",
+                MAX_DAY_COUNTS,
+                len(dropped),
+                oldest,
+            )
         self.day_counts[key] += n
 
     async def _flush_days(self) -> None:
@@ -1233,7 +1359,9 @@ class SwearJar(commands.Cog):
         try:
             # The rows are read as the write starts, and `_write` queues for the database's flush lock with no await in between, so an ID forgotten before this is left out and a reset that forgets it afterwards (it takes the flush lock too) deletes after this write.
             await self.bot.db.jar_add_day_messages(
-                (guild_id, user_id, day, n) for (guild_id, user_id, day), n in counts.items() if not self._is_forgotten(guild_id, user_id)
+                (guild_id, user_id, day, n)
+                for (guild_id, user_id, day), n in counts.items()
+                if not self._is_forgotten(guild_id, user_id)
             )
         except BaseException:
             # The counts go back, so a failed write (or a cancel while the bot stops) doesn't lose a minute of messages. They are saved with the next flush. If the connection dies around the commit itself they may be saved twice, and for a day count that only means a day can reach its ACTIVE_DAY_MESSAGES a message early, which is better than losing them.
@@ -1274,7 +1402,9 @@ class SwearJar(commands.Cog):
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
         await self._flush_days()
         week = week_index(today)
-        guild_ids = await db.jar_due_guilds(today, week) if hasattr(db, "jar_due_guilds") else await db.jar_enabled_guilds()
+        guild_ids = (
+            await db.jar_due_guilds(today, week) if hasattr(db, "jar_due_guilds") else await db.jar_enabled_guilds()
+        )
         for guild_id in guild_ids:
             guild = self.bot.get_guild(guild_id)
             if guild is None:
@@ -1327,7 +1457,9 @@ class SwearJar(commands.Cog):
             remove=remove,
         )
 
-    async def _enabled_settings(self, interaction: discord.Interaction, deferred: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    async def _enabled_settings(
+        self, interaction: discord.Interaction, deferred: Optional[bool] = None
+    ) -> Optional[Dict[str, Any]]:
         """Returns the server's jar settings, or None after answering privately that the command can't run here (not in a server, or the jar is off).
 
         `deferred` is None before the interaction is answered, True after a public defer and False after `defer(ephemeral=True)`. Reading the settings can be slow, so a command defers first and passes it.
@@ -1353,9 +1485,7 @@ class SwearJar(commands.Cog):
         description="See a member's swear jar wallet, debt and clean streak",
         extras={
             "details": "Shows a member's swear jar on an archive shelf, filled with gold coins for what they've saved or red IOU slips for what they owe, beside their picture, the amount, their clean streak and how many swears they've been fined for. Leave member empty to see your own. It works once staff turn the jar on in /swearjar settings.",
-            "bot_perms": (
-                "Attach Files, for the jar picture"
-            ),
+            "bot_perms": ("Attach Files, for the jar picture"),
         },
     )
     @app_commands.describe(member="Whose wallet to show (yours if you leave it empty)")
@@ -1366,7 +1496,9 @@ class SwearJar(commands.Cog):
             return
         member = member or interaction.user
         if member.bot:
-            await interaction.response.send_message(view=error_view("Bots don't have a swear jar wallet."), ephemeral=True)
+            await interaction.response.send_message(
+                view=error_view("Bots don't have a swear jar wallet."), ephemeral=True
+            )
             return
         if not await can_attach(interaction, "Can't show the wallet here"):
             return
@@ -1387,11 +1519,18 @@ class SwearJar(commands.Cog):
             f"Clean streak: {data['streak']:,} day(s), best {data['best_streak']:,}",
             f"Swears: {data['swears']:,} counted",
             f"About {days_to_clear(-balance, data['streak']):,} more clean day(s) to pay it off"
-            if balance < 0 else f"{money(settings, data['week_fines'])} fined this week",
+            if balance < 0
+            else f"{money(settings, data['week_fines'])} fined this week",
         ]
         # Drawing the card with Pillow is blocking work, so it runs in a thread.
         picture = await asyncio.to_thread(
-            cards.jar_card, member.display_name, await cards.avatar(member), headline, lines, balance < 0, abs(balance),
+            cards.jar_card,
+            member.display_name,
+            await cards.avatar(member),
+            headline,
+            lines,
+            balance < 0,
+            abs(balance),
         )
         container = create_v2_container(
             "Swear jar wallet",
@@ -1401,11 +1540,13 @@ class SwearJar(commands.Cog):
             color=WARNING_COLOR if balance < 0 else SUCCESS_COLOR,
         )
         view = discord.ui.LayoutView(timeout=None)
-        view.add_item(discord.ui.Container(
-            cards.gallery(cards.JAR_FILE, f"{member.display_name}'s swear jar on an archive shelf: {headline}"),
-            *container.children,
-            accent_colour=container.accent_colour,
-        ))
+        view.add_item(
+            discord.ui.Container(
+                cards.gallery(cards.JAR_FILE, f"{member.display_name}'s swear jar on an archive shelf: {headline}"),
+                *container.children,
+                accent_colour=container.accent_colour,
+            )
+        )
         await interaction.followup.send(view=view, file=cards.picture_file(picture, cards.JAR_FILE))
 
     @jar.command(
@@ -1438,7 +1579,11 @@ class SwearJar(commands.Cog):
             return
         goal = await self.bot.db.jar_goal(interaction.guild.id)
         if goal is None:
-            view = create_v2_view("Swear jar goal", "There's no goal right now. Admins can set one in `/swearjar settings`.", color=NEUTRAL_COLOR)
+            view = create_v2_view(
+                "Swear jar goal",
+                "There's no goal right now. Admins can set one in `/swearjar settings`.",
+                color=NEUTRAL_COLOR,
+            )
         elif goal["completed_at"]:
             view = create_v2_view(
                 "Swear jar goal",
@@ -1462,9 +1607,7 @@ class SwearJar(commands.Cog):
         description="Turn the swear jar on and choose fines, words, channels, roles and goals",
         extras={
             "details": "Opens the swear jar's settings privately. Turn it on or off, pick money or your own server tokens and what each tier costs, turn English and Polish swears on or off (English is on and Polish off until you choose), add, remove or move words on the list, choose where it listens with exceptions per channel and a switch for age-restricted channels, turn on delete mode, pick the weekly Potty Mouth role and the clean streak role, and set a goal. Every swear costs, by tier, and debt is only paid back by clean days. It stays off until you turn it on.",
-            "user_perms": (
-                "Manage Server"
-            ),
+            "user_perms": ("Manage Server"),
             "bot_perms": "Add Reactions for the 🫙 reaction, Manage Messages for delete mode, Manage Roles for the Potty Mouth and clean streak roles (its role above them), and Mention Everyone if a goal pings @everyone",
         },
     )

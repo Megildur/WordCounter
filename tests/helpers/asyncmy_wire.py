@@ -4,6 +4,7 @@ A `WireConnection` is a real `asyncmy.Connection` (so `type(conn) is Connection`
 
 `answer(sql)` decides each statement's rows: return a list of tuples for a SELECT, an int for rows changed, or raise an asyncmy error. Not modelled: the packet reads (`_fill_buffer`), so read_timeout and a cancel mid-read are checked against the real server instead.
 """
+
 import asyncio
 from typing import Any, Callable, List, Optional
 
@@ -53,7 +54,9 @@ class Wire:
         self.delay = 0.0
 
 
-def make_connection(answer: Optional[Callable[[str], Any]] = None, columns=("v",), loop=None, read_timeout: Optional[float] = None) -> Connection:
+def make_connection(
+    answer: Optional[Callable[[str], Any]] = None, columns=("v",), loop=None, read_timeout: Optional[float] = None
+) -> Connection:
     """A connected asyncmy Connection, autocommit on, answering through `answer`; `conn.wire.trips` lists every round trip, and `conn.wire.delay` makes each answer that slow (past `read_timeout` it fails as asyncmy's does)."""
     conn = Connection(host="127.0.0.1", user="test", password="", autocommit=True, read_timeout=read_timeout)
     conn._connected = True
@@ -174,7 +177,12 @@ async def _wire_connect(**kwargs: Any) -> Connection:
 asyncmy_pool.connect = _wire_connect
 
 
-def make_pool(connections: List[Connection], recycle: int = 170, opener: Optional[Callable[[], Connection]] = None, maxsize: Optional[int] = None) -> Pool:
+def make_pool(
+    connections: List[Connection],
+    recycle: int = 170,
+    opener: Optional[Callable[[], Connection]] = None,
+    maxsize: Optional[int] = None,
+) -> Pool:
     """A real asyncmy Pool holding `connections` as its free ones. When it needs a new one it calls `opener` (a test makes a fresh `make_connection()` there); with none, opening fails as an unreachable server does."""
     pool = Pool(minsize=0, maxsize=maxsize or max(1, len(connections)), pool_recycle=recycle, wire_opener=opener)
     for conn in connections:

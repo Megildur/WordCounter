@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_settings_hub_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -70,7 +71,12 @@ def interaction(values=None):
     inter = SimpleNamespace(
         data={"values": [str(v) for v in values or []]},
         user=SimpleNamespace(id=1),
-        response=SimpleNamespace(is_done=lambda: state["done"], defer=AsyncMock(side_effect=defer), send_modal=AsyncMock(), send_message=AsyncMock()),
+        response=SimpleNamespace(
+            is_done=lambda: state["done"],
+            defer=AsyncMock(side_effect=defer),
+            send_modal=AsyncMock(),
+            send_message=AsyncMock(),
+        ),
         edit_original_response=AsyncMock(),
         followup=SimpleNamespace(send=AsyncMock()),
     )
@@ -78,7 +84,14 @@ def interaction(values=None):
 
 
 def guild():
-    return SimpleNamespace(id=GUILD_ID, name="Test Guild", icon=SimpleNamespace(url="https://cdn.example/icon.png"), get_channel=lambda cid: None, roles=[], text_channels=[])
+    return SimpleNamespace(
+        id=GUILD_ID,
+        name="Test Guild",
+        icon=SimpleNamespace(url="https://cdn.example/icon.png"),
+        get_channel=lambda cid: None,
+        roles=[],
+        text_channels=[],
+    )
 
 
 async def render(menu, tab, banner=True):
@@ -93,15 +106,32 @@ async def render(menu, tab, banner=True):
 async def budgets(db):
     menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild(), 1)
     await db.add_keywords(GUILD_ID, [f"keyword number {n}" for n in range(40)] + ["bruh"])
-    await db.save_settings(GUILD_ID, {"ignore_prefixes": "! ? . $"}, ignored_roles=list(range(1, 26)), ignored_users=list(range(100, 125)), command_channels=list(range(200, 225)))
-    check(len(SECTIONS) <= 25 and all(hasattr(menu, f"_populate_{key}_tab") for key, _, _ in SECTIONS), "every section has a page and fits the section select")
+    await db.save_settings(
+        GUILD_ID,
+        {"ignore_prefixes": "! ? . $"},
+        ignored_roles=list(range(1, 26)),
+        ignored_users=list(range(100, 125)),
+        command_channels=list(range(200, 225)),
+    )
+    check(
+        len(SECTIONS) <= 25 and all(hasattr(menu, f"_populate_{key}_tab") for key, _, _ in SECTIONS),
+        "every section has a page and fits the section select",
+    )
     for key, label, _ in SECTIONS:
         count, chars, text = await render(menu, key)
         check(count <= 40 and chars <= TEXT_BUDGET, f"section {key}: {count} components, {chars} characters")
         if key != "overview":
             check(f"Settings › {label}" in text, f"section {key} shows its breadcrumb")
     menu.keyword_name = "bruh"
-    rule = R.KeywordRule("bruh", channel_mode="only", people_mode="only", alert_mode="milestone", channels=frozenset(range(300, 325)), roles=frozenset(range(1, 26)), users=frozenset(range(100, 125)))
+    rule = R.KeywordRule(
+        "bruh",
+        channel_mode="only",
+        people_mode="only",
+        alert_mode="milestone",
+        channels=frozenset(range(300, 325)),
+        roles=frozenset(range(1, 26)),
+        users=frozenset(range(100, 125)),
+    )
     check(await db.save_keyword_rule(GUILD_ID, rule) is None, "a full rule saves")
     for page, label in P.KEYWORD_PAGES.items():
         menu.keyword_page = page
@@ -109,7 +139,10 @@ async def budgets(db):
         check(count <= 40 and chars <= TEXT_BUDGET, f"keyword page {page}: {count} components, {chars} characters")
         check(f"Settings › Keywords › `bruh` › {label}" in text, f"keyword page {page} shows its breadcrumb")
     count, _, _ = await render(menu, "keywords")
-    check(find(menu, discord.ui.Select, "Change how a keyword is counted") is not None, "the keywords section offers the rule picker")
+    check(
+        find(menu, discord.ui.Select, "Change how a keyword is counted") is not None,
+        "the keywords section offers the rule picker",
+    )
     menu.status_banner = None
 
 
@@ -122,8 +155,14 @@ async def handlers(db):
 
     await render(menu, "counted", banner=False)
     await find(menu, discord.ui.Button, "Words: On").callback(interaction())
-    check((await rules()).settings.track_words is False and menu.status_banner[0] == "Words is off.", "a toggle saves and says so")
-    check(find(menu, discord.ui.Button, "Words: Off").style == discord.ButtonStyle.secondary, "the redrawn toggle shows Off")
+    check(
+        (await rules()).settings.track_words is False and menu.status_banner[0] == "Words is off.",
+        "a toggle saves and says so",
+    )
+    check(
+        find(menu, discord.ui.Button, "Words: Off").style == discord.ButtonStyle.secondary,
+        "the redrawn toggle shows Off",
+    )
 
     menu.active_tab = "words"
     await menu.refresh_and_edit(interaction())
@@ -135,21 +174,30 @@ async def handlers(db):
     await find(menu, discord.ui.RoleSelect, "Roles whose").callback(interaction([111, 222]))
     await find(menu, discord.ui.UserSelect, "Members whose").callback(interaction([333]))
     settings = (await rules()).settings
-    check(settings.ignored_roles == frozenset({111, 222}) and settings.ignored_users == frozenset({333}), "ignored roles and members save")
+    check(
+        settings.ignored_roles == frozenset({111, 222}) and settings.ignored_users == frozenset({333}),
+        "ignored roles and members save",
+    )
     opener = interaction()
     await find(menu, discord.ui.Button, "Command prefixes").callback(opener)
     modal = opener.response.send_modal.await_args.args[0]
     await modal.on_value(interaction(), "! ?")
     check((await rules()).settings.ignore_prefixes == "! ?", "the prefixes modal saves")
     await modal.on_value(interaction(), "x" * 41)
-    check(menu.status_banner[1] != P.SUCCESS_COLOR and (await rules()).settings.ignore_prefixes == "! ?", "too-long prefixes are refused with a warning")
+    check(
+        menu.status_banner[1] != P.SUCCESS_COLOR and (await rules()).settings.ignore_prefixes == "! ?",
+        "too-long prefixes are refused with a warning",
+    )
 
     menu.active_tab = "display"
     await menu.refresh_and_edit(interaction())
     await find(menu, discord.ui.Select, "Default time frame").callback(interaction(["7d"]))
     await find(menu, discord.ui.ChannelSelect, "Command channels").callback(interaction([9]))
     settings = (await rules()).settings
-    check(settings.default_timeframe == "7d" and settings.command_channels == frozenset({9}), "time frame and command channels save")
+    check(
+        settings.default_timeframe == "7d" and settings.command_channels == frozenset({9}),
+        "time frame and command channels save",
+    )
     opener = interaction()
     await find(menu, discord.ui.Button, "Time zone").callback(opener)
     modal = opener.response.send_modal.await_args.args[0]
@@ -157,31 +205,49 @@ async def handlers(db):
     await modal.on_value(interaction(), "UTC+5:30")
     check((await rules()).settings.utc_offset == 330, "the time zone modal saves +5:30")
     await modal.on_value(interaction(), "nowhere")
-    check((await rules()).settings.utc_offset == 330 and "hours from UTC" in menu.status_banner[0], "a bad time zone is refused")
+    check(
+        (await rules()).settings.utc_offset == 330 and "hours from UTC" in menu.status_banner[0],
+        "a bad time zone is refused",
+    )
 
     menu.active_tab = "presets"
     menu.pending_confirmation = None
     await menu.refresh_and_edit(interaction())
     await find(menu, discord.ui.Button, "Keyword tracker").callback(interaction())
-    check(menu.pending_confirmation == "preset:keywords_only" and find(menu, discord.ui.Button, "Use it") is not None, "a preset asks first")
+    check(
+        menu.pending_confirmation == "preset:keywords_only" and find(menu, discord.ui.Button, "Use it") is not None,
+        "a preset asks first",
+    )
     await find(menu, discord.ui.Button, "Use it").callback(interaction())
     current = await rules()
-    check(not current.settings.track_messages and current.keyword("bruh").channel_mode == "everywhere", "the keyword tracker preset applies")
+    check(
+        not current.settings.track_messages and current.keyword("bruh").channel_mode == "everywhere",
+        "the keyword tracker preset applies",
+    )
 
     menu.active_tab = "keywords"
     await menu.refresh_and_edit(interaction())
     await find(menu, discord.ui.Select, "Change how a keyword is counted").callback(interaction(["gg"]))
-    check(menu.active_tab == "keyword" and menu.description() == "Settings › Keywords › `gg` › Matching", "picking a keyword opens its page with a breadcrumb")
+    check(
+        menu.active_tab == "keyword" and menu.description() == "Settings › Keywords › `gg` › Matching",
+        "picking a keyword opens its page with a breadcrumb",
+    )
     await find(menu, discord.ui.Button, "Exact case: Off").callback(interaction())
     check((await rules()).keyword("gg").case_sensitive, "exact case saves")
     await find(menu, discord.ui.Select, "How it matches").callback(interaction(["contains"]))
     check((await rules()).keyword("gg").match_mode == "contains", "the match mode saves")
     # A change saved on the website while this page is open stays when the menu saves something else, and a save from an older copy never dates the rule back.
     shown = (await rules()).keyword("gg")
-    check(await db.save_keyword_rule(GUILD_ID, R.replace(shown, alert_mode="every")) is None, "the website saves an alert change while the menu is open")
+    check(
+        await db.save_keyword_rule(GUILD_ID, R.replace(shown, alert_mode="every")) is None,
+        "the website saves an alert change while the menu is open",
+    )
     await find(menu, discord.ui.Button, "Once per message: Off").callback(interaction())
     gg = (await rules()).keyword("gg")
-    check(gg.once_per_message and gg.alert_mode == "every", f"a /settings save keeps the change made meanwhile on the website ({gg.alert_mode})")
+    check(
+        gg.once_per_message and gg.alert_mode == "every",
+        f"a /settings save keeps the change made meanwhile on the website ({gg.alert_mode})",
+    )
     stale = gg
     await asyncio.sleep(0.01)
     await db.save_keyword_rule(GUILD_ID, R.replace(stale, match_mode="word"))
@@ -189,15 +255,26 @@ async def handlers(db):
     await db.save_keyword_rule(GUILD_ID, R.replace(stale, match_mode="contains"))
     dated = (await rules()).keyword("gg").rules_at
     await db.save_keyword_rule(GUILD_ID, R.replace(stale, alert_step=500))
-    check((await rules()).keyword("gg").rules_at == dated > stale.rules_at, "a save from an older copy keeps the rule's newer rules_at")
+    check(
+        (await rules()).keyword("gg").rules_at == dated > stale.rules_at,
+        "a save from an older copy keeps the rule's newer rules_at",
+    )
 
     await find(menu, discord.ui.Button, "Channels").callback(interaction())
     before = (await rules()).keyword("gg").channel_mode
     await find(menu, discord.ui.Select, "Where it is counted").callback(interaction(["only"]))
-    check(before == "everywhere" and menu.waiting_mode == {"channel_mode": "only"} and (await rules()).keyword("gg").channel_mode == before, "only with no channels waits for the channels")
+    check(
+        before == "everywhere"
+        and menu.waiting_mode == {"channel_mode": "only"}
+        and (await rules()).keyword("gg").channel_mode == before,
+        "only with no channels waits for the channels",
+    )
     await find(menu, discord.ui.ChannelSelect, "Channels and categories").callback(interaction([9, 10]))
     gg = (await rules()).keyword("gg")
-    check(gg.channel_mode == "only" and gg.channels == frozenset({9, 10}) and menu.waiting_mode is None, "picking the channels saves them with the mode")
+    check(
+        gg.channel_mode == "only" and gg.channels == frozenset({9, 10}) and menu.waiting_mode is None,
+        "picking the channels saves them with the mode",
+    )
     await find(menu, discord.ui.Select, "Where it is counted").callback(interaction(["everywhere"]))
     check((await rules()).keyword("gg").channel_mode == "everywhere", "every channel saves at once")
 
@@ -210,17 +287,30 @@ async def handlers(db):
     await find(menu, discord.ui.Select, "Whose messages count").callback(interaction(["only"]))
     gg = (await rules()).keyword("gg")
     user_picker = find(menu, discord.ui.UserSelect, "Members")
-    check(menu.waiting_mode == {"people_mode": "only"} and gg.people_mode == "ignore" and not user_picker.default_values, "switching ignore to only waits and clears pre-picked members")
+    check(
+        menu.waiting_mode == {"people_mode": "only"} and gg.people_mode == "ignore" and not user_picker.default_values,
+        "switching ignore to only waits and clears pre-picked members",
+    )
     await find(menu, discord.ui.RoleSelect, "Roles").callback(interaction([77]))
     gg = (await rules()).keyword("gg")
-    check(gg.people_mode == "only" and gg.roles == frozenset({77}) and not gg.users and menu.waiting_mode is None, "picking a role after switching ignore to only drops the old excluded members")
+    check(
+        gg.people_mode == "only" and gg.roles == frozenset({77}) and not gg.users and menu.waiting_mode is None,
+        "picking a role after switching ignore to only drops the old excluded members",
+    )
     # Switching back to ignore waits and clears roles, and switching to everyone drops the lists.
     await find(menu, discord.ui.Select, "Whose messages count").callback(interaction(["ignore"]))
-    check(menu.waiting_mode == {"people_mode": "ignore"} and not find(menu, discord.ui.RoleSelect, "Roles").default_values, "switching only to ignore waits and clears pre-picked roles")
+    check(
+        menu.waiting_mode == {"people_mode": "ignore"}
+        and not find(menu, discord.ui.RoleSelect, "Roles").default_values,
+        "switching only to ignore waits and clears pre-picked roles",
+    )
     await find(menu, discord.ui.UserSelect, "Members").callback(interaction([444]))
     await find(menu, discord.ui.Select, "Whose messages count").callback(interaction(["everyone"]))
     gg = (await rules()).keyword("gg")
-    check(gg.people_mode == "everyone" and not gg.users and not gg.roles, "switching to everyone clears the keyword's member and role lists")
+    check(
+        gg.people_mode == "everyone" and not gg.users and not gg.roles,
+        "switching to everyone clears the keyword's member and role lists",
+    )
 
     await find(menu, discord.ui.Button, "Alerts").callback(interaction())
     await find(menu, discord.ui.Select, "What happens").callback(interaction(["milestone"]))
@@ -234,10 +324,17 @@ async def handlers(db):
     try:
         await modal.on_submit(interaction())
         gg = (await rules()).keyword("gg")
-        check((gg.alert_mode, gg.alert_channel_id, gg.alert_step, gg.alert_cooldown, gg.alert_reaction) == ("milestone", 9, 1000, 30, "🎉"), "alert mode, channel, step, cooldown and reaction save")
+        check(
+            (gg.alert_mode, gg.alert_channel_id, gg.alert_step, gg.alert_cooldown, gg.alert_reaction)
+            == ("milestone", 9, 1000, 30, "🎉"),
+            "alert mode, channel, step, cooldown and reaction save",
+        )
         modal.step._value = "lots"
         await modal.on_submit(interaction())
-        check("whole numbers" in menu.status_banner[0] and (await rules()).keyword("gg").alert_step == 1000, "a bad milestone is refused")
+        check(
+            "whole numbers" in menu.status_banner[0] and (await rules()).keyword("gg").alert_step == 1000,
+            "a bad milestone is refused",
+        )
     finally:
         P._manager_ok = original
 
@@ -254,11 +351,23 @@ async def handlers(db):
     await menu.refresh_and_edit(interaction())
     picker = find(menu, discord.ui.Select, "Change how a keyword is counted")
     values = [opt.value for opt in picker.options]
-    check(len(values) == len(set(values)) and all(len(v) <= 100 and len(opt.label) <= 100 for opt, v in zip(picker.options, values)), "long duplicate-prefix keywords have unique select values within 100 chars")
+    check(
+        len(values) == len(set(values))
+        and all(len(v) <= 100 and len(opt.label) <= 100 for opt, v in zip(picker.options, values)),
+        "long duplicate-prefix keywords have unique select values within 100 chars",
+    )
     long_opts = [opt for opt in picker.options if opt.label == "x" * 100]
-    check(len(long_opts) == 2 and long_opts[0].value != long_opts[1].value, "both long keywords appear with distinct option values")
+    check(
+        len(long_opts) == 2 and long_opts[0].value != long_opts[1].value,
+        "both long keywords appear with distinct option values",
+    )
     await picker.callback(interaction([long_opts[1].value]))
-    check(menu.active_tab == "keyword" and menu.keyword_name == long_b and "isn't tracked" not in text_of(menu.children[0]), "picking the second long keyword opens its exact rule")
+    check(
+        menu.active_tab == "keyword"
+        and menu.keyword_name == long_b
+        and "isn't tracked" not in text_of(menu.children[0]),
+        "picking the second long keyword opens its exact rule",
+    )
     await db.remove_keywords(GUILD_ID, [long_a, long_b])
 
     opener = interaction()
@@ -268,7 +377,19 @@ async def handlers(db):
 
 
 def time_zones():
-    cases = {"+1": 60, "-5": -300, "UTC+5:30": 330, "+5.5": 330, "+5.75": 345, "GMT-3": -180, "0": 0, "utc": 0, "": 0, "+14": 840, "-12": -720}
+    cases = {
+        "+1": 60,
+        "-5": -300,
+        "UTC+5:30": 330,
+        "+5.5": 330,
+        "+5.75": 345,
+        "GMT-3": -180,
+        "0": 0,
+        "utc": 0,
+        "": 0,
+        "+14": 840,
+        "-12": -720,
+    }
     check(all(R.parse_utc_offset(text) == minutes for text, minutes in cases.items()), "time zones parse")
     bad = 0
     for text in ("+15", "-13", "+5:75", "abc", "5 hours"):
@@ -277,7 +398,10 @@ def time_zones():
         except ValueError:
             bad += 1
     check(bad == 5, "out-of-range and unreadable time zones are refused")
-    check(all(R.parse_utc_offset(R.format_utc_offset(m)) == m for m in range(-720, 841, 15)), "every quarter-hour offset formats and reads back")
+    check(
+        all(R.parse_utc_offset(R.format_utc_offset(m)) == m for m in range(-720, 841, 15)),
+        "every quarter-hour offset formats and reads back",
+    )
 
 
 async def main():

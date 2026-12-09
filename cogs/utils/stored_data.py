@@ -18,11 +18,13 @@ META_TABLE = "db_meta"
 BLACKLIST_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS blacklist (
         target_id BIGINT PRIMARY KEY, kind VARCHAR(16) NOT NULL, reason TEXT,
-        added_by BIGINT NOT NULL, added_at DOUBLE NOT NULL)""" + TABLE_OPTIONS,
+        added_by BIGINT NOT NULL, added_at DOUBLE NOT NULL)"""
+    + TABLE_OPTIONS,
 )
 META_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS db_meta (
-        name VARCHAR(64) PRIMARY KEY, value TEXT)""" + TABLE_OPTIONS,
+        name VARCHAR(64) PRIMARY KEY, value TEXT)"""
+    + TABLE_OPTIONS,
 )
 INTEGER_TYPES = ("bigint", "int", "integer", "mediumint", "smallint", "tinyint")
 UPLOAD_LIMIT = 8 * 1024 * 1024
@@ -38,6 +40,7 @@ KEPT_POLICY = (
 @dataclass(frozen=True)
 class KeptRows:
     """Rows of a server's settings that hold a member's ID so the server leaves them uncounted. Deleting that member's data keeps them (KEPT_POLICY), so the member isn't counted again; the server's own ID still deletes them, and its managers can remove them at any time. `keeps` is an SQL condition, without `?`, true for the rows of `table` that are kept; empty keeps every row with the ID in `column`. `one` and `several` name a kept row in the commands that list them, and `detail` is the column that says what the row is about (a keyword), if any."""
+
     table: str
     column: str
     keeps: str
@@ -47,14 +50,26 @@ class KeptRows:
 
 
 # The exclusions a user's data deletion keeps. A keyword's member list is kept only while the keyword leaves its members out (people_mode 'ignore'): an "only these members" list is a choice to count them, which a deletion request ends.
-KEPT_ROWS: Dict[str, KeptRows] = {kept.table: kept for kept in (
-    KeptRows("count_ignored_users", "user_id", "", "\"don't count this member\" entry", "\"don't count this member\" entries"),
-    KeptRows(
-        "keyword_users", "user_id",
-        "EXISTS (SELECT 1 FROM `keyword` AS kw WHERE kw.guild_id = `keyword_users`.guild_id AND kw.keyword = `keyword_users`.keyword AND kw.people_mode = 'ignore')",
-        "keyword that leaves this member out", "keywords that leave this member out", detail="keyword",
-    ),
-)}
+KEPT_ROWS: Dict[str, KeptRows] = {
+    kept.table: kept
+    for kept in (
+        KeptRows(
+            "count_ignored_users",
+            "user_id",
+            "",
+            '"don\'t count this member" entry',
+            '"don\'t count this member" entries',
+        ),
+        KeptRows(
+            "keyword_users",
+            "user_id",
+            "EXISTS (SELECT 1 FROM `keyword` AS kw WHERE kw.guild_id = `keyword_users`.guild_id AND kw.keyword = `keyword_users`.keyword AND kw.people_mode = 'ignore')",
+            "keyword that leaves this member out",
+            "keywords that leave this member out",
+            detail="keyword",
+        ),
+    )
+}
 
 
 def deleted_rows(table: str, columns: List[str]) -> Tuple[str, int]:
@@ -81,14 +96,13 @@ class IdList:
 
 
 # User ids kept inside JSON text, which the integer search can't see. The row belongs to a server, so deleting a user takes only their id out of these lists and keeps the row. `CrawlRun.state()` in cogs/analyze_chat.py writes this format and reads it back when a run resumes, so a change there must change it here too.
-ID_LISTS: Tuple[IdList, ...] = (
-    IdList("analysis_runs", "totals", ("guild_id",), ("credited", "swear_members")),
-)
+ID_LISTS: Tuple[IdList, ...] = (IdList("analysis_runs", "totals", ("guild_id",), ("credited", "swear_members")),)
 
 
 @dataclass
 class Table:
     """The rows of one table that mention an id. `count` is how many there are and `matched` lists the id columns that held it. `kept` is how many of them a deletion keeps (KEPT_ROWS). `listed` holds the ID_LISTS lists among them, written `column.list`: such a row belongs to a server and only lists the id. `columns` and `rows` stay empty unless `find_by_id` was asked for the rows."""
+
     name: str
     count: int
     matched: List[str]
@@ -127,6 +141,7 @@ class Found:
 @dataclass
 class Deleted:
     """What `delete_by_id` did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS)."""
+
     removed: Dict[str, int] = field(default_factory=dict)
     cleared: Dict[str, int] = field(default_factory=dict)
     kept: Dict[str, int] = field(default_factory=dict)
@@ -145,6 +160,7 @@ def kept_text(kept: Dict[str, int]) -> str:
 @dataclass(frozen=True)
 class KeptEntry:
     """One kept exclusion that names a user: the server, the table (a KEPT_ROWS key) and, for a keyword's list, the keyword."""
+
     guild_id: int
     table: str
     keyword: Optional[str] = None
@@ -153,6 +169,7 @@ class KeptEntry:
 @dataclass(frozen=True)
 class BlacklistEntry:
     """A row of the blacklist table. `kind` is "user" or "server"."""
+
     target_id: int
     kind: str
     reason: Optional[str]
@@ -188,9 +205,13 @@ def report(found: Found, heading: str) -> str:
         lines.append(f"== {table.name}: {_plural(table.count, 'row')} ==")
         lines.append(f"Found in: {', '.join(table.matched)}.")
         if table.kept:
-            lines.append(f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again (the Privacy Policy's \"What we keep after a deletion request\").")
+            lines.append(
+                f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again (the Privacy Policy's \"What we keep after a deletion request\")."
+            )
         if table.listed:
-            lines.append("The row belongs to a server and only lists this ID among the members a saved analysis has counted: deleting takes the ID out of the list and keeps the row, and this export shows only those lists, with just this ID in each.")
+            lines.append(
+                "The row belongs to a server and only lists this ID among the members a saved analysis has counted: deleting takes the ID out of the list and keeps the row, and this export shows only those lists, with just this ID in each."
+            )
         for number, row in enumerate(table.rows, 1):
             lines.append(f"  Row {number}")
             lines.extend(f"    {name}: {_show(value)}" for name, value in zip(table.columns, row))
@@ -229,7 +250,8 @@ def _holding(raw: Any, entry: IdList, target_id: int) -> List[str]:
     """The names of the entry's lists that have the id as one whole item, so 12 never matches 123."""
     data = _object(raw) or {}
     return [
-        name for name in entry.lists
+        name
+        for name in entry.lists
         if isinstance(data.get(name), list) and any(str(item) == str(target_id) for item in data[name])
     ]
 
@@ -264,7 +286,8 @@ class StoredDataQueries:
         found_already = " OR ".join(f"`{column}` = ?" for column in id_columns)
         skip = f" AND COALESCE(({found_already}), 0) = 0" if id_columns else ""
         cursor = await self.db.execute(
-            f"SELECT {picks} FROM `{entry.table}` WHERE `{entry.column}` LIKE ?{skip}", (f"%{target_id}%", *(target_id,) * len(id_columns))
+            f"SELECT {picks} FROM `{entry.table}` WHERE `{entry.column}` LIKE ?{skip}",
+            (f"%{target_id}%", *(target_id,) * len(id_columns)),
         )
         return [tuple(row) for row in await cursor.fetchall() if _holding(row[-1], entry, target_id)]
 
@@ -285,11 +308,13 @@ class StoredDataQueries:
                 if name in KEPT_ROWS:
                     removed, marks = deleted_rows(name, columns)
                     kept_sql, kept_params = f", COUNT(CASE WHEN NOT ({removed}) THEN 1 END)", (target_id,) * marks
-                statements.append((
-                    f"SELECT COUNT(*){''.join(f', COUNT(CASE WHEN `{column}` = ? THEN 1 END)' for column in columns)}{kept_sql} FROM `{name}` "
-                    f"WHERE {' OR '.join(f'`{column}` = ?' for column in columns)}",
-                    (target_id,) * len(columns) + kept_params + (target_id,) * len(columns),
-                ))
+                statements.append(
+                    (
+                        f"SELECT COUNT(*){''.join(f', COUNT(CASE WHEN `{column}` = ? THEN 1 END)' for column in columns)}{kept_sql} FROM `{name}` "
+                        f"WHERE {' OR '.join(f'`{column}` = ?' for column in columns)}",
+                        (target_id,) * len(columns) + kept_params + (target_id,) * len(columns),
+                    )
+                )
             outcomes = await self.db.run_many(statements) if names else []
             matching: List[Tuple[str, Table]] = []
             for name, outcome in zip(names, outcomes):
@@ -301,13 +326,15 @@ class StoredDataQueries:
                     tables.append(table)
                     matching.append((name, table))
             if rows and matching:
-                row_outcomes = await self.db.run_many([
-                    (
-                        f"SELECT * FROM `{name}` WHERE {' OR '.join(f'`{column}` = ?' for column in id_columns[name])}",
-                        (target_id,) * len(id_columns[name]),
-                    )
-                    for name, _ in matching
-                ])
+                row_outcomes = await self.db.run_many(
+                    [
+                        (
+                            f"SELECT * FROM `{name}` WHERE {' OR '.join(f'`{column}` = ?' for column in id_columns[name])}",
+                            (target_id,) * len(id_columns[name]),
+                        )
+                        for name, _ in matching
+                    ]
+                )
                 for (name, table), outcome in zip(matching, row_outcomes):
                     table.columns = list(all_columns.get(name, ()))
                     table.rows = [tuple(row) for row in outcome.rows]
@@ -317,13 +344,25 @@ class StoredDataQueries:
                 hits = await self._listing_rows(entry, target_id, id_columns[entry.table])
                 if not hits:
                     continue
-                matched = [f"{entry.column}.{name}" for name in entry.lists if any(name in _holding(row[-1], entry, target_id) for row in hits)]
+                matched = [
+                    f"{entry.column}.{name}"
+                    for name in entry.lists
+                    if any(name in _holding(row[-1], entry, target_id) for row in hits)
+                ]
                 table = Table(entry.table, len(hits), matched, listed=matched)
                 if rows:
                     # Only the lists, each with just this id: the other members are other people's data, and the counts in the same JSON belong to the server.
                     table.columns = [*entry.keys, entry.column]
                     table.rows = [
-                        (*row[:-1], json.dumps({name: [target_id] if name in _holding(row[-1], entry, target_id) else [] for name in entry.lists}))
+                        (
+                            *row[:-1],
+                            json.dumps(
+                                {
+                                    name: [target_id] if name in _holding(row[-1], entry, target_id) else []
+                                    for name in entry.lists
+                                }
+                            ),
+                        )
                         for row in hits
                     ]
                 tables.append(table)
@@ -338,7 +377,8 @@ class StoredDataQueries:
             for name in _holding(raw, entry, target_id):
                 data[name] = [item for item in data[name] if str(item) != str(target_id)]
             cursor = await self.db.execute(
-                f"UPDATE `{entry.table}` SET `{entry.column}` = ? WHERE {where} AND `{entry.column}` = ?", (json.dumps(data), *keys, raw)
+                f"UPDATE `{entry.table}` SET `{entry.column}` = ? WHERE {where} AND `{entry.column}` = ?",
+                (json.dumps(data), *keys, raw),
             )
             if cursor.rowcount and cursor.rowcount > 0:
                 changed += 1
@@ -365,12 +405,16 @@ class StoredDataQueries:
                     removed, marks = removes[name]
                     if name in KEPT_ROWS:
                         columns = id_columns[name]
-                        count_statements.append((
-                            f"SELECT COUNT(CASE WHEN {removed} THEN 1 END), COUNT(*) FROM `{name}` WHERE {' OR '.join(f'`{column}` = ?' for column in columns)}",
-                            (target_id,) * (marks + len(columns)),
-                        ))
+                        count_statements.append(
+                            (
+                                f"SELECT COUNT(CASE WHEN {removed} THEN 1 END), COUNT(*) FROM `{name}` WHERE {' OR '.join(f'`{column}` = ?' for column in columns)}",
+                                (target_id,) * (marks + len(columns)),
+                            )
+                        )
                     else:
-                        count_statements.append((f"SELECT COUNT(*) FROM `{name}` WHERE {removed}", (target_id,) * marks))
+                        count_statements.append(
+                            (f"SELECT COUNT(*) FROM `{name}` WHERE {removed}", (target_id,) * marks)
+                        )
                 count_outcomes = await self.db.run_many(count_statements) if names else []
                 hit_names = []
                 for name, outcome in zip(names, count_outcomes):
@@ -380,10 +424,12 @@ class StoredDataQueries:
                     if name in KEPT_ROWS and int(row[1] or 0) > int(row[0] or 0):
                         deleted.kept[name] = int(row[1]) - int(row[0] or 0)
                 if hit_names:
-                    del_outcomes = await self.db.run_many([
-                        (f"DELETE FROM `{name}` WHERE {removes[name][0]}", (target_id,) * removes[name][1])
-                        for name in hit_names
-                    ])
+                    del_outcomes = await self.db.run_many(
+                        [
+                            (f"DELETE FROM `{name}` WHERE {removes[name][0]}", (target_id,) * removes[name][1])
+                            for name in hit_names
+                        ]
+                    )
                     for name, outcome in zip(hit_names, del_outcomes):
                         if outcome.rowcount and outcome.rowcount > 0:
                             deleted.removed[name] = outcome.rowcount
@@ -395,7 +441,7 @@ class StoredDataQueries:
                             deleted.cleared[entry.table] = changed
                 await self.db.commit()
         finally:
-            forget_kept =getattr(self, "forget_kept", None)
+            forget_kept = getattr(self, "forget_kept", None)
             if forget_kept is not None:
                 forget_kept()
             # A person's counts are in every server, so every kept running total is out of date.
@@ -416,16 +462,19 @@ class StoredDataQueries:
         await self.ensure_connected()
         kinds = list(KEPT_ROWS.values())
         async with self.db_session:
-            outcomes = await self.db.run_many([
-                (
-                    f"SELECT guild_id{f', `{kept.detail}`' if kept.detail else ''} FROM `{kept.table}` WHERE `{kept.column}` = ?{f' AND {kept.keeps}' if kept.keeps else ''}",
-                    (user_id,),
-                )
-                for kept in kinds
-            ])
+            outcomes = await self.db.run_many(
+                [
+                    (
+                        f"SELECT guild_id{f', `{kept.detail}`' if kept.detail else ''} FROM `{kept.table}` WHERE `{kept.column}` = ?{f' AND {kept.keeps}' if kept.keeps else ''}",
+                        (user_id,),
+                    )
+                    for kept in kinds
+                ]
+            )
         entries = [
             KeptEntry(int(row[0]), kept.table, _text(row[1]) if kept.detail else None)
-            for kept, outcome in zip(kinds, outcomes) for row in outcome.rows
+            for kept, outcome in zip(kinds, outcomes)
+            for row in outcome.rows
         ]
         return sorted(entries, key=lambda entry: (entry.guild_id, entry.table, entry.keyword or ""))
 
@@ -455,11 +504,15 @@ class StoredDataQueries:
 
     async def add_to_blacklist(self, target_id: int, kind: str, reason: Optional[str], added_by: int) -> None:
         # Banning an id that is already banned only changes the reason. Who added it and when stay as they were.
-        await self._write([(
-            """INSERT INTO blacklist (target_id, kind, reason, added_by, added_at) VALUES (?, ?, ?, ?, ?)
+        await self._write(
+            [
+                (
+                    """INSERT INTO blacklist (target_id, kind, reason, added_by, added_at) VALUES (?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE reason = VALUES(reason)""",
-            [(target_id, kind, reason, added_by, time.time())],
-        )])
+                    [(target_id, kind, reason, added_by, time.time())],
+                )
+            ]
+        )
         # Drop cached website sessions or server lists right away instead of waiting for ALIVE_SECONDS to pass.
         if kind == "user":
             self.forget_web_sessions(target_id)

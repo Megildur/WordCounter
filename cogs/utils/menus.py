@@ -8,7 +8,17 @@ import asyncio
 from typing import List, Optional, Sequence, Tuple, Union
 import discord
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, NEUTRAL_COLOR, SELECT_TYPES, AuthorOnlyView, Callback, acknowledge, create_v2_view, fit_container_text, make_button
+from cogs.utils.components import (
+    BRAND_COLOR,
+    NEUTRAL_COLOR,
+    SELECT_TYPES,
+    AuthorOnlyView,
+    Callback,
+    acknowledge,
+    create_v2_view,
+    fit_container_text,
+    make_button,
+)
 
 # (key, label, description) of one section, as shown in the section select.
 Section = Tuple[str, str, str]
@@ -19,6 +29,7 @@ class SectionMenu(AuthorOnlyView):
 
     `build_ui` clears the view and draws the header, an optional status banner, the section select, the active section and the bottom buttons. Handlers change `active_tab`, `pending_confirmation` or `status_banner`, then call `refresh_and_edit`. Only `author_id` can use it.
     """
+
     sections: Sequence[Section] = ()
     title = ""
     closed_hint = ""
@@ -57,7 +68,9 @@ class SectionMenu(AuthorOnlyView):
         navigation = discord.ui.Select(
             placeholder="Go to a section",
             options=[
-                discord.SelectOption(label=label, value=value, description=description, default=self.active_tab == value)
+                discord.SelectOption(
+                    label=label, value=value, description=description, default=self.active_tab == value
+                )
                 for value, label, description in self.sections
             ],
         )
@@ -80,8 +93,14 @@ class SectionMenu(AuthorOnlyView):
         self._assign_steady_ids()
 
     def _confirmation(
-        self, container: discord.ui.Container, text: str, confirm_label: str, style: discord.ButtonStyle, on_confirm: Callback,
-        *, more: Sequence[Tuple[str, discord.ButtonStyle, Callback]] = (),
+        self,
+        container: discord.ui.Container,
+        text: str,
+        confirm_label: str,
+        style: discord.ButtonStyle,
+        on_confirm: Callback,
+        *,
+        more: Sequence[Tuple[str, discord.ButtonStyle, Callback]] = (),
     ) -> None:
         """Adds a question with a confirm button and a Cancel button, and one more confirm button for each (label, style, callback) in `more`, for a question that asks which of several things to do. Callers return straight after it, so the section's normal buttons stay hidden while the question is open."""
         container.add_item(discord.ui.Separator())
@@ -105,6 +124,7 @@ class SectionMenu(AuthorOnlyView):
 
     def _prompt(self, confirmation: str) -> Callback:
         """Returns a button callback that sets the pending confirmation and redraws, so the section shows that question."""
+
         async def callback(interaction: discord.Interaction) -> None:
             self.pending_confirmation = confirmation
             self.status_banner = None

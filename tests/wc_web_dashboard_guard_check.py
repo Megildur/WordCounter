@@ -3,6 +3,7 @@ r"""Checks for WordCounter dashboard_guard parity: guild-blacklist existence ora
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_dashboard_guard_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -59,6 +60,7 @@ class FakeGuild:
         if self._fetch_result is not None:
             return self._fetch_result
         import discord
+
         raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
 
 
@@ -93,7 +95,12 @@ async def main() -> None:
     app.router.add_post(r"/dashboard/{guild_id:[0-9]{1,19}}/save-only", post_only)
 
     def login_as(uid: int):
-        u = {"id": str(uid), "username": f"u{uid}", "name": f"U{uid}", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
+        u = {
+            "id": str(uid),
+            "username": f"u{uid}",
+            "name": f"U{uid}",
+            "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
+        }
         sid = auth.new_session_id()
         sessions[auth.session_hash(sid)] = uid
         return {**u, "sid": sid}, {"Cookie": f"{auth.SESSION_COOKIE}={auth.sign_session(u, sid)}"}
@@ -106,16 +113,25 @@ async def main() -> None:
         r_stranger = await client.get("/dashboard/2", headers=h99)
         r_member = await client.get("/dashboard/2", headers=h42)
         check(r_stranger.status == 404, f"non-member probing blacklisted guild gets 404 ({r_stranger.status})")
-        check(r_member.status == 403 and "Banned from WordCounter" in await r_member.text(), f"member of blacklisted guild gets 403 ({r_member.status})")
+        check(
+            r_member.status == 403 and "Banned from WordCounter" in await r_member.text(),
+            f"member of blacklisted guild gets 403 ({r_member.status})",
+        )
 
         # 2. POST-only route with bad CSRF redirects to safe GET /dashboard/{guild_id}?msg=expired_form
         r_csrf = await client.post("/dashboard/1/save-only", data={"csrf": "bad"}, headers=h42, allow_redirects=False)
-        check(r_csrf.status == 302 and r_csrf.headers["Location"] == "/dashboard/1?msg=expired_form", f"POST-only CSRF redirects safely ({r_csrf.headers.get('Location')})")
+        check(
+            r_csrf.status == 302 and r_csrf.headers["Location"] == "/dashboard/1?msg=expired_form",
+            f"POST-only CSRF redirects safely ({r_csrf.headers.get('Location')})",
+        )
 
         # 3. Unchunked guild appears on /dashboard
         r_dash = await client.get("/dashboard", headers=h42)
         dash_body = await r_dash.text()
-        check(r_dash.status == 200 and "UnchunkedServer" in dash_body and "/dashboard/3" in dash_body, "unchunked guild resolved via bounded find_member appears on /dashboard")
+        check(
+            r_dash.status == 200 and "UnchunkedServer" in dash_body and "/dashboard/3" in dash_body,
+            "unchunked guild resolved via bounded find_member appears on /dashboard",
+        )
 
         # 4. Write rate limit enforced on POSTs
         core.USER_WRITE_LIMIT.hits.clear()
@@ -126,7 +142,10 @@ async def main() -> None:
             ok = await client.post("/dashboard/1/save-only", data={"csrf": tok}, headers=h42)
             assert ok.status == 200
         slow = await client.post("/dashboard/1/save-only", data={"csrf": tok}, headers=h42)
-        check(slow.status == 429 and "Retry-After" in slow.headers, f"dashboard_guard enforces USER_WRITE_LIMIT ({slow.status})")
+        check(
+            slow.status == 429 and "Retry-After" in slow.headers,
+            f"dashboard_guard enforces USER_WRITE_LIMIT ({slow.status})",
+        )
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

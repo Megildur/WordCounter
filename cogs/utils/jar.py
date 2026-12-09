@@ -9,7 +9,15 @@ import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import discord
 from cogs.utils.components import channel_family, check_channel_with_config
-from cogs.utils.swear_filter import DEFAULT_ENTRIES, DEFAULT_KEYS, DEFAULT_LANGUAGE, build_entries, custom_key, default_keys_for, fold
+from cogs.utils.swear_filter import (
+    DEFAULT_ENTRIES,
+    DEFAULT_KEYS,
+    DEFAULT_LANGUAGE,
+    build_entries,
+    custom_key,
+    default_keys_for,
+    fold,
+)
 from cogs.utils.swear_words import EXPLICIT, LANGUAGES, MILD, SLUR
 
 # Messages a member must send, in channels the jar listens in, for a day to count as active and be paid back.
@@ -195,9 +203,7 @@ def shown_word(key: str) -> str:
 def moved_words(overrides: Iterable[Override]) -> Dict[str, int]:
     """Returns {key: tier} for the default words a server has moved to a tier other than their default."""
     return {
-        key: tier
-        for key, tier, gone in overrides
-        if not gone and key in DEFAULT_TIERS and tier != DEFAULT_TIERS[key]
+        key: tier for key, tier, gone in overrides if not gone and key in DEFAULT_TIERS and tier != DEFAULT_TIERS[key]
     }
 
 
@@ -343,5 +349,7 @@ def role_problem(
         if top is None or role >= top:
             return f"{role.mention} is at or above your highest role, so you can't pick it."
     if single_holder and len(getattr(role, "members", ())) > POTTY_ROLE_MAX_HOLDERS:
-        return f"{role.mention} is held by too many members to use as the Potty Mouth role. Pick a dedicated role instead."
+        return (
+            f"{role.mention} is held by too many members to use as the Potty Mouth role. Pick a dedicated role instead."
+        )
     return None

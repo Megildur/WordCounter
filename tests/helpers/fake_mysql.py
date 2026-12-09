@@ -4,6 +4,7 @@ Modules that read MySQL every time need real query results in tests, so this
 translates the few MySQL-only bits they use (%s, AUTO_INCREMENT, INSERT IGNORE,
 ON DUPLICATE KEY UPDATE, named keys) and runs the rest as it is.
 """
+
 import datetime
 import re
 import sqlite3
@@ -42,7 +43,12 @@ def translate(sql: str) -> str:
     # MySQL's VALUES(col) in an upsert is SQLite's excluded.col.
     sql = re.sub(r"\bVALUES\((\w+)\)", r"excluded.\1", sql)
     # SQLite's standard build doesn't accept LIMIT directly on DELETE.
-    sql = re.sub(r"^DELETE FROM (\w+) WHERE (.+) LIMIT (\?|\d+)$", r"DELETE FROM \1 WHERE rowid IN (SELECT rowid FROM \1 WHERE \2 LIMIT \3)", sql, flags=re.IGNORECASE)
+    sql = re.sub(
+        r"^DELETE FROM (\w+) WHERE (.+) LIMIT (\?|\d+)$",
+        r"DELETE FROM \1 WHERE rowid IN (SELECT rowid FROM \1 WHERE \2 LIMIT \3)",
+        sql,
+        flags=re.IGNORECASE,
+    )
     return sql
 
 
@@ -165,7 +171,11 @@ class FakeCursor:
         # Like MySQL: each statement's result is kept for nextset, and a failing one stops the rest.
         for part in parts:
             self._one(part, ())
-            description = self._cur.description if part.strip().upper() not in ("START TRANSACTION", "BEGIN", "COMMIT", "ROLLBACK") else None
+            description = (
+                self._cur.description
+                if part.strip().upper() not in ("START TRANSACTION", "BEGIN", "COMMIT", "ROLLBACK")
+                else None
+            )
             rows = [tuple(r) for r in self._cur.fetchall()] if description else []
             self._results.append((description, rows, self.rowcount, self.lastrowid))
         self._load_result()

@@ -45,7 +45,10 @@ _LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*\n|/\*.*?\*/)+", re.DOTALL)
 _WRITES = re.compile(r"^\s*(?:INSERT|REPLACE|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
 # A read that takes row locks, which only hold inside a transaction.
 _LOCKING_READ = re.compile(r"\bFOR\s+UPDATE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b", re.IGNORECASE)
-_KEPT_TABLE = re.compile(r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)", re.IGNORECASE)
+_KEPT_TABLE = re.compile(
+    r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)",
+    re.IGNORECASE,
+)
 
 # What a statement raises when the connection to the server is gone or was cut, as opposed to a mistake in the statement.
 BROKEN_CONNECTION = (errors.OperationalError, errors.InterfaceError, ConnectionError, TimeoutError, EOFError)
@@ -204,7 +207,9 @@ class Session:
             return []
         needs = [self._note(sql) for sql, _ in statements]
         begin = self._beginning(any(needs))
-        batch = ([("START TRANSACTION", ())] if begin else []) + [(mysql_sql(sql), params) for sql, params in statements]
+        batch = ([("START TRANSACTION", ())] if begin else []) + [
+            (mysql_sql(sql), params) for sql, params in statements
+        ]
         cursor = self.connection.cursor()
         try:
             outcomes = await sql_batch.run_many(cursor, batch)
@@ -239,9 +244,19 @@ class Session:
 
 class _Block:
     """One open `async with db_session` block: the task that opened it, its session and connection, the pool the connection goes back to, when it asked for the connection, when it got it (`held_since`, so the time held includes the ping) and how long the ping took."""
+
     __slots__ = ("task", "session", "connection", "pool", "token", "owner_token", "asked", "held_since", "ping_took")
 
-    def __init__(self, task: Optional[asyncio.Task], session: Session, connection: Any, pool: Any, asked: float, held_since: float, ping_took: float) -> None:
+    def __init__(
+        self,
+        task: Optional[asyncio.Task],
+        session: Session,
+        connection: Any,
+        pool: Any,
+        asked: float,
+        held_since: float,
+        ping_took: float,
+    ) -> None:
         self.task = task
         self.session = session
         self.connection = connection
@@ -265,6 +280,7 @@ class SessionPool:
 
     The open block is kept in a ContextVar with the task that opened it, so each task sees only its own session and a task started from inside a block (which copies the context) never sees its parent's. Both ContextVars are reset by their tokens when the block ends, however it ends. Opening a block inside a block of the same task raises RuntimeError, because the second would take a second connection and the first could wait on it forever.
     """
+
     def __init__(self, owner: Any) -> None:
         self.owner = owner
         self._block: contextvars.ContextVar[Optional[_Block]] = contextvars.ContextVar("wc_db_session", default=None)
@@ -328,7 +344,11 @@ class SessionPool:
             if held > LOCK_SLOW_SECONDS:
                 _warn(
                     "A database block held its connection for %.1f s, beginning with: %s (waited %.2f s for a connection; ping %.2f s; %d round trips)",
-                    held, session.first_sql or "no statement", block.held_since - block.asked, block.ping_took, session.trips,
+                    held,
+                    session.first_sql or "no statement",
+                    block.held_since - block.asked,
+                    block.ping_took,
+                    session.trips,
                 )
             if kind is not None and not issubclass(kind, Exception):
                 # A cancelled block can leave an in-flight read on the socket; discard the connection so the pool opens a clean one.
@@ -401,7 +421,9 @@ def _warn(text: str, *args: Any) -> None:
 async def create_pool() -> asyncmy.Pool:
     """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
-        raise RuntimeError("MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env.")
+        raise RuntimeError(
+            "MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env."
+        )
     # Built before the try, so a mode that isn't one of the four stops the start at once.
     tls = runtime.build_ssl_context(config.MYSQL_SSL_MODE, config.MYSQL_SSL_CA)
     pool = await asyncmy.create_pool(

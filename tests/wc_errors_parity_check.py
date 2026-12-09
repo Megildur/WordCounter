@@ -3,6 +3,7 @@ r"""Checks Errors.py against Botzilla's: the exception text and traceback go to 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_errors_parity_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -29,21 +30,28 @@ def press(*, guild_id=1, admin=False, owner=False, lookup=None):
         if lookup is not None:
             return await lookup(user)
         return owner
+
     sent = []
 
     async def send_message(**kw):
         sent.append(kw)
 
     return types.SimpleNamespace(
-        guild_id=guild_id, user=types.SimpleNamespace(id=7, timed_out_until=None, is_timed_out=lambda: False),
-        permissions=types.SimpleNamespace(administrator=admin), client=types.SimpleNamespace(is_owner=is_owner),
-        response=types.SimpleNamespace(send_message=send_message), sent=sent,
+        guild_id=guild_id,
+        user=types.SimpleNamespace(id=7, timed_out_until=None, is_timed_out=lambda: False),
+        permissions=types.SimpleNamespace(administrator=admin),
+        client=types.SimpleNamespace(is_owner=is_owner),
+        response=types.SimpleNamespace(send_message=send_message),
+        sent=sent,
     )
 
 
 async def details():
     with mock.patch.object(Errors, "ALLOWED_GUILD_IDS", [OWNER_GUILD]):
-        check(await Errors.can_see_details(press(guild_id=OWNER_GUILD, admin=True)), "an administrator of an owner server sees the details")
+        check(
+            await Errors.can_see_details(press(guild_id=OWNER_GUILD, admin=True)),
+            "an administrator of an owner server sees the details",
+        )
         check(await Errors.can_see_details(press(owner=True)), "the bot's owner sees the details in any server")
         check(not await Errors.can_see_details(press(admin=True)), "an administrator of another server doesn't")
 
@@ -64,10 +72,18 @@ async def details():
         view = Errors.ErrorDisplayView("Title", "Desc", traceback_str="Traceback ...", author_id=7, reference="abc123")
         stranger = press()
         await view._on_show_traceback(stranger)
-        check(stranger.sent and "can view tracebacks" in str(stranger.sent[0]["view"].children[0].children[0].content), "Show traceback refuses someone who may not see it")
+        check(
+            stranger.sent and "can view tracebacks" in str(stranger.sent[0]["view"].children[0].children[0].content),
+            "Show traceback refuses someone who may not see it",
+        )
         owner = press(owner=True)
         await view._on_show_traceback(owner)
-        check(owner.sent and owner.sent[0].get("ephemeral") and "can view tracebacks" not in str(owner.sent[0]["view"].children[0].children[0].content), "and shows the owner the traceback, privately")
+        check(
+            owner.sent
+            and owner.sent[0].get("ephemeral")
+            and "can view tracebacks" not in str(owner.sent[0]["view"].children[0].children[0].content),
+            "and shows the owner the traceback, privately",
+        )
 
 
 async def local_handlers():
@@ -78,11 +94,20 @@ async def local_handlers():
 
     cog = Errors.ErrorHandler.__new__(Errors.ErrorHandler)
     with mock.patch.object(Errors, "handle_interaction_error", handle):
-        await cog.tree_on_error(types.SimpleNamespace(command=types.SimpleNamespace(_has_any_error_handlers=lambda: True)), RuntimeError("x"))
+        await cog.tree_on_error(
+            types.SimpleNamespace(command=types.SimpleNamespace(_has_any_error_handlers=lambda: True)),
+            RuntimeError("x"),
+        )
         check(not handled, "a command with its own error handler gets no second reply from the tree's")
-        await cog.tree_on_error(types.SimpleNamespace(command=types.SimpleNamespace(_has_any_error_handlers=lambda: False)), RuntimeError("x"))
+        await cog.tree_on_error(
+            types.SimpleNamespace(command=types.SimpleNamespace(_has_any_error_handlers=lambda: False)),
+            RuntimeError("x"),
+        )
         await cog.tree_on_error(types.SimpleNamespace(command=None), RuntimeError("x"))
-        check(len(handled) == 2, f"every other failure, a context menu's or one with no command, is still answered ({handled})")
+        check(
+            len(handled) == 2,
+            f"every other failure, a context menu's or one with no command, is still answered ({handled})",
+        )
 
 
 async def main():

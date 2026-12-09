@@ -8,9 +8,21 @@ ANALYSIS_BUSY_MESSAGE = "An analysis is running in this server. Try again once i
 
 # The choices of "Reset everything" in Discord and on the dashboard: what to reset (the stats and settings, the swear jar) and what to tell the person afterwards.
 WIPES = {
-    "stats": (True, False, "Stats and settings reset. All counts, analysis history, channels and keywords were cleared. The swear jar was kept."),
-    "jar": (False, True, "Swear jar reset. Its settings, words, rules, goal, balances, fines and counts were cleared. Stats and tracking were kept."),
-    "both": (True, True, "Server reset. All stats, analysis history, channels, keywords and the swear jar were cleared."),
+    "stats": (
+        True,
+        False,
+        "Stats and settings reset. All counts, analysis history, channels and keywords were cleared. The swear jar was kept.",
+    ),
+    "jar": (
+        False,
+        True,
+        "Swear jar reset. Its settings, words, rules, goal, balances, fines and counts were cleared. Stats and tracking were kept.",
+    ),
+    "both": (
+        True,
+        True,
+        "Server reset. All stats, analysis history, channels, keywords and the swear jar were cleared.",
+    ),
 }
 
 LEADERBOARDS = {

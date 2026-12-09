@@ -16,7 +16,13 @@ import time
 from typing import Any, Collection, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 import aiohttp
-from cogs.utils.config import DISCORD_CLIENT_SECRET, SESSION_SECRET, SESSION_SECRET_PREVIOUS, SESSION_SECRET_RAW, SITE_URL
+from cogs.utils.config import (
+    DISCORD_CLIENT_SECRET,
+    SESSION_SECRET,
+    SESSION_SECRET_PREVIOUS,
+    SESSION_SECRET_RAW,
+    SITE_URL,
+)
 from cogs.utils.http import get_session
 
 log = logging.getLogger("web.auth")
@@ -99,7 +105,9 @@ def session_hash(session_id: str) -> str:
 
 def sign_session(user: User, session_id: str) -> str:
     """Returns the cookie value "payload.signature": the user, the session id and a timestamp as base64 JSON, signed with the session subkey. It is signed, not encrypted, so the browser can read the contents but can't change them."""
-    payload = base64.urlsafe_b64encode(json.dumps({**user, "sid": session_id, "ts": int(time.time())}).encode()).decode()
+    payload = base64.urlsafe_b64encode(
+        json.dumps({**user, "sid": session_id, "ts": int(time.time())}).encode()
+    ).decode()
     return f"{payload}.{_sign(payload, purpose='session-key')}"
 
 
@@ -128,7 +136,7 @@ def read_session(token: Optional[str]) -> Optional[User]:
         data = json.loads(base64.urlsafe_b64decode(payload.encode()))
     except ValueError:
         return None
-    if not isinstance(data, dict) or not _whole(data.get("id"), 2 ** 63):
+    if not isinstance(data, dict) or not _whole(data.get("id"), 2**63):
         return None
     session_id = data.get("sid")
     if not isinstance(session_id, str) or not 16 <= len(session_id) <= 64:
@@ -209,7 +217,7 @@ def check_state(state: Optional[str], cookie_value: Optional[str], *, now: Optio
     cookie_nonce = cookie_value.split(".", 1)[0]
     if not sent_nonce or not cookie_nonce or not _same(sent_nonce, cookie_nonce):
         return None
-    issued = _whole(issued_raw, 2 ** 63)
+    issued = _whole(issued_raw, 2**63)
     if issued is None:
         return None
     current = time.time() if now is None else now
@@ -238,7 +246,7 @@ def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: 
 
 
 def avatar_url(raw: Dict[str, Any]) -> str:
-    user_id = _whole(raw.get("id"), 2 ** 63)
+    user_id = _whole(raw.get("id"), 2**63)
     avatar = raw.get("avatar")
     if user_id and isinstance(avatar, str) and ICON_HASH.fullmatch(avatar):
         return f"https://cdn.discordapp.com/avatars/{user_id}/{avatar}.{'gif' if avatar.startswith('a_') else 'png'}?size=128"
@@ -255,22 +263,34 @@ def managed_servers(raw: Any) -> Optional[List[Dict[str, Any]]]:
     for entry in raw:
         if not isinstance(entry, dict):
             continue
-        guild_id = _whole(entry.get("id"), 2 ** 63)
+        guild_id = _whole(entry.get("id"), 2**63)
         # Discord sends permissions as a string of digits. A missing value counts as none, and a value that is there but isn't a whole number skips the entry.
-        permissions = 0 if entry.get("permissions") in (None, "") else _whole(entry.get("permissions"), 2 ** 64)
+        permissions = 0 if entry.get("permissions") in (None, "") else _whole(entry.get("permissions"), 2**64)
         if not guild_id or permissions is None:
             continue
         if not (entry.get("owner") is True or permissions & (MANAGE_GUILD | ADMINISTRATOR)):
             continue
         icon = entry.get("icon")
-        icon_url = f"https://cdn.discordapp.com/icons/{guild_id}/{icon}.png?size=128" if isinstance(icon, str) and ICON_HASH.fullmatch(icon) else None
+        icon_url = (
+            f"https://cdn.discordapp.com/icons/{guild_id}/{icon}.png?size=128"
+            if isinstance(icon, str) and ICON_HASH.fullmatch(icon)
+            else None
+        )
         name = entry.get("name")
-        servers.append({"id": guild_id, "name": name.strip()[:100] if isinstance(name, str) and name.strip() else "Unnamed server", "icon_url": icon_url})
+        servers.append(
+            {
+                "id": guild_id,
+                "name": name.strip()[:100] if isinstance(name, str) and name.strip() else "Unnamed server",
+                "icon_url": icon_url,
+            }
+        )
     servers.sort(key=lambda server: server["name"].lower())
     return servers
 
 
-async def fetch_login(code: str, client_id: int, banned: Collection[int] = (), code_verifier: Optional[str] = None) -> Tuple[Optional[User], Optional[List[Dict[str, Any]]]]:
+async def fetch_login(
+    code: str, client_id: int, banned: Collection[int] = (), code_verifier: Optional[str] = None
+) -> Tuple[Optional[User], Optional[List[Dict[str, Any]]]]:
     """Trades the OAuth `code` for a token, reads the Discord user and the servers they manage, and returns (user, servers).
 
     The user is {id, username, name, avatar_url}, or None when the login failed. The servers are `managed_servers` of the list, or None when Discord didn't give a list (an error, a timeout or an answer that isn't a list), which doesn't fail the login: the dashboard just offers to load it again. A person in `banned` gets None for the servers without asking Discord, since nothing is kept for them.
@@ -309,7 +329,7 @@ async def fetch_login(code: str, client_id: int, banned: Collection[int] = (), c
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
         log.warning("Discord login failed: %s", error)
         return None, None
-    user_id = _whole(raw.get("id"), 2 ** 63) if isinstance(raw, dict) else None
+    user_id = _whole(raw.get("id"), 2**63) if isinstance(raw, dict) else None
     if not user_id:
         log.warning("Discord /users/@me returned an invalid user id")
         return None, None

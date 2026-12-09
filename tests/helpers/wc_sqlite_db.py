@@ -2,6 +2,7 @@
 
 The schema is WordCounter's own (`database.SCHEMA`, indexes dropped), translated by the fake MySQL helper. stored_data's read of information_schema.COLUMNS is answered from SQLite's own list of tables and columns, so the data commands' search and deletion run too. A block that wrote to a kept table makes the layer forget what it kept, as MySQL's session does: only the servers named by `kept_scope` when every such write set it, otherwise every server.
 """
+
 import re
 import sqlite3
 
@@ -13,6 +14,7 @@ from cogs.utils import stored_data as S
 
 class Cursor:
     """asyncmy's cursor, as far as the database methods use it: awaited fetches and the rowcount."""
+
     def __init__(self, cursor):
         self.rows = cursor.fetchall() if cursor.description else []
         self.rowcount = cursor.rowcount
@@ -27,6 +29,7 @@ class Cursor:
 
 class _Answer:
     """A finished read of rows the helper made up itself, shaped like a sqlite3 cursor for Cursor."""
+
     description = (("answer",),)
     rowcount = -1
 
@@ -40,7 +43,9 @@ class _Answer:
 def schema_columns(conn):
     """What stored_data's information_schema.COLUMNS read returns on MySQL, (table, column, data type) in table and column order, from SQLite's own list of tables and columns."""
     rows = []
-    for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
+    for (table,) in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall():
         for _, column, kind, *_ in conn.execute(f"PRAGMA table_info(`{table}`)").fetchall():
             rows.append((table, column, kind.split("(")[0].lower()))
     return rows

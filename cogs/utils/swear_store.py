@@ -39,8 +39,10 @@ JAR_DEFAULTS: Dict[str, Any] = {
 LANGUAGE_SETTING_COLUMNS = ("english", "polish")
 
 # english and polish are also listed in ADDED_COLUMNS (database.py), which adds them to a jar_settings table made without them.
-JAR_SCHEMA = tuple(statement + TABLE_OPTIONS for statement in (
-    """CREATE TABLE IF NOT EXISTS jar_settings (
+JAR_SCHEMA = tuple(
+    statement + TABLE_OPTIONS
+    for statement in (
+        """CREATE TABLE IF NOT EXISTS jar_settings (
         guild_id BIGINT PRIMARY KEY, enabled INT NOT NULL DEFAULT 0, delete_mode INT NOT NULL DEFAULT 0,
         currency VARCHAR(16) NOT NULL DEFAULT 'money', unit_cents BIGINT NOT NULL DEFAULT 25,
         token_name VARCHAR(64) NOT NULL DEFAULT 'token', token_plural VARCHAR(64) NOT NULL DEFAULT 'tokens',
@@ -49,42 +51,43 @@ JAR_SCHEMA = tuple(statement + TABLE_OPTIONS for statement in (
         clean_role_id BIGINT, processed_day BIGINT NOT NULL DEFAULT 0, rotated_week BIGINT NOT NULL DEFAULT 0,
         lifetime_fines BIGINT NOT NULL DEFAULT 0, english INT NOT NULL DEFAULT 1,
         polish INT NOT NULL DEFAULT 0)""",
-    """CREATE TABLE IF NOT EXISTS jar_words (
+        """CREATE TABLE IF NOT EXISTS jar_words (
         guild_id BIGINT NOT NULL, word VARCHAR(100) NOT NULL, tier INT NOT NULL, removed INT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, word))""",
-    """CREATE TABLE IF NOT EXISTS jar_channels (
+        """CREATE TABLE IF NOT EXISTS jar_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, rule VARCHAR(16) NOT NULL,
         PRIMARY KEY (guild_id, channel_id))""",
-    """CREATE TABLE IF NOT EXISTS jar_members (
+        """CREATE TABLE IF NOT EXISTS jar_members (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, balance BIGINT NOT NULL DEFAULT 0,
         streak BIGINT NOT NULL DEFAULT 0, best_streak BIGINT NOT NULL DEFAULT 0, fines BIGINT NOT NULL DEFAULT 0,
         spam_until DOUBLE NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id))""",
-    """CREATE TABLE IF NOT EXISTS jar_days (
+        """CREATE TABLE IF NOT EXISTS jar_days (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, day BIGINT NOT NULL,
         messages BIGINT NOT NULL DEFAULT 0, fined INT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id, day),
         INDEX idx_jar_days_day (guild_id, day))""",
-    """CREATE TABLE IF NOT EXISTS jar_fines (
+        """CREATE TABLE IF NOT EXISTS jar_fines (
         message_id BIGINT PRIMARY KEY, guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
         channel_id BIGINT NOT NULL, swears BIGINT NOT NULL, amount BIGINT NOT NULL, fined_at DOUBLE NOT NULL, units BIGINT NULL,
         INDEX idx_jar_fines_guild (guild_id, fined_at),
         INDEX idx_jar_fines_at (fined_at),
         INDEX idx_jar_fines_member (guild_id, user_id, fined_at))""",
-    """CREATE TABLE IF NOT EXISTS jar_goals (
+        """CREATE TABLE IF NOT EXISTS jar_goals (
         guild_id BIGINT PRIMARY KEY, label VARCHAR(255) NOT NULL, target BIGINT NOT NULL, channel_id BIGINT,
         ping INT NOT NULL DEFAULT 0, progress BIGINT NOT NULL DEFAULT 0, started_at DOUBLE NOT NULL,
         completed_at DOUBLE)""",
-    """CREATE TABLE IF NOT EXISTS jar_coverage (
+        """CREATE TABLE IF NOT EXISTS jar_coverage (
         guild_id BIGINT NOT NULL, started BIGINT NOT NULL, ended BIGINT,
         PRIMARY KEY (guild_id, started))""",
-    """CREATE TABLE IF NOT EXISTS swears_channels (
+        """CREATE TABLE IF NOT EXISTS swears_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, channel_id, user_id))""",
-    """CREATE TABLE IF NOT EXISTS swears_users (
+        """CREATE TABLE IF NOT EXISTS swears_users (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id))""",
-))
+    )
+)
 
 # The per-member tables, which jar_reset_members clears. The server's settings, words, rules, goal and coverage rows stay.
 JAR_PLAYER_TABLES = ("jar_members", "jar_days", "jar_fines", "swears_channels", "swears_users")
@@ -120,6 +123,7 @@ def now_snowflake() -> int:
 
 class SwearJarQueries:
     """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) and the resets that delete them also hold `_flush_lock`, after the server's lock."""
+
     async def _run_batch(self, statements: Sequence[Tuple[str, Sequence[Any]]]) -> List[sql_batch.Outcome]:
         """Runs `statements` in 1 round trip via `run_many`, or sequentially for lightweight test doubles without `run_many`."""
         if hasattr(self.db, "run_many"):
@@ -127,14 +131,24 @@ class SwearJarQueries:
         outcomes: List[sql_batch.Outcome] = []
         for sql, params in statements:
             cursor = await self.db.execute(sql, tuple(params))
-            rows = list(await cursor.fetchall()) if getattr(cursor, "description", None) or sql.lstrip().upper().startswith("SELECT") else []
-            outcomes.append(sql_batch.Outcome(int(getattr(cursor, "rowcount", 0) or 0), rows, int(getattr(cursor, "lastrowid", 0) or 0)))
+            rows = (
+                list(await cursor.fetchall())
+                if getattr(cursor, "description", None) or sql.lstrip().upper().startswith("SELECT")
+                else []
+            )
+            outcomes.append(
+                sql_batch.Outcome(
+                    int(getattr(cursor, "rowcount", 0) or 0), rows, int(getattr(cursor, "lastrowid", 0) or 0)
+                )
+            )
         return outcomes
 
     async def jar_settings(self, guild_id: int) -> Dict[str, Any]:
         await self.ensure_connected()
         async with self.db_session:
-            cursor = await self.db.execute(f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,))
+            cursor = await self.db.execute(
+                f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)
+            )
             row = await cursor.fetchone()
         return dict(zip(JAR_DEFAULTS, row)) if row else dict(JAR_DEFAULTS)
 
@@ -147,10 +161,15 @@ class SwearJarQueries:
         marks = ", ".join("?" * len(fields))
         # _write runs executemany, which only fills the VALUES list, so the update part reuses the inserted values with VALUES(column).
         updates = ", ".join(f"{name} = VALUES({name})" for name in fields)
-        await self._write([(
-            f"INSERT INTO jar_settings (guild_id, {columns}) VALUES (?, {marks}) ON DUPLICATE KEY UPDATE {updates}",
-            [(guild_id, *fields.values())],
-        )], guild=guild_id)
+        await self._write(
+            [
+                (
+                    f"INSERT INTO jar_settings (guild_id, {columns}) VALUES (?, {marks}) ON DUPLICATE KEY UPDATE {updates}",
+                    [(guild_id, *fields.values())],
+                )
+            ],
+            guild=guild_id,
+        )
 
     async def jar_set_language(self, guild_id: int, column: str, enabled: bool) -> bool:
         """Toggles a swear jar language under the server's lock, returning False if turning it off would leave none enabled."""
@@ -163,7 +182,11 @@ class SwearJarQueries:
                 (guild_id,),
             )
             row = await cursor.fetchone()
-            current = dict(zip(LANGUAGE_SETTING_COLUMNS, row)) if row else {c: JAR_DEFAULTS[c] for c in LANGUAGE_SETTING_COLUMNS}
+            current = (
+                dict(zip(LANGUAGE_SETTING_COLUMNS, row))
+                if row
+                else {c: JAR_DEFAULTS[c] for c in LANGUAGE_SETTING_COLUMNS}
+            )
             if not enabled and not any(current[other] for other in LANGUAGE_SETTING_COLUMNS if other != column):
                 return False
             await self.db.execute(
@@ -226,14 +249,22 @@ class SwearJarQueries:
             return [(word, tier, bool(removed)) for word, tier, removed in await cursor.fetchall()]
 
     async def jar_set_words(self, guild_id: int, words: Iterable[Tuple[str, int, bool]]) -> None:
-        await self._write([(
-            """INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)
+        await self._write(
+            [
+                (
+                    """INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE tier = VALUES(tier), removed = VALUES(removed)""",
-            [(guild_id, word, tier, int(removed)) for word, tier, removed in words],
-        )], guild=guild_id)
+                    [(guild_id, word, tier, int(removed)) for word, tier, removed in words],
+                )
+            ],
+            guild=guild_id,
+        )
 
     async def jar_forget_words(self, guild_id: int, words: Iterable[str]) -> None:
-        await self._write([("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in words])], guild=guild_id)
+        await self._write(
+            [("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in words])],
+            guild=guild_id,
+        )
 
     async def jar_reset_words(self, guild_id: int) -> None:
         await self._write([("DELETE FROM jar_words WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
@@ -246,13 +277,26 @@ class SwearJarQueries:
 
     async def jar_set_channel_rule(self, guild_id: int, channel_ids: Iterable[int], rule: Optional[str]) -> None:
         if rule is None:
-            await self._write([("DELETE FROM jar_channels WHERE guild_id = ? AND channel_id = ?", [(guild_id, cid) for cid in channel_ids])], guild=guild_id)
+            await self._write(
+                [
+                    (
+                        "DELETE FROM jar_channels WHERE guild_id = ? AND channel_id = ?",
+                        [(guild_id, cid) for cid in channel_ids],
+                    )
+                ],
+                guild=guild_id,
+            )
             return
-        await self._write([(
-            """INSERT INTO jar_channels (guild_id, channel_id, rule) VALUES (?, ?, ?)
+        await self._write(
+            [
+                (
+                    """INSERT INTO jar_channels (guild_id, channel_id, rule) VALUES (?, ?, ?)
             ON DUPLICATE KEY UPDATE rule = VALUES(rule)""",
-            [(guild_id, cid, rule) for cid in channel_ids],
-        )], guild=guild_id)
+                    [(guild_id, cid, rule) for cid in channel_ids],
+                )
+            ],
+            guild=guild_id,
+        )
 
     async def jar_member(self, guild_id: int, user_id: int, week_start: float) -> Dict[str, Any]:
         """Returns a member's jar as a dict, with zeros for anyone with no rows.
@@ -262,11 +306,19 @@ class SwearJarQueries:
         await self.ensure_connected()
         params = (guild_id, user_id)
         async with self.db_session:
-            member_out, swears_out, week_out = await self._run_batch([
-                ("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", params),
-                ("SELECT SUM(amount) FROM jar_fines WHERE guild_id = ? AND user_id = ? AND fined_at >= ?", (*params, week_start)),
-            ])
+            member_out, swears_out, week_out = await self._run_batch(
+                [
+                    (
+                        "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
+                        params,
+                    ),
+                    ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", params),
+                    (
+                        "SELECT SUM(amount) FROM jar_fines WHERE guild_id = ? AND user_id = ? AND fined_at >= ?",
+                        (*params, week_start),
+                    ),
+                ]
+            )
         row = member_out.rows[0] if member_out.rows else (0, 0, 0, 0, 0.0)
         swears = swears_out.rows[0][0] if swears_out.rows and swears_out.rows[0][0] is not None else 0
         week = week_out.rows[0][0] if week_out.rows and week_out.rows[0][0] is not None else 0
@@ -297,7 +349,12 @@ class SwearJarQueries:
             ("SELECT channel_id, rule FROM jar_channels WHERE guild_id = ?", (guild_id,)),
         ]
         if include_goal:
-            statements.append(("SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?", (guild_id,)))
+            statements.append(
+                (
+                    "SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?",
+                    (guild_id,),
+                )
+            )
         if include_tracking:
             statements.append(("SELECT channel_id FROM channels WHERE guild_id = ?", (guild_id,)))
             statements.append(("SELECT channel_id FROM `ignore` WHERE guild_id = ?", (guild_id,)))
@@ -307,22 +364,29 @@ class SwearJarQueries:
         async with self.db_session:
             outcomes = await self._run_batch(statements)
         idx = 0
-        settings_rows = outcomes[idx].rows; idx += 1
+        settings_rows = outcomes[idx].rows
+        idx += 1
         settings = dict(zip(JAR_DEFAULTS, settings_rows[0])) if settings_rows else dict(JAR_DEFAULTS)
-        overrides = [(word, tier, bool(removed)) for word, tier, removed in outcomes[idx].rows]; idx += 1
-        rules = {channel_id: rule for channel_id, rule in outcomes[idx].rows}; idx += 1
+        overrides = [(word, tier, bool(removed)) for word, tier, removed in outcomes[idx].rows]
+        idx += 1
+        rules = {channel_id: rule for channel_id, rule in outcomes[idx].rows}
+        idx += 1
         bundle: Dict[str, Any] = {"settings": settings, "overrides": overrides, "rules": rules}
         if include_goal:
-            goal_rows = outcomes[idx].rows; idx += 1
+            goal_rows = outcomes[idx].rows
+            idx += 1
             keys = ("label", "target", "channel_id", "ping", "progress", "started_at", "completed_at")
             bundle["goal"] = dict(zip(keys, goal_rows[0])) if goal_rows else None
         if include_tracking:
-            watched_rows = outcomes[idx].rows; idx += 1
-            ignored_rows = outcomes[idx].rows; idx += 1
+            watched_rows = outcomes[idx].rows
+            idx += 1
+            ignored_rows = outcomes[idx].rows
+            idx += 1
             bundle["watched"] = {row[0] for row in watched_rows}
             bundle["ignored"] = {row[0] for row in ignored_rows}
         if include_coverage:
-            cov_rows = outcomes[idx].rows; idx += 1
+            cov_rows = outcomes[idx].rows
+            idx += 1
             bundle["coverage"] = [(row[0], row[1]) for row in cov_rows]
         return bundle
 
@@ -403,29 +467,37 @@ class SwearJarQueries:
             if delta_swears:
                 statements.append((SWEAR_CHANNEL_UPSERT, (guild_id, channel_id, user_id, delta_swears)))
                 statements.append((SWEAR_USER_UPSERT, (*member, delta_swears)))
-            statements.append((
-                """INSERT INTO jar_settings (guild_id, lifetime_fines) VALUES (?, ?)
+            statements.append(
+                (
+                    """INSERT INTO jar_settings (guild_id, lifetime_fines) VALUES (?, ?)
                 ON DUPLICATE KEY UPDATE lifetime_fines = lifetime_fines + VALUES(lifetime_fines)""",
-                (guild_id, delta_amount),
-            ))
+                    (guild_id, delta_amount),
+                )
+            )
             goal_update_index = len(statements)
             # MySQL applies SET assignments from left to right, so completed_at has to come before progress to be compared with the old progress. Only an open goal is touched.
-            statements.append((
-                """UPDATE jar_goals SET completed_at = CASE WHEN progress + ? >= target THEN ? ELSE NULL END,
+            statements.append(
+                (
+                    """UPDATE jar_goals SET completed_at = CASE WHEN progress + ? >= target THEN ? ELSE NULL END,
                 progress = progress + ?
                 WHERE guild_id = ? AND completed_at IS NULL""",
-                (delta_amount, now, delta_amount, guild_id),
-            ))
+                    (delta_amount, now, delta_amount, guild_id),
+                )
+            )
             goal_select_index = len(statements)
-            statements.append((
-                "SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?",
-                (guild_id,),
-            ))
+            statements.append(
+                (
+                    "SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?",
+                    (guild_id,),
+                )
+            )
             member_select_index = len(statements)
-            statements.append((
-                "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
-                member,
-            ))
+            statements.append(
+                (
+                    "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
+                    member,
+                )
+            )
             outcomes = await self._run_batch(statements)
             reached = None
             # The connection uses the FOUND_ROWS flag, so rowcount counts matched rows and is non-zero whenever a goal was open.
@@ -441,13 +513,18 @@ class SwearJarQueries:
 
     async def jar_add_day_messages(self, rows: Iterable[Tuple[int, int, int, int]]) -> None:
         """Adds message counts to jar_days. `rows` are (guild_id, user_id, day, messages). A new row starts unfined, and an existing row keeps its fined flag."""
-        await self._write([(
-            # The fined flag is a placeholder too: executemany (sql_batch.many_rows, folding as asyncmy's does) sends one multi-row statement only when every item of the VALUES list is a placeholder, and with a literal 0 it would run one statement per row while holding the flush lock.
-            """INSERT INTO jar_days (guild_id, user_id, day, messages, fined) VALUES (?, ?, ?, ?, ?)
+        await self._write(
+            [
+                (
+                    # The fined flag is a placeholder too: executemany (sql_batch.many_rows, folding as asyncmy's does) sends one multi-row statement only when every item of the VALUES list is a placeholder, and with a literal 0 it would run one statement per row while holding the flush lock.
+                    """INSERT INTO jar_days (guild_id, user_id, day, messages, fined) VALUES (?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE messages = messages + VALUES(messages)""",
-            # Not turned into a list here: `_write` reads it just before it queues for `_flush_lock`, with no await in between, so the caller can leave rows out up to that moment and a reset or deletion queued later (they hold the flush lock too) runs after this write.
-            ((guild_id, user_id, day, messages, 0) for guild_id, user_id, day, messages in rows),
-        )], drain=True)
+                    # Not turned into a list here: `_write` reads it just before it queues for `_flush_lock`, with no await in between, so the caller can leave rows out up to that moment and a reset or deletion queued later (they hold the flush lock too) runs after this write.
+                    ((guild_id, user_id, day, messages, 0) for guild_id, user_id, day, messages in rows),
+                )
+            ],
+            drain=True,
+        )
 
     async def jar_credit_day(
         self, guild_id: int, day: int, active_messages: int, credit_for: Callable[[int], int]
@@ -471,17 +548,19 @@ class SwearJarQueries:
                 rows.append((guild_id, user_id, balance + credit_for(streak), streak, max(best, streak)))
                 credited.append((user_id, streak))
             # The new totals are worked out above and saved as absolute values, because a multi-row insert can't take placeholders in the update part. The server's lock is held throughout, and every fine and member reset for the server takes it too, so nothing changes the balances in between.
-            await self._run_batch([
-                *sql_batch.many_rows(
-                    """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)
+            await self._run_batch(
+                [
+                    *sql_batch.many_rows(
+                        """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)
                     ON DUPLICATE KEY UPDATE balance = VALUES(balance), streak = VALUES(streak),
                     best_streak = VALUES(best_streak)""",
-                    rows,
-                    mark="?",
-                ),
-                ("UPDATE jar_settings SET processed_day = ? WHERE guild_id = ?", (day, guild_id)),
-                ("DELETE FROM jar_days WHERE guild_id = ? AND day < ?", (guild_id, day - DAY_HISTORY_DAYS)),
-            ])
+                        rows,
+                        mark="?",
+                    ),
+                    ("UPDATE jar_settings SET processed_day = ? WHERE guild_id = ?", (day, guild_id)),
+                    ("DELETE FROM jar_days WHERE guild_id = ? AND day < ?", (guild_id, day - DAY_HISTORY_DAYS)),
+                ]
+            )
             await self.db.commit()
         return credited
 
@@ -526,16 +605,23 @@ class SwearJarQueries:
 
     async def jar_set_goal(self, guild_id: int, label: str, target: int, channel_id: Optional[int], ping: bool) -> None:
         # A server has one goal row. Saving replaces it and starts again from zero progress, even when an admin only changes a goal that is running.
-        await self._write([(
-            """INSERT INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at, completed_at)
+        await self._write(
+            [
+                (
+                    """INSERT INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at, completed_at)
             VALUES (?, ?, ?, ?, ?, 0, ?, NULL)
             ON DUPLICATE KEY UPDATE label = VALUES(label), target = VALUES(target),
             channel_id = VALUES(channel_id), ping = VALUES(ping), progress = 0, started_at = VALUES(started_at),
             completed_at = NULL""",
-            [(guild_id, label, target, channel_id, int(ping), time.time())],
-        )], guild=guild_id)
+                    [(guild_id, label, target, channel_id, int(ping), time.time())],
+                )
+            ],
+            guild=guild_id,
+        )
 
-    async def jar_update_goal(self, guild_id: int, *, channel_id: Optional[int] = None, ping: Optional[bool] = None) -> None:
+    async def jar_update_goal(
+        self, guild_id: int, *, channel_id: Optional[int] = None, ping: Optional[bool] = None
+    ) -> None:
         statements = []
         if channel_id is not None:
             statements.append(("UPDATE jar_goals SET channel_id = ? WHERE guild_id = ?", [(channel_id, guild_id)]))
@@ -582,7 +668,11 @@ class SwearJarQueries:
             for channel_id, count in channels.items()
             if count > 0
         ]
-        user_rows = [(guild_id, user_id, sum(channels.values())) for user_id, channels in counts.items() if sum(channels.values()) > 0]
+        user_rows = [
+            (guild_id, user_id, sum(channels.values()))
+            for user_id, channels in counts.items()
+            if sum(channels.values()) > 0
+        ]
         await self.db.executemany(SWEAR_CHANNEL_UPSERT, channel_rows)
         await self.db.executemany(SWEAR_USER_UPSERT, user_rows)
 
