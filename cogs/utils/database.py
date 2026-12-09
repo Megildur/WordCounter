@@ -375,7 +375,7 @@ ADDED_COLUMNS = (
     ("keyword", "rules_at", "BIGINT NOT NULL DEFAULT 0"),
 )
 # The `db_meta` row that says the update note (rules.UPDATE_NOTICE) was turned on for the servers that used WordCounter before the update, so it is done once per database.
-UPDATE_NOTICE_MARK = "update_notice_4_4"
+UPDATE_NOTICE_MARK = "update_notice_5_0"
 # Indexes added after their table first shipped, as (table, index_name, columns_sql). They are in CREATE TABLE too, and `create_tables` adds them to databases made before them.
 ADDED_INDEXES = (
     ("counters", "idx_counters_channel", "guild_id, channel_id, count"),
