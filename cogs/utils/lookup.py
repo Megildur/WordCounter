@@ -214,6 +214,11 @@ def global_statement(metric: str) -> Tuple[str, Tuple[Any, ...]]:
     return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM({user_column}), 0) FROM `{user_table}` WHERE {sharing}", ()
 
 
+def forget_global() -> None:
+    """Drops every global number kept, so a server that stops sharing its numbers is out of them at once rather than after GLOBAL_SECONDS."""
+    _global_kept.clear()
+
+
 def _value(outcome: Any) -> int:
     return int(outcome.rows[0][0]) if outcome.rows and outcome.rows[0][0] is not None else 0
 

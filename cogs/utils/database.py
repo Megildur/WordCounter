@@ -21,6 +21,7 @@ from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import PRESETS, SETTINGS, UPDATE_NOTICE, GuildRules, update_notice_value, KeywordRule, ServerRules, counting_changed, matching_changed, rule_fields, rules_from_rows, stored_text, validate_keyword_rule, with_settings
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
+from cogs.utils.lookup import forget_global
 from cogs.utils.mysql import BROKEN_CONNECTION, TABLE_OPTIONS, DatabaseError, Session, SessionPool, create_pool, running_task
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
 from cogs.utils.stats_panel_store import STATS_PANEL_SCHEMA, StatsPanelQueries
@@ -1737,6 +1738,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 if picked:
                     statements.append((f"INSERT INTO {table} (guild_id, {column}) VALUES (?, ?)", [(guild_id, value) for value in picked]))
         await self._write(statements, kept_guild=guild_id, lock_held=True)
+        if updated.contribute_global != current.contribute_global:
+            forget_global()
         return updated
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule) -> Optional[str]:
