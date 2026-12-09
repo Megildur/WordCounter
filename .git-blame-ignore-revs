@@ -1,3 +1,5 @@
 # Commits that only reformatted the code, skipped by git blame (README, "Formatting and linting").
 # style: format the code with Ruff
 5bc804191c501d66e5915eb2214d39a5cc18b775
+# style: format for Python 3.14 (except clauses without parentheses)
+4d570713a37397fa8f6df60c9433fd9a5abe1ba4
