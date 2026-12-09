@@ -347,7 +347,7 @@ class FakeTlsServer:
             conn.recv(4096)  # the start of the client's TLS handshake, read as a real server reads it
             if self.behaviour == "plain":
                 conn.sendall(self._packet(2, b"\xff" + struct.pack("<H", 1043) + b"#08S01Bad handshake"))
-        except (OSError, ssl.SSLError):
+        except OSError, ssl.SSLError:
             pass
         finally:
             conn.close()

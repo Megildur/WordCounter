@@ -1220,7 +1220,7 @@ class AnalyzeChat(commands.Cog):
                             )
                         outcome = "done"
                         return
-                    except (discord.Forbidden, discord.NotFound):
+                    except discord.Forbidden, discord.NotFound:
                         # Access was lost or the channel was deleted during the run. It isn't retried.
                         outcome = "unreadable"
                         progress.unreadable.append(channel.id)

@@ -36,7 +36,7 @@ async def _profile_user(bot) -> Optional[discord.User]:
     _cache["found"] = False
     try:
         user = await asyncio.wait_for(fetch_user(DEVELOPER_ID), FETCH_TIMEOUT)
-    except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientError, OSError):
+    except discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientError, OSError:
         user = None
     if user is not None:
         _cache["user"], _cache["found"] = user, True

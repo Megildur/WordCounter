@@ -1823,7 +1823,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     )
                 messages = messages_out.rows[0][0] if messages_out.rows and messages_out.rows[0][0] is not None else 0
                 words = words_out.rows[0][0] if words_out.rows and words_out.rows[0][0] is not None else 0
-            except (DatabaseError, OSError):
+            except DatabaseError, OSError:
                 if kept is None:
                     raise
                 log.warning("Could not read the totals, so the last ones are shown", exc_info=True)

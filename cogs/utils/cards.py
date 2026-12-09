@@ -214,7 +214,7 @@ async def avatar(user: Optional[discord.abc.User], size: int = 128) -> Optional[
         return None
     try:
         return await asyncio.wait_for(user.display_avatar.with_format("png").with_size(size).read(), AVATAR_WAIT)
-    except (asyncio.TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, ValueError):
+    except asyncio.TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, ValueError:
         return None
 
 

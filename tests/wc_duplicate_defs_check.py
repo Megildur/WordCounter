@@ -35,7 +35,7 @@ def main(roots):
                 continue
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8-sig"))
-            except (SyntaxError, UnicodeDecodeError):
+            except SyntaxError, UnicodeDecodeError:
                 continue
             files += 1
             scan(tree.body, "", path, found)

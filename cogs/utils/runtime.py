@@ -55,7 +55,7 @@ def run_bot(bot: Any, token: str) -> None:
     log.info("Start-up: running on %s", "uvloop" if factory is not None else "asyncio's own event loop")
     try:
         asyncio.run(runner(), loop_factory=factory)
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except KeyboardInterrupt, asyncio.CancelledError:
         # asyncio.run has cancelled what was left and closed the loop, and `async with bot` closed the bot.
         return
 

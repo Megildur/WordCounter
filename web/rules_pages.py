@@ -111,7 +111,7 @@ def setting_fields(
             kind = "choice"
             try:
                 minutes_now = int(value)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 minutes_now = 0
             # A saved offset off the quarter hours (set by an older version or by hand) stays listed so saving doesn't change it.
             offsets = sorted({*UTC_OFFSETS, minutes_now}) if setting.low <= minutes_now <= setting.high else UTC_OFFSETS

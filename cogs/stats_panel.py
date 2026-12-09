@@ -310,7 +310,7 @@ class StatsPanel(commands.Cog):
                     await self._where(interaction, current)
                 else:
                     await self._post(interaction, current, channel)
-            except (DatabaseError, OSError):
+            except DatabaseError, OSError:
                 log.warning("The stats panel command couldn't use the database", exc_info=True)
                 await interaction.followup.send(
                     view=create_v2_view(

@@ -97,7 +97,7 @@ def screen(bot: Any, event: str, args: Sequence[Any], kwargs: Dict[str, Any]) ->
 def _snowflake(value: Any) -> Optional[int]:
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 

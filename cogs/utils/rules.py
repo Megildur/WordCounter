@@ -266,7 +266,7 @@ def setting_value(setting: Setting, raw: Any) -> Any:
     if setting.kind == "int":
         try:
             number = int(str(raw).strip())
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             raise ValueError(f"{setting.label} must be a whole number.") from None
         if not setting.low <= number <= setting.high:
             raise ValueError(f"{setting.label} must be between {setting.low} and {setting.high}.")

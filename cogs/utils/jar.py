@@ -164,7 +164,7 @@ def parse_unit_cents(text: str) -> Optional[int]:
     """Reads what one unit is worth in dollars and returns it in cents, or None if it isn't a number or is outside 1 to CENTS_LIMIT cents."""
     try:
         cents = round(float(text.strip().lstrip("$")) * 100)
-    except (ValueError, OverflowError):
+    except ValueError, OverflowError:
         return None
     return cents if 1 <= cents <= CENTS_LIMIT else None
 

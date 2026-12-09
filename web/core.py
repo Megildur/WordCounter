@@ -717,7 +717,7 @@ async def post_form(request: web.Request) -> MultiDictProxy:
         return request["post_form"]
     try:
         form = await request.post()
-    except (ValueError, LookupError, RuntimeError, HttpProcessingError):
+    except ValueError, LookupError, RuntimeError, HttpProcessingError:
         parsed: MultiDictProxy = MultiDictProxy(MultiDict())
         request["post_form"] = parsed
         return parsed
