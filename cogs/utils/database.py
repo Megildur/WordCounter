@@ -1767,7 +1767,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             rule = replace(rule, roles=frozenset(), users=frozenset())
         # A member kept on a keyword's "leave out" list (stored_data.KEPT_ROWS) must never be carried straight into an "only these members" list when switching modes.
         elif current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
-            return "Switching from leaving members out to counting only picked members clears the previous member list. Pick who should count and save again."
+            return "Someone this keyword leaves out can't be moved straight onto its list of members it only counts. Pick other members, or set it to count everyone, save, and then pick them."
         if matching_changed(current, rule):
             rule = replace(rule, rules_at=now_snowflake())
         columns = rule_fields()

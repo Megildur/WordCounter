@@ -232,7 +232,7 @@ async def mode_switches(db, conn):
     assert skip.people_mode == "ignore" and GONE in skip.users
     # Direct switch from ignore to only carrying GONE is refused at the database layer.
     problem = await db.save_keyword_rule(G, replace(skip, people_mode="only"))
-    check(problem is not None and "previous member list" in problem, "switching a keyword from ignore to only with the same excluded members is refused")
+    check(problem is not None and "leaves out" in problem and "count everyone" in problem, f"switching a keyword from ignore to only with the same excluded members is refused, saying why and how to get there ({problem})")
     still = (await db.get_rules(G)).keyword("skip")
     check(still.people_mode == "ignore" and GONE in still.users, "and leaves the keyword's exclusion untouched")
 
