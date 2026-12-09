@@ -40,6 +40,7 @@ APP_PLACES = {AppCommandType.user: "Right-click a member", AppCommandType.messag
 
 # Which group on /commands a command is listed under, by its top-level name. A command that isn't here lands under "Other", so a new command needs an entry.
 MODULES = {
+    "count": "Stats",
     "leaderboard": "Stats",
     "stats": "Stats",
     "keyword": "Keywords",
@@ -48,8 +49,9 @@ MODULES = {
     "swearjar": "Swear jar",
     "help": "About WordCounter",
     "ad": "About WordCounter",
+    "kept_data": "About WordCounter",
 }
-APP_MODULES = {"Message Word Count": "Stats", "User Stats": "Stats", "Swear Jar": "Swear jar"}
+APP_MODULES = {"Message Stats": "Stats", "User Stats": "Stats", "Keyword Counts": "Stats", "Track a Word": "Keywords", "Swear Jar": "Swear jar"}
 
 
 def module_key(name: str) -> str:

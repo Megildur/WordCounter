@@ -51,10 +51,12 @@ def make_bot():
 
 
 async def main() -> None:
-    # 1. Confirm 100% zero-JS across all WordCounter templates
+    # 1. No inline JavaScript anywhere: the only script tag is the dashboard's own file, in server_base.html, which only the server dashboard pages extend.
     for path in sorted(Path("web/templates").glob("*.html")):
         text = path.read_text(encoding="utf-8")
-        check("<script" not in text.lower(), f"{path.name}: zero <script> tags")
+        tags = re.findall(r"<script\b[^>]*>.*?</script>", text, flags=re.IGNORECASE | re.DOTALL)
+        allowed = ['<script src="/static/js/dashboard.js?v={{ script_version }}" defer></script>'] if path.name == "server_base.html" else []
+        check(tags == allowed, f"{path.name}: script tags are exactly {allowed or 'none'}")
         check(not re.findall(r"\bon[a-z]+\s*=", text, flags=re.IGNORECASE), f"{path.name}: zero inline on*= handlers")
 
     bot = make_bot()

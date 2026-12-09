@@ -40,12 +40,12 @@ LOCK_SLOW_SECONDS = 1.0
 
 log = logging.getLogger(__name__)
 
-# The database layer keeps the rows of channels, ignore and keyword in memory, because every message reads them. A statement that changes one of those tables is spotted here, whoever wrote it, and the layer is told to forget what it kept when the block ends, however it ends. The table's name has to follow INTO, UPDATE, FROM, JOIN or TABLE, so keyword_channel, a column called keyword and INSERT IGNORE don't count.
+# The database layer keeps the rows of channels, ignore, keyword and the counting rules (guild_settings, count_ignored_roles, count_ignored_users, command_channels, keyword_scope, keyword_roles, keyword_users) in memory, because every message reads them. A statement that changes one of those tables is spotted here, whoever wrote it, and the layer is told to forget what it kept when the block ends, however it ends. The table's name has to follow INTO, UPDATE, FROM, JOIN or TABLE, so keyword_channel, a column called keyword and INSERT IGNORE don't count.
 _LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*\n|/\*.*?\*/)+", re.DOTALL)
 _WRITES = re.compile(r"^\s*(?:INSERT|REPLACE|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
 # A read that takes row locks, which only hold inside a transaction.
 _LOCKING_READ = re.compile(r"\bFOR\s+UPDATE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b", re.IGNORECASE)
-_KEPT_TABLE = re.compile(r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword)`?(?!\w)", re.IGNORECASE)
+_KEPT_TABLE = re.compile(r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)", re.IGNORECASE)
 
 # What a statement raises when the connection to the server is gone or was cut, as opposed to a mistake in the statement.
 BROKEN_CONNECTION = (errors.OperationalError, errors.InterfaceError, ConnectionError, TimeoutError, EOFError)

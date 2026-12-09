@@ -1,6 +1,6 @@
 """The website, served by aiohttp from the bot's own process.
 
-`setup` (this package loads as a bot extension) starts it on WEB_HOST and WEB_PORT beside the bot, and `teardown` stops it. `web/pages.py` holds the public pages and the login, `web/dashboard.py` the signed-in dashboard, `web/swearjar.py` the swear jar settings, `web/health.py` the /health answer for an uptime monitor, and `web/core.py` the templates and middleware. Pages are Jinja templates with no JavaScript.
+`setup` (this package loads as a bot extension) starts it on WEB_HOST and WEB_PORT beside the bot, and `teardown` stops it. `web/pages.py` holds the public pages and the login, `web/dashboard.py` the signed-in dashboard, `web/swearjar.py` the swear jar settings, `web/rules_pages.py` the counting-rule pages, keyword rules, quick setups, count lookup and settings JSON, `web/health.py` the /health answer for an uptime monitor, and `web/core.py` the templates and middleware. Pages are Jinja templates. A server's dashboard pages also load one script of the site's own (web/static/js/dashboard.js) that saves forms without reloading the page; every form still works without it.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import logging
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from cogs.utils.config import SITE_URL, WEB_HOST, WEB_PORT
-from web import auth, dashboard, health, pages, swearjar
+from web import auth, dashboard, health, pages, rules_pages, swearjar
 from web.core import load_templates, origin_status, site_middleware, static_file
 
 log = logging.getLogger("web")
@@ -43,6 +43,7 @@ def create_app(bot) -> web.Application:
     app.router.add_routes(pages.routes)
     app.router.add_routes(dashboard.routes)
     app.router.add_routes(swearjar.routes)
+    app.router.add_routes(rules_pages.routes)
     health.install(app)
     return app
 

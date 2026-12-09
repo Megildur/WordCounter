@@ -9,6 +9,7 @@ sys.path.insert(0, os.getcwd())
 from cogs import counter as C
 from cogs.utils import database as D
 from cogs.utils.mysql import Session, SessionPool
+from cogs.utils.rules import ServerRules
 
 FAILS = []
 
@@ -27,6 +28,7 @@ def _msg(content="hello world", att_ids=(1,), sticker_ids=(2,), guild_id=10, cha
         guild=types.SimpleNamespace(id=guild_id),
         channel=types.SimpleNamespace(id=channel_id),
         author=types.SimpleNamespace(id=author_id, bot=bot),
+        webhook_id=None,
         id=999,
         created_at=datetime.now(timezone.utc),
         is_system=lambda: False,
@@ -34,7 +36,7 @@ def _msg(content="hello world", att_ids=(1,), sticker_ids=(2,), guild_id=10, cha
 
 
 async def test_on_message_edit_early_return() -> None:
-    calls = {"tracked": 0, "coverage": 0, "keywords": 0, "apply": 0}
+    calls = {"tracked": 0, "coverage": 0, "keywords": 0, "rules": 0, "apply": 0}
 
     class FakeDB:
         async def get_guild_tracking_config(self, guild_id):
@@ -49,7 +51,11 @@ async def test_on_message_edit_early_return() -> None:
             calls["keywords"] += 1
             return []
 
-    bot = types.SimpleNamespace(db=FakeDB(), blacklisted=set(), tree=types.SimpleNamespace(add_command=lambda *a, **k: None))
+        async def get_rules(self, guild_id):
+            calls["rules"] += 1
+            return ServerRules()
+
+    bot = types.SimpleNamespace(db=FakeDB(), user=types.SimpleNamespace(id=999), blacklisted=set(), tree=types.SimpleNamespace(add_command=lambda *a, **k: None))
     cog = C.Counter(bot)
 
     async def fake_apply(*args, **kwargs):
@@ -73,10 +79,15 @@ async def test_on_message_edit_early_return() -> None:
     await cog.on_message_edit(before, after_att)
     check(calls["apply"] == 2, f"attachment ID change still counts delta ({calls})")
 
-    # 4. Sticker change -> hits tracking & apply.
+    # 4. Sticker swapped for another -> measured again, but the counts are the same, so nothing is written.
     after_stk = _msg("check https://example.com", att_ids=(1,), sticker_ids=(3,))
     await cog.on_message_edit(before, after_stk)
-    check(calls["apply"] == 3, f"sticker ID change still counts delta ({calls})")
+    check(calls["tracked"] == 3 and calls["apply"] == 2, f"sticker swap is measured but writes no zero change ({calls})")
+
+    # 5. Sticker removed -> hits tracking & apply.
+    after_no_stk = _msg("check https://example.com", att_ids=(1,), sticker_ids=())
+    await cog.on_message_edit(before, after_no_stk)
+    check(calls["apply"] == 3, f"sticker removal still counts delta ({calls})")
 
 
 class DummyCursor:

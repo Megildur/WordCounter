@@ -1,0 +1,88 @@
+{% extends "server_base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Count lookup, {{ guild.name }}, WordCounter{% endblock %}
+
+{% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">Count lookup</h2>
+  <p>Anything WordCounter counts here, the same as <code>/count</code> in Discord: a stat or a keyword, in the whole server, a channel or a category, for everyone or one member, over any time frame.</p>
+</div>
+
+<form method="get" class="panel count-form" aria-label="Look up a count">
+  <div class="form-grid count-grid">
+    <div class="form-row">
+      <label for="count-what">What</label>
+      <select class="input input--select" id="count-what" name="what">
+        {% for metric in metrics %}<option value="{{ metric.value }}"{% if metric.value == form.what %} selected{% endif %}>{{ metric.label }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="count-channel">Where</label>
+      <select class="input input--select" id="count-channel" name="channel">
+        {% for group in channel_picker %}
+          {% if group.label %}<optgroup label="{{ group.label }}">{% endif %}
+          {% for option in group.options %}<option value="{{ option.id }}"{% if option.id == form.channel or (option.id == "" and not form.channel) %} selected{% endif %}>{{ option.label }}</option>{% endfor %}
+          {% if group.label %}</optgroup>{% endif %}
+        {% endfor %}
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="count-member">Member <span class="muted">(optional)</span></label>
+      <input class="input" type="text" id="count-member" name="member" value="{{ form.member }}" maxlength="100" placeholder="User ID or username" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="form-row">
+      <label for="count-timeframe">Time frame</label>
+      <select class="input input--select" id="count-timeframe" name="timeframe">
+        {% for key, label in timeframes.items() %}<option value="{{ key }}"{% if key == form.timeframe %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="count-from">From <span class="muted">(optional)</span></label>
+      <input class="input" type="date" id="count-from" name="from" value="{{ form.start }}" aria-describedby="help-dates">
+    </div>
+    <div class="form-row">
+      <label for="count-to">To <span class="muted">(optional)</span></label>
+      <input class="input" type="date" id="count-to" name="to" value="{{ form.end }}" aria-describedby="help-dates">
+    </div>
+    <div class="form-row">
+      <label for="count-view">Show</label>
+      <select class="input input--select" id="count-view" name="view">
+        {% for key, label in views.items() %}<option value="{{ key }}"{% if key == form.view %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="form-row">
+      <label for="count-scope">Servers</label>
+      <select class="input input--select" id="count-scope" name="scope">
+        {% for key, label in scopes.items() %}<option value="{{ key }}"{% if key == form.scope %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+  </div>
+  <p class="form-hint" id="help-dates">Dates override the time frame. Day-by-day counts go back 120 days; older ranges use whole months.</p>
+  <div class="form-actions"><button type="submit" class="btn btn--primary">Look up</button></div>
+</form>
+
+{% if result %}
+  <section class="panel count-result" aria-labelledby="result-title" aria-live="polite">
+    <p class="eyebrow" id="result-title">{{ metric_label }} · {{ place }} · {{ result.window.label }}</p>
+    {% if result.refused %}
+      <p>{{ result.refused }}</p>
+    {% else %}
+      <p class="big-number"><span class="display">{{ result.total|num }}</span> {{ unit(form.what, result.total) }}</p>
+      {% if result.servers %}<p class="form-hint">Across {{ result.servers|num }} servers that share their numbers.</p>{% endif %}
+      {% if result.note %}<p class="form-hint">{{ result.note }}</p>{% endif %}
+      {% if rows %}
+        <div class="table-wrap">
+          <table class="table">
+            <thead><tr><th scope="col">#</th><th scope="col">{% if result.query.view == "members" %}Member{% else %}Channel{% endif %}</th><th scope="col" class="num">{{ metric_label }}</th></tr></thead>
+            <tbody>
+              {% for row in rows %}<tr><td>{{ row.rank }}</td><td>{{ row.label }}</td><td class="num">{{ row.amount|num }}</td></tr>{% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% elif result.query.view != "total" %}
+        <p class="form-hint">Nothing counted for that yet.</p>
+      {% endif %}
+    {% endif %}
+  </section>
+{% endif %}
+{% endblock %}

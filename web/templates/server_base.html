@@ -7,6 +7,10 @@
 {% block og_image_alt %}WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Your stats in every server{% endblock %}
 {% block robots %}<meta name="robots" content="noindex">{% endblock %}
 
+{% set server_links = [("stats", "", "Your stats")] + ([("leaderboard", "/leaderboard", "Leaderboard"), ("members", "/members", "Members"), ("count", "/count", "Count lookup")] if can_manage else []) %}
+{% set settings_links = [("settings", "/settings", "Tracking & channels"), ("counted", "/rules/counted", "What's counted"), ("keywords", "/keywords", "Keywords"), ("who", "/rules/who", "Who & where"), ("display", "/rules/display", "Replies & display"), ("presets", "/presets", "Quick setups"), ("swearjar", "/swearjar", "Swear jar"), ("resets", "/settings#resets", "Data & resets")] %}
+{% set current_label = (server_links + settings_links)|selectattr(0, "equalto", tab)|map(attribute=2)|first|default("Menu") %}
+
 {% block content %}
 <div class="page">
   <div class="wrap">
@@ -19,17 +23,36 @@
       {% if can_manage %}<span class="tag tag--accent">You manage this server</span>{% endif %}
     </header>
 
-    <nav class="tabs" aria-label="{{ guild.name }}">
-      <a href="/dashboard/{{ guild.id }}" {% if tab == 'stats' %}aria-current="page"{% endif %}>Your stats</a>
-      {% if can_manage %}
-        <a href="/dashboard/{{ guild.id }}/leaderboard" {% if tab == 'leaderboard' %}aria-current="page"{% endif %}>Leaderboard</a>
-        <a href="/dashboard/{{ guild.id }}/members" {% if tab == 'members' %}aria-current="page"{% endif %}>Members</a>
-        <a href="/dashboard/{{ guild.id }}/settings" {% if tab == 'settings' %}aria-current="page"{% endif %}>Settings</a>
-        <a href="/dashboard/{{ guild.id }}/swearjar" {% if tab == 'swearjar' %}aria-current="page"{% endif %}>Swear jar</a>
-      {% endif %}
-    </nav>
-
-    {% block server_content %}{% endblock %}
+    <div class="console">
+      {# A checkbox opens the menu on phones, so it works without the script; the script adds Escape and closes it after a pick. #}
+      <input type="checkbox" id="side-toggle" class="side-toggle" aria-controls="side-nav">
+      <label for="side-toggle" class="side-open">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+        <span><span class="sr-only">Server menu, now on </span>{{ current_label }}</span>
+      </label>
+      <label for="side-toggle" class="side-backdrop" aria-hidden="true"></label>
+      <nav id="side-nav" class="side-nav" aria-label="{{ guild.name }}">
+        <p class="side-nav__group" id="side-server">Server</p>
+        <ul aria-labelledby="side-server">
+          {% for key, path, label in server_links %}
+            <li><a href="/dashboard/{{ guild.id }}{{ path }}" {% if tab == key %}aria-current="page"{% endif %}>{{ label }}</a></li>
+          {% endfor %}
+        </ul>
+        {% if can_manage %}
+          <p class="side-nav__group" id="side-settings">Settings</p>
+          <ul aria-labelledby="side-settings">
+            {% for key, path, label in settings_links %}
+              <li><a href="/dashboard/{{ guild.id }}{{ path }}" {% if tab == key %}aria-current="page"{% endif %}>{{ label }}</a></li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+      </nav>
+      <div class="console__main">
+        {% block server_content %}{% endblock %}
+      </div>
+    </div>
   </div>
 </div>
 {% endblock %}
+
+{% block scripts %}<script src="/static/js/dashboard.js?v={{ script_version }}" defer></script>{% endblock %}

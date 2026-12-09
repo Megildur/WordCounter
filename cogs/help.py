@@ -74,21 +74,25 @@ AD_FEATURES = (
 HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
     (
         "Stats and leaderboards",
-        "See who talks the most, overall or in one channel.",
+        "Any number WordCounter keeps, for the whole server, a channel or a member.",
         [
             (
-                "/leaderboard [channel]",
-                "Rankings for words, messages, attachments, emojis, keywords and swears. Pick a channel to see its top members and a month-by-month history.",
+                "/count what [channel] [member] [timeframe]",
+                "One lookup for anything: words, messages, attachments, emojis or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
+            ),
+            (
+                "/leaderboard [channel] [metric] [timeframe]",
+                "Rankings for words, messages, attachments, emojis, keywords and swears. Pick a channel or a whole category, and a time frame like the last 7 days. A single channel also shows its month-by-month history.",
             ),
             (
                 "/stats user [member]",
                 "Your totals, or a member's, with a month-by-month and channel-by-channel breakdown.",
             ),
-            ("/keyword list", "The keywords this server tracks."),
+            ("/keyword list", "The keywords this server tracks, and what is special about how each one is counted."),
             (
                 "Right-click menus",
-                "Right-click a message, then Apps > Message Word Count.\n"
-                "Right-click a member, then Apps > User Stats.",
+                "Right-click a message, then Apps > Message Stats for what it counts for, or Track a Word (staff) to start counting a word in it.\n"
+                "Right-click a member, then Apps > User Stats or Keyword Counts.",
             ),
         ],
     ),
@@ -102,7 +106,11 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
                 "Specific channels counts only the channels and categories you pick.",
             ),
             ("Categories", "Tracking or ignoring a category applies to every channel inside it."),
-            ("Keywords", "Words or phrases to count separately, like an inside joke or a catchphrase."),
+            ("Keywords", "Words or phrases to count separately, like an inside joke or a catchphrase. Pick one to set its own rule: whole word, inside other words or a pattern, exact case, once per message, which channels (even ones nothing else is counted in), whose messages, and a milestone post, a reply or a reaction when it's said."),
+            ("What's counted", "Turn words, messages, files, stickers, links, emojis and keywords on or off one by one, and choose how words are counted: skip links, mentions, custom emojis, code or short words."),
+            ("Who & where", "Count threads, forum posts, voice channel chats, bots and webhooks or not, follow edits and deletes, ignore roles or members, and skip messages that start with another bot's command prefix."),
+            ("Replies & display", "Answer lookups privately, keep public answers in command channels, pick the default time frame and your time zone, show members who left, and choose whether this server shares its totals with the global numbers and offers a Global button."),
+            ("Quick setups", "Keyword tracker, Full analytics or Silent tracking sets several of these in one press."),
             (
                 "Data & Reset Tools",
                 "Reset all counts for a member, a channel or both, re-analyze a member from scratch, or reset the whole server: its stats and settings, its swear jar, or both.",
@@ -162,6 +170,7 @@ HELP_PAGES: List[Tuple[str, str, List[Tuple[str, str]]]] = [
             ("/ad", "Post a card about WordCounter with invite links."),
             ("Website", f"See your stats in every server you share with WordCounter, and manage settings for servers you run: {SITE_URL}"),
             ("Your data", f"WordCounter stores counts, not message text. [Privacy Policy]({PRIVACY_URL}) · [Terms]({TERMS_URL})"),
+            ("/kept_data", "See, privately, what WordCounter keeps about you even after a deletion request: a server's choice not to count you, which its managers can undo in `/settings`."),
             (
                 "From the same lab",
                 f"WordCounter is Specimen 02. Specimen 01 is [Botzilla]({BOTZILLA_URL}), and its free game [Botzilla: Specimen 01]({GAME_URL}) has WordCounter in it as the station's archivist.",

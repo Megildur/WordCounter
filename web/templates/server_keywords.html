@@ -1,0 +1,158 @@
+{% extends "server_base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Keywords, {{ guild.name }}, WordCounter{% endblock %}
+
+{% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">Keywords</h2>
+  <p>Each keyword is counted on its own. Open one to choose how it matches, where and whose messages it counts, and what happens when it's said. To edit the whole list as text, use <a class="link" href="/dashboard/{{ guild.id }}/settings">Tracking &amp; channels</a>.</p>
+</div>
+
+{% if not keywords_on %}
+  <div class="alert alert--error" role="status">
+    <span class="alert__label">Off</span>
+    <p>Keywords are turned off in <a class="link" href="/dashboard/{{ guild.id }}/rules/counted">What's counted</a>, so none of these are counted right now.</p>
+  </div>
+{% endif %}
+
+<section class="panel" aria-labelledby="add-title">
+  <h3 id="add-title">Add keywords</h3>
+  <form method="post" class="form">
+    {{ ui.csrf_field() }}
+    <input type="hidden" name="action" value="add">
+    <div class="form-row" data-field="keywords">
+      <label for="add-keywords">New keywords</label>
+      <div class="search__row">
+        <input class="input" type="text" id="add-keywords" name="keywords" maxlength="2000" value="{{ add_typed }}" placeholder="bruh, gg, no way" spellcheck="false" autocomplete="off" required aria-describedby="help-add-keywords err-keywords">
+        <button type="submit" class="btn btn--primary">Add</button>
+      </div>
+      <p class="form-hint" id="help-add-keywords">Separate them with commas. A new keyword counts from now on, wherever the server counts, until you change its rule.</p>
+      <p class="form-error" id="err-keywords" role="alert"{% if not errors.get("keywords") %} hidden{% endif %}>{{ errors.get("keywords", "") }}</p>
+    </div>
+  </form>
+</section>
+
+{% if missing %}
+  <div class="alert alert--error" role="status">
+    <span class="alert__label">Gone</span>
+    <p>“{{ missing }}” isn't tracked any more.</p>
+  </div>
+{% endif %}
+
+{% if editor %}
+  {% set rule = editor.rule %}
+  <section id="rule" class="panel rule-editor" aria-labelledby="rule-title">
+    <p class="eyebrow">Keywords › “{{ rule.keyword }}”</p>
+    <h3 id="rule-title">How “{{ rule.keyword }}” is counted</h3>
+    <form method="post" class="form" data-track aria-labelledby="rule-title">
+      {{ ui.csrf_field() }}
+      <input type="hidden" name="action" value="rule">
+      <input type="hidden" name="keyword" value="{{ rule.keyword }}">
+      {{ ui.form_problem(errors) }}
+
+      <fieldset class="rule-part">
+        <legend>Matching</legend>
+        {{ ui.radio_cards("match_mode", editor.match_modes, rule.match_mode, "How it matches") }}
+        <p class="form-hint">A pattern uses <code>*</code> for any letters and <code>?</code> for one letter, like <code>lo*l</code>. Up to three <code>*</code>.</p>
+        {{ ui.switch("case_sensitive", "Exact case", rule.case_sensitive, "On, “Bruh” and “bruh” count separately.") }}
+        {{ ui.switch("once_per_message", "Once per message", rule.once_per_message, "On, a message counts once however many times it says the keyword.") }}
+      </fieldset>
+
+      <fieldset class="rule-part">
+        <legend>Channels</legend>
+        {{ ui.radio_cards("channel_mode", editor.channel_modes, rule.channel_mode, "Where it is counted") }}
+        <p class="form-hint">“Every channel” and “Only the channels picked” count the keyword even where the server counts nothing else, as long as tracking is on.</p>
+        <div data-show-when="channel_mode=only,exclude">
+          {{ ui.picklist("channel", editor.channels, "Channels and categories picked", hint="For “Only” and “except”. A category covers every channel in it. Up to 25.", error=errors.get("channel")) }}
+        </div>
+      </fieldset>
+
+      <fieldset class="rule-part" data-saved-people-mode="{{ rule.people_mode }}">
+        <legend>People</legend>
+        {{ ui.radio_cards("people_mode", editor.people_modes, rule.people_mode, "Whose messages count") }}
+        <p class="form-hint">Members the server ignores are never counted, whatever this says.</p>
+        {% if editor.people_fresh %}<input type="hidden" name="people_fresh" value="1" data-people-fresh>{% endif %}
+        <p class="form-hint" data-people-cleared hidden>Switching between leaving members out and counting only picked members clears the previous list. Pick who this applies to below.</p>
+        <div data-show-when="people_mode=only,ignore" class="settings-grid">
+          {{ ui.picklist("role", [{"label": None, "options": editor.roles}], "Roles picked", hint="Up to 25.", error=errors.get("role"), empty="This server has no roles to pick.") }}
+          <div class="form-row" data-field="add_users">
+            {% if editor.people %}{{ ui.picklist("user", [{"label": None, "options": editor.people}], "Members picked", hint="Untick someone to take them off.") }}{% endif %}
+            <label for="rule-add-users">Add members</label>
+            <input class="input" type="text" id="rule-add-users" name="add_users" value="{{ editor.add_users }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-rule-users err-add_users">
+            <p class="form-hint" id="help-rule-users">User IDs, mentions or exact usernames, separated by commas. Up to 25. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off the list.</p>
+            <p class="form-error" id="err-add_users" role="alert"{% if not errors.get("add_users") %} hidden{% endif %}>{{ errors.get("add_users", "") }}</p>
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="rule-part">
+        <legend>Alerts</legend>
+        {{ ui.radio_cards("alert_mode", editor.alert_modes, rule.alert_mode, "What happens when it's said") }}
+        <div class="settings-grid">
+          <div class="form-row" data-field="alert_step">
+            <label for="alert-step">Milestone every (times said)</label>
+            <input class="input input--short" type="number" inputmode="numeric" id="alert-step" name="alert_step" min="{{ editor.step_range[0] }}" max="{{ editor.step_range[1] }}" value="{{ editor.alert_step }}" required aria-describedby="err-alert_step">
+            <p class="form-error" id="err-alert_step" role="alert"{% if not errors.get("alert_step") %} hidden{% endif %}>{{ errors.get("alert_step", "") }}</p>
+          </div>
+          <div class="form-row" data-field="alert_cooldown">
+            <label for="alert-cooldown">Reply at most once every (seconds)</label>
+            <input class="input input--short" type="number" inputmode="numeric" id="alert-cooldown" name="alert_cooldown" min="{{ editor.cooldown_range[0] }}" max="{{ editor.cooldown_range[1] }}" value="{{ editor.alert_cooldown }}" required aria-describedby="err-alert_cooldown">
+            <p class="form-error" id="err-alert_cooldown" role="alert"{% if not errors.get("alert_cooldown") %} hidden{% endif %}>{{ errors.get("alert_cooldown", "") }}</p>
+          </div>
+          <div class="form-row" data-field="alert_channel">
+            <label for="alert-channel">Post alerts in</label>
+            <select class="input input--select" id="alert-channel" name="alert_channel" aria-describedby="err-alert_channel">
+              <option value="">The channel it was said in</option>
+              {% for channel in editor.alert_channels %}<option value="{{ channel.id }}"{% if channel.selected %} selected{% endif %}>{{ channel.label }}</option>{% endfor %}
+            </select>
+            <p class="form-error" id="err-alert_channel" role="alert"{% if not errors.get("alert_channel") %} hidden{% endif %}>{{ errors.get("alert_channel", "") }}</p>
+          </div>
+          <div class="form-row" data-field="alert_reaction">
+            <label for="alert-reaction">React with</label>
+            <input class="input input--short" type="text" id="alert-reaction" name="alert_reaction" value="{{ editor.alert_reaction }}" maxlength="64" placeholder="🎉" autocomplete="off" aria-describedby="help-reaction">
+            <p class="form-hint" id="help-reaction">An emoji added to each message that says it, or empty for none. A server emoji is written like <code>&lt;:name:id&gt;</code>.</p>
+          </div>
+        </div>
+        <p class="form-hint">Alerts never ping anyone.</p>
+      </fieldset>
+
+      <div class="form-actions save-row">
+        <button type="submit" class="btn btn--primary">Save rule</button>
+        <a class="btn btn--ghost" href="/dashboard/{{ guild.id }}/keywords">Close</a>
+      </div>
+    </form>
+    <form method="post" class="form remove-form">
+      {{ ui.csrf_field() }}
+      <input type="hidden" name="action" value="remove">
+      <input type="hidden" name="keyword" value="{{ rule.keyword }}">
+      <div class="form-actions">
+        <button type="submit" class="btn btn--sm btn--danger">Stop tracking “{{ rule.keyword }}”</button>
+        <span class="form-hint">Its counts stay, and come back if you add it again.</span>
+      </div>
+    </form>
+  </section>
+{% endif %}
+
+<section class="panel" aria-labelledby="list-title">
+  <h3 id="list-title">Tracked keywords ({{ rows|length }})</h3>
+  {% if rows %}
+    <div class="search" data-filter-box hidden>
+      <label for="keyword-filter" class="sr-only">Filter keywords</label>
+      <input class="input" type="search" id="keyword-filter" placeholder="Filter keywords" autocomplete="off" data-filter="#keyword-list">
+    </div>
+    <ul class="item-list rule-list" id="keyword-list">
+      {% for row in rows %}
+        <li data-filter-text="{{ row.keyword|lower }}"{% if row.selected %} aria-current="true"{% endif %}>
+          <span class="rule-list__what">
+            <b>{{ row.keyword }}</b>
+            {% for badge in row.badges %}<span class="tag">{{ badge }}</span>{% else %}<span class="muted">Default rule</span>{% endfor %}
+          </span>
+          <a class="btn btn--sm btn--ghost" href="{{ row.url }}">Edit rule<span class="sr-only"> for {{ row.keyword }}</span></a>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="form-hint">No keywords yet. Add one above.</p>
+  {% endif %}
+</section>
+{% endblock %}

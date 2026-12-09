@@ -39,14 +39,15 @@ def main() -> None:
 
     check("botzilla.webp" in core.ICON_FILES, "botzilla.webp included in core.ICON_FILES")
 
-    # Zero-JS check across all templates
+    # No inline JavaScript in any template: no on*= handlers, and no script tag but server_base.html's one file of the site's own.
     tmpl_dir = root / "templates"
     js_hits = []
     for path in sorted(tmpl_dir.glob("*.html")):
         text = path.read_text(encoding="utf-8")
-        if re.search(r"<script\b|\bon[a-z]+\s*=", text, flags=re.I):
+        scripts = re.findall(r"<script\b[^>]*>.*?</script>", text, flags=re.I | re.S)
+        if re.search(r"\bon[a-z]+\s*=", text, flags=re.I) or scripts != (['<script src="/static/js/dashboard.js?v={{ script_version }}" defer></script>'] if path.name == "server_base.html" else []):
             js_hits.append(path.name)
-    check(not js_hits, f"All templates stay 100% zero-JS (hits={js_hits})")
+    check(not js_hits, f"No template holds inline JavaScript (hits={js_hits})")
 
     # Render index.html via Jinja ENV
     core._ensure_assets()

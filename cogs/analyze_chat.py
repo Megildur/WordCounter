@@ -15,7 +15,7 @@ import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, AsyncGenerator, Callable, Coroutine, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
 import aiohttp
 import discord
@@ -30,6 +30,7 @@ from cogs.utils.components import (
     WARNING_COLOR,
     AuthorOnlyView,
     activity_line,
+    author_of,
     check_channel_with_config,
     code_span,
     create_v2_container,
@@ -38,9 +39,12 @@ from cogs.utils.components import (
     keyword_summary,
     make_button,
     manager_check_error,
+    place_of,
     private_followup,
 )
-from cogs.utils.counting import MessageStats
+from cogs.utils.counting import NOTHING, MessageStats
+from cogs.utils.database import DAILY_KEEP_DAYS
+from cogs.utils.rules import Author, Place, ServerRules, day_number
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -147,32 +151,48 @@ def can_read(channel: Union[discord.abc.GuildChannel, discord.Thread], me: disco
 
 
 class Tally:
-    """Running counts for one member's messages. `monthly` is keyed by (channel_id, year, month) and holds [words, messages, attachments, emojis], and `monthly_keywords` by (channel_id, keyword, year, month). `activity` is the pair the database saves."""
-    __slots__ = ("words", "messages", "attachments", "emojis", "keywords", "monthly", "monthly_keywords")
+    """Running counts for one member's messages. `monthly` is keyed by (channel_id, year, month) and holds [words, messages, attachments, emojis], and `monthly_keywords` by (channel_id, keyword, year, month). `daily` (channel_id, day) and `daily_keywords` (channel_id, keyword, day) hold the same for the messages recent enough for the daily tables. `activity` is what the database saves."""
+    __slots__ = ("words", "messages", "attachments", "emojis", "keywords", "monthly", "monthly_keywords", "daily", "daily_keywords")
 
     def __init__(self) -> None:
         self.words = self.messages = self.attachments = self.emojis = 0
         self.keywords: Dict[str, int] = defaultdict(int)
         self.monthly: Dict[Tuple[int, int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
         self.monthly_keywords: Dict[Tuple[int, str, int, int], int] = defaultdict(int)
+        self.daily: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
+        self.daily_keywords: Dict[Tuple[int, str, int], int] = defaultdict(int)
 
-    def add(self, channel_id: int, created_at: datetime, stats: MessageStats) -> None:
-        self.messages += 1
+    def add(self, channel_id: int, created_at: datetime, stats: MessageStats, day: Optional[int] = None) -> None:
+        """Counts one message. `day` (YYYYMMDD in the server's time zone, ChannelScope.day_of) also counts it in the daily breakdown; None leaves it to the months."""
+        if stats == NOTHING:
+            return
+        self.messages += stats.messages
         self.words += stats.words
         self.attachments += stats.attachments
         self.emojis += stats.emojis
         month = self.monthly[(channel_id, created_at.year, created_at.month)]
         month[0] += stats.words
-        month[1] += 1
+        month[1] += stats.messages
         month[2] += stats.attachments
         month[3] += stats.emojis
+        if day is not None:
+            daily = self.daily[(channel_id, day)]
+            for index, value in enumerate((stats.words, stats.messages, stats.attachments, stats.emojis)):
+                daily[index] += value
         for keyword, count in stats.keywords.items():
             self.keywords[keyword] += count
             self.monthly_keywords[(channel_id, keyword, created_at.year, created_at.month)] += count
+            if day is not None:
+                self.daily_keywords[(channel_id, keyword, day)] += count
 
     @property
-    def activity(self) -> Tuple[Dict[Tuple[int, int, int], List[int]], Dict[Tuple[int, str, int, int], int]]:
-        return self.monthly, self.monthly_keywords
+    def has_counts(self) -> bool:
+        """Whether this tally holds any counted activity at all, even when `track_messages` is off (for example under the Keyword tracker preset)."""
+        return bool(self.messages or self.words or self.attachments or self.emojis or self.keywords)
+
+    @property
+    def activity(self) -> Tuple[Dict[Tuple[int, int, int], List[int]], Dict[Tuple[int, str, int, int], int], Dict[Tuple[int, int], List[int]], Dict[Tuple[int, str, int], int]]:
+        return self.monthly, self.monthly_keywords, self.daily, self.daily_keywords
 
     def totals(self) -> Dict[str, Any]:
         return {
@@ -184,7 +204,7 @@ class Tally:
         }
 
     def merge(self, other: Tally) -> None:
-        """Adds `other`'s counts to these, the monthly breakdown included (CrawlRun.restore)."""
+        """Adds `other`'s counts to these, the monthly and daily breakdowns included (CrawlRun.restore)."""
         self.messages += other.messages
         self.words += other.words
         self.attachments += other.attachments
@@ -197,6 +217,12 @@ class Tally:
                 mine[index] += value
         for key, count in other.monthly_keywords.items():
             self.monthly_keywords[key] += count
+        for key, day in other.daily.items():
+            mine = self.daily[key]
+            for index, value in enumerate(day):
+                mine[index] += value
+        for key, count in other.daily_keywords.items():
+            self.daily_keywords[key] += count
 
     @classmethod
     def from_totals(cls, data: Dict[str, Any]) -> Tally:
@@ -304,6 +330,22 @@ class ChannelScope:
         self.skip_age_restricted = skip_age_restricted
         self.thread_parents: Dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
         self._resolved: Dict[int, Optional[int]] = {}
+        # The server's counting rules, set by `_load_scope`; the defaults until then.
+        self.rules = ServerRules()
+        # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
+        self.daily_from = discord.utils.utcnow() - timedelta(days=DAILY_KEEP_DAYS)
+
+    def day_of(self, created_at: datetime) -> Optional[int]:
+        """The day a past message is counted under in the daily tables, in the server's time zone, or None when it is older than they keep."""
+        if created_at < self.daily_from:
+            return None
+        return day_number(created_at, self.rules.settings.utc_offset)
+
+    def measure(self, content: str, files: int, stickers: int, channel_id: int, author: Author) -> MessageStats:
+        """What a past message counts for by the server's rules, as the live counter measures it. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
+        place = place_of(self.guild, channel_id, self.watched, self.ignored, self.thread_parents)
+        place = Place(place.channel_id, place.related, place.kind, True, True)
+        return self.rules.measure(content, files, stickers, place, author) or NOTHING
 
     def check(self, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> Tuple[bool, int]:
         if self.jar_rules is not None:
@@ -450,8 +492,8 @@ class CrawlRun:
         flushed, self.tallies = self.tallies, {}
         self._unsaved = (flushed, self.totals, set(self.credited))
         self.totals = combine([self.totals, *flushed.values()])
-        self.credited.update(user_id for user_id, tally in flushed.items() if tally.messages)
-        return {user_id: tally.activity for user_id, tally in flushed.items() if tally.messages}
+        self.credited.update(user_id for user_id, tally in flushed.items() if tally.has_counts)
+        return {user_id: tally.activity for user_id, tally in flushed.items() if tally.has_counts}
 
     def restore(self) -> None:
         """Undoes the last `flush` and `flush_swears` when their write failed before anything could be saved: their counts go back among the unsaved ones, added to whatever was counted since, and the totals are what they were, so the next write saves them all, once."""
@@ -471,7 +513,7 @@ class CrawlRun:
         return combine([self.totals, *self.tallies.values()])
 
     def credited_count(self) -> int:
-        return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.messages})
+        return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.has_counts})
 
     def state(self) -> str:
         """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, so a change to these names or this format must change it too."""
@@ -837,8 +879,9 @@ class AnalyzeChat(commands.Cog):
 
     async def _load_scope(self, guild: discord.Guild) -> Tuple[ChannelScope, List[str]]:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
-        keywords = await self.bot.db.get_keywords(guild.id)
-        return ChannelScope(guild, watched, ignored), keywords
+        scope = ChannelScope(guild, watched, ignored)
+        scope.rules = await self.bot.db.get_rules(guild.id)
+        return scope, [rule.keyword for rule in scope.rules.keywords]
 
     async def _load_jar_scope(self, guild: discord.Guild) -> ChannelScope:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
@@ -970,9 +1013,13 @@ class AnalyzeChat(commands.Cog):
             channel_id = await scope.resolve(int(payload["channel_id"]))
             if channel_id is None or not coverage.counts(author_id, channel_id, message_id):
                 continue
-            files = len(payload.get("attachments") or []) + len(payload.get("sticker_items") or payload.get("stickers") or [])
-            stats = MessageStats.measure(payload.get("content") or "", files, keywords)
-            tally.add(channel_id, discord.utils.snowflake_time(message_id), stats)
+            files = len(payload.get("attachments") or [])
+            stickers = len(payload.get("sticker_items") or payload.get("stickers") or [])
+            member = guild.get_member(author_id)
+            author = author_of(member) if member is not None else Author(author_id)
+            stats = scope.measure(payload.get("content") or "", files, stickers, int(payload["channel_id"]), author)
+            sent = discord.utils.snowflake_time(message_id)
+            tally.add(channel_id, sent, stats, scope.day_of(sent))
         progress.found = len(seen)
         return hits, new
 
@@ -1090,7 +1137,8 @@ class AnalyzeChat(commands.Cog):
                                 or not run.coverage.counts(author_id, effective_id, message.id)
                             ):
                                 continue
-                            run.tally(author_id).add(effective_id, message.created_at, MessageStats.of(message, keywords))
+                            stats = scope.measure(message.content, len(message.attachments), len(message.stickers), message.channel.id, author_of(message.author, message.webhook_id is not None))
+                            run.tally(author_id).add(effective_id, message.created_at, stats, scope.day_of(message.created_at))
                         outcome = "done"
                         return
                     except (discord.Forbidden, discord.NotFound):
@@ -1356,6 +1404,8 @@ class AnalyzeChat(commands.Cog):
                             swear_counts,
                             run.scan_before if run.counts_swears else None,
                             should_skip=lambda: self._guild_blocked(guild.id),
+                            # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
+                            reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
                         )
                         break
                     except Exception as error:
@@ -1422,7 +1472,7 @@ class AnalyzeChat(commands.Cog):
             log.info("Searching past messages of a member in guild %s", guild.id)
 
             def render() -> discord.ui.LayoutView:
-                return self._progress_view(guild, "member", members, tally, int(bool(tally.messages)), progress)
+                return self._progress_view(guild, "member", members, tally, int(tally.has_counts), progress)
 
             try:
                 async with self._live_status(status, render):
@@ -1449,7 +1499,7 @@ class AnalyzeChat(commands.Cog):
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
                 guild.id,
-                WithoutForgotten({target.id: tally.activity} if tally.messages else {}, self.forgotten),
+                WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, self.forgotten),
                 (user_id for user_id in members if user_id not in self.forgotten),
                 should_skip=lambda: self._guild_blocked(guild.id),
             )
@@ -1458,7 +1508,7 @@ class AnalyzeChat(commands.Cog):
                 return
             saved = True
             await status.show(
-                self._summary_view(guild, "member", members, tally, int(bool(tally.messages)), keywords, progress)
+                self._summary_view(guild, "member", members, tally, int(tally.has_counts), keywords, progress)
             )
         except Exception:
             log.exception("Analysis of %s in guild %s failed", target.id, guild.id)

@@ -23,7 +23,7 @@
   <meta name="twitter:description" content="{{ self.meta_description() }}">
   <meta name="twitter:image" content="{{ self.og_image() }}">
   <meta name="twitter:image:alt" content="{{ self.og_image_alt() }}">
-  {# Discord's component-embed preview, linked rather than inline so the page keeps no script tag under its script-src 'none' policy. The tags above are its fallback. #}
+  {# Discord's component-embed preview, linked rather than inline so no page needs an inline script (public pages run under script-src 'none'). The tags above are its fallback. #}
   {% if embed_url %}
   <link rel="discord:component-embed" type="application/json" href="{{ embed_url }}">
   {% endif %}
@@ -199,5 +199,7 @@
       </div>
     </div>
   </footer>
+  {# Only a server's dashboard pages fill this, with the site's own script file; site_middleware lets those pages run it (DASHBOARD_CSP). #}
+  {% block scripts %}{% endblock %}
 </body>
 </html>

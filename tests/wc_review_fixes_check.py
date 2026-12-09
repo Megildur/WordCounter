@@ -1,0 +1,523 @@
+"""The fixes from the overhaul's review, each held by a check: Message Stats keeps Message Word Count's plain word count whatever the server's rules, settings saves at the same time both land, keyword alerts forget their totals after a reset or deletion, keywords added under the Keyword tracker count everywhere, the keyword picker pages past 25, WordCounter never counts itself, the private-answer reason reaches every lookup, date errors say what is wrong, the website's rule pages recheck Manage Server, a keyword re-added in another case gets its counts back, long keywords can be picked in /count, and an edit or delete after a time zone change never takes a day's counts below zero.
+
+Runs the real code on SQLite. Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_review_fixes_check.py
+"""
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import discord
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import wc_sqlite_db  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
+from cogs import count as C  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+
+FAILS = []
+GUILD_ID = 1
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def text_of(item):
+    if isinstance(item, discord.ui.TextDisplay):
+        return item.content + "\n"
+    return "".join(text_of(child) for child in getattr(item, "children", []))
+
+
+def interaction(guild_id=GUILD_ID):
+    state = {"done": False}
+
+    async def defer(**_):
+        state["done"] = True
+    return SimpleNamespace(
+        guild=SimpleNamespace(id=guild_id, name="G"), guild_id=guild_id, channel=None, user=SimpleNamespace(id=1),
+        response=SimpleNamespace(is_done=lambda: state["done"], defer=AsyncMock(side_effect=defer), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(),
+    )
+
+
+async def message_stats(db):
+    menus = C.Menus.__new__(C.Menus)
+    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=db))
+    place = R.Place(5, frozenset({5}), "text", True, True)
+    text = "one two three four five six seven eight nine ten"
+
+    async def shown(author_id=7, roles=(), content=text):
+        inter = interaction()
+        message = SimpleNamespace(content=content, attachments=[], stickers=[], channel=None, webhook_id=None, author=SimpleNamespace(id=author_id, roles=[SimpleNamespace(id=r) for r in roles], bot=False, mention=f"<@{author_id}>"))
+        with patch.object(C, "place_of", lambda *a, **k: place), patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))):
+            await menus.message_stats_callback(inter, message)
+        return text_of(inter.followup.send.call_args.kwargs["view"].children[0])
+
+    page = await shown()
+    check("has **10** words" in page and "**10** words ·" in page and "Added to this server's stats" in page, "Message Stats: a plain message has its 10 words")
+    await db.save_settings(GUILD_ID, {"ignore_prefixes": "!"}, ignored_roles=[70], ignored_users=[8])
+    for who, roles, content, why in ((8, (), text, "This member's messages"), (7, (70,), text, "a role whose messages"), (7, (), "!" + text, "command prefix")):
+        page = await shown(who, roles, content)
+        check("has **10** words" in page and "**10** words ·" in page and why in page, f"Message Stats still shows 10 words when it isn't counted ({why})")
+    await db.apply_preset(GUILD_ID, "keywords_only")
+    page = await shown()
+    check("has **10** words" in page and "**10** words ·" in page, "Message Stats shows the words under the Keyword tracker too")
+    await db.save_settings(GUILD_ID, {"track_keywords": False})
+    check("Every kind of count is turned off" in await shown(), "and says so when nothing at all is counted")
+    # Message Stats reports WordCounter's own messages (even with count_bots on) and system messages as not counted, matching Counter._context.
+    await db.save_settings(GUILD_ID, {"track_words": True, "count_bots": True})
+    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=db, user=SimpleNamespace(id=999)))
+    inter = interaction()
+    own_msg = SimpleNamespace(content=text, attachments=[], stickers=[], channel=None, webhook_id=None, is_system=lambda: False, author=SimpleNamespace(id=999, roles=[], bot=True, mention="<@999>"))
+    with patch.object(C, "place_of", lambda *a, **k: place), patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))):
+        await menus.message_stats_callback(inter, own_msg)
+    check("WordCounter never counts its own messages" in text_of(inter.followup.send.call_args.kwargs["view"].children[0]), "Message Stats reports WordCounter's own messages as not counted even with count_bots on")
+    inter = interaction()
+    sys_msg = SimpleNamespace(content=text, attachments=[], stickers=[], channel=None, webhook_id=None, is_system=lambda: True, author=SimpleNamespace(id=7, roles=[], bot=False, mention="<@7>"))
+    with patch.object(C, "place_of", lambda *a, **k: place), patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))):
+        await menus.message_stats_callback(inter, sys_msg)
+    check("System messages aren't counted" in text_of(inter.followup.send.call_args.kwargs["view"].children[0]), "Message Stats reports system messages as not counted")
+    # KeywordCountsView disables its controls and drops its message reference on timeout.
+    kw_view = C.KeywordCountsView(SimpleNamespace(db=db), SimpleNamespace(id=GUILD_ID, name="G"), 1, SimpleNamespace(id=7, mention="<@7>"), 5, 0, "all")
+    await kw_view.load()
+    fake_msg = SimpleNamespace(edit=AsyncMock())
+    kw_view.message = fake_msg
+    await kw_view.on_timeout()
+    controls = [item for item in kw_view.walk_children() if isinstance(item, (discord.ui.Button, discord.ui.Select))]
+    check(fake_msg.edit.called and kw_view.message is None and controls and all(item.disabled for item in controls), "KeywordCountsView disables its controls and clears self.message on timeout")
+
+
+async def concurrent_saves():
+    """Two saves that start together, each statement slowed so they overlap, both land."""
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    plain = wc_sqlite_db.SqliteSession.execute
+
+    async def slow(self, sql, args=()):
+        await asyncio.sleep(0.01)
+        return await plain(self, sql, args)
+    with patch.object(wc_sqlite_db.SqliteSession, "execute", slow):
+        await asyncio.gather(db.save_settings(GUILD_ID, {"track_words": False}), db.save_settings(GUILD_ID, {"show_global": True}), db.save_settings(GUILD_ID, {}, command_channels=[9]))
+        settings = (await db.get_rules(GUILD_ID)).settings
+        check(not settings.track_words and settings.show_global and settings.command_channels == frozenset({9}), "three settings saves at once all land")
+        rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        await asyncio.gather(db.save_keyword_rule(GUILD_ID, R.replace(rule, match_mode="contains")), db.save_settings(GUILD_ID, {"private_replies": True}))
+        rules = await db.get_rules(GUILD_ID)
+        check(rules.keyword("bruh").match_mode == "contains" and rules.settings.private_replies and rules.settings.show_global, "a keyword rule and a setting saved together both land")
+
+
+async def alert_totals():
+    """A milestone's running total starts again from the database after the server's counts are deleted, however they were."""
+    from cogs.utils.alerts import KeywordAlerts
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+    alerts = KeywordAlerts(SimpleNamespace(db=db))
+
+    async def said(times):
+        await db.apply_activity(GUILD_ID, 7, 5, 2026, 12, messages=1, keywords={"bruh": times})
+        return await alerts._total(GUILD_ID, rule, times)
+    check(await said(10) == (0, 10), "the first total is read from the database")
+    check(await said(5) == (10, 15), "then kept and added to")
+    for name, clear in (("a reset", db.reset_counts(GUILD_ID)), ("a re-analysis", db.allow_reanalysis(GUILD_ID)), ("a server wipe", db.reset_entire_server(GUILD_ID, counts=True, jar=False))):
+        await said(3)
+        await clear
+        if name == "a server wipe":
+            await db.add_keywords(GUILD_ID, ["bruh"])
+        check(await said(10) == (0, 10), f"after {name} the total starts again from the database")
+    other = db.counts_version(2)
+    db.note_counts_cleared()
+    check(db.counts_version(2) != other, "a data deletion (every server) changes every server's version")
+    # Posting a keyword alert inside a thread checks send_messages_in_threads rather than send_messages.
+    class FakeThread(discord.Thread):
+        def __init__(self, can_thread, can_text):
+            self.send = AsyncMock()
+            self._perms = SimpleNamespace(add_reactions=False, send_messages=can_text, send_messages_in_threads=can_thread)
+
+        def permissions_for(self, _me):
+            return self._perms
+
+    alert_rule = R.replace(rule, alert_mode="every", alert_cooldown=0)
+    ok_thread = FakeThread(can_thread=True, can_text=False)
+    msg = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None), channel=ok_thread, author=SimpleNamespace(mention="<@7>"))
+    await alerts._alert(msg, alert_rule, 1)
+    check(ok_thread.send.called, "keyword alert posts in a thread when send_messages_in_threads is allowed even if send_messages is off")
+    no_thread = FakeThread(can_thread=False, can_text=True)
+    msg_no = SimpleNamespace(guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None), channel=no_thread, author=SimpleNamespace(mention="<@7>"))
+    await alerts._alert(msg_no, alert_rule, 1)
+    check(not no_thread.send.called, "keyword alert skips a thread when send_messages_in_threads is denied even if send_messages is on")
+
+
+async def keyword_adds():
+    """Keywords added under the Keyword tracker count everywhere; a keyword added again in another case gets its counts back; global numbers match a keyword in any case."""
+    from cogs.utils import lookup as L
+    db, conn = make_db()
+    await db.add_keywords(GUILD_ID, ["alpha"])
+    await db.apply_preset(GUILD_ID, "keywords_only")
+    await db.add_keywords(GUILD_ID, ["beta"])
+    modes = {k.keyword: k.channel_mode for k in (await db.get_rules(GUILD_ID)).keywords}
+    check(modes == {"alpha": "everywhere", "beta": "everywhere"}, f"a keyword added after the Keyword tracker counts in every channel ({modes})")
+    await db.apply_preset(GUILD_ID, "full")
+    await db.add_keywords(GUILD_ID, ["gamma"])
+    check((await db.get_rules(GUILD_ID)).keyword("gamma").channel_mode == "server", "once other counts are on, new keywords follow the server's channels again")
+    await db.add_keywords(2, ["Hello"])
+    await db.apply_activity(2, 7, 5, 2026, 12, messages=1, keywords={"Hello": 7})
+    await db.remove_keywords(2, ["Hello"])
+    added, _ = await db.add_keywords(2, ["hello"])
+    rules = await db.get_rules(2)
+    check(added == ["Hello"] and rules.keyword("Hello") is not None, f"a keyword added again in another case takes back the spelling of its counts ({added})")
+    check((await L.run(db, L.Query(2, "kw:Hello"))).total == 7, "so its counts come back")
+    for guild_id, spelling in ((3, "BRUH"), (4, "bruh"), (5, "Bruh"), (6, "bruh"), (7, "bRuh")):
+        conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, ?, 2)", (guild_id, spelling))
+    L._global_kept.clear()
+    total = await L.run(db, L.Query(3, "kw:BRUH", scope="global"))
+    check(not total.refused and total.total == 10 and total.servers == 5, f"a global keyword count adds up every server's spelling ({total.total} from {total.servers})")
+
+
+async def own_messages():
+    """With bots counted, other bots' messages count and WordCounter's own never do."""
+    from cogs.counter import Counter
+    db, conn = make_db()
+    conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", (GUILD_ID,))
+    await db.save_settings(GUILD_ID, {"count_bots": True})
+    counter = Counter.__new__(Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    guild = SimpleNamespace(id=GUILD_ID, get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None)
+    channel = SimpleNamespace(id=5, category_id=None)
+
+    def message(author_id):
+        return SimpleNamespace(guild=guild, channel=channel, is_system=lambda: False, author=SimpleNamespace(id=author_id, bot=True))
+    with patch("cogs.counter.place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)):
+        check(await counter._context(message(999)) is None, "WordCounter never counts its own messages")
+        check(await counter._context(message(555)) is not None, "another bot's message still reaches the counting rules")
+
+
+async def private_reasons():
+    """Every lookup that answers privately because of command channels says why: none throws the reason away, and the shared helper sends it."""
+    import re
+    from cogs.utils.components import explain_private
+    for path in ("cogs/count.py", "cogs/counter.py", "cogs/counter_cmds.py", "cogs/keyword.py"):
+        source = open(path, encoding="utf-8").read()
+        callers = re.findall(r"(\w+), (\w+) = await reply_privately", source)
+        dropped = [why for _, why in callers if why == "_"]
+        check(callers and not dropped and all(source.count(why) >= 2 for _, why in callers), f"{path}: every reply_privately reason is shown ({len(callers)} callers)")
+    inter = interaction()
+    await explain_private(inter, "Answered privately: this server keeps WordCounter's public answers in <#9>.")
+    sent = inter.followup.send.call_args.kwargs
+    check(sent.get("ephemeral") is True and "<#9>" in text_of(sent["view"].children[0]), "the reason goes privately to the person who asked")
+    quiet = interaction()
+    await explain_private(quiet, "")
+    check(not quiet.followup.send.called, "and nothing is sent without one")
+
+
+def dates():
+    """Typed dates: a start in the future says so, week forms aren't dates, one-digit months and days are."""
+    from datetime import date, datetime, timezone
+    from cogs.utils import lookup as L
+    now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+    try:
+        L.window("all", now=now, start=date(2027, 1, 1))
+        check(False, "a start date in the future is refused")
+    except ValueError as error:
+        check("is in the future" in str(error), f"a start date in the future says so ({error})")
+    for typed, wanted in (("2026-12-08", date(2026, 12, 8)), ("2026/1/5", date(2026, 1, 5)), ("2026.03.09", date(2026, 3, 9))):
+        check(L.parse_day(typed) == wanted, f"{typed} is a date")
+    for typed in ("2026W501", "20261208", "2026-13-01", "2026-02-30", "yesterday"):
+        try:
+            L.parse_day(typed)
+            check(False, f"{typed} is refused")
+        except ValueError as error:
+            check("isn't a date" in str(error), f"{typed} is refused with how to write a date")
+
+
+async def web_rechecks():
+    """Every handler of the website's rule pages refuses a person without Manage Server by itself, even if the guard before it let them through."""
+    os.environ.setdefault("API_TOKEN", "test-bot-token")
+    from web import rules_pages as W
+    handlers = [route.handler for route in W.routes]
+    refused = 0
+    with patch.object(W, "member_access", AsyncMock(return_value=(SimpleNamespace(id=GUILD_ID), None, False))), patch.object(W, "manager_only", lambda request: "refused"):
+        for handler in handlers:
+            refused += await handler(SimpleNamespace(match_info={"guild_id": str(GUILD_ID), "page": "counted"})) == "refused"
+    check(len(handlers) == 8 and refused == 8, f"all {len(handlers)} rule page handlers recheck Manage Server ({refused} refused)")
+
+
+def long_keywords():
+    """A keyword longer than an autocomplete value can hold is still found from its cut value, unless two keywords start the same."""
+    from cogs.utils import lookup as L
+    long_one = "a" * 150
+    rules = R.ServerRules(R.GuildRules(), (R.KeywordRule(long_one), R.KeywordRule("bruh")))
+    cut = (L.KEYWORD_PREFIX + long_one)[:C.CHOICE_LIMIT]
+    check(C.resolve_metric(rules, cut) == L.KEYWORD_PREFIX + long_one, "a 150-character keyword picked from the suggestions is found")
+    twins = R.ServerRules(R.GuildRules(), (R.KeywordRule(long_one), R.KeywordRule(long_one + "b")))
+    check(C.resolve_metric(twins, cut) is None, "a cut value two keywords start is refused rather than guessed")
+    check(C.resolve_metric(rules, "kw:bruh") == "kw:bruh" and C.resolve_metric(rules, "BRUH") == "kw:bruh", "short keywords resolve as before")
+
+
+def labels(menu):
+    found = {}
+
+    def walk(item):
+        label = getattr(item, "label", None) or getattr(item, "placeholder", None)
+        if label:
+            found[label] = item
+        for child in getattr(item, "children", []):
+            walk(child)
+    for top in menu.children:
+        walk(top)
+    return found
+
+
+async def keyword_picker_pages():
+    """/settings can open the rule of every keyword, past the first 25 and over 100 characters, a page at a time."""
+    from cogs.counter_cmds import SettingsMenuView
+    from cogs.utils.components import TEXT_BUDGET
+    db, _ = make_db()
+    long_one = "z" * 150
+    await db.add_keywords(GUILD_ID, [f"word{n:02d}" for n in range(60)] + [long_one])
+    guild = SimpleNamespace(id=GUILD_ID, name="G", icon=None, get_channel=lambda cid: None, roles=[], text_channels=[])
+    menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1)
+    await menu.load_state()
+    menu.active_tab = "keywords"
+    menu.build_ui()
+    found = labels(menu)
+    check("Keywords 1–25 of 61" in found and found["Previous keywords"].disabled and not found["Next keywords"].disabled, "61 keywords: the first page of 25, with Next")
+    await found["Next keywords"].callback(interaction())
+    await found_next(menu, "Keywords 26–50 of 61", "word25")
+    found = labels(menu)
+    await found["Next keywords"].callback(interaction())
+    found = labels(menu)
+    options = [o.value for o in found["Change how a keyword is counted"].options]
+    check("Keywords 51–61 of 61" in found and found["Next keywords"].disabled and options[-1] == long_one[:100], "the last page holds the long keyword, cut to 100 characters")
+    remove = [o.value for o in found["Remove keywords"].options]
+    check(remove == [f"word{n:02d}" for n in range(50, 60)], "the remove select shows the same page (without the keyword too long to remove there)")
+    pick = interaction()
+    pick.data = {"values": [long_one[:100]]}
+    await found["Change how a keyword is counted"].callback(pick)
+    check(menu.active_tab == "keyword" and menu.keyword_name == long_one, "picking the cut value opens the 150-character keyword's rule")
+    top = menu.children[0]
+    count = sum(1 for _ in _walk(top))
+    check(count <= 40 and len(text_of(top)) <= TEXT_BUDGET, f"the long keyword's page fits ({count} components)")
+
+
+def _walk(item):
+    yield item
+    for child in getattr(item, "children", []):
+        yield from _walk(child)
+
+
+async def found_next(menu, label, first):
+    found = labels(menu)
+    options = [o.value for o in found["Change how a keyword is counted"].options]
+    check(label in found and options[0] == first and len(options) == 25, f"Next shows {label}")
+    menu.active_tab = "keywords"
+    menu.build_ui()
+
+
+def help_time_frames():
+    """/help's /count page names only time frames /count has."""
+    source = open("cogs/help.py", encoding="utf-8").read()
+    check("this week" not in source and "the last 7 or 30 days" in source, "/help offers the time frames /count has (no \"this week\")")
+
+
+async def edits_and_deletes():
+    """The live counter's edits and deletes: a delete takes a message's counts out, not when the server stops following deletes, and an edit of a message older than a counting change leaves it alone."""
+    from datetime import datetime, timedelta, timezone
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+    db, conn = make_db()
+    await db.enable_whole_server(GUILD_ID)
+    counter = CT.Counter.__new__(CT.Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    guild = SimpleNamespace(id=GUILD_ID)
+    sent = [0]
+
+    def message(content):
+        sent[0] += 1
+        # Sent now, after tracking began, a millisecond apart so each has its own id.
+        when = datetime.now(timezone.utc) + timedelta(milliseconds=sent[0])
+        return SimpleNamespace(
+            id=discord.utils.time_snowflake(when), created_at=when, guild=guild, channel=SimpleNamespace(id=5), content=content,
+            attachments=[], stickers=[], webhook_id=None, is_system=lambda: False, author=SimpleNamespace(id=7, bot=False, roles=[]),
+        )
+
+    def words():
+        return conn.execute("SELECT COALESCE(SUM(count), 0) FROM server WHERE guild_id = ?", (GUILD_ID,)).fetchone()[0]
+    with patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)), patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", 0, create=True):
+        first = message("one two three")
+        await counter.on_message(first)
+        check(words() == 3, "a message is counted")
+        await counter.on_message_delete(first)
+        check(words() == 0, "deleting it takes its words out")
+        second = message("four five")
+        await counter.on_message(second)
+        await db.save_settings(GUILD_ID, {"follow_deletes": False})
+        await counter.on_message_delete(second)
+        check(words() == 2, "with Follow deletes off, a delete keeps the counts")
+        await db.save_settings(GUILD_ID, {"follow_deletes": True})
+        third = message("six seven eight")
+        await counter.on_message(third)
+        await asyncio.sleep(0.05)
+        await db.save_settings(GUILD_ID, {"words_skip_links": True})
+        edited = SimpleNamespace(**{**vars(third), "content": "six"})
+        await counter.on_message_edit(third, edited)
+        check(words() == 5, "an edit of a message from before a counting change leaves its counts alone")
+        await asyncio.sleep(0.05)
+        fresh = message("alpha beta")
+        await counter.on_message(fresh)
+        await counter.on_message_edit(fresh, SimpleNamespace(**{**vars(fresh), "content": "alpha beta gamma"}))
+        check(words() == 8, "an edit of a message from after it still changes its counts")
+
+
+async def manager_rechecks():
+    """Track a Word and the settings modals refuse someone without Manage Server, even once opened."""
+    from cogs.utils import settings_pages as P
+    plain = SimpleNamespace(is_timed_out=lambda: False, guild_permissions=SimpleNamespace(manage_guild=False), id=3)
+
+    def member_inter():
+        inter = interaction()
+        inter.user = plain
+        inter.response.send_message = AsyncMock()
+        inter.response.send_modal = AsyncMock()
+        return inter
+    menus = C.Menus.__new__(C.Menus)
+    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=None))
+    inter = member_inter()
+    await menus.track_word_callback(inter, SimpleNamespace(content="hello there"))
+    view = inter.response.send_message.call_args.kwargs.get("view")
+    check(inter.response.send_message.call_args.kwargs.get("ephemeral") and not isinstance(view, C.TrackWordView), "Track a Word refuses a member without Manage Server")
+    took = []
+
+    async def took_value(_, text):
+        took.append(text)
+    modal = P.TextModal("T", "L", "", "", took_value)
+    inter = member_inter()
+    await modal.on_submit(inter)
+    check(not took and inter.response.send_message.called, "a settings text box refuses a member who lost Manage Server while it was open")
+
+
+async def alert_cooldown():
+    """A keyword set to reply every time waits out its cooldown between replies."""
+    from cogs.utils.alerts import KeywordAlerts
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    rule = R.replace((await db.get_rules(GUILD_ID)).keyword("bruh"), alert_mode="every", alert_cooldown=60)
+    alerts = KeywordAlerts(SimpleNamespace(db=db))
+    channel = SimpleNamespace(id=5, send=AsyncMock(), permissions_for=lambda me: SimpleNamespace(send_messages=True, add_reactions=True))
+    guild = SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=999), get_channel_or_thread=lambda cid: channel)
+    message = SimpleNamespace(guild=guild, channel=channel, author=SimpleNamespace(mention="<@7>"), add_reaction=AsyncMock())
+    for _ in range(3):
+        await alerts._alert(message, rule, 1)
+    check(channel.send.await_count == 1, f"three hits inside the cooldown give one reply ({channel.send.await_count})")
+    alerts.last_reply[(GUILD_ID, "bruh")] -= 61
+    await alerts._alert(message, rule, 1)
+    check(channel.send.await_count == 2, "and the next one after it replies again")
+
+
+async def daily_pruning():
+    """prune_daily deletes the days older than it keeps and nothing newer."""
+    db, conn = make_db()
+    conn.executemany("INSERT INTO daily_counts (guild_id, user_id, channel_id, day, metric, count) VALUES (1, 1, 1, ?, 'words', 5)", [(20260101,), (20260601,), (20261201,)])
+    conn.executemany("INSERT INTO daily_keywords (guild_id, user_id, channel_id, keyword, day, count) VALUES (1, 1, 1, 'bruh', ?, 5)", [(20260101,), (20261201,)])
+    removed = await db.prune_daily(20260815, batch=1)
+    days = [row[0] for row in conn.execute("SELECT day FROM daily_counts ORDER BY day")] + [row[0] for row in conn.execute("SELECT day FROM daily_keywords")]
+    check(removed == 3 and days == [20261201, 20261201], f"old days are pruned in batches and recent ones kept ({removed}, {days})")
+
+
+async def scoped_forgetting():
+    """A write to one server's settings makes the layer forget only that server's kept rules (the test helper now does what MySQL's session does)."""
+    db, _ = make_db()
+    await db.get_rules(2)
+    kept_before = 2 in db._rules_kept
+    await db.save_settings(GUILD_ID, {"show_global": True})
+    check(kept_before and 2 in db._rules_kept and GUILD_ID not in db._rules_kept, "saving one server's settings forgets that server's kept rules only")
+    check((await db.get_rules(GUILD_ID)).settings.show_global, "and its next read sees the change")
+
+
+async def daily_floor_after_time_zone_change():
+    """An edit or delete files its day under the server's time zone at that moment, so after a time zone change it can take a message's counts off the neighbouring day (review finding 10, left as is). Such a decrement stops at zero and empties the row, and never leaves a day below zero."""
+    from datetime import datetime, timedelta, timezone
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+    from cogs.utils import database as D
+    for table in D.DAILY_TABLES:
+        update, prune = D._decrement_sql(table)
+        check("SET count = GREATEST(0, count - ?)" in update and prune.endswith("AND count <= 0"), f"{table}: a decrement is floored at zero and an emptied row deleted")
+    db, conn = make_db()
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    counter = CT.Counter.__new__(CT.Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    sent = [0]
+    now = datetime.now(timezone.utc)
+    minutes = now.hour * 60 + now.minute
+    # A time zone a few minutes past the day's edge, so the same moment falls on the day before (or after), within the setting's -720 to 840 minutes.
+    shift = -(minutes + 5) if minutes <= 715 else 1440 - minutes + 5
+
+    def message(content):
+        sent[0] += 1
+        when = datetime.now(timezone.utc) + timedelta(milliseconds=sent[0])
+        return SimpleNamespace(
+            id=discord.utils.time_snowflake(when), created_at=when, guild=SimpleNamespace(id=GUILD_ID), channel=SimpleNamespace(id=5), content=content,
+            attachments=[], stickers=[], webhook_id=None, is_system=lambda: False, author=SimpleNamespace(id=7, bot=False, roles=[]),
+        )
+
+    def day_rows(table):
+        column = "metric" if table == "daily_counts" else "keyword"
+        return {(day, name): count for day, name, count in conn.execute(f"SELECT day, {column}, count FROM {table} WHERE guild_id = ?", (GUILD_ID,)).fetchall()}
+    await asyncio.sleep(0.01)
+    home, shifted = R.day_number(now, 0), R.day_number(now, shift)
+    check(home != shifted, f"the shifted time zone puts this moment on another day ({home} and {shifted})")
+    with patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)), patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", 0, create=True):
+        first = message("one two bruh")
+        await counter.on_message(first)
+        await db.save_settings(GUILD_ID, {"utc_offset": shift})
+        check((await db.get_rules(GUILD_ID)).settings.rules_at < first.id, "a time zone change doesn't stop edits and deletes of older messages")
+        await counter.on_message(message("x"))
+        await counter.on_message_delete(first)
+        counts = day_rows("daily_counts")
+        check(counts.get((home, "words")) == 3 and (shifted, "words") not in counts and (shifted, "messages") not in counts, f"deleting the older message takes 3 words off the shifted day, which had 1: it stops at zero and the row goes ({counts})")
+        third = message("a b c d e bruh bruh")
+        await counter.on_message(third)
+        await db.save_settings(GUILD_ID, {"utc_offset": 0})
+        await counter.on_message_edit(third, SimpleNamespace(**{**vars(third), "content": "a"}))
+        counts, keywords = day_rows("daily_counts"), day_rows("daily_keywords")
+        check((home, "words") not in counts and (home, "bruh") not in keywords, f"an edit taking 6 words and 2 keywords off a day with 3 and 1 empties those rows ({counts}, {keywords})")
+        negatives = [row for table in D.DAILY_TABLES for row in conn.execute(f"SELECT * FROM {table} WHERE count < 0").fetchall()]
+        check(not negatives, f"no day is ever below zero ({negatives})")
+        check(conn.execute("SELECT count FROM server WHERE guild_id = ? AND user_id = 7", (GUILD_ID,)).fetchone()[0] == 2, "the all-time count stays exact (1 + 1 left)")
+
+
+async def main():
+    db, _ = make_db()
+    await message_stats(db)
+    await concurrent_saves()
+    await alert_totals()
+    await keyword_adds()
+    await own_messages()
+    await private_reasons()
+    dates()
+    await web_rechecks()
+    long_keywords()
+    await keyword_picker_pages()
+    help_time_frames()
+    await edits_and_deletes()
+    await manager_rechecks()
+    await alert_cooldown()
+    await daily_pruning()
+    await scoped_forgetting()
+    await daily_floor_after_time_zone_change()
+    print(f"wc_review_fixes_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

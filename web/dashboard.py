@@ -1,6 +1,6 @@
 """The signed-in dashboard at /dashboard.
 
-Everyone sees their own stats in the servers they share with the bot, and the servers they manage that don't have the bot yet, each with a link to add it (from the server list Discord sends at login, which only decides what the page offers). People with Manage Server also get that server's leaderboard, members, per-member resets and settings, which do the same things as /settings in Discord. Pages are Jinja templates, and every change is a plain HTML form POST that redirects back with a `?msg=` code, since the site has no JavaScript.
+Everyone sees their own stats in the servers they share with the bot, and the servers they manage that don't have the bot yet, each with a link to add it (from the server list Discord sends at login, which only decides what the page offers). People with Manage Server also get that server's leaderboard, members, per-member resets and settings, which do the same things as /settings in Discord. Pages are Jinja templates, and every change is an HTML form POST that redirects back with a `?msg=` code. The dashboard's script (web/static/js/dashboard.js) sends the same forms with fetch and asking for JSON, which `json_answer` in web/core.py makes of that redirect, so a save doesn't reload the page; without the script the forms work as they are. The counting-rule pages, keyword rules, quick setups and count lookup are in web/rules_pages.py.
 """
 
 from __future__ import annotations
@@ -192,7 +192,7 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
             return manager_only(request)
         guild_id = guild.id
     if mutating:
-        if not auth.check_csrf(user, (await post_form(request)).get("csrf")):
+        if not auth.check_csrf(user, sent_token(request, await post_form(request))):
             raise web.HTTPFound(_csrf_fallback_path(request, guild_id))
         limit_write(int(user["id"]), guild_id)
     return await handler(request)
@@ -254,7 +254,7 @@ def channel_groups(guild: discord.Guild, include_categories: bool, exclude: Tupl
 
 
 def channel_menu(groups: List[Dict[str, Any]], selected: Optional[int], link: Callable[[Optional[int]], str], empty_label: str) -> Dict[str, Any]:
-    """Builds a channel picker out of links, because there is no JavaScript to react to a select. Each option's `url` (from `link(channel id)`) reloads the page with that channel chosen, and the first option, `empty_label`, clears the choice."""
+    """Builds a channel picker out of links, so it works without the dashboard's script. Each option's `url` (from `link(channel id)`) reloads the page with that channel chosen, and the first option, `empty_label`, clears the choice."""
     return {
         "current": next((option["label"] for group in groups for option in group["options"] if option["id"] == selected), empty_label),
         "selected": selected,
@@ -358,11 +358,16 @@ async def confirmed_and_free(request: web.Request, form, guild: discord.Guild, r
     return "busy" if (running if running_only else busy) else None
 
 
+def sent_token(request: web.Request, form) -> Optional[str]:
+    """The CSRF token a POST carries: the form's `csrf` field, or the `X-CSRF-Token` header the dashboard's script also sends."""
+    return form.get("csrf") or request.headers.get("X-CSRF-Token")
+
+
 async def read_form(request: web.Request) -> Tuple[Any, bool]:
-    """Returns the POSTed form and whether its CSRF token is valid for the signed-in user. Handlers must check the flag before changing anything."""
+    """Returns the POSTed form and whether its CSRF token (sent_token) is valid for the signed-in user. Handlers must check the flag before changing anything."""
     user = require_user(request)
     form = await post_form(request)
-    return form, auth.check_csrf(user, form.get("csrf"))
+    return form, auth.check_csrf(user, sent_token(request, form))
 
 
 @routes.get("/dashboard")
@@ -676,6 +681,7 @@ async def settings(request: web.Request) -> web.Response:
         keywords=await bot.db.get_keywords(guild.id),
         running=running,
         busy=busy,
+        update_notice=(await bot.db.get_rules(guild.id)).settings.update_notice,
         **guild_context(guild, can_manage, "settings"),
     )
 
@@ -714,6 +720,9 @@ async def settings_action(request: web.Request) -> web.Response:
             else:
                 await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
                 result = "keywords_saved"
+        elif action == "dismiss_update_notice":
+            await db.dismiss_update_notice(guild.id)
+            result = "update_notice_hidden"
         elif action == "tracking_off":
             # running_only: turning tracking off and resetting the server are blocked only by an analysis that is running now, while the count resets below also wait for an interrupted one.
             result = await confirmed_and_free(request, form, guild, running_only=True) or "tracking_off"

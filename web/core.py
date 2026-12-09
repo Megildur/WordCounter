@@ -35,7 +35,7 @@ SHOWCASE_TYPES = (".webp", ".png")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 WEBP_SIZE_MASK = 0x3FFF
 
-# script-src 'none' makes the browser refuse any JavaScript, form-action 'self' keeps forms posting to this site, and frame-ancestors 'none' stops other sites framing it. Avatars come from Discord's CDN.
+# script-src 'none' makes the browser refuse any JavaScript, form-action 'self' keeps forms posting to this site, and frame-ancestors 'none' stops other sites framing it. Avatars come from Discord's CDN. The dashboard's own pages get DASHBOARD_CSP instead (see site_middleware).
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self'; script-src 'none'; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
     "X-Content-Type-Options": "nosniff",
@@ -48,6 +48,11 @@ SECURITY_HEADERS = {
 # Browsers are told to use https for a year, but only when the site runs on https, so a local http copy still works.
 if SECURE_COOKIES:
     SECURITY_HEADERS["Strict-Transport-Security"] = "max-age=31536000"
+
+# The one difference on a dashboard page that loaded (an HTML answer under /dashboard below 400): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, error pages included, keeps script-src 'none'.
+DASHBOARD_CSP = SECURITY_HEADERS["Content-Security-Policy"].replace("script-src 'none'", "script-src 'self'")
+# Python's mimetypes reads the Windows registry, which can call .js text/plain, and nosniff would then stop the browser running it.
+STATIC_TYPES = {".js": "text/javascript; charset=utf-8"}
 
 # Pages that belong to a signed-in person, or start the login. They are never stored (so Back after signing out doesn't show them) and never indexed.
 PRIVATE_PATHS = ("/dashboard", "/login", "/callback", "/logout")
@@ -76,8 +81,17 @@ MESSAGES = {
     "channels_saved": ("success", "Channel list saved."),
     "keywords_saved": ("success", "Keyword list saved."),
     "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
+    "counting_saved": ("success", "Settings saved."),
+    "keywords_added": ("success", "Keywords added."),
+    "no_keywords": ("error", "Type at least one keyword first."),
+    "keywords_known": ("error", "Those keywords are already tracked, or too long."),
+    "keyword_removed": ("success", "Keyword removed."),
+    "keyword_rule_saved": ("success", "Saved how that keyword is counted."),
+    "keyword_gone": ("error", "That keyword isn't tracked any more."),
+    "preset_applied": ("success", "Quick setup applied. Every setting it changed is listed on its page."),
     "counts_reset": ("success", "Counts reset."),
     "reanalysis_ready": ("success", "Counts cleared. Run /analyze_chat in Discord to rebuild them."),
+    "update_notice_hidden": ("success", "Hidden. The update note won't show again, here or in /settings."),
     **{f"reset_{what}": ("success", result) for what, (_, _, result) in WIPES.items()},
     "bad_reset": ("error", "Pick what to reset."),
     "busy": ("error", ANALYSIS_BUSY_MESSAGE),
@@ -173,6 +187,11 @@ def _asset_version() -> str:
     return hashlib.sha1((ROOT / "static" / "css" / "style.css").read_bytes()).hexdigest()[:10]
 
 
+def _script_version() -> str:
+    """Hash of the dashboard's script, for the `?v=` in its URL, like the stylesheet's."""
+    return hashlib.sha1((ROOT / "static" / "js" / "dashboard.js").read_bytes()).hexdigest()[:10]
+
+
 ICON_FILES = (
     "wordcounter-96.webp", "wordcounter-256.png", "wordcounter-256.webp", "wordcounter-512.png",
     "wordcounter-512.webp", "favicon-32.png", "apple-touch-icon.png", "botzilla.webp",
@@ -236,6 +255,7 @@ def _number(value: Any) -> str:
     return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else "–"
 
 
+
 # Autoescape is on, so a value is HTML-escaped unless a template marks it safe. auto_reload is off, so templates are read once at startup and an edit needs a restart.
 ENV = jinja2.Environment(
     loader=jinja2.FileSystemLoader(str(ROOT / "templates")),
@@ -268,6 +288,7 @@ def _ensure_assets() -> None:
             return
         ENV.globals.update(
             asset_version=_asset_version(),
+            script_version=_script_version(),
             icon_version=_icon_version(),
             pixel_version=_files_version([*(IMG / "pixel").glob("*.png"), IMG / "game-title.png"]),
             social_version=_files_version((IMG / "social").glob("*.png")),
@@ -340,8 +361,8 @@ def _alert(code: Optional[str], user: Optional[auth.User]) -> Optional[Dict[str,
     return None
 
 
-def render(request: web.Request, template: str, active_page: str = "", status: int = 200, **context: Any) -> web.Response:
-    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the `?msg=` flash message, the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
+def render(request: web.Request, template: str, active_page: str = "", status: int = 200, notice: Optional[Dict[str, str]] = None, **context: Any) -> web.Response:
+    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the flash message (`notice` when given, such as a form's error shown again with what was typed, otherwise the one for `?msg=`), the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
     _ensure_assets()
     user = current_user(request)
     page = ENV.get_template(template).render(
@@ -351,13 +372,15 @@ def render(request: web.Request, template: str, active_page: str = "", status: i
         invite_url=invite_url(client_id(request.app["bot"])),
         current_url=f"{SITE_URL}{request.path}",
         embed_url=link_preview.embed_url(link_preview.page_for(request.path)) if status < 400 else None,
-        alert=_alert(request.query.get("msg"), user),
+        alert=notice or _alert(request.query.get("msg"), user),
         **context,
     )
     return web.Response(text=page, content_type="text/html", status=status)
 
 
 def error_page(request: web.Request, status: int, title: str, message: str) -> web.Response:
+    # Kept for a dashboard script's request, which gets this sentence back as JSON instead of the page (json_answer).
+    request["problem"] = message
     return render(request, "error.html", status=status, code=status, title=title, message=message)
 
 
@@ -379,7 +402,8 @@ async def static_file(request: web.Request) -> web.StreamResponse:
     target = _STATIC_FILES.get("/".join(parts))
     if target is None:
         raise web.HTTPNotFound()
-    return web.FileResponse(target)
+    content_type = STATIC_TYPES.get(target.suffix.lower())
+    return web.FileResponse(target, headers={"Content-Type": content_type} if content_type else None)
 
 
 def _other_domain(host: str) -> bool:
@@ -672,6 +696,40 @@ async def _session_unchecked(request: web.Request) -> web.StreamResponse:
     raise Unavailable()
 
 
+def wants_json(request: web.Request) -> bool:
+    """Whether a dashboard form was sent by the dashboard's script (web/static/js/dashboard.js), which asks for JSON so the page can change in place. A form sent by the browser itself never asks."""
+    return request.method == "POST" and _under(request.path, "/dashboard") and "application/json" in request.headers.get("Accept", "")
+
+
+def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
+    """Turns a dashboard POST's answer into JSON for the script: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, and `location` (the page without the code) is what the script loads in place. A redirect with no known code, such as to log in again, has `navigate` set, so the script goes there as a click would. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
+    if response.content_type == "application/json":
+        return response
+    if 300 <= response.status < 400 and "Location" in response.headers:
+        location = response.headers["Location"]
+        parts = urlsplit(location)
+        pairs = [pair for pair in parts.query.split("&") if pair]
+        codes = [pair.split("=", 1)[1] for pair in pairs if pair.startswith("msg=")]
+        kept = "&".join(pair for pair in pairs if not pair.startswith("msg="))
+        clean = parts.path + (f"?{kept}" if kept else "") + (f"#{parts.fragment}" if parts.fragment else "")
+        if codes and codes[0] in MESSAGES:
+            kind, message = MESSAGES[codes[0]]
+            body = {"ok": kind != "error", "message": message, "errors": {}, "location": clean, "navigate": False}
+        else:
+            body = {"ok": False, "message": "Open the page again to carry on.", "errors": {}, "location": location, "navigate": True}
+        answer = web.json_response(body)
+    else:
+        ok = response.status < 400
+        answer = web.json_response(
+            {"ok": ok, "message": "Saved." if ok else request.get("problem") or "That didn't work. Try again.", "errors": {}, "location": None, "navigate": False},
+            status=response.status if response.status >= 400 else 200,
+        )
+    for name in ("Retry-After", "Set-Cookie"):
+        for value in response.headers.getall(name, []):
+            answer.headers.add(name, value)
+    return answer
+
+
 @web.middleware
 async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     if not origin_allowed(request):
@@ -731,6 +789,10 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             response = error_page(request, 500, "Something went wrong", "WordCounter couldn't load this page right now. Try refreshing in a moment.")
         except Exception:
             response = web.Response(status=500, text="Something went wrong.", content_type="text/plain")
+    if wants_json(request):
+        response = json_answer(request, response)
+    elif _under(request.path, "/dashboard") and isinstance(response, web.Response) and response.content_type == "text/html" and response.status < 400:
+        response.headers["Content-Security-Policy"] = DASHBOARD_CSP
     # A cookie for a session that has ended is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
         response.del_cookie(auth.SESSION_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")

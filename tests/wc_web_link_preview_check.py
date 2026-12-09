@@ -295,9 +295,10 @@ async def main() -> None:
         missing = await client.get("/no-such-page")
         check(missing.status == 404 and "discord:component-embed" not in await missing.text(), "an error page links no preview")
 
-    # 8. The templates still hold no script tag at all.
+    # 8. The templates hold no script tag, except server_base.html's one file for the server dashboard pages, which have no link preview of their own.
     for path in sorted(Path("web/templates").glob("*.html")):
-        check("<script" not in path.read_text(encoding="utf-8").lower(), f"{path.name}: no script tag")
+        text = path.read_text(encoding="utf-8").lower()
+        check(text.count("<script") == (1 if path.name == "server_base.html" else 0), f"{path.name}: no script tag but the dashboard's own")
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

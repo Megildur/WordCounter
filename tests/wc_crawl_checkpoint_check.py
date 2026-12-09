@@ -21,6 +21,7 @@ from asyncmy import errors as mysql_errors  # noqa: E402
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils.counting import MessageStats  # noqa: E402
 
 FAILS = []
 DOWN = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
@@ -35,7 +36,7 @@ def check(cond, msg):
 
 
 def stats(words, keywords=None):
-    return SimpleNamespace(words=words, attachments=1, emojis=2, keywords=keywords or {})
+    return MessageStats(words, 1, 2, keywords or {})
 
 
 def new_run(kind="members"):
@@ -51,7 +52,8 @@ def count(run, plan):
 
 
 def snapshot(results):
-    return {user_id: ({key: list(month) for key, month in monthly.items()}, dict(keywords)) for user_id, (monthly, keywords) in results.items()}
+    # Every part of each member's activity: the months, keywords by month, and the daily breakdowns.
+    return {user_id: tuple({key: list(value) if isinstance(value, list) else value for key, value in part.items()} for part in activity) for user_id, activity in results.items()}
 
 
 FIRST = [(1, 100, NOV, 3, {"hi": 1}), (1, 100, NOV, 4, {}), (2, 200, OCT, 7, {"hi": 2})]
@@ -190,7 +192,7 @@ async def final_write_retries():
         async def get_analysis_run(self, guild_id):
             return {"totals": json.dumps({"messages": 5, "words": 50, "credited": [9]}), "kind": "members", "members": {1, 2}, "cutoff": 10**18, "channels": {}, "started_at": 0, "messages_read": 0}
 
-        async def finish_analysis_run(self, guild_id, results, user_ids, swears, before, should_skip=None):
+        async def finish_analysis_run(self, guild_id, results, user_ids, swears, before, should_skip=None, reanalysis_since=None):
             finals.append(snapshot({user_id: results[user_id] for user_id in results}))
             error = plan.pop(0) if plan else None
             if error is not None:

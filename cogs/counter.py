@@ -1,32 +1,39 @@
 """The live counter and /stats.
 
-Counts each message's words, attachments, emojis and keywords as it is sent, edited or deleted, and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables and `monthly_user_stats`). Also holds /stats user and its User Stats menu, which read the same tables back, and the Message Word Count menu, which counts the words of one message directly.
+Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats` and the daily tables). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back. The Message Stats menu, which measures one message, is in cogs/count.py.
 """
 
 from __future__ import annotations
 import asyncio
 import calendar
+import datetime
 from typing import Any, Dict, List, Optional, Tuple
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from cogs.utils.components import (
+    explain_private,
     BRAND_COLOR,
     SERVER_ONLY_MESSAGE,
     TRACKING_OFF_MESSAGE,
     activity_line,
+    author_of,
     can_attach,
-    check_channel_with_config,
     create_v2_container,
     create_v2_view,
     error_view,
     keyword_summary,
+    place_of,
     private_followup,
+    reply_privately,
     safe_name,
 )
 from cogs.analyze_chat import LiveCoverage
-from cogs.utils import cards
-from cogs.utils.counting import MessageStats
+from cogs.utils import cards, resilience
+from cogs.utils.alerts import KeywordAlerts
+from cogs.utils.counting import NOTHING, MessageStats
+from cogs.utils.database import DAILY_KEEP_DAYS
+from cogs.utils.rules import Place, ServerRules, day_number
 from paginator import ButtonPaginator
 
 MonthRecord = Dict[str, Any]
@@ -124,13 +131,6 @@ class Counter(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.word_count_menu = app_commands.ContextMenu(
-            name="Message Word Count",
-            callback=self.message_word_count,
-            extras={
-                "details": "Right-click a message, then Apps > Message Word Count, to see how many words it has. Bot messages aren't counted.",
-            },
-        )
         self.user_stats_menu = app_commands.ContextMenu(
             name="User Stats",
             callback=self.user_stats,
@@ -141,35 +141,17 @@ class Counter(commands.Cog):
                 ),
             },
         )
-        self.bot.tree.add_command(self.word_count_menu)
         self.bot.tree.add_command(self.user_stats_menu)
+        self.alerts = KeywordAlerts(bot)
+
+    async def cog_load(self) -> None:
+        self.prune_daily.start()
 
     async def cog_unload(self) -> None:
-        self.bot.tree.remove_command(self.word_count_menu.name, type=self.word_count_menu.type)
+        self.prune_daily.cancel()
         self.bot.tree.remove_command(self.user_stats_menu.name, type=self.user_stats_menu.type)
 
-    async def message_word_count(self, interaction: discord.Interaction, message: discord.Message) -> None:
-        if interaction.guild_id is None:
-            await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
-            return
-        if message.author.bot:
-            await interaction.response.send_message(view=error_view("Bot messages aren't counted."), ephemeral=True)
-            return
-        # Every reply here is public, so deferring before the database check costs nothing and keeps the check inside Discord's 3 second window.
-        await interaction.response.defer()
-        if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
-            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE))
-            return
-        words = len(message.content.split())
-        await interaction.followup.send(
-            view=create_v2_view(
-                "Message word count",
-                f"This message from {message.author.mention} has **{words:,}** words.",
-                color=BRAND_COLOR,
-            )
-        )
-
-    async def _send_user_stats(self, interaction: discord.Interaction, user: discord.Member) -> None:
+    async def _send_user_stats(self, interaction: discord.Interaction, user: discord.Member, private: Optional[bool] = None) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
@@ -180,16 +162,18 @@ class Counter(commands.Cog):
         if not await can_attach(interaction, "Can't show the stats card here"):
             return
 
+        hidden, why = await reply_privately(self.bot, interaction, private)
         # A slash command must answer within 3 seconds and the database reads and card drawing below can take longer, so defer before any of them.
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=hidden)
         if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
-            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE))
+            await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
         overall, months = await self.bot.db.get_user_stats_with_monthly(interaction.guild_id, user.id)
         if not any(overall):
             await private_followup(
                 interaction,
                 error_view(f"{'You have' if user.id == interaction.user.id else user.mention + ' has'} no recorded activity in this server yet."),
+                public_defer=not hidden,
             )
             return
 
@@ -202,6 +186,7 @@ class Counter(commands.Cog):
         await UserStatsPaginator(interaction.guild, user, interaction.user.id, overall, months).start(
             interaction, file=cards.picture_file(picture, cards.STATS_FILE),
         )
+        await explain_private(interaction, why)
 
     async def user_stats(self, interaction: discord.Interaction, user: discord.Member) -> None:
         await self._send_user_stats(interaction, user)
@@ -210,26 +195,34 @@ class Counter(commands.Cog):
         name="user",
         description="Show detailed statistics for a user",
         extras={
-            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. It works once tracking is on in /settings.",
+            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
             "bot_perms": (
                 "Attach Files, for the stats card"
             ),
         },
     )
-    @app_commands.describe(user="The member to show statistics for (you, if left out)")
-    async def user_stats_slash(self, interaction: discord.Interaction, user: Optional[discord.Member] = None) -> None:
-        await self._send_user_stats(interaction, user or interaction.user)
+    @app_commands.describe(user="The member to show statistics for (you, if left out)", private="Only you see the stats")
+    async def user_stats_slash(self, interaction: discord.Interaction, user: Optional[discord.Member] = None, private: Optional[bool] = None) -> None:
+        await self._send_user_stats(interaction, user or interaction.user, private)
 
-    async def _tracked_channel(self, message: discord.Message) -> Optional[int]:
-        """Returns the channel id the message counts under, or None when it must not be counted.
+    async def _context(self, message: discord.Message) -> Optional[Tuple[ServerRules, Place]]:
+        """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, WordCounter's own message, tracking off).
 
-        Bots, direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out, so the live numbers and the analysed ones agree. For a message in a thread the id is the thread's parent channel. Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
+        Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel. Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
         """
-        if message.author.bot or message.guild is None or message.is_system():
+        if message.guild is None or message.is_system():
+            return None
+        if self.bot.user is not None and message.author.id == self.bot.user.id:
             return None
         watched, ignored = await self.bot.db.get_guild_tracking_config(message.guild.id)
-        tracked, channel_id = check_channel_with_config(message.guild, message.channel, watched, ignored)
-        return channel_id if tracked else None
+        if not watched:
+            return None
+        return await self.bot.db.get_rules(message.guild.id), place_of(message.guild, message.channel, watched, ignored)
+
+    @staticmethod
+    def _stats(rules: ServerRules, place: Place, message: discord.Message) -> MessageStats:
+        """What the message counts for by the server's rules; NOTHING when it counts for nothing."""
+        return rules.measure(message.content, len(message.attachments), len(message.stickers), place, author_of(message.author, message.webhook_id is not None)) or NOTHING
 
     async def _was_counted(self, message: discord.Message, channel_id: int) -> bool:
         """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member since (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages."""
@@ -242,43 +235,57 @@ class Counter(commands.Cog):
             return True
         return analyzed
 
-    async def _apply(self, message: discord.Message, channel_id: int, **changes: Any) -> None:
-        # The month is the one the message was created in, so an edit or delete later adjusts the month it was first counted in.
+    @staticmethod
+    def _still_under_rules(rules: ServerRules, message: discord.Message, stats: MessageStats) -> MessageStats:
+        """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules was counted under other rules, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
+        if message.id < rules.settings.rules_at:
+            return NOTHING
+        keywords = {keyword: hits for keyword, hits in stats.keywords.items() if message.id >= getattr(rules.keyword(keyword), "rules_at", 0)}
+        return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
+
+    async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> None:
+        # The month (UTC) and the day (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
+        created = message.created_at
         await self.bot.db.queue_activity(
             message.guild.id,
             message.author.id,
             channel_id,
-            message.created_at.year,
-            message.created_at.month,
+            created.year,
+            created.month,
+            day=day_number(created, rules.settings.utc_offset),
             **changes,
-        )
-
-    async def _record(self, message: discord.Message, sign: int) -> None:
-        """Adds the message's counts with sign 1, or takes them back out with sign -1 for a deleted message."""
-        channel_id = await self._tracked_channel(message)
-        if channel_id is None or (sign < 0 and not await self._was_counted(message, channel_id)):
-            return
-        stats = MessageStats.of(message, await self.bot.db.get_keywords(message.guild.id))
-        await self._apply(
-            message,
-            channel_id,
-            words=sign * stats.words,
-            messages=sign,
-            attachments=sign * stats.attachments,
-            emojis=sign * stats.emojis,
-            keywords={keyword: sign * count for keyword, count in stats.keywords.items()},
         )
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        await self._record(message, 1)
+        context = await self._context(message)
+        if context is None:
+            return
+        rules, place = context
+        stats = self._stats(rules, place, message)
+        if stats == NOTHING:
+            return
+        await self._apply(message, rules, place.channel_id, words=stats.words, messages=stats.messages, attachments=stats.attachments, emojis=stats.emojis, keywords=stats.keywords)
+        if stats.keywords:
+            self.alerts.heard(message, rules, stats.keywords)
 
-    # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts were never saved (see `_was_counted`) is left alone.
+    # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow deletes.
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
-        await self._record(message, -1)
+        context = await self._context(message)
+        if context is None:
+            return
+        rules, place = context
+        stats = self._still_under_rules(rules, message, self._stats(rules, place, message))
+        if stats == NOTHING or not rules.settings.follow_deletes or not await self._was_counted(message, place.channel_id):
+            return
+        await self._apply(
+            message, rules, place.channel_id,
+            words=-stats.words, messages=-stats.messages, attachments=-stats.attachments, emojis=-stats.emojis,
+            keywords={keyword: -count for keyword, count in stats.keywords.items()},
+        )
 
-    # Also only called for cached messages. An edit adds the difference between the old and new text, and never changes the message count. A message whose counts were never saved (see `_was_counted`) is left alone.
+    # Also only called for cached messages. An edit adds the difference between the old and new text, and never changes the message count. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits.
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Embed unfurls and pin toggles fire MESSAGE_UPDATE with unchanged text, attachments, and stickers.
@@ -288,20 +295,31 @@ class Counter(commands.Cog):
             and [s.id for s in before.stickers] == [s.id for s in after.stickers]
         ):
             return
-        channel_id = await self._tracked_channel(before)
-        if channel_id is None or not await self._was_counted(before, channel_id):
+        context = await self._context(before)
+        if context is None:
             return
-        keywords = await self.bot.db.get_keywords(before.guild.id)
-        old, new = MessageStats.of(before, keywords), MessageStats.of(after, keywords)
+        rules, place = context
+        old = self._still_under_rules(rules, before, self._stats(rules, place, before))
+        new = self._still_under_rules(rules, before, self._stats(rules, place, after))
+        if old == new or not rules.settings.follow_edits or not await self._was_counted(before, place.channel_id):
+            return
         await self._apply(
-            before,
-            channel_id,
+            before, rules, place.channel_id,
             words=new.words - old.words,
             attachments=new.attachments - old.attachments,
             emojis=new.emojis - old.emojis,
             keywords={k: new.keywords.get(k, 0) - old.keywords.get(k, 0) for k in old.keywords.keys() | new.keywords.keys()},
         )
 
+    @tasks.loop(hours=6)
+    @resilience.keep_running
+    async def prune_daily(self) -> None:
+        """Deletes daily counts older than DAILY_KEEP_DAYS (a day more, for servers ahead of UTC); months and all-time totals keep them."""
+        await self.bot.db.prune_daily(day_number(discord.utils.utcnow() - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0))
+
+    @prune_daily.before_loop
+    async def _before_prune(self) -> None:
+        await self.bot.wait_until_ready()
 
 async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(Counter(bot))
