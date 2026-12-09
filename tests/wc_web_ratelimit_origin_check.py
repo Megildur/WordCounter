@@ -11,7 +11,6 @@ import ipaddress
 import os
 import sys
 import types
-from unittest import mock
 
 from aiohttp import web
 from multidict import CIMultiDict

@@ -177,8 +177,6 @@ def runs():
                 state["cancelled_in_close"] = True
                 raise
 
-    real_run = asyncio.run
-
     def linux_run(coro, loop_factory=None):
         loop = asyncio.new_event_loop()
         loop.add_signal_handler = lambda sig, cb, *a: handlers.__setitem__(sig, lambda: cb(*a))

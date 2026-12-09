@@ -9,7 +9,6 @@ import types
 sys.path.insert(0, os.getcwd())
 from cogs import counter as C
 from cogs.utils import database as D
-from cogs.utils.mysql import Session, SessionPool
 from cogs.utils.rules import ServerRules
 
 FAILS = []

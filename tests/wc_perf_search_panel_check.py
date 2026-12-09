@@ -65,7 +65,6 @@ async def test_analyze_chat_recheck_bounds() -> None:
     )
 
     # Even with many short non-empty windows, short_windows is capped at MAX_RECHECK_WINDOWS (15).
-    sweep_cursors: list[list[int]] = []
 
     async def fake_window_many_short(_g, _a, cursor, seen, _t, _c, _s, _k, progress):
         progress.total = 9999

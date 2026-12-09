@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import web as wc_web  # noqa: E402
-from web import auth, core, dashboard, swearjar  # noqa: E402
+from web import auth, dashboard, swearjar  # noqa: E402
 
 FAILS = []
 

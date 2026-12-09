@@ -13,7 +13,6 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.getcwd())
 
-import discord  # noqa: E402
 
 from cogs import stats_panel as SP  # noqa: E402
 from paginator import ButtonPaginator  # noqa: E402

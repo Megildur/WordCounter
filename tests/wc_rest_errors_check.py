@@ -6,7 +6,6 @@ Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rest_errors_check.py
 """
 
-import ast
 import asyncio
 import errno
 import logging

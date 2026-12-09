@@ -5,7 +5,6 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
-import contextlib
 import os
 import sys
 from unittest import mock

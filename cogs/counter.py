@@ -20,7 +20,6 @@ from cogs.utils.components import (
     author_of,
     can_attach,
     create_v2_container,
-    create_v2_view,
     error_view,
     keyword_summary,
     place_of,

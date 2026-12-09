@@ -320,7 +320,6 @@ def compaction():
 
 async def queue_keeps_counts_when_full():
     db = D.WordCounterDatabase(bot=None)
-    started = []
     with (
         mock.patch.object(D, "ACTIVITY_LIMIT", 200),
         mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 2.0),
