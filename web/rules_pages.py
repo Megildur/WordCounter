@@ -258,12 +258,13 @@ def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule
             return [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]
         new_people_mode = typed.get("people_mode", rule.people_mode)
         switching_people = {rule.people_mode, new_people_mode} == {"only", "ignore"}
+        carried = switching_people and "people_fresh" not in typed
         rule = replace(
             rule, match_mode=typed.get("match_mode", rule.match_mode), case_sensitive="case_sensitive" in typed, once_per_message="once_per_message" in typed,
             channel_mode=typed.get("channel_mode", rule.channel_mode), people_mode=new_people_mode, alert_mode=typed.get("alert_mode", rule.alert_mode),
             channels=frozenset(ids("channel")),
-            roles=frozenset(ids("role")) - rule.roles if switching_people else frozenset(ids("role")),
-            users=frozenset() if switching_people else frozenset(ids("user")),
+            roles=frozenset(ids("role")) - rule.roles if carried else frozenset(ids("role")),
+            users=frozenset() if carried else frozenset(ids("user")),
         )
     return {
         "rule": rule,
@@ -279,6 +280,8 @@ def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule
         "alert_cooldown": typed.get("alert_cooldown", rule.alert_cooldown) if typed is not None else rule.alert_cooldown,
         "alert_reaction": typed.get("alert_reaction", rule.alert_reaction) if typed is not None else rule.alert_reaction,
         "add_users": typed.get("add_users", "") if typed is not None else "",
+        # The page comes back after a switch with the old ticks gone, so what is ticked when it is sent again was ticked after the switch.
+        "people_fresh": typed is not None and switching_people,
         "step_range": ALERT_STEP_RANGE, "cooldown_range": ALERT_COOLDOWN_RANGE,
     }
 
@@ -358,11 +361,12 @@ async def keywords_post(request: web.Request) -> web.Response:
     if people_mode == "everyone":
         rule_roles = frozenset()
         rule_users = frozenset()
-    elif switching_people:
+    elif switching_people and "people_fresh" not in form:
         # Switching between "only" and "ignore" drops the old mode's pre-ticked members and roles so a left-out member can't silently become a tracking target; only newly added members or newly ticked roles count.
         rule_roles = frozenset(picked_roles(guild, form, "role", errors)) - current.roles
         rule_users = frozenset(picked_people(guild, form, "", "add_users", errors))
     else:
+        # With people_fresh the old ticks were cleared at the switch (by the script, or on the page that came back), so every tick was made after it and is kept; save_keyword_rule still refuses a member moved straight from left out to counted.
         rule_roles = frozenset(picked_roles(guild, form, "role", errors))
         rule_users = frozenset(picked_people(guild, form, "user", "add_users", errors))
     rule = replace(

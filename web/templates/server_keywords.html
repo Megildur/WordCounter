@@ -71,6 +71,7 @@
         <legend>People</legend>
         {{ ui.radio_cards("people_mode", editor.people_modes, rule.people_mode, "Whose messages count") }}
         <p class="form-hint">Members the server ignores are never counted, whatever this says.</p>
+        {% if editor.people_fresh %}<input type="hidden" name="people_fresh" value="1" data-people-fresh>{% endif %}
         <p class="form-hint" data-people-cleared hidden>Switching between leaving members out and counting only picked members clears the previous list. Pick who this applies to below.</p>
         <div data-show-when="people_mode=only,ignore" class="settings-grid">
           {{ ui.picklist("role", [{"label": None, "options": editor.roles}], "Roles picked", hint="Up to 25.", error=errors.get("role"), empty="This server has no roles to pick.") }}

@@ -211,6 +211,7 @@
       showWhen(form);
       for (const note of form.querySelectorAll("[data-people-cleared]")) note.hidden = true;
       for (const part of form.querySelectorAll("[data-saved-people-mode]")) delete part.dataset.peopleSwitched;
+      for (const marker of form.querySelectorAll("[data-people-fresh]")) marker.remove();
     }
     refreshBar();
     toast("Changes discarded.", "success");
@@ -291,10 +292,13 @@
     if (switching) {
       for (const box of boxes) box.checked = false;
       part.dataset.peopleSwitched = "1";
+      // Tells the server every tick sent was made after the switch, so a role or member ticked again is kept rather than taken for a leftover.
+      if (!part.querySelector("[data-people-fresh]")) part.insertAdjacentHTML("beforeend", '<input type="hidden" name="people_fresh" value="1" data-people-fresh>');
     } else if (part.dataset.peopleSwitched) {
       // Back from a switch: the saved ticks come back, so saving the saved choice again doesn't quietly drop the members and roles it lists.
       for (const box of boxes) box.checked = box.defaultChecked;
       delete part.dataset.peopleSwitched;
+      part.querySelector("[data-people-fresh]")?.remove();
     }
   }
 

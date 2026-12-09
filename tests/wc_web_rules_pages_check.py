@@ -150,6 +150,7 @@ async def main() -> None:
         check(source.index("await swap(reply.location)") < source.index("setBusy(form, false)"), "the script keeps the form busy until the in-place swap finishes")
         switch_back = source[source.index("function syncPeopleSwitch"):source.index("document.addEventListener(\"change\"")]
         check("box.checked = box.defaultChecked" in switch_back and source.count("delete part.dataset.peopleSwitched") == 2, "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch")
+        check('name="people_fresh"' in switch_back and 'marker.remove()' in source, "a switch tells the server its ticks were made after it, and going back or Discard takes that away")
 
         # Manage Server and the CSRF token.
         check((await client.get("/dashboard/1/rules/counted", headers=pleb_h)).status == 403, "a member without Manage Server can't open a rules page")
@@ -253,6 +254,15 @@ async def main() -> None:
         check((await switched.json())["ok"] and bruh.people_mode == "only" and bruh.users == {42}, "switching ignore to only with a new member drops the old excluded member and saves only the new one")
         to_ignore = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"})
         check((await to_ignore.json())["ok"], "back to ignore for the everyone test")
+        # After the script's switch every tick was made after it (it cleared them all and sends people_fresh), so a role the keyword left out can become the one it counts.
+        await post("/dashboard/1/keywords", list({**base, "channel_mode": "server", "people_mode": "ignore", "user": "43"}.items()) + [("role", "301")])
+        flipped = await post("/dashboard/1/keywords", list({**base, "channel_mode": "server", "people_mode": "only", "people_fresh": "1"}.items()) + [("role", "301")])
+        bruh = (await rules()).keyword("bruh")
+        check((await flipped.json())["ok"] and bruh.people_mode == "only" and bruh.roles == {301} and not bruh.users, f"after the script's switch a role ticked again is saved ({bruh.people_mode}, {set(bruh.roles)})")
+        noscript_switch = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore"}, as_json=False)
+        check(noscript_switch.status == 400 and 'name="people_fresh"' in await noscript_switch.text(), "a no-script switch that comes back with a problem marks its ticks as made after the switch, so the next save keeps them")
+        to_ignore = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"})
+        check((await to_ignore.json())["ok"], "back to ignore again for the everyone test")
         cleared = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "everyone", "user": "43"})
         bruh = (await rules()).keyword("bruh")
         check((await cleared.json())["ok"] and bruh.people_mode == "everyone" and not bruh.users and not bruh.roles, "switching ignore to everyone clears the member list even if the hidden checkbox stayed ticked")
