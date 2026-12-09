@@ -144,6 +144,10 @@ async def end_to_end():
     check((await L.run(db, query(scope="global"))).total == 44, "five sharing servers: the global count shows")
     # Global keyword lookups share one case-insensitive cache entry and the cache stays bounded.
     check((await L.run(db, L.Query(1, "kw:BRUH", scope="global"))).total == 44 and len(L._global_kept) == 1, "case variants of a global keyword lookup share one cache entry")
+    # The database's LOWER() keeps ß as it is, so "straße" and "STRASSE" are two keywords there and must not share a cached count.
+    await L.run(db, L.Query(1, "kw:STRASSE", scope="global"))
+    await L.run(db, L.Query(1, "kw:straße", scope="global"))
+    check(len(L._global_kept) == 3, f"a keyword with ß and one with ss keep their own global counts ({list(L._global_kept)})")
     for idx in range(L.MAX_GLOBAL_KEPT + 20):
         L._global_kept[f"kw:w{idx}"] = (0.0, 0, 0)
     await L.run(db, L.Query(1, "kw:overflow_probe", scope="global"))

@@ -40,6 +40,7 @@ MAX_GLOBAL_KEPT = 1000
 # The most members or channels a ranking holds.
 RANK_LIMIT = 1000
 _global_kept: "OrderedDict[str, Tuple[float, int, int]]" = OrderedDict()
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
 @dataclass(frozen=True)
@@ -251,7 +252,8 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     notes = []
     if win.kind != "all" or query.channel_ids or query.user_id is not None or query.view != "total":
         notes.append("Global numbers are all-time totals for every server, so the time frame, channel, member and ranking were left out.")
-    cache_key = KEYWORD_PREFIX + query.keyword.casefold() if query.keyword is not None else query.metric
+    # Only A to Z are folded: the database's LOWER() leaves letters like ß alone where casefold() makes it ss, so a wider fold would give one keyword another's cached count.
+    cache_key = KEYWORD_PREFIX + query.keyword.translate(_ASCII_LOWER) if query.keyword is not None else query.metric
     kept = _global_kept.get(cache_key)
     if kept is not None and time.monotonic() - kept[0] < GLOBAL_SECONDS:
         _global_kept.move_to_end(cache_key)
