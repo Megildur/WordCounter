@@ -221,8 +221,7 @@ async def main() -> None:
             }
         ),
         get_guild_tracking_config=mock.AsyncMock(return_value=({1}, set())),
-        get_user_full_stats=mock.AsyncMock(return_value=(10, 2, 0, 0, [])),
-        get_user_monthly_breakdown=mock.AsyncMock(return_value=[]),
+        get_user_stats_with_monthly=mock.AsyncMock(return_value=((10, 2, 0, 0, []), [], (0, {}))),
         is_user_analyzed=mock.AsyncMock(return_value=True),
         reset_counts=reset_counts,
         has_interrupted_analysis=mock.AsyncMock(side_effect=lambda gid: state["busy"] and not state["running"]),

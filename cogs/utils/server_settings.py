@@ -29,6 +29,9 @@ LEADERBOARDS = {
     "messages": "Messages",
     "attachments": "Attachments",
     "emojis": "Emojis",
+    "voice": "Voice time",
+    # A point per message and per whole minute in voice (lookup.overall).
+    "overall": "Overall",
     "keywords": "Keywords",
     "swears": "Swears",
 }

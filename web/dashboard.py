@@ -15,10 +15,11 @@ from collections.abc import Callable
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
-from cogs.utils import components
+from cogs.utils import components, lookup
 from cogs.utils.config import guild_invite_url
 from cogs.utils.resilience import NETWORK_ERRORS
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
+from cogs.utils.voice_time import forget_voice, with_voice_months
 from cogs.utils.server_settings import LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
 from web import auth
 from web.core import (
@@ -315,10 +316,12 @@ def _shape_member_stats(
     guild: discord.Guild,
     full_stats: tuple[int, int, int, int, list[tuple[str, int]]],
     monthly: list[dict[str, Any]],
+    voice: tuple[int, dict[tuple[int, int], int]] = (0, {}),
 ) -> dict[str, Any]:
     words, messages, attachments, emojis, keywords = full_stats
+    voice_total, voice_months = voice
     months = []
-    for month in monthly:
+    for month in with_voice_months(monthly, voice_months):
         channels = sorted(month["channels"].items(), key=lambda item: item[1]["words"], reverse=True)
         months.append(
             {
@@ -331,10 +334,16 @@ def _shape_member_stats(
             }
         )
     return {
-        "totals": {"words": words, "messages": messages, "attachments": attachments, "emojis": emojis},
+        "totals": {
+            "words": words,
+            "messages": messages,
+            "attachments": attachments,
+            "emojis": emojis,
+            "voice": voice_total,
+        },
         "keywords": sorted(keywords, key=lambda item: -item[1]),
         "months": months,
-        "empty": not (words or messages or attachments or emojis or keywords),
+        "empty": not (words or messages or attachments or emojis or keywords or voice_total),
     }
 
 
@@ -359,10 +368,9 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
 
 
 async def member_stats(bot, guild: discord.Guild, user_id: int) -> dict[str, Any]:
-    """One member's totals, keywords and monthly history shaped for the templates, months newest first with each month's channels sorted by words. `empty` is True when nothing is recorded."""
-    full_stats = await bot.db.get_user_full_stats(guild.id, user_id)
-    monthly = await bot.db.get_user_monthly_breakdown(guild.id, user_id)
-    return _shape_member_stats(guild, full_stats, monthly)
+    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words. `empty` is True when nothing is recorded."""
+    full_stats, monthly, voice = await bot.db.get_user_stats_with_monthly(guild.id, user_id)
+    return _shape_member_stats(guild, full_stats, monthly, voice)
 
 
 async def jar_summary(bot, guild_id: int, user_id: int) -> dict[str, Any] | None:
@@ -478,7 +486,7 @@ async def own_stats(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member.id, week_start(utc_day()), include_tracking=True)
-        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"])
+        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
         tracking = bundle["tracking"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
     else:
@@ -524,7 +532,14 @@ async def leaderboard(request: web.Request) -> web.Response:
             for keyword, users in await bot.db.get_keyword_leaders(guild.id, channel_id)
         ]
     else:
-        if hasattr(bot.db, "get_leaderboard_page"):
+        if metric == lookup.OVERALL:
+            # Overall is worked out from the messages and voice rankings (lookup.overall), so it pages through the whole list.
+            result = await lookup.overall(
+                bot.db, lookup.Query(guild.id, "messages", (channel_id,) if channel_id else (), view="members")
+            )
+            shown, page, pages = paginate(result.rows, request.query.get("page"))
+            total = len(result.rows)
+        elif hasattr(bot.db, "get_leaderboard_page"):
             page = max(1, whole_number(request.query.get("page")) or 1)
             shown, total = await bot.db.get_leaderboard_page(
                 metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE
@@ -542,7 +557,12 @@ async def leaderboard(request: web.Request) -> web.Response:
         start = (page - 1) * PAGE_SIZE
         context.update(
             rows=[
-                {"rank": start + index, "count": count, **person(guild, uid, bot)}
+                {
+                    "rank": start + index,
+                    "count": count,
+                    "amount": lookup.number(metric, count),
+                    **person(guild, uid, bot),
+                }
                 for index, (uid, count) in enumerate(shown, start=1)
             ],
             page=page,
@@ -661,7 +681,7 @@ async def member_page(request: web.Request) -> web.Response:
     running, busy = await analysis_state(bot, guild.id)
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
-        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"])
+        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
         analyzed = bundle["analyzed"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
     else:
@@ -708,9 +728,10 @@ async def member_action(request: web.Request) -> web.Response:
         # Per-member swear jar reset waits only for a running analysis (matching /swearjar and Discord), while count resets also wait for an interrupted analysis.
         result = await confirmed_and_free(request, form, guild, running_only=(action == "reset_jar"))
         if result is None and action == "reset_member":
-            await db.reset_counts(
-                guild.id, member_id, valid_channel(guild, form.get("channel"), include_categories=False)
-            )
+            reset_channel = valid_channel(guild, form.get("channel"), include_categories=False)
+            forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
+            await db.reset_counts(guild.id, member_id, reset_channel)
+            forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
             result = "counts_reset"
         elif result is None and action == "reanalyze_member":
             await db.allow_reanalysis(guild.id, member_id)
@@ -813,7 +834,9 @@ async def settings_action(request: web.Request) -> web.Response:
                 "counts_reset" if channel_id else "nothing_selected"
             )
             if result == "counts_reset":
+                forget_voice(request.app["bot"], guild.id, None, channel_id)
                 await db.reset_counts(guild.id, None, channel_id)
+                forget_voice(request.app["bot"], guild.id, None, channel_id)
         elif action == "reanalyze_all":
             result = await confirmed_and_free(request, form, guild) or "reanalysis_ready"
             if result == "reanalysis_ready":
@@ -831,7 +854,11 @@ async def settings_action(request: web.Request) -> web.Response:
                 if cog is not None:
                     # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                     cog.forget(guild.id)
+                if counts:
+                    forget_voice(request.app["bot"], guild.id)
                 await db.reset_entire_server(guild.id, counts=counts, jar=jar)
+                if counts:
+                    forget_voice(request.app["bot"], guild.id)
                 if cog is not None:
                     cog.forget(guild.id)
         # Drops the swear jar cog's cached tracking config only when a recognized action ran.

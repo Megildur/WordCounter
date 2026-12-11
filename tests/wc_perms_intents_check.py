@@ -1,5 +1,6 @@
 """Checks WordCounter's least-privilege INVITE_PERMISSIONS, explicit minimal Intents, blacklist.screen skip list, and README sync."""
 
+import ast
 import os
 import pathlib
 import sys
@@ -49,18 +50,30 @@ def main():
     check("Use External Apps" not in readme, "README no longer asks for Use External Apps")
     check("Presence" in readme and "Connect" in readme, "README documents Presence intent and Connect permission")
 
-    # Check main.py defines explicit intents (not Intents.all()).
-    main_src = pathlib.Path("main.py").read_text(encoding="utf-8")
-    check("Intents.all()" not in main_src, "main.py no longer uses Intents.all()")
+    # Check main.py defines explicit intents (not Intents.all()), read from the parsed code so line breaks don't matter.
+    main_tree = ast.parse(pathlib.Path("main.py").read_text(encoding="utf-8"))
+    intent_calls = [
+        node
+        for node in ast.walk(main_tree)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) in ("discord.Intents", "Intents", "discord.Intents.all")
+    ]
     check(
-        "presences=True" in main_src
-        and "message_content=True" in main_src
-        and "members=True" in main_src
-        and "guild_messages=True" in main_src,
-        "main.py enables guilds, members, guild_messages, message_content, presences explicitly",
+        len(intent_calls) == 1 and ast.unparse(intent_calls[0].func) == "discord.Intents",
+        "main.py builds one explicit discord.Intents (not Intents.all())",
+    )
+    asked = {
+        keyword.arg
+        for call in intent_calls
+        for keyword in call.keywords
+        if isinstance(keyword.value, ast.Constant) and keyword.value.value is True
+    }
+    check(
+        asked == {"guilds", "members", "guild_messages", "message_content", "voice_states", "presences"},
+        f"main.py enables guilds, members, guild_messages, message_content, voice_states and presences, and nothing else ({sorted(asked)})",
     )
     check(
-        " messages=True" not in main_src and "dm_messages" not in main_src,
+        not asked & {"messages", "dm_messages"},
         "main.py asks for no DM messages (nothing reads them)",
     )
 

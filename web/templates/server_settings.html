@@ -120,7 +120,7 @@
 
 <section class="panel panel--danger" aria-labelledby="reanalyze-all-title">
   <h3 id="reanalyze-all-title">Re-analyze everyone</h3>
-  <p>Clears every member's counts (settings and keywords stay) so <code>/analyze_chat whole_server</code> can rebuild the full history without counting anything twice.</p>
+  <p>Clears every member's counts (settings, keywords and voice time stay) so <code>/analyze_chat whole_server</code> can rebuild the full history without counting anything twice.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reanalyze_all">

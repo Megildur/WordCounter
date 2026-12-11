@@ -66,8 +66,10 @@ class MyBot(commands.Bot):
     """The bot. Nobody is pinged by default, so a message that must ping passes its own `allowed_mentions`."""
 
     def __init__(self) -> None:
-        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping server messages and their content (nothing reads DMs), members (for stats/dashboard) and presences (for the home-page developer card).
-        intents = discord.Intents(guilds=True, members=True, guild_messages=True, message_content=True, presences=True)
+        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping server messages and their content (nothing reads DMs), members (for stats/dashboard), voice states (who is in which voice channel, for voice time; never audio) and presences (for the home-page developer card).
+        intents = discord.Intents(
+            guilds=True, members=True, guild_messages=True, message_content=True, voice_states=True, presences=True
+        )
         super().__init__(
             command_prefix="!wc",
             intents=intents,

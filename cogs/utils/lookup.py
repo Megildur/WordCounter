@@ -14,6 +14,7 @@ from typing import Any
 from collections.abc import Sequence
 
 from cogs.utils.rules import TIMEFRAMES
+from cogs.utils.voice_time import duration
 
 # The same filter as database.SHARING_SERVERS, written out so this module doesn't import the database layer.
 SHARING_SERVERS = (
@@ -26,10 +27,22 @@ METRICS: dict[str, tuple[str, str, str, str, str]] = {
     "messages": ("message_channels", "messages", "message_user", "messages", "messages"),
     "attachments": ("attachments_channels", "count", "attachments_users", "count", "attachments"),
     "emojis": ("emojis_channels", "count", "emojis_users", "count", "emojis"),
+    "voice": ("voice_channels", "seconds", "voice_users", "seconds", "seconds"),
 }
+# The metrics whose months aren't columns of monthly_user_stats: (their monthly table, its column).
+MONTHLY_TABLES: dict[str, tuple[str, str]] = {"voice": ("voice_monthly", "seconds")}
 # Swears (the swear jar's leaderboard) are kept as all-time totals only, so they have no monthly column; a time frame is refused for them.
 ALL_TIME_ONLY: dict[str, tuple[str, str, str, str]] = {"swears": ("swears_channels", "count", "swears_users", "count")}
-METRIC_LABELS = {"words": "Words", "messages": "Messages", "attachments": "Attachments", "emojis": "Emojis"}
+METRIC_LABELS = {
+    "words": "Words",
+    "messages": "Messages",
+    "attachments": "Attachments",
+    "emojis": "Emojis",
+    "voice": "Voice time",
+}
+# The overall ranking adds one point per message and one per whole minute in voice, so chatting and talking count alike.
+OVERALL = "overall"
+OVERALL_LABEL = "Overall"
 # A metric is a key of METRICS, or this prefix and a keyword.
 KEYWORD_PREFIX = "kw:"
 VIEWS = {"total": "Total", "members": "Top members", "channels": "Top channels"}
@@ -92,10 +105,26 @@ def metric_label(metric: str) -> str:
     )
 
 
+def number(metric: str, count: int) -> str:
+    """A count as people read it: "1,204" for most metrics, and voice time as a duration ("3h 05m")."""
+    return duration(count) if metric == "voice" else f"{count:,}"
+
+
+def amount(metric: str, count: int) -> str:
+    """A count with its noun: "1,204 words", "3 times" for a keyword, "3h 05m" for voice time, "12 points" overall."""
+    if metric == "voice":
+        return duration(count)
+    return f"{count:,} {unit(metric, count)}"
+
+
 def unit(metric: str, count: int) -> str:
-    """The noun for a count: '3 times' for a keyword, '3 words' for a metric."""
+    """The noun for a count: '3 times' for a keyword, '3 words' for a metric, 'in voice' for voice time (whose number is a duration) and 'points' for the overall ranking."""
     if metric.startswith(KEYWORD_PREFIX):
         return "time" if count == 1 else "times"
+    if metric == "voice":
+        return "in voice"
+    if metric == OVERALL:
+        return "point" if count == 1 else "points"
     name = METRIC_LABELS.get(metric, metric).lower()
     return name[:-1] if count == 1 and name.endswith("s") else name
 
@@ -198,7 +227,7 @@ def plan(query: Query, win: Window) -> tuple[str, str, list[str], list[Any], boo
         table, column = (
             ("monthly_user_keywords", "count")
             if keyword is not None
-            else ("monthly_user_stats", METRICS[query.metric][4])
+            else MONTHLY_TABLES.get(query.metric, ("monthly_user_stats", METRICS[query.metric][4]))
         )
         where.append("year * 100 + month BETWEEN ? AND ?")
         params += [win.low, win.high]
@@ -291,6 +320,27 @@ async def run(db: Any, query: Query) -> Result:
             result.note = (
                 result.note + " " if result.note else ""
             ) + "Day-by-day counts haven't started here yet; all-time and monthly counts have every message."
+    return result
+
+
+def overall_points(messages: int, voice_seconds: int) -> int:
+    return messages + voice_seconds // 60
+
+
+async def overall(db: Any, query: Query) -> Result:
+    """The overall ranking of members for a lookup's channels and time frame: messages plus whole minutes in voice (`overall_points`). It reads the messages and voice rankings the same way /count does and adds them up, so each member's points agree with their two numbers; each ranking holds RANK_LIMIT members at most, so a member beyond that in both isn't ranked."""
+    messages = await run(db, replace(query, metric="messages", view="members"))
+    voice = await run(db, replace(query, metric="voice", view="members"))
+    points: dict[int, int] = {}
+    for user_id, count in messages.rows:
+        points[user_id] = points.get(user_id, 0) + count
+    for user_id, seconds in voice.rows:
+        points[user_id] = points.get(user_id, 0) + seconds // 60
+    result = Result(replace(query, metric=OVERALL, view="members"), messages.window, note=messages.note or voice.note)
+    result.rows = sorted(
+        ((user, total) for user, total in points.items() if total > 0), key=lambda row: (row[1], row[0]), reverse=True
+    )[:RANK_LIMIT]
+    result.total = overall_points(messages.total, voice.total)
     return result
 
 

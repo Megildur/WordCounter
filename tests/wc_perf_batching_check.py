@@ -279,6 +279,8 @@ async def test_database_batching() -> None:
             return Outcome(1, [(2026, 11, 55, 40, 4, 1, 0), (2026, 10, 55, 2, 1, 0, 0)], 0)
         if "FROM monthly_user_keywords" in sql:
             return Outcome(1, [(2026, 11, 55, "hi", 3)], 0)
+        if "FROM voice_monthly" in sql:
+            return Outcome(1, [(2026, 11, 600)], 0)
         return Outcome(1, [(42,)], 0)
 
     db, lock = make_db(user_handler)
@@ -292,8 +294,12 @@ async def test_database_batching() -> None:
     one_trip = lock.sessions[-1].round_trips
     apart = (await db.get_user_full_stats(1, 2), await db.get_user_monthly_breakdown(1, 2))
     check(
-        one_trip == 1 and len(flushes) == 3 and both == apart and both[1][0]["keywords"] == {"hi": 3},
-        f"get_user_stats_with_monthly reads totals and months in 1 RT after 1 flush, matching the separate reads ({one_trip} RTs)",
+        one_trip == 1
+        and len(flushes) == 3
+        and both[:2] == apart
+        and both[1][0]["keywords"] == {"hi": 3}
+        and both[2] == (42, {(2026, 11): 600}),
+        f"get_user_stats_with_monthly reads totals, months and voice time in 1 RT after 1 flush, matching the separate reads ({one_trip} RTs)",
     )
 
     from cogs import counter as C
@@ -306,7 +312,7 @@ async def test_database_batching() -> None:
 
         async def get_user_stats_with_monthly(self, guild_id, user_id):
             calls.append("both")
-            return (5, 1, 0, 0, []), []
+            return (5, 1, 0, 0, []), [], (0, {})
 
         async def get_user_full_stats(self, guild_id, user_id):
             calls.append("totals")

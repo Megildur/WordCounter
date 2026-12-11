@@ -63,6 +63,11 @@ BEFORE = {
     "include_left": True,
     "show_global": False,
     "contribute_global": True,
+    # Voice time is new and off until a server turns it on, so how it counts muted, deafened and alone members changes nothing for an upgraded server.
+    "track_voice": False,
+    "voice_count_muted": True,
+    "voice_count_deafened": False,
+    "voice_count_alone": False,
 }
 
 

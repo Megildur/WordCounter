@@ -212,6 +212,33 @@ async def main() -> int:
                 f"/leaderboard clamps out-of-range page 99 to last page (status={r5.status}, locks={lock.acquires})",
             )
 
+            # 5. the voice time leaderboard pages in SQL like the others and shows durations
+            lock.sessions.clear()
+            r6 = await client.get("/dashboard/77/leaderboard?metric=voice", cookies=cookies)
+            html6 = await r6.text()
+            check(
+                r6.status == 200
+                and "FROM voice_users" in lock.sessions[-1].batches[0][1][0]
+                and '<td class="num">1m</td>' in html6
+                and "Voice time in the whole server" in html6,
+                f"/leaderboard?metric=voice reads voice_users and shows durations (status={r6.status})",
+            )
+
+            # 6. the overall leaderboard is lookup.overall's ranking, paged in Python
+            async def fake_overall(db_, query):
+                return dashboard.lookup.Result(query, dashboard.lookup.Window("all"), rows=[(2, 70), (3, 50)])
+
+            with mock.patch.object(dashboard.lookup, "overall", fake_overall):
+                r7 = await client.get("/dashboard/77/leaderboard?metric=overall", cookies=cookies)
+                html7 = await r7.text()
+            check(
+                r7.status == 200
+                and html7.index("User02") < html7.index("User03")
+                and '<td class="num">70</td>' in html7
+                and "Overall in the whole server" in html7,
+                f"/leaderboard?metric=overall ranks by overall points (status={r7.status})",
+            )
+
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")
         return 1

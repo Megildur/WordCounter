@@ -59,6 +59,7 @@ PAGE_SETTINGS: dict[str, Sequence[str]] = {
         "follow_edits",
         "follow_deletes",
     ),
+    "voice": ("track_voice", "voice_count_muted", "voice_count_deafened", "voice_count_alone"),
     "display": ("private_replies", "include_left", "show_global", "contribute_global"),
 }
 # The parts of one keyword's page.
@@ -209,6 +210,13 @@ class RulesPages:
             container.add_item(
                 discord.ui.TextDisplay("-# Everything is off, so nothing is counted even though tracking is on.")
             )
+
+    def _populate_voice_tab(self, container: discord.ui.Container) -> None:
+        self._settings_page(
+            container,
+            "voice",
+            "Count how long members spend in voice channels: only the time, never what is said. The AFK channel, bots, and the channels, categories and roles the server doesn't track are left out.",
+        )
 
     def _populate_words_tab(self, container: discord.ui.Container) -> None:
         container.add_item(

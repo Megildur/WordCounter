@@ -33,6 +33,7 @@ from cogs.utils.config import (
     invite_url,
 )
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
+from cogs.utils.voice_time import duration
 from web import auth, link_preview
 
 log = logging.getLogger("web")
@@ -298,6 +299,7 @@ ENV = jinja2.Environment(
     auto_reload=False,
 )
 ENV.filters["num"] = _number
+ENV.filters["duration"] = duration
 # Static globals are fixed; asset hashes and the showcase scan load lazily in load_templates() (a worker thread) or on first render(), so changed static files and new showcase images appear after a restart without stalling import time.
 ENV.globals.update(
     site_url=SITE_URL,

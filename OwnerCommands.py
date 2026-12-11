@@ -246,6 +246,10 @@ class DataConfirmView(AuthorOnlyView):
             self.bot.blacklisted.add(self.target.id)
         # Counts that are only in memory, waiting for the next batch, can't be reached by the database delete, so they are dropped first.
         self.bot.db.forget_activity(self.target.id)
+        # Voice time keeps each call's open stretch in memory until it is settled, so the stretches of this ID are dropped unsaved, before the delete and again after it, like the jar's counts.
+        voice = self.bot.get_cog("VoiceTime")
+        if voice is not None:
+            voice.forget(self.target.id)
         # The swear jar also keeps counts in memory before it saves them, which the database delete can't reach, so it is told to forget this ID, before the delete and again after it: a day-count write that starts after the first call leaves the ID out, one already waiting for the database's flush lock is ahead of the delete, which takes that lock too and removes what it wrote, and the second call drops counts that came in meanwhile.
         jar = self.bot.get_cog("SwearJar")
         if jar is not None:
@@ -259,6 +263,8 @@ class DataConfirmView(AuthorOnlyView):
             jar.forget(self.target.id)
         if analysis is not None:
             analysis.forget(self.target.id)
+        if voice is not None:
+            voice.forget(self.target.id)
         # No ID in the log: a deletion that left the ID in a log file for 90 days would not be a deletion, and the Privacy Policy lists what the log can hold.
         log.info(
             "%s a %s: deleted %s, took the ID out of %s",

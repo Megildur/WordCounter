@@ -1,0 +1,138 @@
+"""Voice time: how long members spend in the server's voice and stage channels, counted in seconds beside the message counts.
+
+It counts only where the server turned **Voice time** on in /settings (`track_voice`, off by default) and only in channels the server counts, never the AFK channel, never bots, and never the roles and members the server doesn't count; the voice settings decide whether muted, deafened or lone members count (cogs/utils/voice_time.py has the rules and the open stretches). Every voice change in a server settles that server's channels; a stretch is queued with `bot.db.queue_activity(voice=...)` when it closes and every CHECKPOINT_SECONDS while it runs, so leaderboards stay close to live and a crash loses at most that much. After each new gateway session every server's channels are read again, since events may have been missed, and at shutdown every open stretch is queued before the database writes what is waiting and closes (main.py unloads the cogs first). The time WordCounter is offline isn't counted. Only how long someone was in which channel is kept, never audio or anything said.
+"""
+
+from __future__ import annotations
+import logging
+import time
+from collections import defaultdict
+
+import discord
+from discord.ext import commands, tasks
+
+from cogs.utils import resilience
+from cogs.utils.components import place_of
+from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, pieces
+
+log = logging.getLogger(__name__)
+
+
+def listener(member: discord.Member) -> Listener:
+    state = member.voice
+    return Listener(
+        member.id,
+        frozenset(role.id for role in member.roles),
+        member.bot,
+        bool(state and (state.self_mute or state.mute)),
+        bool(state and (state.self_deaf or state.deaf)),
+    )
+
+
+class VoiceTime(commands.Cog):
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self.ledger = Ledger()
+        # Each server's last known time zone, so a stretch is still saved under the right day while the rules can't be read.
+        self._offsets: dict[int, int] = {}
+
+    async def cog_load(self) -> None:
+        self.checkpoint.start()
+
+    async def cog_unload(self) -> None:
+        self.checkpoint.cancel()
+        await self._save(self.ledger.close_all(time.time()))
+
+    def forget(self, target_id: int) -> None:
+        """Drops the open stretches of a user or a server without saving them, for a data deletion or a reset (called before the delete and again after it, like the swear jar's `forget`). A member still in a call starts a new stretch at the next settle, unless they are now banned or no longer counted."""
+        self.ledger.forget(target_id)
+
+    async def _rooms(self, guild: discord.Guild) -> dict[int, set[int]] | None:
+        """{channel: who counts there now} for each voice and stage channel with someone in it, or None when the server's rules can't be read (the open stretches then carry on as they are)."""
+        try:
+            watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
+            settings = (await self.bot.db.get_rules(guild.id)).settings
+        except Exception as error:
+            log.warning("Couldn't read the counting rules for voice time: %s", error)
+            return None
+        self._offsets[guild.id] = settings.utc_offset
+        if not watched or not settings.track_voice:
+            return {}
+        afk = guild.afk_channel.id if guild.afk_channel else None
+        blocked = self.bot.blacklisted
+        rooms: dict[int, set[int]] = {}
+        for channel in (*guild.voice_channels, *guild.stage_channels):
+            members = channel.members
+            if not members:
+                continue
+            place = place_of(guild, channel, watched, ignored)
+            room = Room(
+                channel.id, tuple(listener(m) for m in members), place.tracked and place.server_on, channel.id == afk
+            )
+            rooms[channel.id] = counted(settings, room, blocked)
+        return rooms
+
+    async def settle(self, guild: discord.Guild) -> None:
+        """Brings one server's open stretches in line with who is in its voice channels now and saves the ones that closed."""
+        if guild.id in self.bot.blacklisted or guild.unavailable:
+            return
+        rooms = await self._rooms(guild)
+        if rooms is None:
+            return
+        # No await between reading the channels and changing the ledger, so two events can't interleave here.
+        await self._save(self.ledger.settle_guild(guild.id, rooms, time.time()))
+
+    async def _save(self, credits: list[Credit]) -> None:
+        if not credits:
+            return
+        totals: dict[tuple[int, int, int, int, int, int], int] = defaultdict(int)
+        for credit in credits:
+            for year, month, day, seconds in pieces(
+                credit.started, credit.ended, self._offsets.get(credit.guild_id, 0)
+            ):
+                totals[(credit.guild_id, credit.user_id, credit.channel_id, year, month, day)] += seconds
+        for (guild_id, user_id, channel_id, year, month, day), seconds in totals.items():
+            if seconds > 0:
+                try:
+                    await self.bot.db.queue_activity(guild_id, user_id, channel_id, year, month, day=day, voice=seconds)
+                except Exception as error:
+                    log.error("Couldn't queue voice time: %s", error)
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
+    ) -> None:
+        await self.settle(member.guild)
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        # A new gateway session: voice changes during the gap weren't sent, so every server is read again.
+        for guild in list(self.bot.guilds):
+            await self.settle(guild)
+
+    @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        await self.settle(guild)
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        await self._save(self.ledger.close_guild(guild.id, time.time()))
+        self._offsets.pop(guild.id, None)
+
+    @tasks.loop(seconds=CHECKPOINT_SECONDS)
+    @resilience.keep_running
+    async def checkpoint(self) -> None:
+        # Settling first applies any change of settings, roles or tracked channels since the last event; then the time so far is saved.
+        busy = self.ledger.guilds()
+        for guild in list(self.bot.guilds):
+            if guild.id in busy or any(channel.members for channel in (*guild.voice_channels, *guild.stage_channels)):
+                await self.settle(guild)
+        await self._save(self.ledger.checkpoint(time.time()))
+
+    @checkpoint.before_loop
+    async def _before_checkpoint(self) -> None:
+        await self.bot.wait_until_ready()
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(VoiceTime(bot))

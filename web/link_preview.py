@@ -99,7 +99,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
                 ),
             ),
             _text(
-                "- **Leaderboards** for words, messages, emojis, keywords and swears\n- **Member and channel stats** with a month-by-month history\n- **Past messages** counted from before it joined, never twice\n- **A swear jar** and a **web dashboard** for your server"
+                "- **Leaderboards** for words, messages, emojis, voice time, keywords and swears\n- **Member and channel stats** with a month-by-month history\n- **Past messages** counted from before it joined, never twice\n- **A swear jar** and a **web dashboard** for your server"
             ),
             DIVIDER,
             _buttons(ADD, COMMANDS, DASHBOARD, SUPPORT),

@@ -1,4 +1,4 @@
-"""The dashboard's counting-rule pages: What's counted, Who & where and Replies & display (`/rules/{page}`), the keyword rules (`/keywords`), the quick setups (`/presets`), the count lookup (`/count`) and every setting as JSON (`/api/settings`).
+"""The dashboard's counting-rule pages: What's counted, Who & where, Voice time and Replies & display (`/rules/{page}`), the keyword rules (`/keywords`), the quick setups (`/presets`), the count lookup (`/count`) and every setting as JSON (`/api/settings`).
 
 They read and save through the same database calls as /settings in Discord (`get_rules`, `save_settings`, `save_keyword_rule`, `apply_preset`), so a change made in one shows in the other at once. `dashboard_guard` has already checked, before any handler here runs, that the person may manage the server (Manage Server, checked live) and, for a POST, its CSRF token, and each handler checks Manage Server again from `member_access`, as every dashboard page does. A POST answers the dashboard's script with JSON (each problem next to its field, `json_answer` in web/core.py for the rest) and a browser without the script with a redirect, or with the page again holding what was typed and what was wrong.
 """
@@ -63,6 +63,12 @@ PAGES: dict[str, tuple[str, tuple[str, ...], str, tuple[str, ...]]] = {
         ("where", "who", "edits"),
         "Which messages count at all, before any keyword's own rule.",
         ("ignored_roles", "ignored_users"),
+    ),
+    "voice": (
+        "Voice time",
+        ("voice",),
+        "Count how long members spend in voice channels: only the time, never what is said. The AFK channel, bots, and the channels, categories and roles the server doesn't track are left out.",
+        (),
     ),
     "display": (
         "Replies & display",
@@ -312,7 +318,7 @@ def rules_page(
     )
 
 
-@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|display}")
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|voice|display}")
 async def rules_get(request: web.Request) -> web.Response:
     guild, _, can_manage = await member_access(request)
     if not can_manage:
@@ -321,7 +327,7 @@ async def rules_get(request: web.Request) -> web.Response:
     return rules_page(request, guild, rules, request.match_info["page"])
 
 
-@routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|display}")
+@routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/rules/{page:counted|who|voice|display}")
 async def rules_post(request: web.Request) -> web.Response:
     guild, _, can_manage = await member_access(request)
     if not can_manage:
@@ -706,7 +712,7 @@ async def count_get(request: web.Request) -> web.Response:
             found = [(key, amount) for key, amount in found if guild.get_member(key) is not None]
         for rank, (key, amount) in enumerate(found[:COUNT_ROWS], start=1):
             label = person(guild, key, bot)["name"] if result.query.view == "members" else channel_label(guild, key)
-            rows.append({"rank": rank, "label": label, "amount": amount})
+            rows.append({"rank": rank, "label": label, "amount": lookup.number(result.query.metric, amount)})
     picker = [{"label": None, "options": [{"id": "", "label": "The whole server"}]}] + channel_groups(
         guild, include_categories=True
     )
@@ -728,6 +734,7 @@ async def count_get(request: web.Request) -> web.Response:
         else (channel_label(guild, form["channel"]) if place.startswith("<#") else place),
         metric_label=lookup.metric_label(form["what"]),
         unit=lookup.unit,
+        number=lookup.number,
         **guild_context(guild, True, "count"),
     )
 

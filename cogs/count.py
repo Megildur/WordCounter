@@ -130,7 +130,7 @@ class CountView(AuthorOnlyView):
                 who = member.mention if member is not None else f"<@{key}> (left)"
             else:
                 who = f"<#{key}>"
-            lines.append(f"{rank_prefix(rank)} {who}: **{amount:,}**")
+            lines.append(f"{rank_prefix(rank)} {who}: **{lookup.number(self.query.metric, amount)}**")
         return "\n".join(lines) or "Nobody yet."
 
     def build(self) -> None:
@@ -148,7 +148,9 @@ class CountView(AuthorOnlyView):
         if result.refused:
             body = result.refused
         else:
-            body = f"# {result.total:,}\n{lookup.unit(query.metric, result.total)} {where}{who}"
+            body = (
+                f"# {lookup.number(query.metric, result.total)}\n{lookup.unit(query.metric, result.total)} {where}{who}"
+            )
         container.add_item(discord.ui.TextDisplay(clip_text(f"{title}\n{body}", 1500)))
         if query.view != "total" and query.scope != "global":
             container.add_item(discord.ui.Separator())
@@ -622,11 +624,11 @@ class Count(commands.Cog):
         name="count",
         description="Count a word, keyword or stat for a channel, a member or the whole server",
         extras={
-            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months.",
+            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months.",
         },
     )
     @app_commands.describe(
-        what="Words, messages, attachments, emojis or a keyword (suggested as you type)",
+        what="Words, messages, attachments, emojis, voice time or a keyword (suggested as you type)",
         channel="Only this channel, or every channel in this category",
         member="Only this member",
         timeframe="When (all time if left out, or the server's default)",

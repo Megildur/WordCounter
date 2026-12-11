@@ -456,8 +456,8 @@ def documents():
     )
     check(
         "a server's choice not to count a member stay after a deletion request" in terms
-        and "Last revised December 8, 2026" in terms,
-        "the Terms name it, revised the day it changed",
+        and "Last revised December 10, 2026" in terms,
+        "the Terms name it, and their date is their latest revision (voice time)",
     )
     check(
         "with two exceptions: a ban from using WordCounter, and a server's choice not to count your messages"

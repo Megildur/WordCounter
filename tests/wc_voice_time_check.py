@@ -1,0 +1,381 @@
+"""Voice time, through the real code: who counts in a channel (`voice_time.counted`), the open stretches (`Ledger`: moves, checkpoints, settling a whole server, forgetting), how a stretch is cut into days and months (`pieces`), the cog over fake servers and a fake database (`cogs/voice.py`), what one credit writes (`_plan_activity`), what a reset and a re-analysis delete (`_clear_counts`), the overall ranking (`lookup.overall`), and that every reset and the owner data delete drop open stretches before their delete and again after it (read from the parsed code). Run from the WordCounter repo root:
+.venv\\Scripts\\python.exe tests\\wc_voice_time_check.py
+"""
+
+import ast
+import asyncio
+import os
+import pathlib
+import sys
+import types
+from datetime import UTC, datetime
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+from cogs import voice as V  # noqa: E402
+from cogs.utils import database as D  # noqa: E402
+from cogs.utils import lookup as L  # noqa: E402
+from cogs.utils.rules import GuildRules  # noqa: E402
+from cogs.utils.voice_time import (  # noqa: E402
+    MAX_CREDIT_SECONDS,
+    Ledger,
+    Listener,
+    Room,
+    counted,
+    duration,
+    forget_voice,
+    pieces,
+)
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def rules(**changes):
+    return GuildRules(track_voice=True, **changes)
+
+
+def stamp(*args):
+    return datetime(*args, tzinfo=UTC).timestamp()
+
+
+def counted_checks():
+    ann, bob, cat = Listener(1), Listener(2), Listener(3)
+    bot = Listener(9, bot=True)
+    check(counted(rules(), Room(5, (ann, bob))) == {1, 2}, "two people in a counted channel both count")
+    check(counted(GuildRules(), Room(5, (ann, bob))) == set(), "nothing counts while voice time is off (the default)")
+    check(counted(rules(), Room(5, (ann, bob), afk=True)) == set(), "the AFK channel never counts")
+    check(
+        counted(rules(), Room(5, (ann, bob), tracked=False)) == set(), "a channel the server doesn't count never counts"
+    )
+    check(counted(rules(), Room(5, (ann, bot))) == set(), "a bot is no company: one person with a bot is alone")
+    check(counted(rules(voice_count_alone=True), Room(5, (ann,))) == {1}, "alone counts when voice_count_alone is on")
+    check(counted(rules(), Room(5, (bot, Listener(8, bot=True)))) == set(), "bots never count")
+    muted = Listener(2, muted=True)
+    check(counted(rules(), Room(5, (ann, muted))) == {1, 2}, "muted members count by default")
+    check(
+        counted(rules(voice_count_muted=False), Room(5, (ann, muted))) == {1},
+        "muted members are left out when voice_count_muted is off",
+    )
+    deaf = Listener(2, muted=True, deafened=True)
+    check(counted(rules(), Room(5, (ann, deaf))) == {1}, "deafened members are left out by default")
+    check(
+        counted(rules(voice_count_deafened=True, voice_count_muted=False), Room(5, (ann, deaf))) == {1, 2},
+        "a deafened member counts when voice_count_deafened is on, even with muted members left out",
+    )
+    check(
+        counted(rules(ignored_roles=frozenset({70})), Room(5, (ann, Listener(2, frozenset({70})), cat))) == {1, 3},
+        "a role the server doesn't count is left out",
+    )
+    check(
+        counted(rules(ignored_users=frozenset({3})), Room(5, (ann, bob, cat))) == {1, 2},
+        "an ignored member is left out",
+    )
+    check(counted(rules(), Room(5, (ann, bob, cat)), blocked={2}) == {1, 3}, "a banned user is left out")
+
+
+def ledger_checks():
+    led = Ledger()
+    check(led.settle(1, 10, {100, 101}, 1000.0) == [] and len(led) == 2, "joining opens a stretch for each member")
+    credits = led.settle(1, 20, {100}, 1060.0)
+    check(
+        [(c.user_id, c.channel_id, c.started, c.ended) for c in credits] == [(100, 10, 1000.0, 1060.0)]
+        and led.channel_of(1, 100) == 20,
+        "a move closes the old channel's stretch once and opens one in the new channel",
+    )
+    credits = led.settle(1, 10, {101}, 1070.0)
+    check(
+        credits == [] and led.channel_of(1, 101) == 10, "settling the old channel after the move credits nothing twice"
+    )
+    credits = led.checkpoint(1300.0)
+    check(
+        sorted((c.user_id, c.started, c.ended) for c in credits) == [(100, 1060.0, 1300.0), (101, 1000.0, 1300.0)]
+        and led.checkpoint(1300.0) == [],
+        "a checkpoint credits each open stretch up to now and starts it again from now",
+    )
+    credits = led.settle_guild(1, {20: {100}}, 1400.0)
+    check(
+        [(c.user_id, c.channel_id) for c in credits] == [(101, 10)] and led.open_in(1) == {100: 20},
+        "settling a whole server closes the stretches in channels it no longer lists",
+    )
+    led.settle(2, 30, {100, 102}, 1400.0)
+    check(led.forget(100) == 2 and len(led) == 1, "forgetting a user drops their stretches in every server, uncredited")
+    led.settle(2, 31, {103}, 1400.0)
+    check(
+        led.forget_where(2, channel_id=31) == 1 and led.open_in(2) == {102: 30},
+        "forget_where drops only the stretches in the channel a reset clears",
+    )
+    check(led.forget_where(2, user_id=102) == 1 and len(led) == 0, "forget_where drops one member's stretch")
+    led.settle(3, 40, {1, 2}, 0.0)
+    check(led.forget(3) == 2 and len(led) == 0, "forgetting a server drops all its stretches")
+    led.settle(4, 50, {1}, 10.0)
+    led.settle(5, 60, {2}, 10.0)
+    check(
+        len(led.close_guild(4, 20.0)) == 1 and list(led.guilds()) == [5], "leaving a server closes only its stretches"
+    )
+    check([c.ended for c in led.close_all(30.0)] == [30.0] and len(led) == 0, "shutdown closes every stretch")
+
+
+def pieces_checks():
+    start = stamp(2026, 11, 30, 23, 50)
+    check(
+        pieces(start, start + 1200) == [(2026, 11, 20261130, 600), (2026, 12, 20261201, 600)],
+        "a stretch over UTC midnight at a month's end is cut into its day and its month",
+    )
+    check(
+        pieces(start, start + 1200, utc_offset=120) == [(2026, 11, 20261201, 600), (2026, 12, 20261201, 600)],
+        "the day follows the server's time zone and the month follows UTC",
+    )
+    local = stamp(2026, 12, 5, 21, 0)
+    check(
+        pieces(local, local + 3600, utc_offset=150) == [(2026, 12, 20261205, 1800), (2026, 12, 20261206, 1800)],
+        "a stretch over the server's own midnight is cut there",
+    )
+    check(
+        sum(p[3] for p in pieces(start, start + 10 * 3600)) == MAX_CREDIT_SECONDS,
+        "a stretch longer than MAX_CREDIT_SECONDS (a clock jump) is cut to it",
+    )
+    a, b = pieces(1000.4, 1300.7), pieces(1300.7, 1600.2)
+    check(
+        sum(p[3] for p in a + b) == 1600 - 1000, "stretches that follow each other add up to the whole, no second lost"
+    )
+    check(pieces(50.0, 50.9) == [], "less than a second counts nothing")
+    check(
+        [duration(s) for s in (0, 45, 60, 754, 3600, 11100, 360000)]
+        == ["0s", "45s", "1m", "12m", "1h 00m", "3h 05m", "100h 00m"],
+        "durations read as seconds, minutes, then hours and minutes",
+    )
+
+
+class FakeDb:
+    def __init__(self, settings, watched=frozenset({1}), fail=False):
+        self.settings, self.watched, self.fail = settings, set(watched), fail
+        self.queued = []
+
+    async def get_guild_tracking_config(self, guild_id):
+        if self.fail:
+            raise RuntimeError("database down")
+        return self.watched, set()
+
+    async def get_rules(self, guild_id):
+        return types.SimpleNamespace(settings=self.settings)
+
+    async def queue_activity(self, guild_id, user_id, channel_id, year, month, **kw):
+        self.queued.append((guild_id, user_id, channel_id, kw["day"], kw["voice"]))
+
+
+def fake_member(uid, bot=False, mute=False, deaf=False):
+    state = types.SimpleNamespace(self_mute=mute, mute=False, self_deaf=deaf, deaf=False)
+    return types.SimpleNamespace(id=uid, bot=bot, roles=[], voice=state)
+
+
+def fake_guild(channels, afk=None):
+    voice = [types.SimpleNamespace(id=cid, members=members) for cid, members in channels.items()]
+    return types.SimpleNamespace(id=1, unavailable=False, voice_channels=voice, stage_channels=[], afk_channel=afk)
+
+
+async def cog_checks():
+    db = FakeDb(rules())
+    bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=[], get_cog=lambda name: None)
+    cog = V.VoiceTime(bot)
+    ann, bob, robo = fake_member(100), fake_member(101), fake_member(9, bot=True)
+    guild = fake_guild({10: [ann, bob, robo]})
+    bot.guilds = [guild]
+    for member in (ann, bob, robo):
+        member.guild = guild
+    clock = [stamp(2026, 12, 10, 12, 0)]
+    place = types.SimpleNamespace(tracked=True, server_on=True)
+    with (
+        mock.patch.object(V.time, "time", lambda: clock[0]),
+        mock.patch.object(V, "place_of", lambda *a: place),
+    ):
+        await cog.on_voice_state_update(ann, None, None)
+        check(set(cog.ledger.open_in(1)) == {100, 101}, "a voice event opens a stretch for each person, not the bot")
+        clock[0] += 125
+        guild.voice_channels[0].members = [ann, robo]
+        await cog.on_voice_state_update(bob, None, None)
+        check(
+            sorted(db.queued) == [(1, 100, 10, 20261210, 125), (1, 101, 10, 20261210, 125)],
+            "when one of two leaves, both stretches close (the other is alone) and each is queued as voice seconds",
+        )
+        guild.voice_channels[0].members = [ann, bob]
+        await cog.on_ready()
+        db.queued.clear()
+        clock[0] += 300
+        db.fail = True
+        await cog.checkpoint.coro(cog)
+        check(
+            sorted(db.queued) == [(1, 100, 10, 20261210, 300), (1, 101, 10, 20261210, 300)],
+            "a checkpoint saves the time so far even while the rules can't be read",
+        )
+        db.fail = False
+        db.queued.clear()
+        bot.blacklisted.add(1)
+        guild.voice_channels[0].members = []
+        await cog.on_voice_state_update(ann, None, None)
+        check(db.queued == [] and len(cog.ledger) == 2, "a banned server is not settled")
+        bot.blacklisted.clear()
+        bot.get_cog = lambda name: cog if name == "VoiceTime" else None
+        forget_voice(bot, 1, 100)
+        check(set(cog.ledger.open_in(1)) == {101}, "forget_voice drops the reset member's open stretch")
+        clock[0] += 60
+        await cog.cog_unload()
+        check(db.queued == [(1, 101, 10, 20261210, 60)] and len(cog.ledger) == 0, "unloading saves every open stretch")
+        db.queued.clear()
+        db.settings = GuildRules()
+        guild.voice_channels[0].members = [ann, bob]
+        await cog.on_guild_available(guild)
+        check(len(cog.ledger) == 0, "nothing opens while voice time is off")
+        db.settings = rules()
+        guild.afk_channel = guild.voice_channels[0]
+        await cog.on_guild_available(guild)
+        check(len(cog.ledger) == 0, "nothing opens in the AFK channel")
+
+
+def plan_checks():
+    changes, _, monthly = D.WordCounterDatabase._plan_activity(
+        1, 2, 3, 2026, 12, 0, 0, 0, 0, None, day=20261210, voice=90
+    )
+    tables = {(table, delta) for table, _, delta in changes}
+    check(
+        tables == {("voice_channels", 90), ("voice_users", 90), ("daily_counts", 90), ("voice_monthly", 90)}
+        and monthly == (0, 0, 0, 0),
+        "one voice credit adds its seconds to the voice tables, its day and its month, and nothing else",
+    )
+    daily = [key for table, key, _ in changes if table == "daily_counts"]
+    check(daily and "voice" in daily[0], "the daily row is the voice metric's")
+
+
+class RecordingDb:
+    def __init__(self):
+        self.statements = []
+
+    async def run_many(self, statements):
+        self.statements += list(statements)
+        return [types.SimpleNamespace(rows=[]) for _ in statements]
+
+
+async def clear_checks():
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    db.db = RecordingDb()
+    await db._clear_counts(1, None, None)
+    reset = " ".join(sql for sql, _ in db.db.statements)
+    db.db = RecordingDb()
+    await db._clear_counts(1, None, None, keep_voice=True)
+    again = [sql for sql, _ in db.db.statements]
+    check(all(f"`{t}`" in reset for t in D.VOICE_TABLES), "a counts reset deletes voice time with the rest")
+    check(
+        not any(f"`{t}`" in sql for t in D.VOICE_TABLES for sql in again)
+        and any("`daily_counts`" in sql and "metric <> 'voice'" in sql for sql in again),
+        "a re-analysis keeps voice time, its daily rows included",
+    )
+    db.db = RecordingDb()
+    await db._clear_counts(1, None, 10)
+    check(
+        any("voice_channels" in sql for sql, _ in db.db.statements)
+        and any("`voice_monthly`" in sql for sql, _ in db.db.statements),
+        "a channel reset clears that channel's voice time and its months",
+    )
+    check(
+        all(
+            t in D.COUNT_DATA_TABLES and any(s.startswith(f"CREATE TABLE IF NOT EXISTS {t} (") for s in D.SCHEMA)
+            for t in D.VOICE_TABLES
+        ),
+        "the voice tables are created and counted as count data (reset and deleted with the rest)",
+    )
+
+
+async def overall_checks():
+    async def fake_run(db, query):
+        rows = {"messages": [(1, 10), (2, 50)], "voice": [(1, 3600), (3, 119)]}[query.metric]
+        return L.Result(query, L.Window("all"), total=sum(c for _, c in rows), rows=rows)
+
+    with mock.patch.object(L, "run", fake_run):
+        result = await L.overall(None, L.Query(7))
+    check(
+        result.rows == [(1, 70), (2, 50), (3, 1)] and result.total == L.overall_points(60, 3719) == 121,
+        "overall points are messages plus whole minutes in voice, ranked",
+    )
+    check(
+        [L.number("voice", 3700), L.amount("voice", 59), L.amount(L.OVERALL, 1), L.number("words", 1204)]
+        == ["1h 01m", "59s", "1 point", "1,204"],
+        "voice reads as a duration and overall as points",
+    )
+
+
+def has_call(node, matches):
+    return any(isinstance(n, ast.Call) and matches(n.func) for n in ast.walk(node))
+
+
+def named(*names):
+    """Matches a call of a plain name or a method in `names`."""
+    return lambda f: (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)) in names
+
+
+def voice_forget(f):
+    """Matches `voice.forget(...)`, the voice cog's forget in the owner data delete (the jar and the analysis have their own)."""
+    return isinstance(f, ast.Attribute) and f.attr == "forget" and getattr(f.value, "id", None) == "voice"
+
+
+SIMPLE = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign)
+
+
+def wrapped_checks():
+    """Each delete of counts has a call that drops the open voice stretches in a statement before it and in one after it, in the same block, so a forget around one reset can't stand in for another's."""
+    paths = [
+        ("OwnerCommands.py", named("delete_by_id"), voice_forget),
+        ("cogs/counter_cmds.py", named("reset_counts", "reset_entire_server"), named("forget_voice")),
+        ("web/dashboard.py", named("reset_counts", "reset_entire_server"), named("forget_voice")),
+    ]
+    for rel, deletes, forgets in paths:
+        tree = ast.parse(pathlib.Path(rel).read_text(encoding="utf-8"))
+        found = 0
+        for node in ast.walk(tree):
+            for field in ("body", "orelse", "finalbody"):
+                block = getattr(node, field, None)
+                if not isinstance(block, list):
+                    continue
+                for at, statement in enumerate(block):
+                    if not isinstance(statement, SIMPLE) or not has_call(statement, deletes):
+                        continue
+                    found += 1
+                    check(
+                        any(has_call(s, forgets) for s in block[:at])
+                        and any(has_call(s, forgets) for s in block[at + 1 :]),
+                        f"{rel}:{statement.lineno} drops open voice stretches before and after its delete",
+                    )
+        check(found > 0, f"{rel} has a delete to check")
+    tree = ast.parse(pathlib.Path("OwnerCommands.py").read_text(encoding="utf-8"))
+    check(
+        any(
+            isinstance(n, ast.Call)
+            and getattr(n.func, "attr", None) == "get_cog"
+            and n.args
+            and isinstance(n.args[0], ast.Constant)
+            and n.args[0].value == "VoiceTime"
+            for n in ast.walk(tree)
+        ),
+        "the owner data delete asks for the VoiceTime cog by its name",
+    )
+    check(V.VoiceTime.__name__ == "VoiceTime", "the cog's name is VoiceTime, the name the resets ask for")
+
+
+async def main():
+    counted_checks()
+    ledger_checks()
+    pieces_checks()
+    await cog_checks()
+    plan_checks()
+    await clear_checks()
+    await overall_checks()
+    wrapped_checks()
+
+
+asyncio.run(main())
+print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+sys.exit(1 if FAILS else 0)

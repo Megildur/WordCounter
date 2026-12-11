@@ -67,7 +67,7 @@
     {% if result.refused %}
       <p>{{ result.refused }}</p>
     {% else %}
-      <p class="big-number"><span class="display">{{ result.total|num }}</span> {{ unit(form.what, result.total) }}</p>
+      <p class="big-number"><span class="display">{{ number(form.what, result.total) }}</span> {{ unit(form.what, result.total) }}</p>
       {% if result.servers %}<p class="form-hint">Across {{ result.servers|num }} servers that share their numbers.</p>{% endif %}
       {% if result.note %}<p class="form-hint">{{ result.note }}</p>{% endif %}
       {% if rows %}
@@ -75,7 +75,7 @@
           <table class="table">
             <thead><tr><th scope="col">#</th><th scope="col">{% if result.query.view == "members" %}Member{% else %}Channel{% endif %}</th><th scope="col" class="num">{{ metric_label }}</th></tr></thead>
             <tbody>
-              {% for row in rows %}<tr><td>{{ row.rank }}</td><td>{{ row.label }}</td><td class="num">{{ row.amount|num }}</td></tr>{% endfor %}
+              {% for row in rows %}<tr><td>{{ row.rank }}</td><td>{{ row.label }}</td><td class="num">{{ row.amount }}</td></tr>{% endfor %}
             </tbody>
           </table>
         </div>

@@ -62,7 +62,7 @@ AD_POSTER: Picture = (
     "WordCounter floating above Earth beside its name and the words Who talks the most, with chat bubbles rising toward it, above signs for words, emojis, files, keywords, ranks, history, swears and stats",
 )
 
-ABOUT_TEXT = "WordCounter counts words, messages, attachments, emojis and the keywords you choose, for every member and channel. It keeps a monthly history, can count messages sent before it joined, and can run a swear jar."
+ABOUT_TEXT = "WordCounter counts words, messages, attachments, emojis and the keywords you choose, for every member and channel, and, if you turn it on, the time members spend in voice channels. It keeps a monthly history, can count messages sent before it joined, and can run a swear jar."
 BOTZILLA_TEXT = (
     "### Meet Specimen 01\n"
     "WordCounter comes from the same lab as **Botzilla**, one bot for your whole server: moderation and AutoMod, welcome cards, levels, an economy, pixel-art pets and games with friends."
@@ -71,7 +71,7 @@ GAME_TEXT = "**Botzilla: Specimen 01** is a free pixel adventure about how Botzi
 AD_PITCH = "See who talks the most in your server. WordCounter counts words, messages, attachments, emojis and your own keywords for every member and channel, and turns them into leaderboards."
 AD_FEATURES = (
     "### What it does\n"
-    "- **Leaderboards:** `/leaderboard` ranks words, messages, attachments, emojis, keywords and swears, for the whole server or one channel.\n"
+    "- **Leaderboards:** `/leaderboard` ranks words, messages, attachments, emojis, voice time, overall activity, keywords and swears, for the whole server or one channel.\n"
     "- **Member stats:** `/stats user` shows anyone's totals, month by month and channel by channel.\n"
     "- **Keywords:** count an inside joke or a catchphrase and see who says it most.\n"
     "- **Past messages:** `/analyze_chat` counts what was said before WordCounter joined.\n"
@@ -87,11 +87,11 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         [
             (
                 "/count what [channel] [member] [timeframe]",
-                "One lookup for anything: words, messages, attachments, emojis or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
+                "One lookup for anything: words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
             ),
             (
                 "/leaderboard [channel] [metric] [timeframe]",
-                "Rankings for words, messages, attachments, emojis, keywords and swears. Pick a channel or a whole category, and a time frame like the last 7 days. A single channel also shows its month-by-month history.",
+                "Rankings for words, messages, attachments, emojis, voice time, overall (a point per message and per minute in voice), keywords and swears. Pick a channel or a whole category, and a time frame like the last 7 days. A single channel also shows its month-by-month history.",
             ),
             (
                 "/stats user [member]",
@@ -126,6 +126,10 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             (
                 "Who & where",
                 "Count threads, forum posts, voice channel chats, bots and webhooks or not, follow edits and deletes, ignore roles or members, and skip messages that start with another bot's command prefix.",
+            ),
+            (
+                "Voice time",
+                "Count how long members spend in voice channels (off until you turn it on; only the time, never audio), and choose whether muted, deafened or lone members count. The AFK channel, bots and anything the server doesn't count are left out.",
             ),
             (
                 "Replies & display",

@@ -33,6 +33,7 @@ from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS
 from cogs.utils.rules import Place, ServerRules, day_number
+from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
 MonthRecord = dict[str, Any]
@@ -41,7 +42,7 @@ OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
 
 class UserStatsPaginator(ButtonPaginator):
-    """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one."""
+    """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month."""
 
     previous_label = "Newer"
     next_label = "Older"
@@ -53,6 +54,7 @@ class UserStatsPaginator(ButtonPaginator):
         author_id: int,
         overall: OverallStats,
         months: list[MonthRecord],
+        voice: tuple[int, dict[tuple[int, int], int]] = (0, {}),
     ) -> None:
         # No monthly rows still gives one page, of None, which format_page shows as the all-time totals alone.
         super().__init__(months or [None], author_id=author_id)
@@ -61,12 +63,15 @@ class UserStatsPaginator(ButtonPaginator):
         self.member = member
         self.overall = overall
         self.months = months
+        self.voice_total, self.voice_months = voice
 
     def format_page(self, month: MonthRecord | None) -> discord.ui.Container:
         words, messages, attachments, emojis, keywords = self.overall
         fields: list[tuple[str, str]] = [("All time", activity_line(words, messages, attachments, emojis))]
         if keywords:
             fields.append(("Keywords", keyword_summary(keywords)))
+        if self.voice_total:
+            fields.append(("Voice time, all time", f"**{duration(self.voice_total)}** in voice channels"))
 
         footer = safe_name(self.guild.name)
         if month is not None:
@@ -75,6 +80,9 @@ class UserStatsPaginator(ButtonPaginator):
             month_keywords = [(k, v) for k, v in month.get("keywords", {}).items() if v > 0]
             if month_keywords:
                 summary.append(f"Keywords: {keyword_summary(month_keywords)}")
+            month_voice = self.voice_months.get((month["year"], month["month"]), 0)
+            if month_voice:
+                summary.append(f"Voice time: {duration(month_voice)}")
             fields.append((label, "\n".join(summary)))
 
             channel_lines = []
@@ -170,8 +178,11 @@ class Counter(commands.Cog):
         if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
-        overall, months = await self.bot.db.get_user_stats_with_monthly(interaction.guild_id, user.id)
-        if not any(overall):
+        overall, months, (voice_total, voice_months) = await self.bot.db.get_user_stats_with_monthly(
+            interaction.guild_id, user.id
+        )
+        months = with_voice_months(months, voice_months)
+        if not any(overall) and not voice_total:
             await private_followup(
                 interaction,
                 error_view(
@@ -193,7 +204,9 @@ class Counter(commands.Cog):
             attachments,
             emojis,
         )
-        await UserStatsPaginator(interaction.guild, user, interaction.user.id, overall, months).start(
+        await UserStatsPaginator(
+            interaction.guild, user, interaction.user.id, overall, months, (voice_total, voice_months)
+        ).start(
             interaction,
             file=cards.picture_file(picture, cards.STATS_FILE),
         )

@@ -92,6 +92,9 @@ COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
     "monthly_user_keywords": (("guild_id", "user_id", "channel_id", "keyword", "year", "month"), "count"),
     "daily_counts": (("guild_id", "user_id", "channel_id", "day", "metric"), "count"),
     "daily_keywords": (("guild_id", "user_id", "channel_id", "keyword", "day"), "count"),
+    "voice_channels": (("guild_id", "user_id", "channel_id"), "seconds"),
+    "voice_users": (("guild_id", "user_id"), "seconds"),
+    "voice_monthly": (("guild_id", "user_id", "channel_id", "year", "month"), "seconds"),
     **SWEAR_COUNT_TABLES,
 }
 
@@ -101,6 +104,7 @@ METRIC_TABLES: dict[str, tuple[str, str]] = {
     "messages": ("message_channels", "message_user"),
     "attachments": ("attachments_channels", "attachments_users"),
     "emojis": ("emojis_channels", "emojis_users"),
+    "voice": ("voice_channels", "voice_users"),
 }
 
 LEADERBOARD_TABLES: dict[str, tuple[str, str]] = {**METRIC_TABLES, "swears": ("swears_channels", "swears_users")}
@@ -279,6 +283,20 @@ SCHEMA = tuple(
         """CREATE TABLE IF NOT EXISTS update_notice_seen (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, seen_at DOUBLE NOT NULL,
         PRIMARY KEY (guild_id, user_id))""",
+        # Voice time in seconds (cogs/voice.py): all time per channel and per member, and per UTC month like monthly_user_stats. The days are rows of daily_counts with the metric `voice`. Only durations are kept.
+        """CREATE TABLE IF NOT EXISTS voice_channels (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, seconds BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, user_id, channel_id),
+        INDEX idx_voice_channels_channel (guild_id, channel_id, seconds))""",
+        """CREATE TABLE IF NOT EXISTS voice_users (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, seconds BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_voice_users_rank (guild_id, seconds))""",
+        """CREATE TABLE IF NOT EXISTS voice_monthly (
+        guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
+        year INT NOT NULL, month INT NOT NULL, seconds BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, user_id, channel_id, year, month),
+        INDEX idx_voice_monthly_month (guild_id, year, month))""",
     )
 )
 
@@ -298,7 +316,12 @@ COUNT_DATA_TABLES = (
     "monthly_user_keywords",
     "daily_counts",
     "daily_keywords",
+    "voice_channels",
+    "voice_users",
+    "voice_monthly",
 )
+# Voice time's own tables. A re-analysis keeps them (and the voice rows of daily_counts), since an analysis reads messages and can't count calls again.
+VOICE_TABLES = ("voice_channels", "voice_users", "voice_monthly")
 # A server's counting rules: its settings and keyword lists. A "stats and settings" wipe clears them with the rest of TRACKING_TABLES.
 RULE_TABLES = (
     "guild_settings",
@@ -507,6 +530,19 @@ USER_MONTHS_SQL = (
     WHERE guild_id = ? AND user_id = ? AND count > 0
     """,
 )
+# A member's voice time: all time, then by UTC month. Each takes (guild_id, user_id).
+USER_VOICE_SQL = (
+    "SELECT seconds FROM voice_users WHERE guild_id = ? AND user_id = ?",
+    "SELECT year, month, SUM(seconds) FROM voice_monthly WHERE guild_id = ? AND user_id = ? GROUP BY year, month",
+)
+
+
+def _user_voice(total: Any, months: Any) -> tuple[int, dict[tuple[int, int], int]]:
+    """The answers to USER_VOICE_SQL as (seconds of all time, {(year, month): seconds})."""
+    return (
+        int(total.rows[0][0]) if total.rows else 0,
+        {(int(year), int(month)): int(seconds) for year, month, seconds in months.rows},
+    )
 
 
 def _user_totals(outcomes: Sequence[sql_batch.Outcome]) -> tuple[int, int, int, int, list[tuple[str, int]]]:
@@ -1076,8 +1112,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         emojis: int,
         keywords: Mapping[str, int] | None,
         day: int | None = None,
+        voice: int = 0,
     ) -> tuple[list[tuple[str, tuple[Any, ...], int]], tuple[int, ...], tuple[int, int, int, int]]:
-        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
+        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes. `voice` is seconds spent in a voice channel (cogs/voice.py), which go to the voice tables, voice_monthly and the daily counts. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
         ids: dict[str, Any] = {
             "guild_id": guild_id,
             "user_id": user_id,
@@ -1092,6 +1129,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             ("messages", messages),
             ("attachments", attachments),
             ("emojis", emojis),
+            ("voice", voice),
         ):
             if delta:
                 channel_table, user_table = METRIC_TABLES[metric]
@@ -1110,6 +1148,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 ]
                 if day is not None:
                     changes.append(("daily_keywords", _key_values("daily_keywords", keyword_ids), delta))
+        if voice:
+            changes.append(("voice_monthly", _key_values("voice_monthly", ids), voice))
         return changes, (guild_id, user_id, channel_id, year, month), (words, messages, attachments, emojis)
 
     @staticmethod
@@ -1143,10 +1183,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         emojis: int = 0,
         keywords: Mapping[str, int] | None = None,
         day: int | None = None,
+        voice: int = 0,
     ) -> None:
-        """Applies one message's effect to every counter table in a single transaction, now. `queue_activity` takes the same values and writes them a moment later together with other messages'."""
+        """Applies one message's effect (or a stretch of voice time) to every counter table in a single transaction, now. `queue_activity` takes the same values and writes them a moment later together with other messages'."""
         changes, month_key, monthly = self._plan_activity(
-            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day
+            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice
         )
         if not changes and not any(monthly):
             return
@@ -1174,6 +1215,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         emojis: int = 0,
         keywords: Mapping[str, int] | None = None,
         day: int | None = None,
+        voice: int = 0,
     ) -> None:
         """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away as before."""
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
@@ -1189,10 +1231,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 emojis=emojis,
                 keywords=keywords,
                 day=day,
+                voice=voice,
             )
             return
         changes, month_key, monthly = self._plan_activity(
-            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day
+            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice
         )
         if not changes and not any(monthly):
             return
@@ -2180,14 +2223,22 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
     async def get_user_stats_with_monthly(
         self, guild_id: int, user_id: int
-    ) -> tuple[tuple[int, int, int, int, list[tuple[str, int]]], list[dict[str, Any]]]:
-        """Returns what `get_user_full_stats` and `get_user_monthly_breakdown` return, together, after one write of the waiting counts and in one round trip: /stats user shows both."""
+    ) -> tuple[
+        tuple[int, int, int, int, list[tuple[str, int]]], list[dict[str, Any]], tuple[int, dict[tuple[int, int], int]]
+    ]:
+        """Returns what `get_user_full_stats` and `get_user_monthly_breakdown` return, and the member's voice time as (seconds of all time, {(year, month): seconds}), together, after one write of the waiting counts and in one round trip: /stats user shows all three."""
         await self.ensure_connected()
         params = (guild_id, user_id)
         await self.flush_activity()
         async with self.db_session:
-            outcomes = await self.db.run_many([(sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL)])
-        return _user_totals(outcomes), self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
+            outcomes = await self.db.run_many(
+                [(sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL, *USER_VOICE_SQL)]
+            )
+        return (
+            _user_totals(outcomes),
+            self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows),
+            _user_voice(outcomes[7], outcomes[8]),
+        )
 
     async def reset_counts(self, guild_id: int, user_id: int | None = None, channel_id: int | None = None) -> None:
         """Clears counts for the whole server, one member, one channel, or one member in one channel, and records a reset marker. Settings, the keyword list and the analyzed flags are kept."""
@@ -2206,7 +2257,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self.note_counts_cleared(guild_id)
 
     async def allow_reanalysis(self, guild_id: int, user_id: int | None = None) -> None:
-        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again."""
+        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again."""
         await self.ensure_connected()
         if user_id is None:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,)), _notice_reset(guild_id)]
@@ -2215,7 +2266,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         async with self._guild_lock(guild_id), self._flush_lock:
             await self._flush_held()
             async with self.db_session:
-                await self._clear_counts(guild_id, user_id, None, extra_statements=extra)
+                await self._clear_counts(guild_id, user_id, None, extra_statements=extra, keep_voice=True)
                 await self.db.commit()
         self.note_counts_cleared(guild_id)
 
@@ -2226,8 +2277,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         channel_id: int | None,
         *,
         extra_statements: Sequence[tuple[str, Sequence[Any]]] = (),
+        keep_voice: bool = False,
     ) -> None:
-        """Deletes counts for the given scope and writes the reset marker. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
+        """Deletes counts for the given scope and writes the reset marker. With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
         reset_stmt = (
             """INSERT INTO count_resets (guild_id, user_id, channel_id, reset_at) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE reset_at = VALUES(reset_at)""",
@@ -2237,7 +2289,13 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             scope = "guild_id = ?" + (" AND user_id = ?" if user_id is not None else "")
             params = (guild_id,) + ((user_id,) if user_id is not None else ())
             statements: list[tuple[str, Sequence[Any]]] = [
-                (f"DELETE FROM `{table}` WHERE {scope}", params) for table in COUNT_DATA_TABLES
+                (
+                    f"DELETE FROM `{table}` WHERE {scope}"
+                    + (" AND metric <> 'voice'" if keep_voice and table == "daily_counts" else ""),
+                    params,
+                )
+                for table in COUNT_DATA_TABLES
+                if not (keep_voice and table in VOICE_TABLES)
             ]
             statements.append(reset_stmt)
             statements.extend(extra_statements)
@@ -2267,7 +2325,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await planned.execute(f"DELETE FROM keyword_channel WHERE {scope}", params)
         await self._subtract("keyword_user", kw_removed, target=planned)
 
-        for table in ("monthly_user_stats", "monthly_user_keywords", *DAILY_TABLES):
+        for table in ("monthly_user_stats", "monthly_user_keywords", "voice_monthly", *DAILY_TABLES):
             await planned.execute(f"DELETE FROM `{table}` WHERE {scope}", params)
 
         # A marker of 0 for the user or the channel means all of them. The analysis reads these to count the wiped messages again.
@@ -2391,7 +2449,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         include_tracking: bool = False,
         include_analyzed: bool = False,
     ) -> dict[str, Any]:
-        """Reads all member stats, monthly breakdown, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written."""
+        """Reads all member stats, monthly breakdown, voice time, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written."""
         await self.ensure_connected()
         params = (guild_id, user_id)
         statements: list[tuple[str, Sequence[Any]]] = [
@@ -2413,6 +2471,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             statements.append(
                 ("SELECT 1 FROM analyzed_users WHERE user_id = ? AND guild_id = ? LIMIT 1", (user_id, guild_id))
             )
+        voice_at = len(statements)
+        statements += [(sql, params) for sql in USER_VOICE_SQL]
 
         await self.flush_activity()
         async with self.db_session:
@@ -2423,6 +2483,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
 
         full_stats = _user_totals(outcomes)
         months = self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
+        voice = _user_voice(outcomes[voice_at], outcomes[voice_at + 1])
 
         jar_settings_rows = outcomes[7].rows
         jar_settings = dict(zip(JAR_DEFAULTS, jar_settings_rows[0])) if jar_settings_rows else dict(JAR_DEFAULTS)
@@ -2451,6 +2512,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return {
             "full_stats": full_stats,
             "months": months,
+            "voice": voice,
             "jar_settings": jar_settings,
             "jar_member": jar_member,
             "tracking": tracking,

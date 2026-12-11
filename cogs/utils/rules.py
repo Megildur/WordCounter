@@ -66,6 +66,7 @@ GROUPS: dict[str, str] = {
     "where": "Where",
     "who": "Who's counted",
     "edits": "Edits and deletes",
+    "voice": "Voice time",
     "display": "Replies and display",
     "global": "Global numbers",
 }
@@ -211,6 +212,43 @@ SETTINGS: tuple[Setting, ...] = (
         "global",
         counting=False,
     ),
+    # Voice time changes no message's counts, so none of these moves `rules_at`.
+    Setting(
+        "track_voice",
+        "bool",
+        False,
+        "Voice time",
+        "Count how long members spend in the voice and stage channels you count, never in the AFK channel and never for bots. Only how long and in which channel is kept, never audio or anything said.",
+        "voice",
+        counting=False,
+    ),
+    Setting(
+        "voice_count_muted",
+        "bool",
+        True,
+        "Muted members",
+        "Time counts while someone is muted, by themselves or by staff, as long as they can still hear the call.",
+        "voice",
+        counting=False,
+    ),
+    Setting(
+        "voice_count_deafened",
+        "bool",
+        False,
+        "Deafened members",
+        "Time counts while someone is deafened and can't hear the call.",
+        "voice",
+        counting=False,
+    ),
+    Setting(
+        "voice_count_alone",
+        "bool",
+        False,
+        "Alone in a channel",
+        "Time counts for someone with nobody else in the channel (bots aren't company).",
+        "voice",
+        counting=False,
+    ),
 )
 SETTING_BY_NAME: dict[str, Setting] = {setting.name: setting for setting in SETTINGS}
 
@@ -314,6 +352,10 @@ class GuildRules:
     include_left: bool = True
     show_global: bool = False
     contribute_global: bool = True
+    track_voice: bool = False
+    voice_count_muted: bool = True
+    voice_count_deafened: bool = False
+    voice_count_alone: bool = False
     # The snowflake of the last change to a setting that changes what a message counts; 0 when none was ever made.
     rules_at: int = 0
     # Whether /settings, the website and the next command of each member who can manage the server still show the one-time note about what the update added (UPDATE_NOTICE): the start-up migration sets it for servers that used WordCounter before, and anyone who can manage the server dismisses it.
@@ -630,7 +672,7 @@ def counting_changed(old: GuildRules, new: GuildRules) -> bool:
 PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
     "keywords_only": (
         "Keyword tracker",
-        "Counts only your keywords, in every channel, and nothing else. Words, messages, attachments and emojis stop being counted. Keywords you add later count in every channel too.",
+        "Counts only your keywords, in every channel, and nothing else. Words, messages, attachments, emojis and voice time stop being counted. Keywords you add later count in every channel too.",
         {
             "track_words": False,
             "track_messages": False,
@@ -640,12 +682,13 @@ PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
             "track_unicode_emojis": False,
             "track_custom_emojis": False,
             "track_keywords": True,
+            "track_voice": False,
         },
         "everywhere",
     ),
     "full": (
         "Full analytics",
-        "Counts everything WordCounter can: words, messages, files, stickers, links, emojis and keywords, in threads, forums and voice chats too.",
+        "Counts everything WordCounter can: words, messages, files, stickers, links, emojis and keywords, in threads, forums and voice chats too, and the time members spend in voice channels.",
         {
             "track_words": True,
             "track_messages": True,
@@ -658,6 +701,7 @@ PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
             "count_threads": True,
             "count_forums": True,
             "count_voice_chats": True,
+            "track_voice": True,
         },
         None,
     ),

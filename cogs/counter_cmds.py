@@ -41,6 +41,7 @@ from cogs.utils import cards, lookup
 from cogs.utils.menus import SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
 from cogs.utils.settings_pages import RulesPages
+from cogs.utils.voice_time import forget_voice
 from cogs.utils.server_settings import (
     ANALYSIS_BUSY_MESSAGE,
     LEADERBOARDS,
@@ -64,6 +65,7 @@ SECTIONS = (
     ("counted", "What's Counted", "Words, messages, attachments, emojis, keywords"),
     ("words", "How Words Are Counted", "Skip links, mentions, emojis, code, short words"),
     ("who", "Who & Where", "Threads, forums, voice chats, bots, ignored people"),
+    ("voice", "Voice Time", "Time in voice channels, and whether muted, deafened or alone counts"),
     ("display", "Replies & Display", "Private replies, command channels, time zone, global"),
     ("presets", "Quick Setups", "Keyword tracker, full analytics, silent tracking"),
     ("reset", "Data & Reset Tools", "Reset counts or allow re-analysis"),
@@ -258,6 +260,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             discord.ui.ActionRow(
                 make_button("What's counted", discord.ButtonStyle.primary, self._goto("counted")),
                 make_button("Who & where", discord.ButtonStyle.primary, self._goto("who")),
+                make_button("Voice time", discord.ButtonStyle.primary, self._goto("voice")),
                 make_button("Replies & display", discord.ButtonStyle.primary, self._goto("display")),
                 make_button("Quick setups", discord.ButtonStyle.primary, self._goto("presets")),
             )
@@ -400,7 +403,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             self._confirmation(
                 container,
                 "**Reset everything?** Pick what to delete. It can't be undone.\n"
-                "- **Stats and settings:** every member's counts (words, messages, attachments, emojis and keywords), who has been analyzed, the tracked and ignored channels and the keyword list. The swear jar stays.\n"
+                "- **Stats and settings:** every member's counts (words, messages, attachments, emojis, keywords and voice time), who has been analyzed, the tracked and ignored channels and the keyword list. The swear jar stays.\n"
                 "- **Swear jar:** its settings, word list, channel rules, goal, balances, fines and swear counts. Stats and tracking stay.\n"
                 "- **Both:** everything above.",
                 "Reset stats and settings",
@@ -416,7 +419,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             self._confirmation(
                 container,
                 f"**Reset all counts for {self._reset_scope_text()}?**\n"
-                "Words, messages, attachments, emojis, keywords and monthly history are deleted for this scope. It can't be undone.",
+                "Words, messages, attachments, emojis, keywords, voice time and monthly history are deleted for this scope. It can't be undone.",
                 "Reset all counts",
                 discord.ButtonStyle.danger,
                 self._execute_scoped_reset,
@@ -426,12 +429,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
             if self.selected_reset_user_id is not None:
                 question = (
                     f"**Re-analyze <@{self.selected_reset_user_id}> from scratch?**\n"
-                    "Their counts are cleared now. The next `/analyze_chat single_user` rebuilds their full history, so nothing is counted twice."
+                    "Their counts are cleared now (their voice time stays, since messages can't rebuild it). The next `/analyze_chat single_user` rebuilds their full history, so nothing is counted twice."
                 )
             else:
                 question = (
                     "**Re-analyze everyone from scratch?**\n"
-                    "Every member's counts are cleared now (settings and keywords stay). The next `/analyze_chat whole_server` rebuilds the full history, so nothing is counted twice."
+                    "Every member's counts are cleared now (settings, keywords and voice time stay). The next `/analyze_chat whole_server` rebuilds the full history, so nothing is counted twice."
                 )
             self._confirmation(
                 container, question, "Clear and allow re-analysis", discord.ButtonStyle.danger, self._execute_reanalysis
@@ -605,7 +608,9 @@ class SettingsMenuView(RulesPages, SectionMenu):
         if busy:
             self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
         elif self.selected_reset_user_id is not None or self.selected_reset_channel_id is not None:
+            forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
             await self.bot.db.reset_counts(self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
+            forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
             self.status_banner = (f"Reset all counts for {self._reset_scope_text()}.", SUCCESS_COLOR)
         await self.refresh_and_edit(interaction)
 
@@ -647,7 +652,11 @@ class SettingsMenuView(RulesPages, SectionMenu):
             if swear_jar is not None:
                 # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
                 swear_jar.forget(self.guild.id)
+            if counts:
+                forget_voice(self.bot, self.guild.id)
             await self.bot.db.reset_entire_server(self.guild.id, counts=counts, jar=jar)
+            if counts:
+                forget_voice(self.bot, self.guild.id)
             if swear_jar is not None:
                 swear_jar.forget(self.guild.id)
             elif counts:
@@ -725,7 +734,17 @@ class LeaderboardPaginator(ButtonPaginator):
 
         simple = self.window.kind == "all" and not self.is_category
         self.note = ""
-        if category == "keywords":
+        if category == lookup.OVERALL:
+            result = await lookup.overall(
+                self.bot.db,
+                lookup.Query(
+                    self.guild.id, "messages", self.channel_ids, timeframe=self.timeframe, utc_offset=self.utc_offset
+                ),
+            )
+            entries = result.rows
+            self.note = result.note
+            size = 10
+        elif category == "keywords":
             entries: list = (
                 await self.bot.db.get_keyword_leaders(self.guild.id, channel_id)
                 if simple
@@ -772,7 +791,7 @@ class LeaderboardPaginator(ButtonPaginator):
         names = await display_names(self.bot, self.guild, [uid for uid, _ in top])
         people = [self.guild.get_member(uid) or self.bot.get_user(uid) for uid, _ in top]
         faces = await asyncio.gather(*(cards.avatar(person) for person in people))
-        entries = [(names[uid], face, f"{count:,} {self.category}") for (uid, count), face in zip(top, faces)]
+        entries = [(names[uid], face, lookup.amount(self.category, count)) for (uid, count), face in zip(top, faces)]
         # Pillow is synchronous, so the picture is drawn in a thread.
         return await asyncio.to_thread(cards.podium, entries)
 
@@ -816,7 +835,7 @@ class LeaderboardPaginator(ButtonPaginator):
             start = self.current_page * 10 + 1
             names = await member_names(self.bot, self.guild, [uid for uid, _ in chunk])
             lines = [
-                f"{rank_prefix(rank)} **{names[uid]}** · {count:,} {self.category}"
+                f"{rank_prefix(rank)} **{names[uid]}** · {lookup.amount(self.category, count)}"
                 for rank, (uid, count) in enumerate(chunk, start=start)
             ]
             description = f"Top members in {where}\n\n" + ("\n".join(lines) or "Nothing recorded yet.")
@@ -957,9 +976,9 @@ class Counter_Cmds(commands.Cog):
 
     @app_commands.command(
         name="leaderboard",
-        description="Leaderboards for words, messages, attachments, emojis, keywords and swears",
+        description="Leaderboards for words, messages, attachments, emojis, voice time, overall, keywords and swears",
         extras={
-            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank every channel in it. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch; swears are always all time. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone. It works once tracking is on in /settings.",
+            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank every channel in it. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch; swears are always all time. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the podium"),
         },
     )
