@@ -2,6 +2,8 @@ discord.py==2.7.1
 aiohttp==3.14.5
 asyncmy==0.3.0
 multidict==7.2.1
+# yarl, aiohttp's address library, pulls in idna. pip install -U leaves an installed one at its old version, so it is pinned here to move the host to it.
+idna==3.22
 jinja2==3.1.6
 python-dotenv==1.2.4
 Pillow==13.0.0
