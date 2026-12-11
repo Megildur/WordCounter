@@ -35,16 +35,16 @@ T = TypeVar("T")
 # A wrong token or privileged intents the Developer Portal hasn't turned on: waiting never fixes these, so the run ends at once.
 FATAL_LOGIN_ERRORS = (discord.LoginFailure, discord.PrivilegedIntentsRequired)
 # What a call to Discord's REST API can raise. discord.py re-raises a dropped connection or a timeout as it is, without wrapping it in HTTPException, so code that only caught HTTPException let those escape.
-DISCORD_REST_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
+DISCORD_REST_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
 # The same without HTTPException, for a handler that reads an HTTPException's status in its own clause.
-NETWORK_ERRORS = (aiohttp.ClientError, OSError, asyncio.TimeoutError)
+NETWORK_ERRORS = (aiohttp.ClientError, OSError, TimeoutError)
 # What discord.py's tasks.loop already runs again by itself, after a wait that grows. Its own log line for the retry goes through OutageLogFilter.
 RETRIED_BY_DISCORD_PY = (
     OSError,
     discord.GatewayNotFound,
     discord.ConnectionClosed,
     aiohttp.ClientError,
-    asyncio.TimeoutError,
+    TimeoutError,
 )
 # MySQL's codes for a server that can't be reached, is shutting down, has too many connections or dropped this one. A refused login (1044, 1045), an unknown database (1049), a host that isn't allowed (1130), a deadlock or a mistake in a statement isn't among them, so those are never retried as an outage.
 DATABASE_GONE_CODES = frozenset(
@@ -145,7 +145,7 @@ def is_transient_error(error: BaseException) -> bool:
 
 
 def dependency_of(error: BaseException) -> str:
-    """ "database" for a MySQL error, "network" for anything else."""
+    """Returns "database" for a MySQL error and "network" for anything else."""
     return "database" if isinstance(error, mysql_errors.MySQLError) else "network"
 
 

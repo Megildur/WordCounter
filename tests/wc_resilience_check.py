@@ -146,7 +146,7 @@ def classification():
         "any other error belongs to the network",
     )
     check(
-        R.DISCORD_REST_ERRORS == (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError),
+        R.DISCORD_REST_ERRORS == (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError),
         "DISCORD_REST_ERRORS is what a Discord REST call can raise, raw network errors included",
     )
     check(

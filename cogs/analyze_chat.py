@@ -81,7 +81,7 @@ PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15
 
 # Errors treated as temporary. Forbidden and NotFound are HTTPException subclasses too, so code that handles both catches those first.
-NETWORK_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
+NETWORK_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
 HISTORY_CHANNEL_TYPES = (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)
 # Forum channels have no messages of their own, only posts (threads), so they are searched for threads and never read directly.
 TRACKABLE_TYPES = (*HISTORY_CHANNEL_TYPES, discord.ForumChannel)
