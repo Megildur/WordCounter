@@ -1,4 +1,4 @@
-"""Fails when a `from module import name` (relative or absolute, on any number of lines) names something the repo's own module no longer binds. Ruff's unused-import fix removes an import a module only passes on to others, and nothing but this or a crash at load time shows it (2026-12-09, Botzilla: removing re-exports broke ten imports and 76 tests, and emptying tests/voice_fakes.py broke the two TTS tests that star-import it). A file that star-imports a repo module must get from it every name it reads and doesn't bind itself. A module with a star import of its own or a module-level __getattr__ is taken to provide any name. Checks the tracked .py files of the current directory's repo."""
+"""Fails when a `from module import name` (relative or absolute, on any number of lines) names something the repo's own module no longer binds at module level (a local of the same name inside one of its functions doesn't count). Ruff's unused-import fix removes an import a module only passes on to others, and nothing but this or a crash at load time shows it (2026-12-09, Botzilla: removing re-exports broke ten imports and 76 tests, and emptying tests/voice_fakes.py broke the two TTS tests that star-import it). A file that star-imports a repo module must get from it every name it reads and doesn't bind itself. A module with a star import of its own or a module-level __getattr__ is taken to provide any name. Checks the tracked .py files of the current directory's repo."""
 
 import ast
 import builtins
@@ -32,12 +32,49 @@ def bound_names(tree):
     return names, anything
 
 
+SCOPES = (
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+    ast.Lambda,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+
+
+def provided_names(tree):
+    """The names another module can import from this one: those bound at module level (inside if, try, with and for blocks too) and those a function declares `global`. A name bound only inside a function or class body, as an argument, a local or an attribute, is not one, or a module that loses a function would still pass for providing it because one of its functions has a local of the same name."""
+    names, anything = {"__file__", "__name__", "__doc__", "__spec__", "__package__", "__builtins__"}, False
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            continue
+        if isinstance(node, SCOPES):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                anything |= alias.name == "*"
+                names.add(alias.asname or alias.name.split(".")[0])
+        pending.extend(ast.iter_child_nodes(node))
+    names.update(name for node in ast.walk(tree) if isinstance(node, ast.Global) for name in node.names)
+    anything |= any(isinstance(n, ast.FunctionDef) and n.name == "__getattr__" for n in tree.body)
+    return names, anything
+
+
 def main():
     listed = subprocess.run(["git", "ls-files", "*.py"], capture_output=True, text=True, check=True).stdout.split("\n")
     files = [f for f in listed if f]
     trees = {f: ast.parse(open(f, encoding="utf-8-sig").read()) for f in files}
     modules = {module_name(f): f for f in files}
-    provides = {m: bound_names(trees[f]) for m, f in modules.items()}
+    provides = {m: provided_names(trees[f]) for m, f in modules.items()}
     broken, checked = [], 0
     for path, tree in trees.items():
         me = module_name(path)
