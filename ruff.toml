@@ -1,5 +1,5 @@
 # Ruff formats the code and checks it for bugs (README, "Formatting and linting").
-required-version = "==0.17.6"
+required-version = "==0.17.7"
 # The bot runs on Python 3.14 only (the host, CI and every local venv), so Ruff writes and expects 3.14 syntax.
 target-version = "py314"
 line-length = 120
