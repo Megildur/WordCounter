@@ -213,7 +213,19 @@ async def cog_checks():
             sorted(db.queued) == [(1, 100, 10, 20261210, 300), (1, 101, 10, 20261210, 300)],
             "a checkpoint saves the time so far even while the rules can't be read",
         )
+        db.queued.clear()
+        guild.voice_channels[0].members = [ann]
+        clock[0] += 300
+        await cog.checkpoint.coro(cog)
+        clock[0] += 300
+        await cog.checkpoint.coro(cog)
+        check(
+            sum(q[4] for q in db.queued if q[1] == 101) == 300 and set(cog.ledger.open_in(1)) == {100},
+            "while the rules can't be read, a member who left stops counting at the next settle",
+        )
         db.fail = False
+        guild.voice_channels[0].members = [ann, bob]
+        await cog.on_guild_available(guild)
         db.queued.clear()
         bot.blacklisted.add(1)
         guild.voice_channels[0].members = []
@@ -235,6 +247,19 @@ async def cog_checks():
         guild.afk_channel = guild.voice_channels[0]
         await cog.on_guild_available(guild)
         check(len(cog.ledger) == 0, "nothing opens in the AFK channel")
+        guild.afk_channel = None
+        guild.voice_channels[0].members = [ann, bob]
+        await cog.on_guild_available(guild)
+        db.queued.clear()
+        guild.unavailable = True
+        clock[0] += 300
+        await cog.checkpoint.coro(cog)
+        clock[0] += 3600
+        await cog.checkpoint.coro(cog)
+        check(
+            len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 600,
+            "an unavailable server's stretches close at the next checkpoint, and nothing more is credited while it's away",
+        )
 
 
 def plan_checks():
