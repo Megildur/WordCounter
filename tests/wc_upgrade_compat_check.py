@@ -683,7 +683,11 @@ async def analysis_days(db):
         "and those keyword-only counts land in the database",
     )
     check(
-        "{target.id: tally.activity} if tally.has_counts else {}" in source,
+        any(
+            ast.unparse(node) == "{target.id: tally.activity} if tally.has_counts else {}"
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.IfExp)
+        ),
         "run_member also saves whenever tally.has_counts is true",
     )
 

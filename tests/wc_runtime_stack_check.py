@@ -4,12 +4,14 @@ Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_runtime_stack_check.py
 """
 
+import ast
 import asyncio
 import inspect
 import os
 import pathlib
 import ssl
 import sys
+import textwrap
 import time
 import types
 from unittest import mock
@@ -70,6 +72,16 @@ async def connectors():
     await http.close_session()
 
 
+def code_of(obj):
+    """Every expression in an object's code, written back out by `ast.unparse`, so a check reads what the code does whatever line breaks the formatter chose. Comments and docstrings are not code and are left out."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(obj)))
+    return {
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.expr) and not isinstance(node, ast.Constant)
+    }
+
+
 def loops():
     fake = types.ModuleType("uvloop")
     fake.new_event_loop = lambda: "uvloop's loop"
@@ -80,9 +92,10 @@ def loops():
             check(runtime.loop_factory("linux") is None, "UVLOOP=0 keeps asyncio's own loop")
     with mock.patch.dict(sys.modules, {"uvloop": None}):
         check(runtime.loop_factory("linux") is None, "without uvloop installed, asyncio's own loop")
-    source = inspect.getsource(runtime)
+    code = code_of(runtime)
     check(
-        "uvloop.install(" not in source.replace("`uvloop.install()`", "") and "loop_factory=factory" in source,
+        not any(part.startswith("uvloop.install(") for part in code)
+        and "asyncio.run(runner(), loop_factory=factory)" in code,
         "the loop goes to asyncio.run as loop_factory, never through uvloop.install",
     )
 
@@ -139,15 +152,15 @@ def runs():
             except BaseException:
                 quiet = False
         check(quiet, f"{error.__name__} out of the run ends it quietly")
-    source = inspect.getsource(runtime.run_bot)
+    code = code_of(runtime.run_bot)
     check(
-        'sys.platform != "win32"' in source
-        and "add_signal_handler(signal.SIGTERM, _stop)" in source
-        and "add_signal_handler(signal.SIGINT, _stop)" in source,
+        "sys.platform != 'win32'" in code
+        and "loop.add_signal_handler(signal.SIGTERM, _stop)" in code
+        and "loop.add_signal_handler(signal.SIGINT, _stop)" in code,
         "off Windows, SIGTERM and SIGINT cancel the run once, which closes the bot through `async with bot`",
     )
     check(
-        "resilience.start_with_retry(bot, token, stop)" in source,
+        "resilience.start_with_retry(bot, token, stop)" in code,
         "the run logs in through start_with_retry, with the stop event the signals set",
     )
 
