@@ -3,6 +3,7 @@ r"""Checks for WordCounter web site_middleware: safe 500 handling, MultiDict red
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_middleware_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -73,7 +74,12 @@ async def main() -> None:
         resp = await client.get("/test-boom")
         body = await resp.text()
         check(resp.status == 500, f"unhandled exception returns 500 ({resp.status})")
-        check("Something went wrong" in body and "WordCounter couldn&#39;t load this page right now" not in body or "Something went wrong" in body, "500 returns themed HTML error page")
+        check(
+            "Something went wrong" in body
+            and "WordCounter couldn&#39;t load this page right now" not in body
+            or "Something went wrong" in body,
+            "500 returns themed HTML error page",
+        )
         for header, expected in core.SECURITY_HEADERS.items():
             check(resp.headers.get(header) == expected, f"500 carries {header}")
         check(resp.headers.get("Cache-Control") == "no-store", "500 sets Cache-Control: no-store")
@@ -87,25 +93,42 @@ async def main() -> None:
             check("script-src 'none'" in resp.headers.get("Content-Security-Policy", ""), "fallback 500 carries CSP")
 
         # 3. Private route unhandled 500 drops ended session cookie too
-        user = {"id": "42", "username": "u", "name": "U", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
+        user = {
+            "id": "42",
+            "username": "u",
+            "name": "U",
+            "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
+        }
         sid = auth.new_session_id()
         cookie = auth.sign_session(user, sid)
-        resp = await client.get("/dashboard/test-boom", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
+        resp = await client.get(
+            "/dashboard/test-boom", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False
+        )
         # Note: dashboard_guard redirects unauthenticated users first, so test with session_ended on a /login-prefix private boom
         app2 = wc_web.create_app(bot)
         app2.router.add_get("/login/boom", private_boom)
         async with TestClient(TestServer(app2)) as client2:
-            resp2 = await client2.get("/login/boom", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
+            resp2 = await client2.get(
+                "/login/boom", headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False
+            )
             cookies = resp2.headers.getall("Set-Cookie", [])
-            dropped = any(c.startswith(f"{auth.SESSION_COOKIE}=") and ("Max-Age=0" in c or "1970" in c) for c in cookies)
+            dropped = any(
+                c.startswith(f"{auth.SESSION_COOKIE}=") and ("Max-Age=0" in c or "1970" in c) for c in cookies
+            )
             check(resp2.status == 500 and dropped, "private 500 clears ended session cookie")
             check(resp2.headers.get("Cache-Control") == "no-store", "private 500 sets Cache-Control: no-store")
 
         # 4. Raised HTTPRedirection with multiple Set-Cookie headers preserves all of them
         resp = await client.get("/test-multi-redir", allow_redirects=False)
         set_cookies = resp.headers.getall("Set-Cookie", [])
-        check(resp.status == 302 and resp.headers.get("Location") == "/target", "MultiDict redirect preserves status and Location")
-        check(any("a=1" in c for c in set_cookies) and any("b=2" in c for c in set_cookies), f"MultiDict redirect preserves duplicate Set-Cookie headers ({set_cookies})")
+        check(
+            resp.status == 302 and resp.headers.get("Location") == "/target",
+            "MultiDict redirect preserves status and Location",
+        )
+        check(
+            any("a=1" in c for c in set_cookies) and any("b=2" in c for c in set_cookies),
+            f"MultiDict redirect preserves duplicate Set-Cookie headers ({set_cookies})",
+        )
         check(resp.headers.get("X-Frame-Options") == "DENY", "redirect carries security headers")
 
         # 4b. HEAD of a page and of the stylesheet answers like GET minus the body, never compressed (aiohttp can't compress an empty body and drops the connection)
@@ -117,28 +140,48 @@ async def main() -> None:
                 status, encoding = repr(error), None
             check(status == 200 and encoding is None, f"HEAD {path} answers 200 uncompressed ({status}, {encoding})")
             resp = await client.get(path, headers={"Accept-Encoding": "gzip"})
-            check(resp.status == 200 and resp.headers.get("Content-Encoding") == "gzip", f"GET {path} is still compressed ({resp.status}, {resp.headers.get('Content-Encoding')})")
+            check(
+                resp.status == 200 and resp.headers.get("Content-Encoding") == "gzip",
+                f"GET {path} is still compressed ({resp.status}, {resp.headers.get('Content-Encoding')})",
+            )
 
     # 4c. The database is down: a signed-in person's private page is a 503 that keeps the cookie, never a redirect to log in again (which would loop through Discord); without a cookie the database isn't asked
     from asyncmy import errors as mysql_errors
 
     down = make_bot()
-    down.db.web_session_user = mock.AsyncMock(side_effect=mysql_errors.OperationalError(2003, "Can't connect to MySQL server"))
+    down.db.web_session_user = mock.AsyncMock(
+        side_effect=mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
+    )
     async with TestClient(TestServer(wc_web.create_app(down))) as client3:
         for path in ("/dashboard", "/dashboard/123", "/login"):
             resp = await client3.get(path, headers={"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, allow_redirects=False)
             body = await resp.text()
             cookies = resp.headers.getall("Set-Cookie", [])
-            check(resp.status == 503 and "Location" not in resp.headers and not any(c.startswith(f"{auth.SESSION_COOKIE}=") for c in cookies),
-                  f"{path} with a valid cookie while the database is down is a 503 that keeps the cookie ({resp.status}, {resp.headers.get('Location')})")
-            check("database didn" in body and resp.headers.get("Retry-After") == "30" and resp.headers.get("Cache-Control") == "no-store",
-                  f"{path}'s 503 says the database didn't answer, with Retry-After and no-store")
-            check(resp.headers.get("Content-Security-Policy") == core.SECURITY_HEADERS["Content-Security-Policy"] and "<script" not in body,
-                  f"{path}'s 503 keeps the zero-JS CSP (script-src 'none') and has no script")
+            check(
+                resp.status == 503
+                and "Location" not in resp.headers
+                and not any(c.startswith(f"{auth.SESSION_COOKIE}=") for c in cookies),
+                f"{path} with a valid cookie while the database is down is a 503 that keeps the cookie ({resp.status}, {resp.headers.get('Location')})",
+            )
+            check(
+                "database didn" in body
+                and resp.headers.get("Retry-After") == "30"
+                and resp.headers.get("Cache-Control") == "no-store",
+                f"{path}'s 503 says the database didn't answer, with Retry-After and no-store",
+            )
+            check(
+                resp.headers.get("Content-Security-Policy") == core.SECURITY_HEADERS["Content-Security-Policy"]
+                and "<script" not in body,
+                f"{path}'s 503 keeps the zero-JS CSP (script-src 'none') and has no script",
+            )
         asked = down.db.web_session_user.await_count
         resp = await client3.get("/dashboard", allow_redirects=False)
-        check(resp.status == 302 and resp.headers.get("Location", "").startswith("/login") and down.db.web_session_user.await_count == asked,
-              f"/dashboard without a cookie still goes to /login and the database isn't asked ({resp.status})")
+        check(
+            resp.status == 302
+            and resp.headers.get("Location", "").startswith("/login")
+            and down.db.web_session_user.await_count == asked,
+            f"/dashboard without a cookie still goes to /login and the database isn't asked ({resp.status})",
+        )
 
     # 5. asyncio.CancelledError propagates instead of being swallowed into a 500
     fake_req = types.SimpleNamespace(

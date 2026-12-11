@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_perf_search_panel_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -50,15 +51,20 @@ async def test_analyze_chat_recheck_bounds() -> None:
     cog._search_window = said_total
     progress = types.SimpleNamespace(total=0, found=0)
     await cog._search_member(mock.MagicMock(), 1, coverage, mock.MagicMock(), mock.MagicMock(), [], progress)
-    check(seen_cursors == [1000, 876], f"an empty page with less than a page missing (total a little high) isn't searched again ({seen_cursors})")
+    check(
+        seen_cursors == [1000, 876],
+        f"an empty page with less than a page missing (total a little high) isn't searched again ({seen_cursors})",
+    )
     seen_cursors.clear()
     total_said["n"] = 100
     progress = types.SimpleNamespace(total=0, found=0)
     await cog._search_member(mock.MagicMock(), 1, coverage, mock.MagicMock(), mock.MagicMock(), [], progress)
-    check(seen_cursors == [1000, 876] + [876] * analyze_chat.SEARCH_RECHECKS, f"an empty page with a page or more missing (a spurious gap) is searched again in each recheck pass ({seen_cursors})")
+    check(
+        seen_cursors == [1000, 876] + [876] * analyze_chat.SEARCH_RECHECKS,
+        f"an empty page with a page or more missing (a spurious gap) is searched again in each recheck pass ({seen_cursors})",
+    )
 
     # Even with many short non-empty windows, short_windows is capped at MAX_RECHECK_WINDOWS (15).
-    sweep_cursors: list[list[int]] = []
 
     async def fake_window_many_short(_g, _a, cursor, seen, _t, _c, _s, _k, progress):
         progress.total = 9999
@@ -92,12 +98,23 @@ async def test_analyze_chat_recheck_bounds() -> None:
     cog._search_window = spy_window
     calls = 0
     progress2 = types.SimpleNamespace(total=0, found=0)
-    await cog._search_member(mock.MagicMock(), 1, types.SimpleNamespace(scan_before=100000), mock.MagicMock(), mock.MagicMock(), [], progress2)
+    await cog._search_member(
+        mock.MagicMock(),
+        1,
+        types.SimpleNamespace(scan_before=100000),
+        mock.MagicMock(),
+        mock.MagicMock(),
+        [],
+        progress2,
+    )
     # Sweep 0 visits 100000..99982 (19 non-empty) + 99981 (empty) = 20 calls, recording at most MAX_RECHECK_WINDOWS=15 windows.
     # Each recheck sweep (SEARCH_RECHECKS=2) visits those 15 cursors (new=0 breaks immediately per window) -> 15 calls each (total 50).
     expected_calls = 20 + analyze_chat.MAX_RECHECK_WINDOWS * analyze_chat.SEARCH_RECHECKS
     check(analyze_chat.MAX_RECHECK_WINDOWS == 15, "MAX_RECHECK_WINDOWS == 15")
-    check(len(seen_chain) == expected_calls, f"short_windows capped at MAX_RECHECK_WINDOWS=15 across rechecks (calls={len(seen_chain)})")
+    check(
+        len(seen_chain) == expected_calls,
+        f"short_windows capped at MAX_RECHECK_WINDOWS=15 across rechecks (calls={len(seen_chain)})",
+    )
 
 
 async def test_stats_panel_lock_and_prune() -> None:
@@ -112,7 +129,9 @@ async def test_stats_panel_lock_and_prune() -> None:
     bot = types.SimpleNamespace(
         db=db,
         is_ready=mock.MagicMock(return_value=True),
-        get_guild=mock.MagicMock(side_effect=lambda gid: types.SimpleNamespace(id=gid, unavailable=False, get_channel=lambda _cid: None)),
+        get_guild=mock.MagicMock(
+            side_effect=lambda gid: types.SimpleNamespace(id=gid, unavailable=False, get_channel=lambda _cid: None)
+        ),
         get_channel=mock.MagicMock(return_value=None),
     )
     cog = stats_panel.StatsPanel(bot)
@@ -146,7 +165,10 @@ async def test_stats_panel_lock_and_prune() -> None:
     db.delete_stats_panel_channel.reset_mock()
     bot.is_ready.return_value = False
     res_unready = await stats_panel.StatsPanel.refresh(cog, (1, 99, 999), mock.MagicMock(), b"png")
-    check(res_unready is True and db.delete_stats_panel_channel.await_count == 0, "unready bot does not prune missing channel")
+    check(
+        res_unready is True and db.delete_stats_panel_channel.await_count == 0,
+        "unready bot does not prune missing channel",
+    )
 
     bot.is_ready.return_value = True
     res_ready = await stats_panel.StatsPanel.refresh(cog, (1, 99, 999), mock.MagicMock(), b"png")
@@ -155,9 +177,14 @@ async def test_stats_panel_lock_and_prune() -> None:
 
     # A server Discord has unavailable (an outage) may have no channels loaded at all: its panel is kept.
     db.delete_stats_panel_channel.reset_mock()
-    bot.get_guild.side_effect = lambda gid: types.SimpleNamespace(id=gid, unavailable=True, get_channel=lambda _cid: None)
+    bot.get_guild.side_effect = lambda gid: types.SimpleNamespace(
+        id=gid, unavailable=True, get_channel=lambda _cid: None
+    )
     res_out = await stats_panel.StatsPanel.refresh(cog, (1, 99, 999), mock.MagicMock(), b"png")
-    check(res_out is True and db.delete_stats_panel_channel.await_count == 0, "an unavailable server's panel isn't forgotten")
+    check(
+        res_out is True and db.delete_stats_panel_channel.await_count == 0,
+        "an unavailable server's panel isn't forgotten",
+    )
 
     # 3. on_guild_remove acquires self.lock.
     lock_held_on_remove = False

@@ -53,7 +53,13 @@ def trace_config() -> aiohttp.TraceConfig:
     async def request_end(session: Any, context: Any, params: Any) -> None:
         took = _since(context, "request_started")
         if took >= REQUEST_SLOW:
-            log.warning("A %s request to %s took %.1f s to be answered (status %s)", params.method, route_of(params.url), took, params.response.status)
+            log.warning(
+                "A %s request to %s took %.1f s to be answered (status %s)",
+                params.method,
+                route_of(params.url),
+                took,
+                params.response.status,
+            )
 
     trace.on_dns_resolvehost_start.append(lookup_start)
     trace.on_dns_resolvehost_end.append(lookup_end)

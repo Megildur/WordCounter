@@ -1,6 +1,7 @@
 """Checks Counter.on_message_edit early return and per-guild forget_kept isolation."""
+
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import os
 import sys
 import types
@@ -8,7 +9,6 @@ import types
 sys.path.insert(0, os.getcwd())
 from cogs import counter as C
 from cogs.utils import database as D
-from cogs.utils.mysql import Session, SessionPool
 from cogs.utils.rules import ServerRules
 
 FAILS = []
@@ -30,7 +30,7 @@ def _msg(content="hello world", att_ids=(1,), sticker_ids=(2,), guild_id=10, cha
         author=types.SimpleNamespace(id=author_id, bot=bot),
         webhook_id=None,
         id=999,
-        created_at=datetime.now(timezone.utc),
+        created_at=datetime.now(UTC),
         is_system=lambda: False,
     )
 
@@ -55,7 +55,12 @@ async def test_on_message_edit_early_return() -> None:
             calls["rules"] += 1
             return ServerRules()
 
-    bot = types.SimpleNamespace(db=FakeDB(), user=types.SimpleNamespace(id=999), blacklisted=set(), tree=types.SimpleNamespace(add_command=lambda *a, **k: None))
+    bot = types.SimpleNamespace(
+        db=FakeDB(),
+        user=types.SimpleNamespace(id=999),
+        blacklisted=set(),
+        tree=types.SimpleNamespace(add_command=lambda *a, **k: None),
+    )
     cog = C.Counter(bot)
 
     async def fake_apply(*args, **kwargs):
@@ -72,7 +77,10 @@ async def test_on_message_edit_early_return() -> None:
     # 2. Content edit -> hits tracking & apply.
     after_text = _msg("check https://example.com updated text", att_ids=(1,), sticker_ids=(2,))
     await cog.on_message_edit(before, after_text)
-    check(calls["tracked"] == 1 and calls["coverage"] == 1 and calls["apply"] == 1, f"real text edit still counts delta ({calls})")
+    check(
+        calls["tracked"] == 1 and calls["coverage"] == 1 and calls["apply"] == 1,
+        f"real text edit still counts delta ({calls})",
+    )
 
     # 3. Attachment removal -> hits tracking & apply.
     after_att = _msg("check https://example.com", att_ids=(), sticker_ids=(2,))
@@ -82,7 +90,9 @@ async def test_on_message_edit_early_return() -> None:
     # 4. Sticker swapped for another -> measured again, but the counts are the same, so nothing is written.
     after_stk = _msg("check https://example.com", att_ids=(1,), sticker_ids=(3,))
     await cog.on_message_edit(before, after_stk)
-    check(calls["tracked"] == 3 and calls["apply"] == 2, f"sticker swap is measured but writes no zero change ({calls})")
+    check(
+        calls["tracked"] == 3 and calls["apply"] == 2, f"sticker swap is measured but writes no zero change ({calls})"
+    )
 
     # 5. Sticker removed -> hits tracking & apply.
     after_no_stk = _msg("check https://example.com", att_ids=(1,), sticker_ids=())
@@ -163,12 +173,18 @@ async def test_per_guild_forget_kept() -> None:
     await db.add_watched_channels(1, [11])
     check(1 not in db._config_kept and 1 not in db._keywords_kept, "guild 1 cache evicted on guild 1 write")
     check(2 in db._config_kept and 2 in db._keywords_kept, "guild 2 cache preserved on guild 1 write")
-    check(db._kept_epoch == 0 and db._guild_epochs.get(1) == 1 and db._guild_epochs.get(2, 0) == 0, "only guild 1 epoch bumped once")
+    check(
+        db._kept_epoch == 0 and db._guild_epochs.get(1) == 1 and db._guild_epochs.get(2, 0) == 0,
+        "only guild 1 epoch bumped once",
+    )
 
     # Session._note without kept_scope still invalidates globally.
     async with db.db_session:
         await db.db.execute("DELETE FROM keyword WHERE guild_id = ?", (2,))
-    check(2 not in db._config_kept and 2 not in db._keywords_kept and db._kept_epoch == 1, "unscoped write invalidates all guilds")
+    check(
+        2 not in db._config_kept and 2 not in db._keywords_kept and db._kept_epoch == 1,
+        "unscoped write invalidates all guilds",
+    )
 
 
 def test_kept_caches_are_bounded() -> None:
@@ -180,16 +196,28 @@ def test_kept_caches_are_bounded() -> None:
         # Guild 1 is used again, so guild 2 is now the one used longest ago.
         D._touch(db._config_kept, 1)
         D._keep_bounded(db._config_kept, 4, (1e12, {4}, set()))
-        check(list(db._config_kept) == [3, 1, 4], f"the kept settings hold MAX_KEPT_GUILDS servers and drop the one used longest ago ({list(db._config_kept)})")
+        check(
+            list(db._config_kept) == [3, 1, 4],
+            f"the kept settings hold MAX_KEPT_GUILDS servers and drop the one used longest ago ({list(db._config_kept)})",
+        )
         for guild in (1, 2, 3):
             db.forget_kept(guild)
-        check(db._kept_epoch == 0 and len(db._guild_epochs) == 3, "change counts within the limit leave the shared count alone")
+        check(
+            db._kept_epoch == 0 and len(db._guild_epochs) == 3,
+            "change counts within the limit leave the shared count alone",
+        )
         began = db._epoch_for(1)
         db.forget_kept(1)
         db.forget_kept(4)
-        check(len(db._guild_epochs) == 3 and 2 not in db._guild_epochs and db._kept_epoch == 1, f"a fourth server drops the oldest change count and moves the shared count on ({dict(db._guild_epochs)}, {db._kept_epoch})")
+        check(
+            len(db._guild_epochs) == 3 and 2 not in db._guild_epochs and db._kept_epoch == 1,
+            f"a fourth server drops the oldest change count and moves the shared count on ({dict(db._guild_epochs)}, {db._kept_epoch})",
+        )
         stale = db._epoch_for(2)
-        check(stale != (0, 1) and began != db._epoch_for(1), "a read that began before a dropped server's last change can no longer match its epoch")
+        check(
+            stale != (0, 1) and began != db._epoch_for(1),
+            "a read that began before a dropped server's last change can no longer match its epoch",
+        )
     finally:
         D.MAX_KEPT_GUILDS = saved
 

@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_single_flight_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -10,6 +11,7 @@ import sys
 sys.path.insert(0, os.getcwd())
 from cogs.utils import database as D  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from wc_standin import StandIn, locks  # noqa: E402
 
@@ -60,6 +62,7 @@ def database():
 
     async def connected():
         pass
+
     db.ensure_connected = connected
     return db
 
@@ -70,7 +73,10 @@ async def main():
     await asyncio.sleep(0.01)
     db.db_session.session.gate.set()
     answers = await asyncio.gather(*callers)
-    check(db.db_session.session.reads == 1 and all(a == ({11}, set()) for a in answers), f"50 messages at once read the tracking settings once ({db.db_session.session.reads} reads)")
+    check(
+        db.db_session.session.reads == 1 and all(a == ({11}, set()) for a in answers),
+        f"50 messages at once read the tracking settings once ({db.db_session.session.reads} reads)",
+    )
     check(len({id(a[0]) for a in answers}) == 50, "each caller gets its own copy of the sets")
     check(not db._kept_reads, "nothing is left in flight afterwards")
 
@@ -84,8 +90,14 @@ async def main():
     await asyncio.sleep(0.01)
     db.db_session.session.gate.set()
     await first
-    check((await after)[0] == {11, 12} and db.db_session.session.reads == 2, "a caller after a committed change starts its own read and sees the change")
-    check(5 not in db._config_kept or db._config_kept[5][1] == {11, 12}, "the read that began before the change isn't kept")
+    check(
+        (await after)[0] == {11, 12} and db.db_session.session.reads == 2,
+        "a caller after a committed change starts its own read and sees the change",
+    )
+    check(
+        5 not in db._config_kept or db._config_kept[5][1] == {11, 12},
+        "the read that began before the change isn't kept",
+    )
 
     # A caller that is cancelled doesn't cancel the read the others wait for.
     db = database()
@@ -95,7 +107,10 @@ async def main():
     await asyncio.sleep(0.01)
     first.cancel()
     db.db_session.session.gate.set()
-    check(await second == ["hello"] and db.db_session.session.reads == 1, "the second caller still gets the keywords when the first is cancelled")
+    check(
+        await second == ["hello"] and db.db_session.session.reads == 1,
+        "the second caller still gets the keywords when the first is cancelled",
+    )
 
     # Swear jar state: one build for many messages, and invalidate drops a build that began before a change.
     builds = {"n": 0}
@@ -114,7 +129,10 @@ async def main():
     await asyncio.sleep(0.01)
     gate.set()
     states = await asyncio.gather(*many)
-    check(builds["n"] == 1 and len({id(s) for s in states}) == 1 and 5 in jar.states, f"30 messages at once build the jar state once ({builds['n']} builds)")
+    check(
+        builds["n"] == 1 and len({id(s) for s in states}) == 1 and 5 in jar.states,
+        f"30 messages at once build the jar state once ({builds['n']} builds)",
+    )
     gate.clear()
     jar.states.clear()
     old = asyncio.create_task(jar.state(5))

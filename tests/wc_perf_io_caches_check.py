@@ -5,6 +5,7 @@ and swear regex offloading + star token bounds.
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_perf_io_caches_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -32,6 +33,7 @@ from cogs import swear_jar  # noqa: E402
 from cogs.utils import cards, components, http, swear_filter  # noqa: E402
 from cogs.utils.database import WordCounterDatabase  # noqa: E402
 from web import core, dashboard  # noqa: E402
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from wc_standin import StandIn  # noqa: E402
 
@@ -48,7 +50,9 @@ async def test_server_log_and_http() -> None:
     bot = types.SimpleNamespace(user=types.SimpleNamespace(id=1), guilds=[])
     with tempfile.TemporaryDirectory() as tmp:
         log_path = Path(tmp) / "bot_server_joins.log"
-        with mock.patch.object(Server_log, "daily_log_handler", lambda _name: logging.FileHandler(log_path, encoding="utf-8")):
+        with mock.patch.object(
+            Server_log, "daily_log_handler", lambda _name: logging.FileHandler(log_path, encoding="utf-8")
+        ):
             cog = Server_log.ServerJoinLogger(bot)
             try:
                 check(cog.logger.propagate is False, "ServerJoinLogger sets logger.propagate = False")
@@ -93,8 +97,14 @@ def test_cards_and_help_banners() -> None:
     with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("should not read disk")):
         f1 = help_cog.picture_file(help_cog.HELP_BANNER)
         f2 = help_cog.picture_file(help_cog.AD_POSTER)
-    check(isinstance(f1.fp, io.BytesIO) and f1.filename == help_cog.HELP_BANNER[1], "picture_file serves BytesIO from cache")
-    check(isinstance(f2.fp, io.BytesIO) and f2.filename == help_cog.AD_POSTER[1], "picture_file reuses cached poster bytes")
+    check(
+        isinstance(f1.fp, io.BytesIO) and f1.filename == help_cog.HELP_BANNER[1],
+        "picture_file serves BytesIO from cache",
+    )
+    check(
+        isinstance(f2.fp, io.BytesIO) and f2.filename == help_cog.AD_POSTER[1],
+        "picture_file reuses cached poster bytes",
+    )
 
 
 async def test_components_and_lru_caches() -> None:
@@ -128,7 +138,10 @@ async def test_components_and_lru_caches() -> None:
         # Touch 101 so 102 is LRU, then add 103
         check(components._cached_name(101) == "User101", "touching 101 keeps it MRU")
         await components.display_names(client, guild, [103])
-        check(list(components._fetched_names.keys()) == [101, 103], f"OrderedDict LRU evicts 102 ({list(components._fetched_names.keys())})")
+        check(
+            list(components._fetched_names.keys()) == [101, 103],
+            f"OrderedDict LRU evicts 102 ({list(components._fetched_names.keys())})",
+        )
     finally:
         components.NAME_CACHE_LIMIT = orig_limit
         components._fetched_names.clear()
@@ -150,7 +163,10 @@ async def test_components_and_lru_caches() -> None:
     c2 = types.SimpleNamespace(get_user=lambda _u: None, fetch_user=slow_fetch)
     g2 = types.SimpleNamespace(get_member=lambda _u: None)
     await components.display_names(c2, g2, list(range(200, 210)))
-    check(peak2 <= components.FETCH_CONCURRENCY, f"fetch_user bounded to <={components.FETCH_CONCURRENCY} concurrent (peak={peak2})")
+    check(
+        peak2 <= components.FETCH_CONCURRENCY,
+        f"fetch_user bounded to <={components.FETCH_CONCURRENCY} concurrent (peak={peak2})",
+    )
     components._fetched_names.clear()
 
 
@@ -161,6 +177,7 @@ async def test_web_sessions_dashboard_and_static() -> None:
     db.ensure_connected = mock.AsyncMock()
     db.db_session = StandIn(db, types.SimpleNamespace(execute=mock.AsyncMock(return_value=cursor)))
     from cogs.utils import web_sessions
+
     orig_kept = web_sessions.KEPT_LIMIT
     web_sessions.KEPT_LIMIT = 2
     try:
@@ -168,7 +185,10 @@ async def test_web_sessions_dashboard_and_static() -> None:
         await db.web_session_user("t2")
         await db.web_session_user("t1")  # promote t1
         await db.web_session_user("t3")  # should evict t2
-        check(list(db._web_kept.keys()) == ["t1", "t3"], f"web_session_user uses LRU eviction ({list(db._web_kept.keys())})")
+        check(
+            list(db._web_kept.keys()) == ["t1", "t3"],
+            f"web_session_user uses LRU eviction ({list(db._web_kept.keys())})",
+        )
     finally:
         web_sessions.KEPT_LIMIT = orig_kept
 
@@ -180,8 +200,10 @@ async def test_web_sessions_dashboard_and_static() -> None:
     class MissingGuild:
         id = 777
         chunked = False
+
         def get_member(self, _uid: int):
             return None
+
         async def fetch_member(self, _uid: int):
             raise discord.NotFound(mock.MagicMock(status=404), "gone")
 
@@ -191,7 +213,10 @@ async def test_web_sessions_dashboard_and_static() -> None:
         await dashboard.find_member(mg, 2)
         await dashboard.find_member(mg, 1)  # touch (777, 1)
         await dashboard.find_member(mg, 3)  # evict (777, 2)
-        check(list(dashboard._asked.keys()) == [(777, 1), (777, 3)], f"dashboard._asked uses LRU eviction ({list(dashboard._asked.keys())})")
+        check(
+            list(dashboard._asked.keys()) == [(777, 1), (777, 3)],
+            f"dashboard._asked uses LRU eviction ({list(dashboard._asked.keys())})",
+        )
     finally:
         dashboard.ASKED_LIMIT = orig_asked
         dashboard._asked.clear()
@@ -228,7 +253,10 @@ async def test_swear_filter_and_offload() -> None:
     long_text = "word " * 300 + "fuck"
     with mock.patch.object(asyncio, "to_thread", wraps=asyncio.to_thread) as to_thread_spy:
         long_res = await swear_jar._find_swears(matcher, long_text)
-    check(to_thread_spy.call_count == 1 and long_res == [1], f"_find_swears offloads long messages via asyncio.to_thread ({long_res})")
+    check(
+        to_thread_spy.call_count == 1 and long_res == [1],
+        f"_find_swears offloads long messages via asyncio.to_thread ({long_res})",
+    )
 
 
 async def main() -> None:
@@ -241,13 +269,17 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
     # Run components display_names a second time in a fresh event loop to verify WeakKeyDictionary semaphore binding.
     async def second_loop() -> None:
-        c = types.SimpleNamespace(get_user=lambda _u: None, fetch_user=mock.AsyncMock(return_value=types.SimpleNamespace(display_name="Bob")))
+        c = types.SimpleNamespace(
+            get_user=lambda _u: None, fetch_user=mock.AsyncMock(return_value=types.SimpleNamespace(display_name="Bob"))
+        )
         g = types.SimpleNamespace(get_member=lambda _u: None)
         res = await components.display_names(c, g, [999])
         check(res == {999: "Bob"}, "components._fetch_semaphore binds cleanly to a second event loop")
         components._fetched_names.clear()
+
     asyncio.run(second_loop())
     print(f"Summary: {len(FAILS)} failures")
     if FAILS:

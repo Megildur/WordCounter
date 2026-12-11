@@ -8,11 +8,12 @@ While the database is down the changes pile up, at most ACTIVITY_LIMIT of them (
 """
 
 from __future__ import annotations
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any
+from collections.abc import Mapping
 
 # (table, the values of the table's key columns, in the order the table lists them). A change is an int, or four ints for the monthly table's words, messages, attachments and emojis.
-Key = Tuple[str, Tuple[Any, ...]]
-Taken = Dict[Key, List[Any]]
+Key = tuple[str, tuple[Any, ...]]
+Taken = dict[Key, list[Any]]
 
 
 def _adds(change: Any) -> bool:
@@ -27,7 +28,7 @@ def _plus(first: Any, second: Any) -> Any:
 class ActivityBuffer:
     """The waiting changes. `key_names` says, for each table, the names of its key columns, which `forget` uses to find a person's or a server's rows."""
 
-    def __init__(self, key_names: Mapping[str, Tuple[str, ...]]) -> None:
+    def __init__(self, key_names: Mapping[str, tuple[str, ...]]) -> None:
         self.key_names = key_names
         self.ops: Taken = {}
         self.count = 0
@@ -50,7 +51,7 @@ class ActivityBuffer:
         """Merges each row's neighbouring additions into one change and returns how many changes that saved. Applying additions one by one gives the same counts as applying their sum, because only a subtraction can meet the floor of zero, so subtractions and their order are kept as they are."""
         saved = 0
         for key, changes in self.ops.items():
-            merged: List[Any] = []
+            merged: list[Any] = []
             for change in changes:
                 if merged and _adds(change) and _adds(merged[-1]):
                     merged[-1] = _plus(merged[-1], change)

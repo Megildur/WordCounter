@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_keep_warm_check.py
 """
+
 import asyncio
 import collections
 import os
@@ -87,7 +88,10 @@ async def main():
     pool = Pool(conns)
     marked = []
     answered = await K.ping_idle(pool, marked.append)
-    check(answered == 3 and [c.pings for c in conns] == [1, 1, 1] and pool.freesize == 3 and not pool.used, f"every free connection is pinged once and goes back ({answered}, {[c.pings for c in conns]})")
+    check(
+        answered == 3 and [c.pings for c in conns] == [1, 1, 1] and pool.freesize == 3 and not pool.used,
+        f"every free connection is pinged once and goes back ({answered}, {[c.pings for c in conns]})",
+    )
     check(marked == conns, "each connection that answered is reported, so the next block skips its ping")
 
     # A dead one and a silent one are closed before they go back, so the pool drops them; the live one stays.
@@ -95,7 +99,10 @@ async def main():
     pool = Pool([live, dead, silent])
     with mock.patch.object(K, "PING_TIMEOUT_SECONDS", 0.05):
         answered = await K.ping_idle(pool)
-    check(answered == 1 and dead.closed and silent.closed and not live.closed and list(pool.free) == [live], f"a dead or silent connection is closed and dropped ({answered}, {[c.name for c in pool.free]})")
+    check(
+        answered == 1 and dead.closed and silent.closed and not live.closed and list(pool.free) == [live],
+        f"a dead or silent connection is closed and dropped ({answered}, {[c.name for c in pool.free]})",
+    )
 
     # Only the connections free when the turn began: one taken by a block meanwhile isn't waited for, and none is opened.
     conns = [Connection(n) for n in "xy"]
@@ -112,7 +119,14 @@ async def main():
     await asyncio.sleep(0.01)
     task.cancel()
     result = await asyncio.gather(task, return_exceptions=True)
-    check(isinstance(result[0], asyncio.CancelledError) and mid.closed and mid in pool.released and mid not in pool.free and not pool.used, "a ping cancelled at shutdown closes its connection, gives it back and lets the cancel through")
+    check(
+        isinstance(result[0], asyncio.CancelledError)
+        and mid.closed
+        and mid in pool.released
+        and mid not in pool.free
+        and not pool.used,
+        "a ping cancelled at shutdown closes its connection, gives it back and lets the cancel through",
+    )
 
     # SessionPool.mark_used: a connection keep_warm pinged a moment ago isn't pinged again by the next block, and one marked broken is.
     owner = type("Owner", (), {"pool": None})()
@@ -122,8 +136,14 @@ async def main():
     sessions.mark_used(fresh)
     check(not sessions._needs_ping(fresh, time.monotonic()), "one keep_warm just pinged isn't pinged again")
     sessions._broken.add(fresh)
-    check(sessions._needs_ping(fresh, time.monotonic()), "one whose block ended in a broken-connection error is pinged again")
-    check(not sessions._needs_ping(fresh, time.monotonic()) if sessions.mark_used(fresh) is None else False, "an answered ping clears the broken mark")
+    check(
+        sessions._needs_ping(fresh, time.monotonic()),
+        "one whose block ended in a broken-connection error is pinged again",
+    )
+    check(
+        not sessions._needs_ping(fresh, time.monotonic()) if sessions.mark_used(fresh) is None else False,
+        "an answered ping clears the broken mark",
+    )
 
     # The loop keeps going after an error, and stops once the pool is closing.
     calls = []
@@ -142,13 +162,19 @@ async def main():
         flaky = Flaky()
         task = asyncio.create_task(K.keep_warm(flaky, every=0.01, on_answer=print))
         await asyncio.sleep(0.1)
-        check(len(calls) >= 4 and not task.done() and all(c is print for c in calls), f"the loop keeps pinging after an error and passes on_answer ({len(calls)} turns)")
+        check(
+            len(calls) >= 4 and not task.done() and all(c is print for c in calls),
+            f"the loop keeps pinging after an error and passes on_answer ({len(calls)} turns)",
+        )
         flaky._closing = True
         await asyncio.sleep(0.03)
         check(task.done() and not task.cancelled(), "the loop ends by itself once the pool is closing")
 
     # Its timing stays inside the pool's recycle: a connection used just after a turn waits at most two turns.
-    check(2 * K.EVERY_SECONDS < M.RECYCLE_SECONDS < 180, f"2 x {K.EVERY_SECONDS:.0f} s < recycle {M.RECYCLE_SECONDS} s < 180 s")
+    check(
+        2 * K.EVERY_SECONDS < M.RECYCLE_SECONDS < 180,
+        f"2 x {K.EVERY_SECONDS:.0f} s < recycle {M.RECYCLE_SECONDS} s < 180 s",
+    )
 
     # The database starts it with the pool, once (also when two callers open the pool at the same moment), and stops it before the pool closes.
     made = []
@@ -163,10 +189,15 @@ async def main():
         await asyncio.gather(database.connect_pool(), database.connect_pool())
         keeper = database._keeper
         await database.connect_pool()
-        check(len(made) == 1 and keeper is not None and not keeper.done() and database._keeper is keeper, f"connect_pool opens one pool and starts one keeper, even when asked twice at once ({len(made)} pools)")
+        check(
+            len(made) == 1 and keeper is not None and not keeper.done() and database._keeper is keeper,
+            f"connect_pool opens one pool and starts one keeper, even when asked twice at once ({len(made)} pools)",
+        )
         with mock.patch.object(database, "flush_activity", mock.AsyncMock()):
             await database.close()
-        check(keeper.done() and database._keeper is None and made[0].closed, "close stops the keeper and closes the pool")
+        check(
+            keeper.done() and database._keeper is None and made[0].closed, "close stops the keeper and closes the pool"
+        )
 
     print(f"\n{len(FAILS)} failed")
     return 1 if FAILS else 0

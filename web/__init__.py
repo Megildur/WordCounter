@@ -9,7 +9,7 @@ import logging
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from cogs.utils.config import SITE_URL, WEB_HOST, WEB_PORT
-from web import auth, dashboard, health, pages, rules_pages, swearjar
+from web import auth, banner, dashboard, health, pages, rules_pages, swearjar
 from web.core import load_templates, origin_status, site_middleware, static_file
 
 log = logging.getLogger("web")
@@ -19,13 +19,17 @@ WEB_SHUTDOWN_SECONDS = 5.0
 
 class ErrorAccessLogger(AbstractAccessLogger):
     """Logs only responses with a 5xx status, so the log isn't filled by every page view."""
+
     def log(self, request, response, time) -> None:
         if response.status >= 500:
-            self.logger.warning("%s %s returned %s in %.0f ms", request.method, request.path, response.status, time * 1000)
+            self.logger.warning(
+                "%s %s returned %s in %.0f ms", request.method, request.path, response.status, time * 1000
+            )
 
 
 class ProbeFilter(logging.Filter):
     """Cleans up aiohttp's own server log. It drops the "Pause on PRI/Upgrade" error, so scanner requests that trigger it aren't logged as errors, and it takes the visitor's address out of lines like "Error handling request from <address>", because the Privacy Policy says the log doesn't record who visited."""
+
     def filter(self, record: logging.LogRecord) -> bool:
         error = record.exc_info[1] if record.exc_info else None
         if "Pause on PRI/Upgrade" in str(error):
@@ -44,6 +48,7 @@ def create_app(bot) -> web.Application:
     app.router.add_routes(dashboard.routes)
     app.router.add_routes(swearjar.routes)
     app.router.add_routes(rules_pages.routes)
+    app.router.add_routes(banner.routes)
     health.install(app)
     return app
 

@@ -16,7 +16,10 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, AsyncGenerator, Callable, Coroutine, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, Union
+from typing import (
+    Any,
+)
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
 import aiohttp
 import discord
 from discord import app_commands
@@ -78,7 +81,7 @@ PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15
 
 # Errors treated as temporary. Forbidden and NotFound are HTTPException subclasses too, so code that handles both catches those first.
-NETWORK_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
+NETWORK_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
 HISTORY_CHANNEL_TYPES = (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)
 # Forum channels have no messages of their own, only posts (threads), so they are searched for threads and never read directly.
 TRACKABLE_TYPES = (*HISTORY_CHANNEL_TYPES, discord.ForumChannel)
@@ -95,7 +98,7 @@ COUNTED_MESSAGE_TYPES = frozenset(
     )
 )
 
-HistoryChannel = Union[discord.TextChannel, discord.VoiceChannel, discord.StageChannel, discord.Thread]
+HistoryChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.Thread
 
 
 RUN_KIND_LABEL = {
@@ -112,11 +115,13 @@ RUN_COMMAND = {
 
 class SearchUnavailable(Exception):
     """Message search can't be used for this server: it was rejected, kept failing, or its index isn't ready. `run_member` then reads channel history instead."""
+
     pass
 
 
 class AnalysisCancelled(Exception):
     """The run's rows are gone from the database, because the server's data was reset while it ran. A checkpoint or the final write raises it to stop the crawl."""
+
     pass
 
 
@@ -138,7 +143,7 @@ def mention_list(channel_ids: Iterable[int]) -> str:
     return text
 
 
-def can_read(channel: Union[discord.abc.GuildChannel, discord.Thread], me: discord.Member) -> bool:
+def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
     """Returns whether the bot can read the channel's history: View Channel and Read Message History, plus Connect for voice and stage channels."""
     try:
         perms = channel.permissions_for(me)
@@ -152,17 +157,28 @@ def can_read(channel: Union[discord.abc.GuildChannel, discord.Thread], me: disco
 
 class Tally:
     """Running counts for one member's messages. `monthly` is keyed by (channel_id, year, month) and holds [words, messages, attachments, emojis], and `monthly_keywords` by (channel_id, keyword, year, month). `daily` (channel_id, day) and `daily_keywords` (channel_id, keyword, day) hold the same for the messages recent enough for the daily tables. `activity` is what the database saves."""
-    __slots__ = ("words", "messages", "attachments", "emojis", "keywords", "monthly", "monthly_keywords", "daily", "daily_keywords")
+
+    __slots__ = (
+        "words",
+        "messages",
+        "attachments",
+        "emojis",
+        "keywords",
+        "monthly",
+        "monthly_keywords",
+        "daily",
+        "daily_keywords",
+    )
 
     def __init__(self) -> None:
         self.words = self.messages = self.attachments = self.emojis = 0
-        self.keywords: Dict[str, int] = defaultdict(int)
-        self.monthly: Dict[Tuple[int, int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
-        self.monthly_keywords: Dict[Tuple[int, str, int, int], int] = defaultdict(int)
-        self.daily: Dict[Tuple[int, int], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
-        self.daily_keywords: Dict[Tuple[int, str, int], int] = defaultdict(int)
+        self.keywords: dict[str, int] = defaultdict(int)
+        self.monthly: dict[tuple[int, int, int], list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+        self.monthly_keywords: dict[tuple[int, str, int, int], int] = defaultdict(int)
+        self.daily: dict[tuple[int, int], list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+        self.daily_keywords: dict[tuple[int, str, int], int] = defaultdict(int)
 
-    def add(self, channel_id: int, created_at: datetime, stats: MessageStats, day: Optional[int] = None) -> None:
+    def add(self, channel_id: int, created_at: datetime, stats: MessageStats, day: int | None = None) -> None:
         """Counts one message. `day` (YYYYMMDD in the server's time zone, ChannelScope.day_of) also counts it in the daily breakdown; None leaves it to the months."""
         if stats == NOTHING:
             return
@@ -191,10 +207,17 @@ class Tally:
         return bool(self.messages or self.words or self.attachments or self.emojis or self.keywords)
 
     @property
-    def activity(self) -> Tuple[Dict[Tuple[int, int, int], List[int]], Dict[Tuple[int, str, int, int], int], Dict[Tuple[int, int], List[int]], Dict[Tuple[int, str, int], int]]:
+    def activity(
+        self,
+    ) -> tuple[
+        dict[tuple[int, int, int], list[int]],
+        dict[tuple[int, str, int, int], int],
+        dict[tuple[int, int], list[int]],
+        dict[tuple[int, str, int], int],
+    ]:
         return self.monthly, self.monthly_keywords, self.daily, self.daily_keywords
 
-    def totals(self) -> Dict[str, Any]:
+    def totals(self) -> dict[str, Any]:
         return {
             "messages": self.messages,
             "words": self.words,
@@ -225,7 +248,7 @@ class Tally:
             self.daily_keywords[key] += count
 
     @classmethod
-    def from_totals(cls, data: Dict[str, Any]) -> Tally:
+    def from_totals(cls, data: dict[str, Any]) -> Tally:
         tally = cls()
         for name in ("messages", "words", "attachments", "emojis"):
             setattr(tally, name, int(data.get(name, 0)))
@@ -253,15 +276,16 @@ class LiveCoverage:
 
     `scan_before` is where a crawl starts reading, working back in time. It is the command's moment, or an earlier one when live counting has been on since then, because newer messages were counted live.
     """
+
     def __init__(
         self,
-        periods: List[Tuple[int, Optional[int]]],
-        resets: Dict[Tuple[int, int], int],
+        periods: list[tuple[int, int | None]],
+        resets: dict[tuple[int, int], int],
         command_cutoff: int,
     ) -> None:
         self.periods = periods
         self.resets = resets
-        self._reset_before: Dict[Tuple[int, int], int] = {}
+        self._reset_before: dict[tuple[int, int], int] = {}
         open_starts = [start for start, end in periods if end is None]
         self.tracking_since = min(open_starts) if open_starts else None
         if self.tracking_since is None:
@@ -295,6 +319,7 @@ class LiveCoverage:
 @dataclass
 class Progress:
     """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary."""
+
     started: float = field(default_factory=time.monotonic)
     note: str = ""
     found: int = 0
@@ -303,9 +328,9 @@ class Progress:
     channels_done: int = 0
     channels_total: int = 0
     read: int = 0
-    active: Set[int] = field(default_factory=set)
-    unreadable: List[int] = field(default_factory=list)
-    failed: List[int] = field(default_factory=list)
+    active: set[int] = field(default_factory=set)
+    unreadable: list[int] = field(default_factory=list)
+    failed: list[int] = field(default_factory=list)
     used_history: bool = False
 
     @property
@@ -315,12 +340,13 @@ class Progress:
 
 class ChannelScope:
     """Decides which channels count and which channel a message is credited to, where a thread counts toward its parent. With `jar_rules` it adds the swear jar's channel rules on top of the tracking settings."""
+
     def __init__(
         self,
         guild: discord.Guild,
-        watched: Set[int],
-        ignored: Set[int],
-        jar_rules: Optional[Dict[int, str]] = None,
+        watched: set[int],
+        ignored: set[int],
+        jar_rules: dict[int, str] | None = None,
         skip_age_restricted: bool = False,
     ) -> None:
         self.guild = guild
@@ -328,14 +354,14 @@ class ChannelScope:
         self.ignored = ignored
         self.jar_rules = jar_rules
         self.skip_age_restricted = skip_age_restricted
-        self.thread_parents: Dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
-        self._resolved: Dict[int, Optional[int]] = {}
+        self.thread_parents: dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
+        self._resolved: dict[int, int | None] = {}
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
         # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
         self.daily_from = discord.utils.utcnow() - timedelta(days=DAILY_KEEP_DAYS)
 
-    def day_of(self, created_at: datetime) -> Optional[int]:
+    def day_of(self, created_at: datetime) -> int | None:
         """The day a past message is counted under in the daily tables, in the server's time zone, or None when it is older than they keep."""
         if created_at < self.daily_from:
             return None
@@ -347,20 +373,28 @@ class ChannelScope:
         place = Place(place.channel_id, place.related, place.kind, True, True)
         return self.rules.measure(content, files, stickers, place, author) or NOTHING
 
-    def check(self, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> Tuple[bool, int]:
+    def check(self, channel: discord.abc.GuildChannel | discord.Thread) -> tuple[bool, int]:
         if self.jar_rules is not None:
             return self.check_jar(channel)
         return check_channel_with_config(self.guild, channel, self.watched, self.ignored)
 
-    def learn_threads(self, threads: Iterable[Dict[str, Any]]) -> None:
+    def learn_threads(self, threads: Iterable[dict[str, Any]]) -> None:
         for thread in threads:
             if thread.get("id") and thread.get("parent_id"):
                 self.thread_parents[int(thread["id"])] = int(thread["parent_id"])
 
-    def check_jar(self, channel: Union[discord.abc.GuildChannel, discord.Thread]) -> Tuple[bool, int]:
-        return jar_checks(self.guild, channel, self.watched, self.ignored, self.jar_rules, self.skip_age_restricted, self.thread_parents)
+    def check_jar(self, channel: discord.abc.GuildChannel | discord.Thread) -> tuple[bool, int]:
+        return jar_checks(
+            self.guild,
+            channel,
+            self.watched,
+            self.ignored,
+            self.jar_rules,
+            self.skip_age_restricted,
+            self.thread_parents,
+        )
 
-    async def resolve(self, channel_id: int) -> Optional[int]:
+    async def resolve(self, channel_id: int) -> int | None:
         """Returns the channel a search hit is credited to, or None when it isn't tracked. Answers are cached, since a search returns many hits from the same channel."""
         if channel_id in self._resolved:
             return self._resolved[channel_id]
@@ -381,23 +415,24 @@ class ChannelScope:
 
 class StatusMessage:
     """The message that shows progress, saved with the run so a restart can edit the same one. `show` edits the message and falls back to the interaction's original response. After a restart only the message is known, so `interaction` is None."""
+
     def __init__(
         self,
-        message: Optional[Union[discord.Message, discord.PartialMessage]],
-        interaction: Optional[discord.Interaction] = None,
+        message: discord.Message | discord.PartialMessage | None,
+        interaction: discord.Interaction | None = None,
     ) -> None:
         self.message = message
         self.interaction = interaction
 
     @property
-    def ids(self) -> Tuple[Optional[int], Optional[int]]:
+    def ids(self) -> tuple[int | None, int | None]:
         if self.message is None:
             return None, None
         return self.message.channel.id, self.message.id
 
     async def show(self, view: discord.ui.LayoutView) -> None:
         """Edits the status message. An HTTP error from the edit is logged, not raised, so a deleted message can't stop an analysis."""
-        error: Optional[Exception] = None
+        error: Exception | None = None
         if self.message is not None:
             try:
                 await self.message.edit(view=view)
@@ -416,7 +451,8 @@ class StatusMessage:
 
 class WithoutForgotten(Mapping):
     """A read-only view of `counts` that leaves out the IDs in `forgotten` at the moment it is read, which for a database write is after it holds the flush lock, which a deletion holds too. A write that was already waiting when the owner deleted someone's data then finds that ID gone."""
-    def __init__(self, counts: Mapping[int, Any], forgotten: Set[int]) -> None:
+
+    def __init__(self, counts: Mapping[int, Any], forgotten: set[int]) -> None:
         self.counts, self.forgotten = counts, forgotten
 
     def __getitem__(self, user_id: int) -> Any:
@@ -434,30 +470,31 @@ class CrawlRun:
 
     `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`, and `restore` undoes that when the write failed before it could be saved. `cursors` maps channel_id to the oldest message read so far in channels still being read, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
     """
-    def __init__(self, guild_id: int, record: Dict[str, Any], coverage: LiveCoverage, forgotten: Set[int]) -> None:
+
+    def __init__(self, guild_id: int, record: dict[str, Any], coverage: LiveCoverage, forgotten: set[int]) -> None:
         state = json.loads(record["totals"] or "{}")
         self.guild_id = guild_id
         self.forgotten = forgotten
         self.kind: str = record["kind"]
-        self.authors: Set[int] = record["members"]
+        self.authors: set[int] = record["members"]
         self.scan_before: int = record["cutoff"]
         self.coverage = coverage
-        self.tallies: Dict[int, Tally] = {}
+        self.tallies: dict[int, Tally] = {}
         self.totals = Tally.from_totals(state)
-        self.credited: Set[int] = set(state.get("credited", []))
-        self.cursors: Dict[int, int] = {
+        self.credited: set[int] = set(state.get("credited", []))
+        self.cursors: dict[int, int] = {
             cid: before for cid, (before, status) in record["channels"].items() if status == "reading" and before
         }
-        self.finished: Dict[int, str] = {
+        self.finished: dict[int, str] = {
             cid: status for cid, (_, status) in record["channels"].items() if status != "reading"
         }
-        self.matcher: Optional[SwearMatcher] = None
-        self.swears: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        self.matcher: SwearMatcher | None = None
+        self.swears: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self.swear_total = int(state.get("swears", 0))
-        self.swear_members: Set[int] = set(state.get("swear_members", []))
+        self.swear_members: set[int] = set(state.get("swear_members", []))
         # What the last flush and flush_swears handed over, with the totals from before them, until `restore` puts them back.
-        self._unsaved: Optional[Tuple[Dict[int, Tally], Tally, Set[int]]] = None
-        self._unsaved_swears: Optional[Tuple[Dict[int, Dict[int, int]], int, Set[int]]] = None
+        self._unsaved: tuple[dict[int, Tally], Tally, set[int]] | None = None
+        self._unsaved_swears: tuple[dict[int, dict[int, int]], int, set[int]] | None = None
 
     @property
     def counts_swears(self) -> bool:
@@ -469,7 +506,7 @@ class CrawlRun:
             # A message counts at most MAX_FINED_PER_MESSAGE swears, the same cap the live swear jar uses.
             self.swears[user_id][channel_id] += min(len(found), MAX_FINED_PER_MESSAGE)
 
-    def flush_swears(self) -> Dict[int, Dict[int, int]]:
+    def flush_swears(self) -> dict[int, dict[int, int]]:
         flushed, self.swears = self.swears, defaultdict(lambda: defaultdict(int))
         self._unsaved_swears = (flushed, self.swear_total, set(self.swear_members))
         for user_id, channels in flushed.items():
@@ -477,7 +514,7 @@ class CrawlRun:
             self.swear_members.add(user_id)
         return {user_id: dict(channels) for user_id, channels in flushed.items()}
 
-    def live_swears(self) -> Tuple[int, int]:
+    def live_swears(self) -> tuple[int, int]:
         pending = {user_id: sum(channels.values()) for user_id, channels in self.swears.items()}
         return self.swear_total + sum(pending.values()), len(self.swear_members | set(pending))
 
@@ -487,7 +524,7 @@ class CrawlRun:
             tally = self.tallies[user_id] = Tally()
         return tally
 
-    def flush(self) -> Dict[int, Any]:
+    def flush(self) -> dict[int, Any]:
         """Hands over the counts not saved yet as {user_id: activity} and folds them into `totals`, so `state()` taken afterwards includes them. Members with no counted message are left out."""
         flushed, self.tallies = self.tallies, {}
         self._unsaved = (flushed, self.totals, set(self.credited))
@@ -517,24 +554,27 @@ class CrawlRun:
 
     def state(self) -> str:
         """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, so a change to these names or this format must change it too."""
-        return json.dumps({
-            **self.totals.totals(),
-            "credited": sorted(self.credited - self.forgotten),
-            "swears": self.swear_total,
-            "swear_members": sorted(self.swear_members - self.forgotten),
-        })
+        return json.dumps(
+            {
+                **self.totals.totals(),
+                "credited": sorted(self.credited - self.forgotten),
+                "swears": self.swear_total,
+                "swear_members": sorted(self.swear_members - self.forgotten),
+            }
+        )
 
 
 class AnalyzeConfirmView(AuthorOnlyView):
     """The Start and Cancel card shown before an analysis. Start hands over to the cog's `run_swears`, `run_member` or `run_server`, and that card is then edited into the progress card."""
+
     def __init__(
         self,
         cog: AnalyzeChat,
         author_id: int,
-        keywords: List[str],
+        keywords: list[str],
         coverage: LiveCoverage,
         *,
-        target: Optional[discord.Member] = None,
+        target: discord.Member | None = None,
         pending: int = 0,
         already_done: int = 0,
         swears: bool = False,
@@ -548,7 +588,7 @@ class AnalyzeConfirmView(AuthorOnlyView):
         self.cog = cog
         self.target = target
         self.swears = swears
-        self.message: Optional[discord.Message] = None
+        self.message: discord.Message | None = None
 
         if keywords:
             keyword_text = ", ".join(code_span(k) for k in keywords[:LIST_LIMIT])
@@ -650,6 +690,7 @@ class AnalyzeConfirmView(AuthorOnlyView):
 
 def tracked(method):
     """Registers the task that runs an analysis in `self._tasks` for the whole call, so `cog_unload` can cancel it even while it is still loading members or saving the run. A call made after the cog was unloaded is refused by cancelling it."""
+
     @functools.wraps(method)
     async def wrapper(self, *args, **kwargs):
         if self._closed:
@@ -663,6 +704,7 @@ def tracked(method):
         finally:
             if added:
                 self._tasks.discard(task)
+
     return wrapper
 
 
@@ -677,9 +719,9 @@ class AnalyzeChat(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         # Servers with an analysis running in this process, whether it is searching or reading history. Other cogs read it through server_settings.analysis_state.
-        self.running_guilds: Set[int] = set()
+        self.running_guilds: set[int] = set()
         # IDs whose stored data the owner deleted, or who were banned, while an analysis was running. Only kept until the last running analysis ends (`_finished`), because a later one starts from the database, where they are gone.
-        self.forgotten: Set[int] = set()
+        self.forgotten: set[int] = set()
         # Search requests from every server go through one lock and one clock, so they stay SEARCH_INTERVAL apart.
         self.search_lock = asyncio.Lock()
         self.last_search = 0.0
@@ -687,7 +729,7 @@ class AnalyzeChat(commands.Cog):
         # on_ready can fire again after a reconnect, and start-up must only run once.
         self._started_up = False
         # References to background tasks, because asyncio only keeps weak ones and could drop a task mid-run.
-        self._tasks: Set[asyncio.Task] = set()
+        self._tasks: set[asyncio.Task] = set()
         self._closed = False
 
     async def cog_load(self) -> None:
@@ -725,7 +767,13 @@ class AnalyzeChat(commands.Cog):
                 await self._start_up_once()
                 return
             except Exception as error:
-                log.warning("AnalyzeChat start-up failed (%s: %s); trying again in %.0f s", type(error).__name__, error, wait, exc_info=wait == STARTUP_RETRY_SECONDS)
+                log.warning(
+                    "AnalyzeChat start-up failed (%s: %s); trying again in %.0f s",
+                    type(error).__name__,
+                    error,
+                    wait,
+                    exc_info=wait == STARTUP_RETRY_SECONDS,
+                )
                 await asyncio.sleep(wait)
                 wait = min(wait * 2, STARTUP_RETRY_MAX_SECONDS)
 
@@ -793,7 +841,7 @@ class AnalyzeChat(commands.Cog):
         finally:
             self._finished(guild.id)
 
-    async def _blocked_reason(self, interaction: discord.Interaction) -> Optional[str]:
+    async def _blocked_reason(self, interaction: discord.Interaction) -> str | None:
         """Returns why the command can't run (not a manager, tracking is off, or an analysis is already running), or None when it can."""
         reason = manager_check_error(interaction)
         if reason:
@@ -821,7 +869,7 @@ class AnalyzeChat(commands.Cog):
         return await interaction.original_response()
 
     @tracked
-    async def _resume_interrupted(self, interaction: discord.Interaction, expected_kind: Optional[str] = None) -> bool:
+    async def _resume_interrupted(self, interaction: discord.Interaction, expected_kind: str | None = None) -> bool:
         """Every command calls this after its checks and before starting a run. When a run was interrupted in this server it is continued here if it matches `expected_kind`, or explained without starting a conflicting run."""
         if not self._reserve(interaction.guild.id):
             await private_followup(
@@ -864,20 +912,20 @@ class AnalyzeChat(commands.Cog):
             if not resumed:
                 self._finished(interaction.guild.id)
 
-    async def _pending_members(self, guild: discord.Guild) -> Tuple[List[discord.Member], int]:
+    async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
         """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
         if not guild.chunked:
             try:
                 await guild.chunk()
-            except (discord.ClientException, asyncio.TimeoutError) as error:
+            except (TimeoutError, discord.ClientException) as error:
                 log.warning("Could not load the member list for guild %s: %s", guild.id, error)
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
         humans = [member for member in guild.members if not member.bot and member.id not in self.bot.blacklisted]
         pending = [member for member in humans if member.id not in analyzed]
         return pending, len(humans) - len(pending)
 
-    async def _load_scope(self, guild: discord.Guild) -> Tuple[ChannelScope, List[str]]:
+    async def _load_scope(self, guild: discord.Guild) -> tuple[ChannelScope, list[str]]:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
         scope = ChannelScope(guild, watched, ignored)
         scope.rules = await self.bot.db.get_rules(guild.id)
@@ -896,8 +944,9 @@ class AnalyzeChat(commands.Cog):
     @contextlib.asynccontextmanager
     async def _live_status(
         self, status: StatusMessage, render: Callable[[], discord.ui.LayoutView]
-    ) -> AsyncGenerator[None, None]:
+    ) -> AsyncGenerator[None]:
         """Edits the progress message every PROGRESS_INTERVAL seconds while the block runs. `render` builds a fresh view each time. The refresh task is stopped however the block ends."""
+
         async def refresh() -> None:
             while True:
                 await status.show(render())
@@ -911,7 +960,7 @@ class AnalyzeChat(commands.Cog):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
-    async def _search(self, guild_id: int, author_id: int, before: int, progress: Progress) -> Dict[str, Any]:
+    async def _search(self, guild_id: int, author_id: int, before: int, progress: Progress) -> dict[str, Any]:
         """Asks Discord's message search for one page of a member's messages older than the snowflake `before`, newest first, and returns the response. It raises SearchUnavailable when the request is rejected, keeps failing, or the search index isn't ready."""
         # discord.py has no method for searching a server's messages, so the request is made by hand through its HTTP client.
         route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=guild_id)
@@ -965,10 +1014,10 @@ class AnalyzeChat(commands.Cog):
             await asyncio.sleep(delay)
 
     @staticmethod
-    def _author_hits(data: Dict[str, Any], author_id: int, before: int) -> Dict[int, Dict[str, Any]]:
+    def _author_hits(data: dict[str, Any], author_id: int, before: int) -> dict[int, dict[str, Any]]:
         """Returns {message_id: payload} for the real hits in a search response that were written by `author_id` and are older than `before`."""
         author = str(author_id)
-        hits: Dict[int, Dict[str, Any]] = {}
+        hits: dict[int, dict[str, Any]] = {}
         # Each group can hold context messages around a hit, and those are marked hit False.
         for group in data.get("messages") or []:
             for payload in group:
@@ -984,13 +1033,13 @@ class AnalyzeChat(commands.Cog):
         guild: discord.Guild,
         author_id: int,
         before: int,
-        seen: Set[int],
+        seen: set[int],
         tally: Tally,
         coverage: LiveCoverage,
         scope: ChannelScope,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
-    ) -> Tuple[Dict[int, Dict[str, Any]], int]:
+    ) -> tuple[dict[int, dict[str, Any]], int]:
         """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
         if author_id in self.forgotten or self._guild_blocked(guild.id):
             raise AnalysisCancelled()
@@ -1030,14 +1079,14 @@ class AnalyzeChat(commands.Cog):
         coverage: LiveCoverage,
         tally: Tally,
         scope: ChannelScope,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
     ) -> None:
         """Counts one member's past messages with search, paging back from `coverage.scan_before`. A page that comes back short while the search's total says more exist is searched again, up to SEARCH_RECHECKS more passes and MAX_RECHECK_WINDOWS per sweep. An empty page is searched again only when at least a page's worth is missing: a spurious empty page partway back leaves that much uncounted, while a total that is merely a little high would cost two more searches for nothing."""
-        seen: Set[int] = set()
+        seen: set[int] = set()
         starts = [coverage.scan_before]
         for sweep in range(1 + SEARCH_RECHECKS):
-            short_windows: List[int] = []
+            short_windows: list[int] = []
             for cursor in starts:
                 while True:
                     hits, new = await self._search_window(
@@ -1045,7 +1094,12 @@ class AnalyzeChat(commands.Cog):
                     )
                     # Remember where this window started, capping recheck breadth.
                     missing = progress.total - len(seen)
-                    if len(hits) < SEARCH_PAGE_SIZE and missing > 0 and (hits or missing >= SEARCH_PAGE_SIZE) and len(short_windows) < MAX_RECHECK_WINDOWS:
+                    if (
+                        len(hits) < SEARCH_PAGE_SIZE
+                        and missing > 0
+                        and (hits or missing >= SEARCH_PAGE_SIZE)
+                        and len(short_windows) < MAX_RECHECK_WINDOWS
+                    ):
                         short_windows.append(cursor)
                     # In a recheck pass a window stops as soon as a page brings nothing new.
                     if not hits or (sweep and not new):
@@ -1055,13 +1109,15 @@ class AnalyzeChat(commands.Cog):
                 return
             starts = short_windows
 
-    async def _crawl_targets(self, guild: discord.Guild, scope: ChannelScope, progress: Progress) -> List[HistoryChannel]:
+    async def _crawl_targets(
+        self, guild: discord.Guild, scope: ChannelScope, progress: Progress
+    ) -> list[HistoryChannel]:
         """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`."""
         me = guild.me
         if me is None:
             return []
-        targets: List[HistoryChannel] = []
-        parents: List[Union[discord.TextChannel, discord.ForumChannel]] = []
+        targets: list[HistoryChannel] = []
+        parents: list[discord.TextChannel | discord.ForumChannel] = []
         for channel in guild.channels:
             if not isinstance(channel, TRACKABLE_TYPES) or not scope.check(channel)[0]:
                 continue
@@ -1074,14 +1130,14 @@ class AnalyzeChat(commands.Cog):
                 parents.append(channel)
 
         # The cache only has threads the bot has seen, so ask Discord for the active ones too. Archived threads are listed per channel below.
-        threads: Dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
+        threads: dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
         try:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
         except DISCORD_REST_ERRORS as error:
             log.warning("Could not list active threads in guild %s: %s", guild.id, error)
 
         for parent in parents:
-            listings: List[Dict[str, bool]] = [{}]
+            listings: list[dict[str, bool]] = [{}]
             if isinstance(parent, discord.TextChannel):
                 # Private archived threads are only all listed with Manage Threads. Without it Discord lists the ones the bot has joined.
                 listings.append({"private": True, "joined": not parent.permissions_for(me).manage_threads})
@@ -1099,7 +1155,7 @@ class AnalyzeChat(commands.Cog):
         self,
         channel: HistoryChannel,
         run: CrawlRun,
-        keywords: List[str],
+        keywords: list[str],
         scope: ChannelScope,
         progress: Progress,
     ) -> None:
@@ -1107,13 +1163,13 @@ class AnalyzeChat(commands.Cog):
         # Threads are credited to their parent channel.
         effective_id = scope.check(channel)[1]
         before: discord.abc.Snowflake = discord.Object(id=run.cursors.get(channel.id, run.scan_before))
-        outcome: Optional[str] = None
+        outcome: str | None = None
         async with self.crawl_slots:
             progress.active.add(channel.id)
             try:
                 attempt = 0
                 wait = CRAWL_RETRY_SECONDS
-                failing_since: Optional[float] = None
+                failing_since: float | None = None
                 while True:
                     attempt += 1
                     started_from = before.id
@@ -1127,7 +1183,11 @@ class AnalyzeChat(commands.Cog):
                             if author_id in self.bot.blacklisted or author_id in self.forgotten:
                                 continue
                             if run.counts_swears:
-                                if not message.author.bot and not message.is_system() and run.coverage.counts(0, effective_id, message.id):
+                                if (
+                                    not message.author.bot
+                                    and not message.is_system()
+                                    and run.coverage.counts(0, effective_id, message.id)
+                                ):
                                     run.add_swears(author_id, effective_id, message.content)
                                 continue
                             # Only the members this run is analyzing are counted. Anyone analyzed earlier isn't in `authors`, so they aren't counted twice.
@@ -1137,11 +1197,19 @@ class AnalyzeChat(commands.Cog):
                                 or not run.coverage.counts(author_id, effective_id, message.id)
                             ):
                                 continue
-                            stats = scope.measure(message.content, len(message.attachments), len(message.stickers), message.channel.id, author_of(message.author, message.webhook_id is not None))
-                            run.tally(author_id).add(effective_id, message.created_at, stats, scope.day_of(message.created_at))
+                            stats = scope.measure(
+                                message.content,
+                                len(message.attachments),
+                                len(message.stickers),
+                                message.channel.id,
+                                author_of(message.author, message.webhook_id is not None),
+                            )
+                            run.tally(author_id).add(
+                                effective_id, message.created_at, stats, scope.day_of(message.created_at)
+                            )
                         outcome = "done"
                         return
-                    except (discord.Forbidden, discord.NotFound):
+                    except discord.Forbidden, discord.NotFound:
                         # Access was lost or the channel was deleted during the run. It isn't retried.
                         outcome = "unreadable"
                         progress.unreadable.append(channel.id)
@@ -1152,13 +1220,26 @@ class AnalyzeChat(commands.Cog):
                             # Messages were read before this failure, so the clock and the wait start again.
                             failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
                         failing_since = now if failing_since is None else failing_since
-                        transient = not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
+                        transient = (
+                            not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
+                        )
                         if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if transient else attempt >= CRAWL_ATTEMPTS:
-                            log.warning("Reading channel %s failed; giving up on it after %.0f s (%s)", channel.id, now - failing_since, error)
+                            log.warning(
+                                "Reading channel %s failed; giving up on it after %.0f s (%s)",
+                                channel.id,
+                                now - failing_since,
+                                error,
+                            )
                             outcome = "failed"
                             progress.failed.append(channel.id)
                             return
-                        log.warning("Reading channel %s failed (attempt %s): %s; trying again in %.0f s", channel.id, attempt, error, wait)
+                        log.warning(
+                            "Reading channel %s failed (attempt %s): %s; trying again in %.0f s",
+                            channel.id,
+                            attempt,
+                            error,
+                            wait,
+                        )
                         await asyncio.sleep(wait)
                         wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
             finally:
@@ -1185,7 +1266,13 @@ class AnalyzeChat(commands.Cog):
         swears = WithoutForgotten(run.flush_swears(), self.forgotten)
         try:
             saved = await self.bot.db.checkpoint_analysis_run(
-                run.guild_id, results, dict(run.cursors), dict(run.finished), progress.read, run.state, swears,
+                run.guild_id,
+                results,
+                dict(run.cursors),
+                dict(run.finished),
+                progress.read,
+                run.state,
+                swears,
                 should_skip=lambda: self._guild_blocked(run.guild_id),
             )
         except Exception as error:
@@ -1204,14 +1291,16 @@ class AnalyzeChat(commands.Cog):
                 # The checkpoint is saved; the matcher that was read before keeps counting until the next one.
                 if not resilience.is_transient_error(error):
                     raise
-                resilience.tracker("database").record_failure(error, "reloading the swear words of an /analyze_chat run")
+                resilience.tracker("database").record_failure(
+                    error, "reloading the swear words of an /analyze_chat run"
+                )
 
     async def _crawl(
         self,
         guild: discord.Guild,
         run: CrawlRun,
         scope: ChannelScope,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
     ) -> None:
         """Reads every target channel and thread in parallel and saves a checkpoint every CHECKPOINT_INTERVAL seconds until they are all done. The caller makes the final write."""
@@ -1228,8 +1317,7 @@ class AnalyzeChat(commands.Cog):
         progress.channels_done = len(targets) - len(remaining)
 
         tasks = [
-            asyncio.create_task(self._crawl_channel(channel, run, keywords, scope, progress))
-            for channel in remaining
+            asyncio.create_task(self._crawl_channel(channel, run, keywords, scope, progress)) for channel in remaining
         ]
         crawl = asyncio.gather(*tasks)
         try:
@@ -1252,13 +1340,13 @@ class AnalyzeChat(commands.Cog):
         self,
         guild: discord.Guild,
         kind: str,
-        authors: Set[int],
+        authors: set[int],
         totals: Tally,
         credited: int,
         progress: Progress,
-        swears: Optional[Tuple[int, int]] = None,
+        swears: tuple[int, int] | None = None,
     ) -> discord.ui.LayoutView:
-        lines: List[str] = []
+        lines: list[str] = []
         thumbnail = None
         if kind == "member":
             member_id = next(iter(authors))
@@ -1298,12 +1386,12 @@ class AnalyzeChat(commands.Cog):
         self,
         guild: discord.Guild,
         kind: str,
-        authors: Set[int],
+        authors: set[int],
         totals: Tally,
         credited: int,
-        keywords: List[str],
+        keywords: list[str],
         progress: Progress,
-        swears: Optional[Tuple[int, int]] = None,
+        swears: tuple[int, int] | None = None,
     ) -> discord.ui.LayoutView:
         thumbnail = None
         if swears is not None:
@@ -1315,29 +1403,39 @@ class AnalyzeChat(commands.Cog):
             thumbnail = member.display_avatar.url if member else None
             description = f"<@{member_id}> is now marked as analyzed."
         else:
-            description = f"{len(authors):,} members are now marked as analyzed. {credited:,} of them had past messages."
+            description = (
+                f"{len(authors):,} members are now marked as analyzed. {credited:,} of them had past messages."
+            )
 
         if swears is None:
             fields = [("Added", activity_line(totals.words, totals.messages, totals.attachments, totals.emojis))]
         if keywords and swears is None:
             fields.append(("Keywords", keyword_summary((k, totals.keywords.get(k, 0)) for k in keywords)))
         if progress.used_history:
-            fields.append(("Read", f"{progress.read:,} messages across {progress.channels_total:,} channels and threads"))
+            fields.append(
+                ("Read", f"{progress.read:,} messages across {progress.channels_total:,} channels and threads")
+            )
         if progress.unreadable:
-            fields.append((
-                "Couldn't read",
-                f"{mention_list(progress.unreadable)}\n-# The bot needs View Channel and Read Message History there, plus Connect for voice channels.",
-            ))
+            fields.append(
+                (
+                    "Couldn't read",
+                    f"{mention_list(progress.unreadable)}\n-# The bot needs View Channel and Read Message History there, plus Connect for voice channels.",
+                )
+            )
         if progress.failed:
-            fields.append((
-                "Stopped early",
-                f"{mention_list(progress.failed)}\n-# Discord kept returning errors for these, so some of their messages may be missing.",
-            ))
+            fields.append(
+                (
+                    "Stopped early",
+                    f"{mention_list(progress.failed)}\n-# Discord kept returning errors for these, so some of their messages may be missing.",
+                )
+            )
         if not progress.used_history and progress.found < progress.total:
-            fields.append((
-                "Not returned by Discord",
-                f"Search listed {progress.total:,} messages but returned {progress.found:,}. The gap is usually messages deleted during the run or in channels the bot can't see.",
-            ))
+            fields.append(
+                (
+                    "Not returned by Discord",
+                    f"Search listed {progress.total:,} messages but returned {progress.found:,}. The gap is usually messages deleted during the run or in channels the bot can't see.",
+                )
+            )
         return create_v2_view(
             "Past swears added" if swears is not None else "Past messages added",
             description,
@@ -1382,7 +1480,9 @@ class AnalyzeChat(commands.Cog):
 
             def render() -> discord.ui.LayoutView:
                 swears = run.live_swears() if run.counts_swears else None
-                return self._progress_view(guild, run.kind, run.authors, run.live_totals(), run.credited_count(), progress, swears)
+                return self._progress_view(
+                    guild, run.kind, run.authors, run.live_totals(), run.credited_count(), progress, swears
+                )
 
             async with self._live_status(status, render):
                 await self._crawl(guild, run, scope, keywords, progress)
@@ -1420,11 +1520,16 @@ class AnalyzeChat(commands.Cog):
 
             log.info(
                 "Finished guild %s: read %s messages in %s channels in %s",
-                guild.id, progress.read, progress.channels_total, format_duration(progress.elapsed),
+                guild.id,
+                progress.read,
+                progress.channels_total,
+                format_duration(progress.elapsed),
             )
             swears = (run.swear_total, len(run.swear_members)) if run.counts_swears else None
             await status.show(
-                self._summary_view(guild, run.kind, run.authors, run.totals, len(run.credited), keywords, progress, swears)
+                self._summary_view(
+                    guild, run.kind, run.authors, run.totals, len(run.credited), keywords, progress, swears
+                )
             )
         except AnalysisCancelled:
             await status.show(
@@ -1438,13 +1543,17 @@ class AnalyzeChat(commands.Cog):
             # The run stays saved, so it resumes from its last checkpoint.
             log.exception("Analysis in guild %s failed", guild.id)
             await status.show(
-                error_view("The analysis hit an unexpected error. Everything up to the last checkpoint is saved, and it picks up from there when the bot restarts or you run the command again.")
+                error_view(
+                    "The analysis hit an unexpected error. Everything up to the last checkpoint is saved, and it picks up from there when the bot restarts or you run the command again."
+                )
             )
         finally:
             self._finished(guild.id)
 
     @tracked
-    async def run_member(self, interaction: discord.Interaction, target: discord.Member, *, reserved: bool = False) -> None:
+    async def run_member(
+        self, interaction: discord.Interaction, target: discord.Member, *, reserved: bool = False
+    ) -> None:
         """Counts one member, trying message search first. When search isn't available it saves a run and hands over to the history crawl. With search nothing is written until it finishes."""
         guild = interaction.guild
         status = StatusMessage(interaction.message, interaction)
@@ -1452,15 +1561,25 @@ class AnalyzeChat(commands.Cog):
         # Whether the results were already written, which decides what the error message says.
         saved = False
         if not reserved and not self._reserve(guild.id):
-            await private_followup(interaction, error_view("An analysis is already running in this server. Wait for it to finish."))
+            await private_followup(
+                interaction, error_view("An analysis is already running in this server. Wait for it to finish.")
+            )
             return
         try:
             if self._guild_blocked(guild.id):
-                await status.show(create_v2_view("Analysis stopped", "This server's data was reset while the analysis was running, so it was cancelled.", color=NEUTRAL_COLOR))
+                await status.show(
+                    create_v2_view(
+                        "Analysis stopped",
+                        "This server's data was reset while the analysis was running, so it was cancelled.",
+                        color=NEUTRAL_COLOR,
+                    )
+                )
                 return
             if target.id in self.bot.blacklisted:
                 # Banned after the command was run: nothing is read or saved for them.
-                await status.show(error_view(f"{target.mention} is banned from using WordCounter, so their messages aren't counted."))
+                await status.show(
+                    error_view(f"{target.mention} is banned from using WordCounter, so their messages aren't counted.")
+                )
                 return
             if await self.bot.db.is_user_analyzed(guild.id, target.id):
                 await status.show(error_view(f"{target.mention} has already been analyzed in this server."))
@@ -1479,13 +1598,29 @@ class AnalyzeChat(commands.Cog):
                     await self._search_member(guild, target.id, coverage, tally, scope, keywords, progress)
             except AnalysisCancelled:
                 if target.id in self.forgotten and not self._guild_blocked(guild.id):
-                    await status.show(error_view(f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."))
+                    await status.show(
+                        error_view(
+                            f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."
+                        )
+                    )
                 else:
-                    await status.show(create_v2_view("Analysis stopped", "This server's data was reset while the analysis was running, so it was cancelled.", color=NEUTRAL_COLOR))
+                    await status.show(
+                        create_v2_view(
+                            "Analysis stopped",
+                            "This server's data was reset while the analysis was running, so it was cancelled.",
+                            color=NEUTRAL_COLOR,
+                        )
+                    )
                 return
             except SearchUnavailable as reason:
                 if self._guild_blocked(guild.id):
-                    await status.show(create_v2_view("Analysis stopped", "This server's data was reset while the analysis was running, so it was cancelled.", color=NEUTRAL_COLOR))
+                    await status.show(
+                        create_v2_view(
+                            "Analysis stopped",
+                            "This server's data was reset while the analysis was running, so it was cancelled.",
+                            color=NEUTRAL_COLOR,
+                        )
+                    )
                     return
                 log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
                 # Saving a run first lets the history crawl checkpoint and resume like a server run.
@@ -1494,7 +1629,11 @@ class AnalyzeChat(commands.Cog):
                 return
 
             if target.id in self.forgotten or self._guild_blocked(guild.id):
-                await status.show(error_view(f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."))
+                await status.show(
+                    error_view(
+                        f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."
+                    )
+                )
                 return
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
@@ -1504,7 +1643,13 @@ class AnalyzeChat(commands.Cog):
                 should_skip=lambda: self._guild_blocked(guild.id),
             )
             if not wrote:
-                await status.show(create_v2_view("Analysis stopped", "This server's data was reset while the analysis was running, so it was cancelled.", color=NEUTRAL_COLOR))
+                await status.show(
+                    create_v2_view(
+                        "Analysis stopped",
+                        "This server's data was reset while the analysis was running, so it was cancelled.",
+                        color=NEUTRAL_COLOR,
+                    )
+                )
                 return
             saved = True
             await status.show(
@@ -1515,7 +1660,9 @@ class AnalyzeChat(commands.Cog):
             if saved:
                 message = f"{target.mention}'s past messages were saved, but the summary couldn't be shown. Check `/stats user`."
             else:
-                message = "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
+                message = (
+                    "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
+                )
             await status.show(error_view(message))
         finally:
             self._finished(guild.id)
@@ -1538,7 +1685,9 @@ class AnalyzeChat(commands.Cog):
         guild = interaction.guild
         status = StatusMessage(interaction.message, interaction)
         if not reserved and not self._reserve(guild.id):
-            await private_followup(interaction, error_view("An analysis is already running in this server. Wait for it to finish."))
+            await private_followup(
+                interaction, error_view("An analysis is already running in this server. Wait for it to finish.")
+            )
             return
         try:
             try:
@@ -1547,7 +1696,9 @@ class AnalyzeChat(commands.Cog):
                 pending, _ = await self._pending_members(guild)
                 if not pending:
                     await status.show(
-                        create_v2_view("Nothing to do", "Every member here has already been analyzed.", color=NEUTRAL_COLOR)
+                        create_v2_view(
+                            "Nothing to do", "Every member here has already been analyzed.", color=NEUTRAL_COLOR
+                        )
                     )
                     return
                 if await self._stop_if_blocked(status, guild.id):
@@ -1560,7 +1711,9 @@ class AnalyzeChat(commands.Cog):
             except Exception:
                 log.exception("Server analysis setup in guild %s failed", guild.id)
                 await status.show(
-                    error_view("The analysis stopped because of an unexpected error, so nothing was saved. You can run it again.")
+                    error_view(
+                        "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
+                    )
                 )
                 return
             await self._run_crawl(guild, status)
@@ -1572,7 +1725,9 @@ class AnalyzeChat(commands.Cog):
         guild = interaction.guild
         status = StatusMessage(interaction.message, interaction)
         if not reserved and not self._reserve(guild.id):
-            await private_followup(interaction, error_view("An analysis is already running in this server. Wait for it to finish."))
+            await private_followup(
+                interaction, error_view("An analysis is already running in this server. Wait for it to finish.")
+            )
             return
         try:
             try:
@@ -1587,7 +1742,9 @@ class AnalyzeChat(commands.Cog):
             except Exception:
                 log.exception("Swears analysis setup in guild %s failed", guild.id)
                 await status.show(
-                    error_view("The analysis stopped because of an unexpected error, so nothing was saved. You can run it again.")
+                    error_view(
+                        "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
+                    )
                 )
                 return
             await self._run_crawl(guild, status)
@@ -1599,12 +1756,8 @@ class AnalyzeChat(commands.Cog):
         description="Add past swears to the Swears leaderboard (nobody is fined)",
         extras={
             "details": "Reads past messages for swears and adds them to the Swears leaderboard. Nobody is fined, and wallets, debts and streaks don't change.",
-            "user_perms": (
-                "Manage Server"
-            ),
-            "bot_perms": (
-                "Read Message History in the channels it counts"
-            ),
+            "user_perms": ("Manage Server"),
+            "bot_perms": ("Read Message History in the channels it counts"),
         },
     )
     async def swears(self, interaction: discord.Interaction) -> None:
@@ -1621,7 +1774,9 @@ class AnalyzeChat(commands.Cog):
         if await self._resume_interrupted(interaction, "swears"):
             return
         coverage = LiveCoverage(
-            await self.bot.db.jar_coverage(interaction.guild.id), {}, discord.utils.time_snowflake(interaction.created_at)
+            await self.bot.db.jar_coverage(interaction.guild.id),
+            {},
+            discord.utils.time_snowflake(interaction.created_at),
         )
         view = AnalyzeConfirmView(self, interaction.user.id, [], coverage, swears=True)
         view.message = await self._send(interaction, view)
@@ -1631,12 +1786,8 @@ class AnalyzeChat(commands.Cog):
         description="Count one member's past messages",
         extras={
             "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server, it reads channel history instead. Messages already counted live are skipped and gaps when tracking was off are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
-            "user_perms": (
-                "Manage Server"
-            ),
-            "bot_perms": (
-                "Read Message History in the channels it counts"
-            ),
+            "user_perms": ("Manage Server"),
+            "bot_perms": ("Read Message History in the channels it counts"),
         },
     )
     @app_commands.describe(target="The member whose past messages to count")
@@ -1669,12 +1820,8 @@ class AnalyzeChat(commands.Cog):
         description="Count every member's past messages",
         extras={
             "details": "Reads every tracked channel, voice chat and thread, active and archived, once, and credits each past message to its author, for every member who hasn't been analyzed yet. Messages already counted live are skipped, so nothing is counted twice. Progress is saved every minute, so if WordCounter restarts mid-run it picks up where it stopped on its own. Channels it can't read are listed at the end so you know what was left out. One analysis runs in a server at a time.",
-            "user_perms": (
-                "Manage Server"
-            ),
-            "bot_perms": (
-                "Read Message History in the channels it counts"
-            ),
+            "user_perms": ("Manage Server"),
+            "bot_perms": ("Read Message History in the channels it counts"),
         },
     )
     async def whole_server(self, interaction: discord.Interaction) -> None:

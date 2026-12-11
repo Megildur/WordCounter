@@ -5,7 +5,7 @@ The home page, command reference, terms, privacy policy, invite and support redi
 
 from __future__ import annotations
 import logging
-from typing import Any, Dict, List
+from typing import Any
 from urllib.parse import parse_qs
 from aiohttp import web
 from discord import AppCommandOptionType, AppCommandType, app_commands
@@ -45,13 +45,20 @@ MODULES = {
     "stats": "Stats",
     "keyword": "Keywords",
     "settings": "Settings",
+    "banner": "Settings",
     "analyze_chat": "Past messages",
     "swearjar": "Swear jar",
     "help": "About WordCounter",
     "ad": "About WordCounter",
     "kept_data": "About WordCounter",
 }
-APP_MODULES = {"Message Stats": "Stats", "User Stats": "Stats", "Keyword Counts": "Stats", "Track a Word": "Keywords", "Swear Jar": "Swear jar"}
+APP_MODULES = {
+    "Message Stats": "Stats",
+    "User Stats": "Stats",
+    "Keyword Counts": "Stats",
+    "Track a Word": "Keywords",
+    "Swear Jar": "Swear jar",
+}
 
 
 def module_key(name: str) -> str:
@@ -67,13 +74,13 @@ def works_anywhere(*items) -> bool:
     return False
 
 
-def extras_of(item) -> Dict[str, str]:
+def extras_of(item) -> dict[str, str]:
     """Returns the 'details', 'user_perms' and 'bot_perms' text the /commands page shows, taken from a command's `extras` and empty when not set."""
     extras = getattr(item, "extras", None) or {}
     return {key: str(extras.get(key) or "") for key in ("details", "user_perms", "bot_perms")}
 
 
-def command_reference(bot) -> Dict[str, List[Dict[str, Any]]]:
+def command_reference(bot) -> dict[str, list[dict[str, Any]]]:
     """Builds the /commands data from the live command tree: slash commands (subcommands included, groups skipped) and the right-click menus. A command is manager-only when it or its root group requires Manage Server."""
     slash = []
     for command in bot.tree.walk_commands():
@@ -82,47 +89,51 @@ def command_reference(bot) -> Dict[str, List[Dict[str, Any]]]:
         root = command.root_parent or command
         permissions = command.default_permissions or root.default_permissions
         module = MODULES.get(root.name, "Other")
-        slash.append({
-            "name": f"/{command.qualified_name}",
-            "description": command.description,
-            "managers_only": bool(permissions and permissions.manage_guild),
-            "reach": "anywhere" if works_anywhere(command, root) else "server",
-            "module": module,
-            "module_key": module_key(module),
-            **extras_of(command),
-            "options": [
-                {
-                    "name": parameter.display_name,
-                    "type": OPTION_TYPES.get(parameter.type, parameter.type.name),
-                    "required": parameter.required,
-                    "description": parameter.description,
-                }
-                for parameter in command.parameters
-            ],
-        })
+        slash.append(
+            {
+                "name": f"/{command.qualified_name}",
+                "description": command.description,
+                "managers_only": bool(permissions and permissions.manage_guild),
+                "reach": "anywhere" if works_anywhere(command, root) else "server",
+                "module": module,
+                "module_key": module_key(module),
+                **extras_of(command),
+                "options": [
+                    {
+                        "name": parameter.display_name,
+                        "type": OPTION_TYPES.get(parameter.type, parameter.type.name),
+                        "required": parameter.required,
+                        "description": parameter.description,
+                    }
+                    for parameter in command.parameters
+                ],
+            }
+        )
     apps = []
     for kind, place in APP_PLACES.items():
         for menu in bot.tree.get_commands(type=kind):
             module = APP_MODULES.get(menu.name, "Other")
-            apps.append({
-                "name": menu.name,
-                "place": place,
-                "description": f"{place}, then Apps > {menu.name}.",
-                "reach": "anywhere" if works_anywhere(menu) else "server",
-                "module": module,
-                "module_key": module_key(module),
-                **extras_of(menu),
-            })
+            apps.append(
+                {
+                    "name": menu.name,
+                    "place": place,
+                    "description": f"{place}, then Apps > {menu.name}.",
+                    "reach": "anywhere" if works_anywhere(menu) else "server",
+                    "module": module,
+                    "module_key": module_key(module),
+                    **extras_of(menu),
+                }
+            )
     return {"slash": sorted(slash, key=lambda item: item["name"]), "apps": apps}
 
 
-def command_filters(request: web.Request, reference: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+def command_filters(request: web.Request, reference: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     """Applies the search, group and "works anywhere" filters from the query string and returns what the template needs, counts included. The filtering happens here on the server, since the page has no JavaScript."""
     everything = reference["slash"] + reference["apps"]
     query = request.query.get("q", "").strip()[:80]
     wanted = request.query.get("module", "")
     anywhere = request.query.get("anywhere") == "1"
-    modules: Dict[str, Dict[str, Any]] = {}
+    modules: dict[str, dict[str, Any]] = {}
     for item in everything:
         entry = modules.setdefault(item["module_key"], {"key": item["module_key"], "name": item["module"], "count": 0})
         entry["count"] += 1
@@ -130,7 +141,7 @@ def command_filters(request: web.Request, reference: Dict[str, List[Dict[str, An
         wanted = ""
     needle = query.casefold()
 
-    def shown(item: Dict[str, Any]) -> bool:
+    def shown(item: dict[str, Any]) -> bool:
         if wanted and item["module_key"] != wanted:
             return False
         if anywhere and item["reach"] != "anywhere":
@@ -218,7 +229,12 @@ async def link_preview_json(request: web.Request) -> web.Response:
     data = link_preview.body(request.match_info["page"])
     if data is None:
         raise web.HTTPNotFound()
-    return web.Response(body=data, content_type="application/json", charset="utf-8", headers={"Cache-Control": "public, max-age=3600", "X-Robots-Tag": "noindex"})
+    return web.Response(
+        body=data,
+        content_type="application/json",
+        charset="utf-8",
+        headers={"Cache-Control": "public, max-age=3600", "X-Robots-Tag": "noindex"},
+    )
 
 
 @routes.get("/robots.txt")
@@ -255,7 +271,13 @@ async def login(request: web.Request) -> web.Response:
     response = redirect(auth.login_url(client_id(request.app["bot"]), state, code_challenge=challenge))
     # SameSite=Lax rather than Strict, so the browser still sends this cookie when Discord redirects back to /callback.
     response.set_cookie(
-        auth.STATE_COOKIE, cookie_val, max_age=auth.STATE_MAX_AGE, httponly=True, samesite="Lax", secure=SECURE_COOKIES, path="/"
+        auth.STATE_COOKIE,
+        cookie_val,
+        max_age=auth.STATE_MAX_AGE,
+        httponly=True,
+        samesite="Lax",
+        secure=SECURE_COOKIES,
+        path="/",
     )
     return response
 
@@ -279,7 +301,9 @@ async def callback(request: web.Request) -> web.Response:
     # The first attempt asks Discord to skip its consent screen. If Discord answers with one of these errors, send them back with the screen shown (keeping STATE_COOKIE intact for the retry).
     if error in auth.CONSENT_ERRORS:
         challenge = auth.pkce_challenge(verifier) if verifier else None
-        return redirect(auth.login_url(client_id(request.app["bot"]), state, prompt="consent", code_challenge=challenge))
+        return redirect(
+            auth.login_url(client_id(request.app["bot"]), state, prompt="consent", code_challenge=challenge)
+        )
     if error == "access_denied":
         return _done(redirect("/?msg=oauth_cancelled"))
     if error or not code or not verifier:

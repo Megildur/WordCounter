@@ -6,10 +6,19 @@ It holds what a clean day pays and the spam limits, the maths for days and weeks
 from __future__ import annotations
 import math
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
 import discord
 from cogs.utils.components import channel_family, check_channel_with_config
-from cogs.utils.swear_filter import DEFAULT_ENTRIES, DEFAULT_KEYS, DEFAULT_LANGUAGE, build_entries, custom_key, default_keys_for, fold
+from cogs.utils.swear_filter import (
+    DEFAULT_ENTRIES,
+    DEFAULT_KEYS,
+    DEFAULT_LANGUAGE,
+    build_entries,
+    custom_key,
+    default_keys_for,
+    fold,
+)
 from cogs.utils.swear_words import EXPLICIT, LANGUAGES, MILD, SLUR
 
 # Messages a member must send, in channels the jar listens in, for a day to count as active and be paid back.
@@ -35,9 +44,9 @@ AMOUNT_LIMIT = 10_000_000
 JAR_OFF_MESSAGE = "The swear jar is off in this server. An admin can turn it on in `/swearjar settings`."
 SPAM_NOTE = "Spamming swears isn't appreciated. More than 3 fined messages in a minute doubles fines for 10 minutes."
 
-Channel = Union[discord.abc.GuildChannel, discord.Thread, int]
-Override = Tuple[str, int, bool]
-ListedWord = Tuple[str, str, str]
+Channel = discord.abc.GuildChannel | discord.Thread | int
+Override = tuple[str, int, bool]
+ListedWord = tuple[str, str, str]
 
 TIER_INPUTS = {"1": MILD, "2": EXPLICIT, "3": SLUR, "mild": MILD, "explicit": EXPLICIT, "slur": SLUR, "slurs": SLUR}
 SHORT_TIER_NAMES = {MILD: "Mild", EXPLICIT: "Explicit", SLUR: "Slurs"}
@@ -66,7 +75,7 @@ def days_to_clear(debt: int, streak: int) -> int:
     return days
 
 
-def utc_day(timestamp: Optional[float] = None) -> int:
+def utc_day(timestamp: float | None = None) -> int:
     """Returns the UTC day number (days since 1970-01-01) of a timestamp, or of now. The jar's days and weeks are all UTC."""
     return int((time.time() if timestamp is None else timestamp) // DAY_SECONDS)
 
@@ -81,7 +90,7 @@ def week_start(day: int) -> float:
     return float((week_index(day) * 7 - 3) * DAY_SECONDS)
 
 
-def prices(settings: Mapping[str, Any]) -> Dict[int, int]:
+def prices(settings: Mapping[str, Any]) -> dict[int, int]:
     return {MILD: settings["tier1"], EXPLICIT: settings["tier2"], SLUR: settings["tier3"]}
 
 
@@ -101,7 +110,7 @@ def unit_label(settings: Mapping[str, Any]) -> str:
     return money(settings, 1)
 
 
-def parse_amount(settings: Mapping[str, Any], text: str) -> Optional[int]:
+def parse_amount(settings: Mapping[str, Any], text: str) -> int | None:
     """Reads a goal amount typed in the server's currency (dollars or tokens) and returns it in whole units, rounded up. Returns None if it isn't a number, is zero or less, or is over AMOUNT_LIMIT units."""
     cleaned = text.strip().replace(",", "").lstrip("$").strip()
     try:
@@ -130,12 +139,12 @@ def is_age_restricted(guild: discord.Guild, channel: Channel) -> bool:
 def jar_checks(
     guild: discord.Guild,
     channel: Channel,
-    watched: Set[int],
-    ignored: Set[int],
+    watched: set[int],
+    ignored: set[int],
     rules: Mapping[int, str],
     skip_age_restricted: bool,
-    thread_parents: Optional[Dict[int, int]] = None,
-) -> Tuple[bool, int]:
+    thread_parents: dict[int, int] | None = None,
+) -> tuple[bool, int]:
     """Returns (listens, channel id): whether the jar listens in a channel, and the id to count it under, which is the parent channel for a thread.
 
     The tracking settings (`watched` and `ignored`) decide first. The jar's own `rules` then add exceptions for the channel, its parent or its category. An "exclude" rule always wins, and so does an age-restricted channel when `skip_age_restricted` is set. An "include" rule listens even where tracking doesn't. `thread_parents` maps thread ids to their parent channel for ids that can't be looked up.
@@ -148,20 +157,20 @@ def jar_checks(
     return tracked or "include" in rules_here, effective_id
 
 
-def parse_tier(text: str) -> Optional[int]:
+def parse_tier(text: str) -> int | None:
     return TIER_INPUTS.get(text.strip().lower())
 
 
-def parse_unit_cents(text: str) -> Optional[int]:
+def parse_unit_cents(text: str) -> int | None:
     """Reads what one unit is worth in dollars and returns it in cents, or None if it isn't a number or is outside 1 to CENTS_LIMIT cents."""
     try:
         cents = round(float(text.strip().lstrip("$")) * 100)
-    except (ValueError, OverflowError):
+    except ValueError, OverflowError:
         return None
     return cents if 1 <= cents <= CENTS_LIMIT else None
 
 
-def _whole_number(text: str) -> Optional[int]:
+def _whole_number(text: str) -> int | None:
     """Returns text as an int when it is only decimal digits, otherwise None. isdigit() would let through characters like a superscript two, which int() rejects."""
     try:
         return int(text) if text.isdecimal() else None
@@ -169,7 +178,7 @@ def _whole_number(text: str) -> Optional[int]:
         return None
 
 
-def parse_tokens(name: str, plural: str, per_unit: str) -> Optional[Dict[str, Any]]:
+def parse_tokens(name: str, plural: str, per_unit: str) -> dict[str, Any] | None:
     """Returns the token settings as jar_settings columns, or None unless both names are filled in and tokens per unit is a whole number from 1 to TOKENS_LIMIT. Names are cut to NAME_LIMIT characters."""
     name, plural, per_unit = name.strip()[:NAME_LIMIT], plural.strip()[:NAME_LIMIT], per_unit.strip()
     count = _whole_number(per_unit)
@@ -178,7 +187,7 @@ def parse_tokens(name: str, plural: str, per_unit: str) -> Optional[Dict[str, An
     return {"token_name": name, "token_plural": plural, "tokens_per_unit": count}
 
 
-def parse_prices(values: Iterable[str]) -> Optional[Dict[str, int]]:
+def parse_prices(values: Iterable[str]) -> dict[str, int] | None:
     """Returns the three tier prices as jar_settings columns, or None unless there are three whole numbers of units from 1 to PRICE_LIMIT."""
     values = [value.strip() for value in values]
     prices = [_whole_number(value) for value in values]
@@ -192,12 +201,10 @@ def shown_word(key: str) -> str:
     return f"*{key[1:]}*" if key.startswith("~") else key.lstrip("=")
 
 
-def moved_words(overrides: Iterable[Override]) -> Dict[str, int]:
+def moved_words(overrides: Iterable[Override]) -> dict[str, int]:
     """Returns {key: tier} for the default words a server has moved to a tier other than their default."""
     return {
-        key: tier
-        for key, tier, gone in overrides
-        if not gone and key in DEFAULT_TIERS and tier != DEFAULT_TIERS[key]
+        key: tier for key, tier, gone in overrides if not gone and key in DEFAULT_TIERS and tier != DEFAULT_TIERS[key]
     }
 
 
@@ -206,7 +213,7 @@ YOURS = "yours"
 WORD_TABS = (*LANGUAGES, YOURS)
 
 
-def word_tab(value: Optional[str]) -> str:
+def word_tab(value: str | None) -> str:
     return value if value in WORD_TABS else next(iter(LANGUAGES))
 
 
@@ -214,7 +221,7 @@ def tab_name(tab: str) -> str:
     return LANGUAGES[tab][0] if tab in LANGUAGES else "Your words"
 
 
-def in_tab(key: str, tab: Optional[str]) -> bool:
+def in_tab(key: str, tab: str | None) -> bool:
     if tab is None:
         return True
     if tab == YOURS:
@@ -222,13 +229,13 @@ def in_tab(key: str, tab: Optional[str]) -> bool:
     return DEFAULT_LANGUAGE.get(key) == tab
 
 
-def listed_words(overrides: Sequence[Override], tab: Optional[str] = None) -> Dict[int, List[ListedWord]]:
+def listed_words(overrides: Sequence[Override], tab: str | None = None) -> dict[int, list[ListedWord]]:
     """Returns a server's words grouped by tier, as (key, word as shown, note).
 
     The note says where a word came from: "yours" for the server's own, "moved from ..." for a default word in another tier, "this spelling only" for a spelling entry, or empty. `tab` limits the list to one language or to the server's own words.
     """
     moved = moved_words(overrides)
-    tiers: Dict[int, List[ListedWord]] = {MILD: [], EXPLICIT: [], SLUR: []}
+    tiers: dict[int, list[ListedWord]] = {MILD: [], EXPLICIT: [], SLUR: []}
     for entry in sorted(build_entries(overrides), key=lambda entry: fold(entry.word)):
         if not in_tab(entry.key, tab):
             continue
@@ -242,7 +249,7 @@ def listed_words(overrides: Sequence[Override], tab: Optional[str] = None) -> Di
     return tiers
 
 
-def removed_words(overrides: Iterable[Override], tab: Optional[str] = None) -> List[ListedWord]:
+def removed_words(overrides: Iterable[Override], tab: str | None = None) -> list[ListedWord]:
     """Returns the default words a server removed, as (key, word as shown, default tier name)."""
     return [
         (key, shown_word(key), SHORT_TIER_NAMES[DEFAULT_TIERS[key]])
@@ -251,27 +258,27 @@ def removed_words(overrides: Iterable[Override], tab: Optional[str] = None) -> L
     ]
 
 
-def tab_counts(overrides: Sequence[Override]) -> Dict[str, int]:
+def tab_counts(overrides: Sequence[Override]) -> dict[str, int]:
     counts = dict.fromkeys(WORD_TABS, 0)
     for entry in build_entries(overrides):
         counts[YOURS if entry.key not in DEFAULT_LANGUAGE else DEFAULT_LANGUAGE[entry.key]] += 1
     return counts
 
 
-def default_counts() -> Dict[str, int]:
+def default_counts() -> dict[str, int]:
     counts = dict.fromkeys(LANGUAGES, 0)
     for entry in DEFAULT_ENTRIES:
         counts[entry.language] += 1
     return counts
 
 
-def key_changes(action: str, keys: Iterable[str], tier: Optional[int]) -> Tuple[List[Override], List[str]]:
+def key_changes(action: str, keys: Iterable[str], tier: int | None) -> tuple[list[Override], list[str]]:
     """Turns a remove, add or tier change on list keys into database changes. Returns (changes, forget).
 
     `changes` are (key, tier, removed) rows to save in jar_words. `forget` are keys whose row should be deleted instead: a server's own word that is being removed, or a default word that is back at its default tier.
     """
-    changes: List[Override] = []
-    forget: List[str] = []
+    changes: list[Override] = []
+    forget: list[str] = []
     for key in keys:
         default = DEFAULT_TIERS.get(key)
         if action == "remove":
@@ -287,15 +294,15 @@ def key_changes(action: str, keys: Iterable[str], tier: Optional[int]) -> Tuple[
 
 
 def word_changes(
-    action: str, words: Iterable[str], tier: Optional[int], overrides: Iterable[Override]
-) -> Tuple[List[Override], List[str], List[str]]:
+    action: str, words: Iterable[str], tier: int | None, overrides: Iterable[Override]
+) -> tuple[list[Override], list[str], list[str]]:
     """Works out what typing `words` into the add, remove or tier form changes.
 
     Returns (changes, forget, skipped). The first two are as in key_changes. `skipped` are the words that couldn't be used: not on the list for remove and tier, or not a word the jar can match for add.
     """
     custom = {key for key, _, gone in overrides if not gone and key not in DEFAULT_KEYS}
-    keys: List[str] = []
-    skipped: List[str] = []
+    keys: list[str] = []
+    skipped: list[str] = []
     for word in words:
         key = custom_key(word)
         found = default_keys_for(word) or ([key] if key and (action == "add" or key in custom) else [])
@@ -307,7 +314,7 @@ def word_changes(
     return changes, forget, skipped
 
 
-def staff_powers(role: discord.Role) -> List[str]:
+def staff_powers(role: discord.Role) -> list[str]:
     """The moderator permissions a role carries (Administrator, Ban Members, Manage Server...), by name. Roles SwearJar gives out must have none."""
     elevated = discord.Permissions.elevated()
     return [
@@ -319,11 +326,11 @@ def staff_powers(role: discord.Role) -> List[str]:
 
 def role_problem(
     guild: discord.Guild,
-    role: Optional[discord.Role],
-    member: Optional[discord.Member] = None,
+    role: discord.Role | None,
+    member: discord.Member | None = None,
     *,
     single_holder: bool = False,
-) -> Optional[str]:
+) -> str | None:
     """Returns why WordCounter shouldn't hand out `role` (or why `member` can't pick it), in words for the person setting it up, or None if allowed."""
     me = guild.me
     if role is None:
@@ -343,5 +350,7 @@ def role_problem(
         if top is None or role >= top:
             return f"{role.mention} is at or above your highest role, so you can't pick it."
     if single_holder and len(getattr(role, "members", ())) > POTTY_ROLE_MAX_HOLDERS:
-        return f"{role.mention} is held by too many members to use as the Potty Mouth role. Pick a dedicated role instead."
+        return (
+            f"{role.mention} is held by too many members to use as the Potty Mouth role. Pick a dedicated role instead."
+        )
     return None

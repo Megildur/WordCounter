@@ -5,13 +5,23 @@ One message with a select to switch between sections, a body that changes with t
 
 from __future__ import annotations
 import asyncio
-from typing import List, Optional, Sequence, Tuple, Union
+from collections.abc import Sequence
 import discord
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, NEUTRAL_COLOR, SELECT_TYPES, AuthorOnlyView, Callback, acknowledge, create_v2_view, fit_container_text, make_button
+from cogs.utils.components import (
+    BRAND_COLOR,
+    NEUTRAL_COLOR,
+    SELECT_TYPES,
+    AuthorOnlyView,
+    Callback,
+    acknowledge,
+    create_v2_view,
+    fit_container_text,
+    make_button,
+)
 
 # (key, label, description) of one section, as shown in the section select.
-Section = Tuple[str, str, str]
+Section = tuple[str, str, str]
 
 
 class SectionMenu(AuthorOnlyView):
@@ -19,6 +29,7 @@ class SectionMenu(AuthorOnlyView):
 
     `build_ui` clears the view and draws the header, an optional status banner, the section select, the active section and the bottom buttons. Handlers change `active_tab`, `pending_confirmation` or `status_banner`, then call `refresh_and_edit`. Only `author_id` can use it.
     """
+
     sections: Sequence[Section] = ()
     title = ""
     closed_hint = ""
@@ -28,9 +39,9 @@ class SectionMenu(AuthorOnlyView):
         self.bot = bot
         self.guild = guild
         self.active_tab = self.sections[0][0]
-        self.pending_confirmation: Optional[str] = None
-        self.status_banner: Optional[Tuple[str, discord.Colour]] = None
-        self.message: Optional[Union[discord.Message, discord.WebhookMessage]] = None
+        self.pending_confirmation: str | None = None
+        self.status_banner: tuple[str, discord.Colour] | None = None
+        self.message: discord.Message | discord.WebhookMessage | None = None
         # Serializes clicks that reload state and rebuild items so two rapid presses can't clear or overwrite each other mid-edit.
         self._update_lock = asyncio.Lock()
 
@@ -57,7 +68,9 @@ class SectionMenu(AuthorOnlyView):
         navigation = discord.ui.Select(
             placeholder="Go to a section",
             options=[
-                discord.SelectOption(label=label, value=value, description=description, default=self.active_tab == value)
+                discord.SelectOption(
+                    label=label, value=value, description=description, default=self.active_tab == value
+                )
                 for value, label, description in self.sections
             ],
         )
@@ -80,8 +93,14 @@ class SectionMenu(AuthorOnlyView):
         self._assign_steady_ids()
 
     def _confirmation(
-        self, container: discord.ui.Container, text: str, confirm_label: str, style: discord.ButtonStyle, on_confirm: Callback,
-        *, more: Sequence[Tuple[str, discord.ButtonStyle, Callback]] = (),
+        self,
+        container: discord.ui.Container,
+        text: str,
+        confirm_label: str,
+        style: discord.ButtonStyle,
+        on_confirm: Callback,
+        *,
+        more: Sequence[tuple[str, discord.ButtonStyle, Callback]] = (),
     ) -> None:
         """Adds a question with a confirm button and a Cancel button, and one more confirm button for each (label, style, callback) in `more`, for a question that asks which of several things to do. Callers return straight after it, so the section's normal buttons stay hidden while the question is open."""
         container.add_item(discord.ui.Separator())
@@ -105,6 +124,7 @@ class SectionMenu(AuthorOnlyView):
 
     def _prompt(self, confirmation: str) -> Callback:
         """Returns a button callback that sets the pending confirmation and redraws, so the section shows that question."""
+
         async def callback(interaction: discord.Interaction) -> None:
             self.pending_confirmation = confirmation
             self.status_banner = None
@@ -121,7 +141,7 @@ class SectionMenu(AuthorOnlyView):
         self.status_banner = ("Cancelled.", NEUTRAL_COLOR)
         await self.refresh_and_edit(interaction)
 
-    def _selected_ids(self, interaction: discord.Interaction) -> List[int]:
+    def _selected_ids(self, interaction: discord.Interaction) -> list[int]:
         """Returns the ids picked in a channel, user or role select, taken from the raw interaction data because the select itself is out of reach of the view's callbacks."""
         return [int(value) for value in interaction.data.get("values", [])]
 

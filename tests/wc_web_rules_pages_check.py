@@ -3,6 +3,7 @@ r"""The website's counting-rule pages and the saving without reloads: the dashbo
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_rules_pages_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -36,10 +37,18 @@ def check(cond: bool, msg: str) -> None:
 
 
 def member(uid: int, manage: bool, name: str):
-    avatar = types.SimpleNamespace(with_size=lambda size: types.SimpleNamespace(url="https://cdn.discordapp.com/embed/avatars/0.png"))
+    avatar = types.SimpleNamespace(
+        with_size=lambda size: types.SimpleNamespace(url="https://cdn.discordapp.com/embed/avatars/0.png")
+    )
     return types.SimpleNamespace(
-        id=uid, name=name, display_name=name.title(), bot=False, roles=[], display_avatar=avatar,
-        guild_permissions=types.SimpleNamespace(manage_guild=manage), is_timed_out=lambda: False,
+        id=uid,
+        name=name,
+        display_name=name.title(),
+        bot=False,
+        roles=[],
+        display_avatar=avatar,
+        guild_permissions=types.SimpleNamespace(manage_guild=manage),
+        is_timed_out=lambda: False,
     )
 
 
@@ -102,14 +111,25 @@ async def main() -> None:
     db.web_servers = lambda uid: []
     guild = Guild()
     bot = types.SimpleNamespace(
-        db=db, guilds=[guild], blacklisted=set(), application_id=123456, user=types.SimpleNamespace(id=123456),
-        get_guild=lambda gid: guild if gid == GID else None, get_user=lambda _: None, get_cog=lambda _: None,
+        db=db,
+        guilds=[guild],
+        blacklisted=set(),
+        application_id=123456,
+        user=types.SimpleNamespace(id=123456),
+        get_guild=lambda gid: guild if gid == GID else None,
+        get_user=lambda _: None,
+        get_cog=lambda _: None,
         tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
     )
     app = wc_web.create_app(bot)
 
     def login_as(uid: int):
-        user = {"id": str(uid), "username": f"u{uid}", "name": f"U{uid}", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
+        user = {
+            "id": str(uid),
+            "username": f"u{uid}",
+            "name": f"U{uid}",
+            "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
+        }
         sid = auth.new_session_id()
         sessions[auth.session_hash(sid)] = uid
         return {**user, "sid": sid}, {"Cookie": f"{auth.SESSION_COOKIE}={auth.sign_session(user, sid)}"}
@@ -117,53 +137,119 @@ async def main() -> None:
     boss, boss_h = login_as(42)
     pleb, pleb_h = login_as(43)
     token = auth.csrf_token(boss)
-    bools = lambda page: [s.name for s in __import__("cogs.utils.rules", fromlist=["SETTINGS"]).SETTINGS if s.kind == "bool" and s.group in __import__("web.rules_pages", fromlist=["PAGES"]).PAGES[page][1]]
+    bools = lambda page: [
+        s.name
+        for s in __import__("cogs.utils.rules", fromlist=["SETTINGS"]).SETTINGS
+        if s.kind == "bool" and s.group in __import__("web.rules_pages", fromlist=["PAGES"]).PAGES[page][1]
+    ]
 
     async def rules():
         return await db.get_rules(GID)
 
     async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
         async def post(path, data, headers=boss_h, as_json=True, csrf=True):
             calm()
             body = [("csrf", token)] if csrf else []
             body += list(data.items()) if isinstance(data, dict) else list(data)
-            return await client.post(path, data=body, headers={**headers, **(JSON if as_json else {})}, allow_redirects=False)
+            return await client.post(
+                path, data=body, headers={**headers, **(JSON if as_json else {})}, allow_redirects=False
+            )
 
         # The script policy, the script file and the sidebar.
         page = await client.get("/dashboard/1/rules/counted", headers=boss_h)
         html = await page.text()
         csp = page.headers.get("Content-Security-Policy", "")
         scripts = re.findall(r"<script\b[^>]*>", html)
-        check(page.status == 200 and "script-src 'self'" in csp and "script-src 'none'" not in csp, "a dashboard page may run the site's own script")
-        check(len(scripts) == 1 and re.fullmatch(r'<script src="/static/js/dashboard\.js\?v=[0-9a-f]{10}" defer>', scripts[0]) is not None, f"exactly one script tag, the site's own file ({scripts})")
+        check(
+            page.status == 200 and "script-src 'self'" in csp and "script-src 'none'" not in csp,
+            "a dashboard page may run the site's own script",
+        )
+        check(
+            len(scripts) == 1
+            and re.fullmatch(r'<script src="/static/js/dashboard\.js\?v=[0-9a-f]{10}" defer>', scripts[0]) is not None,
+            f"exactly one script tag, the site's own file ({scripts})",
+        )
         check(not re.search(r"\son[a-z]+\s*=", html, re.I), "no inline event handlers")
-        check('href="/dashboard/1/rules/counted" aria-current="page"' in html and 'id="side-toggle"' in html, "the sidebar marks the page and has the phone drawer")
+        check(
+            'href="/dashboard/1/rules/counted" aria-current="page"' in html and 'id="side-toggle"' in html,
+            "the sidebar marks the page and has the phone drawer",
+        )
         home = await client.get("/")
-        check("script-src 'none'" in home.headers.get("Content-Security-Policy", ""), "public pages keep script-src 'none'")
+        check(
+            "script-src 'none'" in home.headers.get("Content-Security-Policy", ""),
+            "public pages keep script-src 'none'",
+        )
         missing = await client.get("/dashboard/1/nowhere", headers=boss_h)
-        check(missing.status == 404 and "script-src 'none'" in missing.headers.get("Content-Security-Policy", ""), "dashboard error pages keep script-src 'none'")
+        check(
+            missing.status == 404 and "script-src 'none'" in missing.headers.get("Content-Security-Policy", ""),
+            "dashboard error pages keep script-src 'none'",
+        )
         script = await client.get("/static/js/dashboard.js")
-        check(script.status == 200 and script.headers.get("Content-Type", "").startswith("text/javascript") and script.headers.get("X-Content-Type-Options") == "nosniff", f"the script is served as JavaScript ({script.headers.get('Content-Type')})")
+        check(
+            script.status == 200
+            and script.headers.get("Content-Type", "").startswith("text/javascript")
+            and script.headers.get("X-Content-Type-Options") == "nosniff",
+            f"the script is served as JavaScript ({script.headers.get('Content-Type')})",
+        )
         # Most dashboard forms hold an input named "action" (or could hold "method"), which hides the form's own property of that name, so the script must read attributes.
         source = await script.text()
-        check(not re.search(r"\bform\.(action|method)\b", source), "the script never reads form.action or form.method, which a field of that name hides")
-        check(source.index("await swap(reply.location)") < source.index("setBusy(form, false)"), "the script keeps the form busy until the in-place swap finishes")
-        switch_back = source[source.index("function syncPeopleSwitch"):source.index("document.addEventListener(\"change\"")]
-        check("box.checked = box.defaultChecked" in switch_back and source.count("delete part.dataset.peopleSwitched") == 2, "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch")
-        check('name="people_fresh"' in switch_back and 'marker.remove()' in source, "a switch tells the server its ticks were made after it, and going back or Discard takes that away")
-        submit = source[source.index('document.addEventListener("submit"'):source.index('document.addEventListener("input"')]
-        check("dirtyForms().some((other) => other !== form)" in submit and "askFirst(" in submit and "if (form === except) continue;" in source, "sending one form while another has unsaved changes asks first, since the save redraws the page")
+        check(
+            not re.search(r"\bform\.(action|method)\b", source),
+            "the script never reads form.action or form.method, which a field of that name hides",
+        )
+        check(
+            source.index("await swap(reply.location)") < source.index("setBusy(form, false)"),
+            "the script keeps the form busy until the in-place swap finishes",
+        )
+        switch_back = source[
+            source.index("function syncPeopleSwitch") : source.index('document.addEventListener("change"')
+        ]
+        check(
+            "box.checked = box.defaultChecked" in switch_back
+            and source.count("delete part.dataset.peopleSwitched") == 2,
+            "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch",
+        )
+        check(
+            'name="people_fresh"' in switch_back and "marker.remove()" in source,
+            "a switch tells the server its ticks were made after it, and going back or Discard takes that away",
+        )
+        submit = source[
+            source.index('document.addEventListener("submit"') : source.index('document.addEventListener("input"')
+        ]
+        check(
+            "dirtyForms().some((other) => other !== form)" in submit
+            and "askFirst(" in submit
+            and "if (form === except) continue;" in source,
+            "sending one form while another has unsaved changes asks first, since the save redraws the page",
+        )
 
         # Manage Server and the CSRF token.
-        check((await client.get("/dashboard/1/rules/counted", headers=pleb_h)).status == 403, "a member without Manage Server can't open a rules page")
+        check(
+            (await client.get("/dashboard/1/rules/counted", headers=pleb_h)).status == 403,
+            "a member without Manage Server can't open a rules page",
+        )
         refused = await post("/dashboard/1/rules/counted", {"track_words": "1"}, headers=pleb_h)
         body = await refused.json()
-        check(refused.status == 403 and body["ok"] is False and "Manage Server" in body["message"], "a member without Manage Server gets a JSON refusal")
-        check((await client.get("/dashboard/1/api/settings", headers=pleb_h)).status == 403, "the settings JSON is for managers only")
+        check(
+            refused.status == 403 and body["ok"] is False and "Manage Server" in body["message"],
+            "a member without Manage Server gets a JSON refusal",
+        )
+        check(
+            (await client.get("/dashboard/1/api/settings", headers=pleb_h)).status == 403,
+            "the settings JSON is for managers only",
+        )
         expired = await post("/dashboard/1/rules/counted", {}, csrf=False)
         body = await expired.json()
-        check(body["ok"] is False and "expired" in body["message"] and (await rules()).settings.track_words, "no CSRF token, no change, and the script is told why")
-        header_token = await client.post("/dashboard/1/rules/counted", data=[(n, "1") for n in bools("counted")] + [("min_word_length", "1")], headers={**boss_h, **JSON, "X-CSRF-Token": token})
+        check(
+            body["ok"] is False and "expired" in body["message"] and (await rules()).settings.track_words,
+            "no CSRF token, no change, and the script is told why",
+        )
+        header_token = await client.post(
+            "/dashboard/1/rules/counted",
+            data=[(n, "1") for n in bools("counted")] + [("min_word_length", "1")],
+            headers={**boss_h, **JSON, "X-CSRF-Token": token},
+        )
         check((await header_token.json())["ok"] is True, "the token in X-CSRF-Token is accepted")
 
         # What's counted: a switch off, the rest on.
@@ -171,103 +257,271 @@ async def main() -> None:
         saved = await post("/dashboard/1/rules/counted", on + [("min_word_length", "3")])
         body = await saved.json()
         settings = (await rules()).settings
-        check(body == {"ok": True, "message": "Settings saved.", "errors": {}, "location": "/dashboard/1/rules/counted", "navigate": False}, f"a save answers JSON with where to redraw ({body})")
-        check(not settings.track_words and settings.track_messages and settings.min_word_length == 3, "the unticked switch is off and the rest saved")
+        check(
+            body
+            == {
+                "ok": True,
+                "message": "Settings saved.",
+                "errors": {},
+                "location": "/dashboard/1/rules/counted",
+                "navigate": False,
+            },
+            f"a save answers JSON with where to redraw ({body})",
+        )
+        check(
+            not settings.track_words and settings.track_messages and settings.min_word_length == 3,
+            "the unticked switch is off and the rest saved",
+        )
         bad = await post("/dashboard/1/rules/counted", on + [("min_word_length", "99")])
         body = await bad.json()
-        check(bad.status == 422 and set(body["errors"]) == {"min_word_length"} and "between 1 and 20" in body["errors"]["min_word_length"], "a bad number comes back by its field")
+        check(
+            bad.status == 422
+            and set(body["errors"]) == {"min_word_length"}
+            and "between 1 and 20" in body["errors"]["min_word_length"],
+            "a bad number comes back by its field",
+        )
         check((await rules()).settings.min_word_length == 3, "and nothing was saved")
         plain = await post("/dashboard/1/rules/counted", on + [("min_word_length", "99")], as_json=False)
         text = await plain.text()
-        check(plain.status == 400 and "between 1 and 20" in text and 'value="99"' in text and "aria-invalid" in text, "without the script the page comes back with the problem and what was typed")
+        check(
+            plain.status == 400 and "between 1 and 20" in text and 'value="99"' in text and "aria-invalid" in text,
+            "without the script the page comes back with the problem and what was typed",
+        )
         plain = await post("/dashboard/1/rules/counted", on + [("min_word_length", "2")], as_json=False)
-        check(plain.status == 302 and plain.headers["Location"] == "/dashboard/1/rules/counted?msg=counting_saved", "without the script a save redirects with its message")
+        check(
+            plain.status == 302 and plain.headers["Location"] == "/dashboard/1/rules/counted?msg=counting_saved",
+            "without the script a save redirects with its message",
+        )
 
         # Who & where: roles and members.
         who = [(name, "1") for name in bools("who")] + [("ignore_prefixes", "! ?")]
         wrong = await post("/dashboard/1/rules/who", who + [("ignored_role", "999"), ("add_users", "nobody")])
         body = await wrong.json()
-        check(set(body["errors"]) == {"ignored_role", "add_users"}, f"an unknown role and an unknown member are both named ({body['errors']})")
-        bad_id_html = await post("/dashboard/1/rules/who", who + [("ignored_user", "not-an-id"), ("ignored_user", "43"), ("add_users", "nobody")], as_json=False)
-        check(bad_id_html.status == 400 and "Couldn&#39;t find nobody" in await bad_id_html.text(), "non-numeric ignored_user values on a no-script error re-render return 400 cleanly without crashing")
+        check(
+            set(body["errors"]) == {"ignored_role", "add_users"},
+            f"an unknown role and an unknown member are both named ({body['errors']})",
+        )
+        bad_id_html = await post(
+            "/dashboard/1/rules/who",
+            who + [("ignored_user", "not-an-id"), ("ignored_user", "43"), ("add_users", "nobody")],
+            as_json=False,
+        )
+        check(
+            bad_id_html.status == 400 and "Couldn&#39;t find nobody" in await bad_id_html.text(),
+            "non-numeric ignored_user values on a no-script error re-render return 400 cleanly without crashing",
+        )
         for typed_id in ("1234567890123456²", "99999999999999999999", "<@1234567890123456²>"):
             odd = await post("/dashboard/1/rules/who", who + [("add_users", typed_id)])
-            check(odd.status == 422 and "add_users" in (await odd.json())["errors"], f"a typed member {typed_id!r} that isn't an ID that fits the database is named as not found, not a server error")
+            check(
+                odd.status == 422 and "add_users" in (await odd.json())["errors"],
+                f"a typed member {typed_id!r} that isn't an ID that fits the database is named as not found, not a server error",
+            )
         odd_lookup = await client.get("/dashboard/1/count?member=1234567890123456%C2%B2", headers=boss_h)
-        check(odd_lookup.status == 200 and "find that member" in await odd_lookup.text(), "the count lookup explains a member typed with a superscript digit instead of failing")
-        fine = await post("/dashboard/1/rules/who", who + [("ignored_role", "301"), ("add_users", "spammer, 123456789012345678")])
+        check(
+            odd_lookup.status == 200 and "find that member" in await odd_lookup.text(),
+            "the count lookup explains a member typed with a superscript digit instead of failing",
+        )
+        fine = await post(
+            "/dashboard/1/rules/who", who + [("ignored_role", "301"), ("add_users", "spammer, 123456789012345678")]
+        )
         settings = (await rules()).settings
-        check((await fine.json())["ok"] and settings.ignored_roles == {301} and settings.ignored_users == {44, 123456789012345678} and settings.ignore_prefixes == "! ?", "roles, members by name and by ID, and prefixes save")
+        check(
+            (await fine.json())["ok"]
+            and settings.ignored_roles == {301}
+            and settings.ignored_users == {44, 123456789012345678}
+            and settings.ignore_prefixes == "! ?",
+            "roles, members by name and by ID, and prefixes save",
+        )
         page = await (await client.get("/dashboard/1/rules/who", headers=boss_h)).text()
-        check('name="ignored_user" value="44" checked' in page and "Spammer" in page, "ignored members are listed by name, ticked")
+        check(
+            'name="ignored_user" value="44" checked' in page and "Spammer" in page,
+            "ignored members are listed by name, ticked",
+        )
         check("like <code>! ? .</code>)" in page, "help written for Discord shows its `code` as code on the web")
-        kept = await post("/dashboard/1/rules/who", who + [("ignored_role", "301"), ("ignored_user", "123456789012345678")])
-        check((await kept.json())["ok"] and (await rules()).settings.ignored_users == {123456789012345678}, "unticking a member stops ignoring them")
-        too_many = await post("/dashboard/1/rules/who", who + [("add_users", ", ".join(str(10**17 + n) for n in range(26)))])
-        check("at most 25" in (await too_many.json())["errors"].get("add_users", ""), "at most 25 members, as in Discord")
+        kept = await post(
+            "/dashboard/1/rules/who", who + [("ignored_role", "301"), ("ignored_user", "123456789012345678")]
+        )
+        check(
+            (await kept.json())["ok"] and (await rules()).settings.ignored_users == {123456789012345678},
+            "unticking a member stops ignoring them",
+        )
+        too_many = await post(
+            "/dashboard/1/rules/who", who + [("add_users", ", ".join(str(10**17 + n) for n in range(26)))]
+        )
+        check(
+            "at most 25" in (await too_many.json())["errors"].get("add_users", ""), "at most 25 members, as in Discord"
+        )
 
         # Replies & display: a time zone and command channels.
-        display = [("default_timeframe", "7d"), ("utc_offset", "330"), ("private_replies", "1"), ("contribute_global", "1")]
+        display = [
+            ("default_timeframe", "7d"),
+            ("utc_offset", "330"),
+            ("private_replies", "1"),
+            ("contribute_global", "1"),
+        ]
         bad_channel = await post("/dashboard/1/rules/display", display + [("command_channel", "555")])
         check("command_channel" in (await bad_channel.json())["errors"], "a channel from elsewhere is refused")
         good = await post("/dashboard/1/rules/display", display + [("command_channel", "102")])
         settings = (await rules()).settings
-        check((await good.json())["ok"] and settings.utc_offset == 330 and settings.command_channels == {102} and settings.default_timeframe == "7d" and settings.private_replies and not settings.include_left, "time zone, command channel and switches save")
+        check(
+            (await good.json())["ok"]
+            and settings.utc_offset == 330
+            and settings.command_channels == {102}
+            and settings.default_timeframe == "7d"
+            and settings.private_replies
+            and not settings.include_left,
+            "time zone, command channel and switches save",
+        )
         page = await (await client.get("/dashboard/1/rules/display", headers=boss_h)).text()
         check('<option value="330" selected>UTC+5:30</option>' in page, "the time zone shows as UTC+5:30")
 
         # The keyword rule builder.
         added = await post("/dashboard/1/keywords", {"action": "add", "keywords": "bruh, gg"})
         body = await added.json()
-        check(body["ok"] and body["location"] == "/dashboard/1/keywords?keyword=bruh#rule", f"adding keywords opens the first one's rule ({body['location']})")
+        check(
+            body["ok"] and body["location"] == "/dashboard/1/keywords?keyword=bruh#rule",
+            f"adding keywords opens the first one's rule ({body['location']})",
+        )
         again = await post("/dashboard/1/keywords", {"action": "add", "keywords": "BRUH"})
         check((await again.json())["ok"] is False, "a keyword already tracked in any case isn't added twice")
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()
-        check('id="rule"' in page and 'value="word" checked' in page and "data-show-when" in page, "the rule builder shows the keyword's rule")
-        base = {"action": "rule", "keyword": "bruh", "match_mode": "word", "channel_mode": "only", "people_mode": "everyone", "alert_mode": "milestone", "alert_step": "50", "alert_cooldown": "60", "alert_reaction": "", "alert_channel": ""}
+        check(
+            'id="rule"' in page and 'value="word" checked' in page and "data-show-when" in page,
+            "the rule builder shows the keyword's rule",
+        )
+        base = {
+            "action": "rule",
+            "keyword": "bruh",
+            "match_mode": "word",
+            "channel_mode": "only",
+            "people_mode": "everyone",
+            "alert_mode": "milestone",
+            "alert_step": "50",
+            "alert_cooldown": "60",
+            "alert_reaction": "",
+            "alert_channel": "",
+        }
         nothing = await post("/dashboard/1/keywords", base)
         body = await nothing.json()
-        check(nothing.status == 422 and "at least one channel" in body["message"] and (await rules()).keyword("bruh").channel_mode == "server", "Only with no channels is refused and nothing changes")
+        check(
+            nothing.status == 422
+            and "at least one channel" in body["message"]
+            and (await rules()).keyword("bruh").channel_mode == "server",
+            "Only with no channels is refused and nothing changes",
+        )
         bad_step = await post("/dashboard/1/keywords", {**base, "alert_step": "0"})
         check("alert_step" in (await bad_step.json())["errors"], "a milestone of 0 is refused by its field")
-        rule_ok = await post("/dashboard/1/keywords", list({**base, "case_sensitive": "1", "alert_channel": "101"}.items()) + [("channel", "200"), ("channel", "101")])
+        rule_ok = await post(
+            "/dashboard/1/keywords",
+            list({**base, "case_sensitive": "1", "alert_channel": "101"}.items())
+            + [("channel", "200"), ("channel", "101")],
+        )
         bruh = (await rules()).keyword("bruh")
-        check((await rule_ok.json())["location"] == "/dashboard/1/keywords?keyword=bruh#rule" and bruh.channel_mode == "only" and bruh.channels == {200, 101} and bruh.case_sensitive and bruh.alert_mode == "milestone" and bruh.alert_step == 50 and bruh.alert_channel_id == 101, "a rule with a category and a channel saves")
+        check(
+            (await rule_ok.json())["location"] == "/dashboard/1/keywords?keyword=bruh#rule"
+            and bruh.channel_mode == "only"
+            and bruh.channels == {200, 101}
+            and bruh.case_sensitive
+            and bruh.alert_mode == "milestone"
+            and bruh.alert_step == 50
+            and bruh.alert_channel_id == 101,
+            "a rule with a category and a channel saves",
+        )
         page = await (await client.get("/dashboard/1/keywords", headers=boss_h)).text()
         check("only 2 channel(s)" in page and "milestone every 50" in page, "the list shows each rule's badges")
-        people = await post("/dashboard/1/keywords", list({**base, "channel_mode": "server", "people_mode": "only", "add_users": "pleb"}.items()) + [("role", "302")])
+        people = await post(
+            "/dashboard/1/keywords",
+            list({**base, "channel_mode": "server", "people_mode": "only", "add_users": "pleb"}.items())
+            + [("role", "302")],
+        )
         bruh = (await rules()).keyword("bruh")
-        check((await people.json())["ok"] and bruh.people_mode == "only" and bruh.roles == {302} and bruh.users == {43}, "people picked by role and by name save")
+        check(
+            (await people.json())["ok"] and bruh.people_mode == "only" and bruh.roles == {302} and bruh.users == {43},
+            "people picked by role and by name save",
+        )
         # Switching from ignore to only on the dashboard drops carried-over excluded members (both JSON and no-script HTML), and switching to everyone clears them.
-        ignored = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"})
+        ignored = await post(
+            "/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"}
+        )
         bruh = (await rules()).keyword("bruh")
-        check((await ignored.json())["ok"] and bruh.people_mode == "ignore" and bruh.users == {43} and not bruh.roles, "switching only to ignore with a new member clears carried-over roles and members")
+        check(
+            (await ignored.json())["ok"] and bruh.people_mode == "ignore" and bruh.users == {43} and not bruh.roles,
+            "switching only to ignore with a new member clears carried-over roles and members",
+        )
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()
-        check('data-saved-people-mode="ignore"' in page and "data-people-cleared" in page, "the keyword editor marks the saved people mode and its clear notice")
-        carry = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "only", "user": "43"})
+        check(
+            'data-saved-people-mode="ignore"' in page and "data-people-cleared" in page,
+            "the keyword editor marks the saved people mode and its clear notice",
+        )
+        carry = await post(
+            "/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "only", "user": "43"}
+        )
         carry_body = await carry.json()
         bruh = (await rules()).keyword("bruh")
-        check(carry.status == 422 and "add_users" in carry_body["errors"] and bruh.people_mode == "ignore" and bruh.users == {43}, "switching ignore to only with only the carried-over excluded member is refused")
-        noscript_carry = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "only", "user": "43"}, as_json=False)
+        check(
+            carry.status == 422
+            and "add_users" in carry_body["errors"]
+            and bruh.people_mode == "ignore"
+            and bruh.users == {43},
+            "switching ignore to only with only the carried-over excluded member is refused",
+        )
+        noscript_carry = await post(
+            "/dashboard/1/keywords",
+            {**base, "channel_mode": "server", "people_mode": "only", "user": "43"},
+            as_json=False,
+        )
         noscript_html = await noscript_carry.text()
-        check(noscript_carry.status == 400 and 'name="user" value="43"' not in noscript_html, "and the no-script error page drops the carried-over excluded member checkbox")
-        switched = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "only", "user": "43", "add_users": "boss"})
+        check(
+            noscript_carry.status == 400 and 'name="user" value="43"' not in noscript_html,
+            "and the no-script error page drops the carried-over excluded member checkbox",
+        )
+        switched = await post(
+            "/dashboard/1/keywords",
+            {**base, "channel_mode": "server", "people_mode": "only", "user": "43", "add_users": "boss"},
+        )
         bruh = (await rules()).keyword("bruh")
-        check((await switched.json())["ok"] and bruh.people_mode == "only" and bruh.users == {42}, "switching ignore to only with a new member drops the old excluded member and saves only the new one")
-        to_ignore = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"})
+        check(
+            (await switched.json())["ok"] and bruh.people_mode == "only" and bruh.users == {42},
+            "switching ignore to only with a new member drops the old excluded member and saves only the new one",
+        )
+        to_ignore = await post(
+            "/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"}
+        )
         check((await to_ignore.json())["ok"], "back to ignore for the everyone test")
         # After the script's switch every tick was made after it (it cleared them all and sends people_fresh), so a role the keyword left out can become the one it counts.
-        await post("/dashboard/1/keywords", list({**base, "channel_mode": "server", "people_mode": "ignore", "user": "43"}.items()) + [("role", "301")])
-        flipped = await post("/dashboard/1/keywords", list({**base, "channel_mode": "server", "people_mode": "only", "people_fresh": "1"}.items()) + [("role", "301")])
+        await post(
+            "/dashboard/1/keywords",
+            list({**base, "channel_mode": "server", "people_mode": "ignore", "user": "43"}.items()) + [("role", "301")],
+        )
+        flipped = await post(
+            "/dashboard/1/keywords",
+            list({**base, "channel_mode": "server", "people_mode": "only", "people_fresh": "1"}.items())
+            + [("role", "301")],
+        )
         bruh = (await rules()).keyword("bruh")
-        check((await flipped.json())["ok"] and bruh.people_mode == "only" and bruh.roles == {301} and not bruh.users, f"after the script's switch a role ticked again is saved ({bruh.people_mode}, {set(bruh.roles)})")
-        noscript_switch = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore"}, as_json=False)
-        check(noscript_switch.status == 400 and 'name="people_fresh"' in await noscript_switch.text(), "a no-script switch that comes back with a problem marks its ticks as made after the switch, so the next save keeps them")
-        to_ignore = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"})
+        check(
+            (await flipped.json())["ok"] and bruh.people_mode == "only" and bruh.roles == {301} and not bruh.users,
+            f"after the script's switch a role ticked again is saved ({bruh.people_mode}, {set(bruh.roles)})",
+        )
+        noscript_switch = await post(
+            "/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore"}, as_json=False
+        )
+        check(
+            noscript_switch.status == 400 and 'name="people_fresh"' in await noscript_switch.text(),
+            "a no-script switch that comes back with a problem marks its ticks as made after the switch, so the next save keeps them",
+        )
+        to_ignore = await post(
+            "/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "ignore", "add_users": "pleb"}
+        )
         check((await to_ignore.json())["ok"], "back to ignore again for the everyone test")
-        cleared = await post("/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "everyone", "user": "43"})
+        cleared = await post(
+            "/dashboard/1/keywords", {**base, "channel_mode": "server", "people_mode": "everyone", "user": "43"}
+        )
         bruh = (await rules()).keyword("bruh")
-        check((await cleared.json())["ok"] and bruh.people_mode == "everyone" and not bruh.users and not bruh.roles, "switching ignore to everyone clears the member list even if the hidden checkbox stayed ticked")
+        check(
+            (await cleared.json())["ok"] and bruh.people_mode == "everyone" and not bruh.users and not bruh.roles,
+            "switching ignore to everyone clears the member list even if the hidden checkbox stayed ticked",
+        )
         gone = await post("/dashboard/1/keywords", {**base, "keyword": "nope"})
         check("isn't tracked" in (await gone.json())["message"], "a keyword removed meanwhile is reported")
         removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg"})
@@ -275,17 +529,28 @@ async def main() -> None:
 
         # Quick setups.
         page = await (await client.get("/dashboard/1/presets", headers=boss_h)).text()
-        check("What changes" in page and "Messages" in page and "1 keyword(s) will count every channel" in page, "a quick setup previews what it changes")
+        check(
+            "What changes" in page and "Messages" in page and "1 keyword(s) will count every channel" in page,
+            "a quick setup previews what it changes",
+        )
         applied = await post("/dashboard/1/presets", {"preset": "keywords_only"})
         current = await rules()
-        check((await applied.json())["ok"] and not current.settings.track_messages and current.keyword("bruh").channel_mode == "everywhere", "the keyword tracker applies")
+        check(
+            (await applied.json())["ok"]
+            and not current.settings.track_messages
+            and current.keyword("bruh").channel_mode == "everywhere",
+            "the keyword tracker applies",
+        )
         page = await (await client.get("/dashboard/1/presets", headers=boss_h)).text()
         check("already set up this way" in page, "the applied setup says so")
 
         # The existing actions answer the script in JSON too.
         listed = await post("/dashboard/1/settings", {"action": "keywords", "keywords": "bruh, wow"})
         body = await listed.json()
-        check(body["ok"] and body["message"] == "Keyword list saved." and body["location"] == "/dashboard/1/settings", "the old keyword list form answers JSON")
+        check(
+            body["ok"] and body["message"] == "Keyword list saved." and body["location"] == "/dashboard/1/settings",
+            "the old keyword list form answers JSON",
+        )
         check((await rules()).keyword("bruh").channel_mode == "everywhere", "and keeps the rule of a keyword it keeps")
         unconfirmed = await post("/dashboard/1/settings", {"action": "reanalyze_all"})
         check((await unconfirmed.json())["ok"] is False, "a reset without its box ticked is refused in JSON")
@@ -294,41 +559,81 @@ async def main() -> None:
 
         # The one-time update note: shown on the settings page while the server has it, hidden by a manager for /settings too.
         check("WordCounter has changed a lot" not in page, "no update note for a server that doesn't have one")
-        await db._write([("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", [(GID, "update_notice", "1")])], kept_guild=GID)
+        await db._write(
+            [("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", [(GID, "update_notice", "1")])],
+            kept_guild=GID,
+        )
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
-        check("WordCounter has changed a lot" in page and 'href="#resets"' in page and "/analyze_chat whole_server" in page, "the update note shows, pointing to the re-analysis")
+        check(
+            "WordCounter has changed a lot" in page
+            and 'href="#resets"' in page
+            and "/analyze_chat whole_server" in page,
+            "the update note shows, pointing to the re-analysis",
+        )
         refused = await post("/dashboard/1/settings", {"action": "dismiss_update_notice"}, headers=pleb_h)
-        check(refused.status == 403 and (await rules()).settings.update_notice, "a member without Manage Server can't hide it")
+        check(
+            refused.status == 403 and (await rules()).settings.update_notice,
+            "a member without Manage Server can't hide it",
+        )
         hidden = await post("/dashboard/1/settings", {"action": "dismiss_update_notice"})
         body = await hidden.json()
-        check(body["ok"] and "won't show again" in body["message"] and not (await rules()).settings.update_notice, "a manager hides it, in JSON")
+        check(
+            body["ok"] and "won't show again" in body["message"] and not (await rules()).settings.update_notice,
+            "a manager hides it, in JSON",
+        )
         check((await rules()).settings.utc_offset == 330, "hiding it keeps the other settings")
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
         check("WordCounter has changed a lot" not in page, "and it stays hidden")
         # Re-analyze everyone from the website, then a whole-server /analyze_chat that starts after it and finishes: the note hides itself.
-        await db._write([("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", [(GID, "update_notice", "1")])], kept_guild=GID)
+        await db._write(
+            [("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", [(GID, "update_notice", "1")])],
+            kept_guild=GID,
+        )
         await asyncio.sleep(0.01)
         ready = await post("/dashboard/1/settings", {"action": "reanalyze_all", "confirm": "yes"})
         noted = (await rules()).settings
-        check((await ready.json())["ok"] and noted.update_notice and noted.update_notice_reset > 0, "Re-analyze everyone on the website notes the reset and keeps the note")
+        check(
+            (await ready.json())["ok"] and noted.update_notice and noted.update_notice_reset > 0,
+            "Re-analyze everyone on the website notes the reset and keeps the note",
+        )
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
-        check("WordCounter has changed a lot" in page and "this note hides itself" in page, "which still shows, saying the re-analysis will hide it")
+        check(
+            "WordCounter has changed a lot" in page and "this note hides itself" in page,
+            "which still shows, saying the re-analysis will hide it",
+        )
         await db.start_analysis_run(GID, "server", 0, None, None, [])
         await db.finish_analysis_run(GID, {}, [], reanalysis_since=(await db.get_analysis_run(GID))["started_at"])
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
-        check("WordCounter has changed a lot" not in page and not (await rules()).settings.update_notice, "and once the whole-server run finishes the website no longer shows it")
+        check(
+            "WordCounter has changed a lot" not in page and not (await rules()).settings.update_notice,
+            "and once the whole-server run finishes the website no longer shows it",
+        )
 
         # The settings JSON and the count lookup.
         data = await (await client.get("/dashboard/1/api/settings", headers=boss_h)).json()
-        check(data["settings"]["utc_offset"] == 330 and data["lists"]["command_channels"] == ["102"] and any(k["keyword"] == "bruh" and k["channel_mode"] == "everywhere" for k in data["keywords"]), "the settings JSON holds what was saved")
+        check(
+            data["settings"]["utc_offset"] == 330
+            and data["lists"]["command_channels"] == ["102"]
+            and any(k["keyword"] == "bruh" and k["channel_mode"] == "everywhere" for k in data["keywords"]),
+            "the settings JSON holds what was saved",
+        )
         page = await client.get("/dashboard/1/count?what=kw:bruh&view=members&timeframe=all", headers=boss_h)
         text = await page.text()
-        check(page.status == 200 and "Count lookup" in text and "“bruh”" in text and "the whole server" in text, "the count lookup answers")
+        check(
+            page.status == 200 and "Count lookup" in text and "“bruh”" in text and "the whole server" in text,
+            "the count lookup answers",
+        )
         page = await (await client.get("/dashboard/1/count?what=kw:bruh&scope=global", headers=boss_h)).text()
-        check("Fewer than 5 servers that share their numbers count this keyword" in page, "a global keyword lookup keeps its five-server privacy floor")
+        check(
+            "Fewer than 5 servers that share their numbers count this keyword" in page,
+            "a global keyword lookup keeps its five-server privacy floor",
+        )
         page = await (await client.get("/dashboard/1/count?member=ghost", headers=boss_h)).text()
         check("find that member" in page, "an unknown member is explained")
-        check((await client.get("/dashboard/1/count", headers=pleb_h)).status == 403, "the count lookup is for managers only")
+        check(
+            (await client.get("/dashboard/1/count", headers=pleb_h)).status == 403,
+            "the count lookup is for managers only",
+        )
 
     print(f"wc_web_rules_pages_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)

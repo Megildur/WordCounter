@@ -3,6 +3,7 @@ r"""Checks WordCounter's Discord link previews: the component-embed JSON against
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_link_preview_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -68,7 +69,9 @@ def problems(payload, raw_size: int) -> list:
         if not url_ok(item.get("url"), 512):
             found.append(f"button url {item.get('url')!r} isn't https within 512 characters")
         label = item.get("label")
-        if not (label or item.get("emoji")) or (label is not None and not (isinstance(label, str) and 0 < len(label) <= 80)):
+        if not (label or item.get("emoji")) or (
+            label is not None and not (isinstance(label, str) and 0 < len(label) <= 80)
+        ):
             found.append(f"button label {label!r} isn't 1 to 80 characters")
 
     def text(item):
@@ -156,6 +159,7 @@ def urls_in(payload) -> list:
         elif isinstance(node, list):
             for value in node:
                 walk(value)
+
     walk(payload)
     return out
 
@@ -190,16 +194,32 @@ class NoDatabase:
 
 def make_bot(db):
     tree = types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: [])
-    return types.SimpleNamespace(db=db, guilds=[], blacklisted=set(), application_id=123456, user=types.SimpleNamespace(id=123456), tree=tree, get_guild=lambda _: None, get_user=lambda _: None, get_cog=lambda _: None)
+    return types.SimpleNamespace(
+        db=db,
+        guilds=[],
+        blacklisted=set(),
+        application_id=123456,
+        user=types.SimpleNamespace(id=123456),
+        tree=tree,
+        get_guild=lambda _: None,
+        get_user=lambda _: None,
+        get_cog=lambda _: None,
+    )
 
 
 async def main() -> None:
     # 1. Every payload against Discord's rules, and its addresses against this repo.
-    check(set(link_preview.BODIES) == {"home", "commands", "terms", "privacy", "dashboard"}, f"one payload per preview ({sorted(link_preview.BODIES)})")
+    check(
+        set(link_preview.BODIES) == {"home", "commands", "terms", "privacy", "dashboard"},
+        f"one payload per preview ({sorted(link_preview.BODIES)})",
+    )
     for page, raw in link_preview.BODIES.items():
         payload = json.loads(raw)
         found = problems(payload, len(raw))
-        check(not found, f"{page}.json follows Discord's component-embed rules ({len(raw)} bytes){': ' + '; '.join(found) if found else ''}")
+        check(
+            not found,
+            f"{page}.json follows Discord's component-embed rules ({len(raw)} bytes){': ' + '; '.join(found) if found else ''}",
+        )
         check(payload == link_preview.PAYLOADS[page], f"{page}.json is the compact form of its payload")
         for url in urls_in(payload):
             if url == SUPPORT_URL:
@@ -207,7 +227,10 @@ async def main() -> None:
             check(url.startswith(SITE_URL + "/"), f"{page}.json links only this site or the support server ({url})")
             path = urlsplit(url).path
             if path.startswith("/static/"):
-                check((STATIC / path[len("/static/"):]).is_file() and path.lower().endswith(IMAGE_TYPES), f"{page}.json image {path} is a tracked file in a type Discord shows")
+                check(
+                    (STATIC / path[len("/static/") :]).is_file() and path.lower().endswith(IMAGE_TYPES),
+                    f"{page}.json image {path} is a tracked file in a type Discord shows",
+                )
         check(payload["component"]["accent_color"] == 0xF08A3A, f"{page}.json uses the brand orange")
         # The bytes escape non-ASCII (—), so the decoded payload is what's searched.
         check("—" not in json.dumps(payload, ensure_ascii=False), f"{page}.json has no em dash")
@@ -218,9 +241,15 @@ async def main() -> None:
         "a non-link button": lambda p: p["component"]["components"][-1]["components"][0].update(style=1),
         "an extra button key": lambda p: p["component"]["components"][-1]["components"][0].update(custom_id="x"),
         "a Container in the Container": lambda p: p["component"]["components"].append({"type": 17, "components": []}),
-        "six buttons in a row": lambda p: p["component"]["components"][-1]["components"].extend([dict(p["component"]["components"][-1]["components"][0])] * 2),
-        "an http image": lambda p: p["component"]["components"][0]["accessory"]["media"].update(url="http://wordcounter.dev/x.png"),
-        "eleven gallery items": lambda p: p["component"]["components"][1]["items"].extend([p["component"]["components"][1]["items"][0]] * 8),
+        "six buttons in a row": lambda p: p["component"]["components"][-1]["components"].extend(
+            [dict(p["component"]["components"][-1]["components"][0])] * 2
+        ),
+        "an http image": lambda p: p["component"]["components"][0]["accessory"]["media"].update(
+            url="http://wordcounter.dev/x.png"
+        ),
+        "eleven gallery items": lambda p: p["component"]["components"][1]["items"].extend(
+            [p["component"]["components"][1]["items"][0]] * 8
+        ),
         "a second top-level key": lambda p: p.update(extra=1),
         "41 components": lambda p: p["component"]["components"].extend([{"type": 14}] * 30),
         "a colour past 0xFFFFFF": lambda p: p["component"].update(accent_color=0x1000000),
@@ -232,7 +261,14 @@ async def main() -> None:
     check(bool(problems(home, 3001)), "mutation caught: over 3,000 bytes")
 
     # 3. Paths map to the right preview; a server's dashboard page gets the generic one.
-    for path, page in {**PUBLIC, "/dashboard": "dashboard", "/dashboard/123/settings": "dashboard", "/dashboard/123/members/456": "dashboard", "/dashboards": "home", "/nope": "home"}.items():
+    for path, page in {
+        **PUBLIC,
+        "/dashboard": "dashboard",
+        "/dashboard/123/settings": "dashboard",
+        "/dashboard/123/members/456": "dashboard",
+        "/dashboards": "home",
+        "/nope": "home",
+    }.items():
         check(link_preview.page_for(path) == page, f"{path} previews as {page}")
 
     db = NoDatabase()
@@ -245,18 +281,38 @@ async def main() -> None:
             db.touched.clear()
             resp = await client.get(f"/embed/{page}.json", headers={"User-Agent": "Discordbot/2.0"})
             body = await resp.read()
-            check(resp.status == 200 and resp.content_type == "application/json" and body == raw, f"/embed/{page}.json answers 200 application/json with its payload")
-            check(resp.headers.get("Cache-Control") == "public, max-age=3600" and resp.headers.get("X-Robots-Tag") == "noindex", f"/embed/{page}.json is public for an hour and not indexed")
-            check("script-src 'none'" in resp.headers.get("Content-Security-Policy", "") and resp.headers.get("X-Content-Type-Options") == "nosniff", f"/embed/{page}.json keeps the security headers")
+            check(
+                resp.status == 200 and resp.content_type == "application/json" and body == raw,
+                f"/embed/{page}.json answers 200 application/json with its payload",
+            )
+            check(
+                resp.headers.get("Cache-Control") == "public, max-age=3600"
+                and resp.headers.get("X-Robots-Tag") == "noindex",
+                f"/embed/{page}.json is public for an hour and not indexed",
+            )
+            check(
+                "script-src 'none'" in resp.headers.get("Content-Security-Policy", "")
+                and resp.headers.get("X-Content-Type-Options") == "nosniff",
+                f"/embed/{page}.json keeps the security headers",
+            )
             check(not db.touched, f"/embed/{page}.json reads no database while it is down ({db.touched})")
             signed_in = await client.get(f"/embed/{page}.json?guild=1", headers={"Cookie": cookie})
-            check(await signed_in.read() == raw, f"/embed/{page}.json is the same for a signed-in visitor and any query")
+            check(
+                await signed_in.read() == raw, f"/embed/{page}.json is the same for a signed-in visitor and any query"
+            )
         for bad in ("/embed/nope.json", "/embed/HOME.json", "/embed/home.json/x", "/embed/.json"):
             resp = await client.get(bad)
             check(resp.status == 404, f"{bad} is a 404 ({resp.status})")
 
         # 5. Every link in the payloads that points here leads somewhere real.
-        for url in sorted({u for p in link_preview.PAYLOADS.values() for u in urls_in(p) if u.startswith(SITE_URL + "/") and "/static/" not in u}):
+        for url in sorted(
+            {
+                u
+                for p in link_preview.PAYLOADS.values()
+                for u in urls_in(p)
+                if u.startswith(SITE_URL + "/") and "/static/" not in u
+            }
+        ):
             resp = await client.get(urlsplit(url).path, allow_redirects=False)
             check(resp.status in (200, 301, 302, 303), f"{urlsplit(url).path} is a live route ({resp.status})")
         for path in {u for p in link_preview.PAYLOADS.values() for u in urls_in(p) if "/static/" in u}:
@@ -265,40 +321,88 @@ async def main() -> None:
 
         # 6. Each public page: one discovery link on its own host, the fallback tags aligned, no JavaScript.
         for path, page in PUBLIC.items():
-            resp = await client.get(path, headers={"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"})
+            resp = await client.get(
+                path, headers={"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"}
+            )
             html = await resp.text()
             head = Head()
             head.feed(html)
             embeds = [link for link in head.links if link.get("rel") == "discord:component-embed"]
             check(resp.status == 200 and resp.content_type == "text/html", f"{path} answers 200 text/html")
-            check(len(embeds) == 1 and embeds[0].get("type") == "application/json" and embeds[0].get("href") == f"{SITE_URL}/embed/{page}.json", f"{path} links /embed/{page}.json once ({embeds})")
-            check(urlsplit(embeds[0].get("href", "")).hostname == urlsplit(SITE_URL).hostname if embeds else False, f"{path}'s preview JSON is on the page's own host")
+            check(
+                len(embeds) == 1
+                and embeds[0].get("type") == "application/json"
+                and embeds[0].get("href") == f"{SITE_URL}/embed/{page}.json",
+                f"{path} links /embed/{page}.json once ({embeds})",
+            )
+            check(
+                urlsplit(embeds[0].get("href", "")).hostname == urlsplit(SITE_URL).hostname if embeds else False,
+                f"{path}'s preview JSON is on the page's own host",
+            )
             meta = head.meta
-            check(meta.get("og:title") == meta.get("twitter:title") and meta.get("og:description") == meta.get("twitter:description") == meta.get("description"), f"{path}: og and twitter title and description agree")
-            check(meta.get("og:image") == meta.get("twitter:image") and (meta.get("og:image") or "").startswith(SITE_URL + "/static/img/social/"), f"{path}: og:image and twitter:image are the same absolute image")
-            check(meta.get("og:image:alt") and meta.get("og:image:alt") == meta.get("twitter:image:alt"), f"{path}: og and twitter image alt agree")
-            check(len((meta.get("og:title") or "").encode()) <= 70 and len((meta.get("og:description") or "").encode()) <= 350, f"{path}: title within 70 bytes and description within 350, Discord's limits")
-            check(meta.get("og:url") == f"{SITE_URL}{path}" and re.fullmatch(r"#[0-9A-Fa-f]{6}", meta.get("theme-color") or "") is not None, f"{path}: og:url is the page and theme-color is #RRGGBB")
+            check(
+                meta.get("og:title") == meta.get("twitter:title")
+                and meta.get("og:description") == meta.get("twitter:description") == meta.get("description"),
+                f"{path}: og and twitter title and description agree",
+            )
+            check(
+                meta.get("og:image") == meta.get("twitter:image")
+                and (meta.get("og:image") or "").startswith(SITE_URL + "/static/img/social/"),
+                f"{path}: og:image and twitter:image are the same absolute image",
+            )
+            check(
+                meta.get("og:image:alt") and meta.get("og:image:alt") == meta.get("twitter:image:alt"),
+                f"{path}: og and twitter image alt agree",
+            )
+            check(
+                len((meta.get("og:title") or "").encode()) <= 70
+                and len((meta.get("og:description") or "").encode()) <= 350,
+                f"{path}: title within 70 bytes and description within 350, Discord's limits",
+            )
+            check(
+                meta.get("og:url") == f"{SITE_URL}{path}"
+                and re.fullmatch(r"#[0-9A-Fa-f]{6}", meta.get("theme-color") or "") is not None,
+                f"{path}: og:url is the page and theme-color is #RRGGBB",
+            )
             image = urlsplit(meta.get("og:image") or "").path
-            check((STATIC / image[len("/static/"):]).is_file(), f"{path}: og:image {image} is a tracked file")
+            check((STATIC / image[len("/static/") :]).is_file(), f"{path}: og:image {image} is a tracked file")
             check(head.scripts == 0 and "<script" not in html.lower(), f"{path}: no script tag")
-            check("script-src 'none'" in resp.headers.get("Content-Security-Policy", ""), f"{path}: CSP keeps script-src 'none'")
+            check(
+                "script-src 'none'" in resp.headers.get("Content-Security-Policy", ""),
+                f"{path}: CSP keeps script-src 'none'",
+            )
 
         # 7. Private and error pages: a signed-in dashboard (with a database that answers, since a session can't be checked without one) links only the generic preview, and an error page links none.
-        working = types.SimpleNamespace(web_session_user=mock.AsyncMock(return_value=42), web_servers=lambda uid: [], get_global_totals=mock.AsyncMock(return_value=(10, 50)))
+        working = types.SimpleNamespace(
+            web_session_user=mock.AsyncMock(return_value=42),
+            web_servers=lambda uid: [],
+            get_global_totals=mock.AsyncMock(return_value=(10, 50)),
+        )
         async with TestClient(TestServer(wc_web.create_app(make_bot(working)))) as signed:
             dash = await signed.get("/dashboard", headers={"Cookie": cookie})
             html = await dash.text()
-        check(dash.status == 200 and f'href="{SITE_URL}/embed/dashboard.json"' in html and "/embed/home.json" not in html, f"a signed-in /dashboard links the generic dashboard preview ({dash.status})")
+        check(
+            dash.status == 200 and f'href="{SITE_URL}/embed/dashboard.json"' in html and "/embed/home.json" not in html,
+            f"a signed-in /dashboard links the generic dashboard preview ({dash.status})",
+        )
         raw = link_preview.BODIES["dashboard"].decode()
-        check(not re.search(r"\d{15,}", raw) and "guild" not in raw.lower() and "42" not in raw, "the dashboard preview carries no ids or session data")
+        check(
+            not re.search(r"\d{15,}", raw) and "guild" not in raw.lower() and "42" not in raw,
+            "the dashboard preview carries no ids or session data",
+        )
         missing = await client.get("/no-such-page")
-        check(missing.status == 404 and "discord:component-embed" not in await missing.text(), "an error page links no preview")
+        check(
+            missing.status == 404 and "discord:component-embed" not in await missing.text(),
+            "an error page links no preview",
+        )
 
     # 8. The templates hold no script tag, except server_base.html's one file for the server dashboard pages, which have no link preview of their own.
     for path in sorted(Path("web/templates").glob("*.html")):
         text = path.read_text(encoding="utf-8").lower()
-        check(text.count("<script") == (1 if path.name == "server_base.html" else 0), f"{path.name}: no script tag but the dashboard's own")
+        check(
+            text.count("<script") == (1 if path.name == "server_base.html" else 0),
+            f"{path.name}: no script tag but the dashboard's own",
+        )
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

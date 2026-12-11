@@ -1,4 +1,5 @@
 """Fails when a class or module defines the same function name twice, so the later one silently replaces the earlier (v4.1.3 shipped with two WordCounterDatabase._plan_activity and every message failed). Property setters and typing overloads are allowed. Pass repo roots as arguments; with none it checks the current directory."""
+
 import ast
 import pathlib
 import sys
@@ -34,7 +35,7 @@ def main(roots):
                 continue
             try:
                 tree = ast.parse(path.read_text(encoding="utf-8-sig"))
-            except (SyntaxError, UnicodeDecodeError):
+            except SyntaxError, UnicodeDecodeError:
                 continue
             files += 1
             scan(tree.body, "", path, found)

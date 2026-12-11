@@ -3,7 +3,6 @@
 from __future__ import annotations
 import logging
 import random
-from typing import List, Optional
 import discord
 from discord.ext import commands, tasks
 from cogs.utils import resilience
@@ -17,13 +16,13 @@ ROTATE_MINUTES = 5
 class Status(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.last: Optional[str] = None
+        self.last: str | None = None
         self.cycle.start()
 
     def cog_unload(self) -> None:
         self.cycle.cancel()
 
-    def statuses(self, messages: int, words: int) -> List[str]:
+    def statuses(self, messages: int, words: int) -> list[str]:
         servers = len(self.bot.guilds)
         # Many lines name real slash commands, so update them when a command is renamed or removed.
         lines = [

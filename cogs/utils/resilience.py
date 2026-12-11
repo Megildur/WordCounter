@@ -17,7 +17,8 @@ import random
 import socket
 import ssl
 import time
-from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterable, List, Optional, TypeVar
+from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
 
 import aiohttp
 import discord
@@ -34,21 +35,42 @@ T = TypeVar("T")
 # A wrong token or privileged intents the Developer Portal hasn't turned on: waiting never fixes these, so the run ends at once.
 FATAL_LOGIN_ERRORS = (discord.LoginFailure, discord.PrivilegedIntentsRequired)
 # What a call to Discord's REST API can raise. discord.py re-raises a dropped connection or a timeout as it is, without wrapping it in HTTPException, so code that only caught HTTPException let those escape.
-DISCORD_REST_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError)
+DISCORD_REST_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
 # The same without HTTPException, for a handler that reads an HTTPException's status in its own clause.
-NETWORK_ERRORS = (aiohttp.ClientError, OSError, asyncio.TimeoutError)
+NETWORK_ERRORS = (aiohttp.ClientError, OSError, TimeoutError)
 # What discord.py's tasks.loop already runs again by itself, after a wait that grows. Its own log line for the retry goes through OutageLogFilter.
-RETRIED_BY_DISCORD_PY = (OSError, discord.GatewayNotFound, discord.ConnectionClosed, aiohttp.ClientError, asyncio.TimeoutError)
+RETRIED_BY_DISCORD_PY = (
+    OSError,
+    discord.GatewayNotFound,
+    discord.ConnectionClosed,
+    aiohttp.ClientError,
+    TimeoutError,
+)
 # MySQL's codes for a server that can't be reached, is shutting down, has too many connections or dropped this one. A refused login (1044, 1045), an unknown database (1049), a host that isn't allowed (1130), a deadlock or a mistake in a statement isn't among them, so those are never retried as an outage.
-DATABASE_GONE_CODES = frozenset({1040, 1053, 1152, 1158, 1159, 1160, 1161, 1927, 2002, 2003, 2005, 2006, 2013, 2055, 4031})
+DATABASE_GONE_CODES = frozenset(
+    {1040, 1053, 1152, 1158, 1159, 1160, 1161, 1927, 2002, 2003, 2005, 2006, 2013, 2055, 4031}
+)
 # Close codes of a gateway connection that a new connection fixes: a normal close, going away, an abnormal end, a server error, a restart and try again later. The 4000s (a bad token, intents that aren't allowed, sharding) are never among them.
 GATEWAY_RETRY_CODES = frozenset({1000, 1001, 1006, 1011, 1012, 1013})
 # errno values of a network that is down or a host that can't be reached. Disk errors such as FileNotFoundError are OSErrors too, and stay bugs.
 NETWORK_ERRNOS = frozenset(
-    getattr(errno, name) for name in (
-        "ENETDOWN", "ENETUNREACH", "ENETRESET", "ECONNABORTED", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT",
-        "EHOSTDOWN", "EHOSTUNREACH", "EPIPE", "ENOTCONN", "ESHUTDOWN", "EAGAIN",
-    ) if hasattr(errno, name)
+    getattr(errno, name)
+    for name in (
+        "ENETDOWN",
+        "ENETUNREACH",
+        "ENETRESET",
+        "ECONNABORTED",
+        "ECONNRESET",
+        "ECONNREFUSED",
+        "ETIMEDOUT",
+        "EHOSTDOWN",
+        "EHOSTUNREACH",
+        "EPIPE",
+        "ENOTCONN",
+        "ESHUTDOWN",
+        "EAGAIN",
+    )
+    if hasattr(errno, name)
 )
 # How often an outage that goes on is summed up in the log, and how long without a failure ends one that nothing reported over (longer than discord.py's longest wait between gateway reconnects, about 17 minutes).
 SUMMARY_SECONDS = 300.0
@@ -65,7 +87,7 @@ clock: Callable[[], float] = time.monotonic
 def tls_setting_error(error: BaseException) -> bool:
     """Whether a TLS handshake that no wait can fix is anywhere in `error`'s chain: a certificate that doesn't check out (ssl.SSLCertVerificationError, for a wrong CA or a host name it wasn't issued for) or any other ssl.SSLError, such as a server that answers without TLS. ssl.SSLEOFError and ssl.SSLZeroReturnError are a connection cut in the middle of the handshake, which a later try can get past, so they don't count. Both `__cause__` and `__context__` are followed, each error once, so a chain that loops back on itself ends."""
     seen = set()
-    pending: List[Optional[BaseException]] = [error]
+    pending: list[BaseException | None] = [error]
     while pending:
         current = pending.pop()
         if current is None or id(current) in seen:
@@ -104,7 +126,18 @@ def is_transient_error(error: BaseException) -> bool:
         return True
     if DNSError is not None and isinstance(error, DNSError):
         return True
-    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror, socket.herror, ssl.SSLEOFError, ssl.SSLZeroReturnError, EOFError)):
+    if isinstance(
+        error,
+        (
+            ConnectionError,
+            TimeoutError,
+            socket.gaierror,
+            socket.herror,
+            ssl.SSLEOFError,
+            ssl.SSLZeroReturnError,
+            EOFError,
+        ),
+    ):
         return True
     if isinstance(error, OSError):
         return error.errno in NETWORK_ERRNOS or (type(error) is OSError and error.errno is None)
@@ -112,7 +145,7 @@ def is_transient_error(error: BaseException) -> bool:
 
 
 def dependency_of(error: BaseException) -> str:
-    """"database" for a MySQL error, "network" for anything else."""
+    """Returns "database" for a MySQL error and "network" for anything else."""
     return "database" if isinstance(error, mysql_errors.MySQLError) else "network"
 
 
@@ -134,7 +167,9 @@ def _failures(count: int) -> str:
 class Backoff:
     """The waits between tries: the first is up to `base` seconds, each one after up to `factor` times longer, never more than `cap`. Each wait is a random point between half of that and all of it (jitter), so many tries that failed together don't all try again together. `reset()` starts over after a try worked."""
 
-    def __init__(self, base: float = 2.0, factor: float = 2.0, cap: float = 60.0, *, rand: Callable[[], float] = random.random) -> None:
+    def __init__(
+        self, base: float = 2.0, factor: float = 2.0, cap: float = 60.0, *, rand: Callable[[], float] = random.random
+    ) -> None:
         self.base, self.factor, self.cap = base, factor, cap
         self._rand = rand
         self.tries = 0
@@ -148,7 +183,7 @@ class Backoff:
         self.tries = 0
 
 
-async def sleep_or_stop(delay: float, stop: Optional[asyncio.Event] = None) -> bool:
+async def sleep_or_stop(delay: float, stop: asyncio.Event | None = None) -> bool:
     """Waits `delay` seconds, or until `stop` is set if that comes first, and returns whether it was `stop`. Cancelling the task ends the wait at once too."""
     if stop is None:
         await asyncio.sleep(delay)
@@ -157,7 +192,7 @@ async def sleep_or_stop(delay: float, stop: Optional[asyncio.Event] = None) -> b
         return True
     try:
         await asyncio.wait_for(stop.wait(), delay)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return False
     return True
 
@@ -165,7 +200,14 @@ async def sleep_or_stop(delay: float, stop: Optional[asyncio.Event] = None) -> b
 class OutageTracker:
     """The state of one dependency ("database", "discord" or "network"): online, or offline since a failure. `record_failure` logs one warning when an outage starts and then only counts, with a summary every `summary_every` seconds while failures go on; `record_recovery` logs one line when it is over. Without a recovery, an outage with no failure for `quiet_after` seconds is over by itself, so one that nothing reports the end of never hides later errors for good."""
 
-    def __init__(self, name: str, *, summary_every: float = SUMMARY_SECONDS, quiet_after: float = QUIET_SECONDS, logger: Optional[logging.Logger] = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        summary_every: float = SUMMARY_SECONDS,
+        quiet_after: float = QUIET_SECONDS,
+        logger: logging.Logger | None = None,
+    ) -> None:
         self.name = name
         self.summary_every = summary_every
         self.quiet_after = quiet_after
@@ -196,12 +238,23 @@ class OutageTracker:
             self._offline = True
             self.started_at = self._summary_at = now
             self.failures = 1
-            self._log.warning("Outage: %s can't be reached (%s%s); trying again, and its errors are counted instead of logged until it's back", self.label, self.last_error, f", in {where}" if where else "")
+            self._log.warning(
+                "Outage: %s can't be reached (%s%s); trying again, and its errors are counted instead of logged until it's back",
+                self.label,
+                self.last_error,
+                f", in {where}" if where else "",
+            )
             return True
         self.failures += 1
         if now - self._summary_at >= self.summary_every:
             self._summary_at = now
-            self._log.warning("Outage: %s still can't be reached after %s (%s; the latest: %s)", self.label, _took(now - self.started_at), _failures(self.failures), self.last_error)
+            self._log.warning(
+                "Outage: %s still can't be reached after %s (%s; the latest: %s)",
+                self.label,
+                _took(now - self.started_at),
+                _failures(self.failures),
+                self.last_error,
+            )
         return False
 
     def record_recovery(self) -> bool:
@@ -212,12 +265,18 @@ class OutageTracker:
         return True
 
     def _end(self, how: str) -> None:
-        self._log.info("Outage over: %s is back after %s, %s (%s counted)", self.label, _took(clock() - self.started_at), how, _failures(self.failures))
+        self._log.info(
+            "Outage over: %s is back after %s, %s (%s counted)",
+            self.label,
+            _took(clock() - self.started_at),
+            how,
+            _failures(self.failures),
+        )
         self._offline = False
         self.failures = 0
 
 
-_trackers: Dict[str, OutageTracker] = {}
+_trackers: dict[str, OutageTracker] = {}
 
 
 def tracker(name: str) -> OutageTracker:
@@ -228,7 +287,7 @@ def tracker(name: str) -> OutageTracker:
     return found
 
 
-def offline() -> List[str]:
+def offline() -> list[str]:
     """The names of the dependencies in an outage now."""
     return [name for name, found in _trackers.items() if found.offline]
 
@@ -247,7 +306,11 @@ class OutageLogFilter(logging.Filter):
             from_discord_py = record.name == "discord" or record.name.startswith("discord.")
             if not from_discord_py and not tracker("discord").offline:
                 return True
-            if record.name == "discord.client" and isinstance(record.msg, str) and record.msg.startswith(GATEWAY_RECONNECT):
+            if (
+                record.name == "discord.client"
+                and isinstance(record.msg, str)
+                and record.msg.startswith(GATEWAY_RECONNECT)
+            ):
                 dependency = "discord"
         try:
             where = record.getMessage()
@@ -259,14 +322,16 @@ class OutageLogFilter(logging.Filter):
         return False
 
 
-def install_outage_log_filter(handlers: Optional[Iterable[logging.Handler]] = None) -> None:
+def install_outage_log_filter(handlers: Iterable[logging.Handler] | None = None) -> None:
     """Adds OutageLogFilter to the root logger's handlers (or to `handlers`), once each. A filter on a handler sees the records of every logger that reaches it, while a filter on a logger sees only that logger's own. Found by class name, so a reloaded module doesn't add a second one."""
     for handler in logging.getLogger().handlers if handlers is None else handlers:
         if not any(type(existing).__name__ == "OutageLogFilter" for existing in handler.filters):
             handler.addFilter(OutageLogFilter())
 
 
-async def kept_while_down(read: Callable[[], Awaitable[T]], kept: Optional[T], where: str, dependency: str = "database") -> T:
+async def kept_while_down(
+    read: Callable[[], Awaitable[T]], kept: T | None, where: str, dependency: str = "database"
+) -> T:
     """Returns `await read()`, or `kept` (an older copy of the same thing) when the read can't reach `dependency`: at once while that is known to be in an outage, and when the read fails with a transient error, which is counted on the outage. Without a kept copy the read's error is raised as before. For settings every message reads, so an outage doesn't stop every message from being counted: the copy is at most as old as the outage, and the first read after it reads afresh."""
     outage = tracker(dependency)
     if kept is not None and outage.offline:
@@ -284,7 +349,7 @@ class _LoopState:
     __slots__ = ("failed", "backoff", "resume_at")
 
     def __init__(self) -> None:
-        self.failed: Optional[str] = None
+        self.failed: str | None = None
         self.backoff = Backoff()
         self.resume_at = 0.0
 
@@ -328,7 +393,9 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
     return run
 
 
-async def start_with_retry(bot: Any, token: str, stop: Optional[asyncio.Event] = None, *, backoff: Optional[Backoff] = None) -> None:
+async def start_with_retry(
+    bot: Any, token: str, stop: asyncio.Event | None = None, *, backoff: Backoff | None = None
+) -> None:
     """What `bot.start(token)` does, except that a login that fails because Discord or the internet can't be reached is tried again after a growing wait (Backoff, 2 s up to 60 s), until it works or `stop` is set. A wrong token or intents that aren't allowed (FATAL_LOGIN_ERRORS), and every other error, are raised at once and end the run. Once logged in, `bot.connect` reconnects by itself for as long as the bot runs."""
     backoff = backoff or Backoff()
     while True:
@@ -338,7 +405,9 @@ async def start_with_retry(bot: Any, token: str, stop: Optional[asyncio.Event] =
             await bot.login(token)
             break
         except FATAL_LOGIN_ERRORS:
-            log.critical("Discord refused the login: check API_TOKEN and the privileged intents in the Developer Portal")
+            log.critical(
+                "Discord refused the login: check API_TOKEN and the privileged intents in the Developer Portal"
+            )
             raise
         except Exception as error:
             if not is_transient_error(error):

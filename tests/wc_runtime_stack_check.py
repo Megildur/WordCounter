@@ -3,12 +3,15 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_runtime_stack_check.py
 """
+
+import ast
 import asyncio
 import inspect
 import os
 import pathlib
 import ssl
 import sys
+import textwrap
 import time
 import types
 from unittest import mock
@@ -30,24 +33,53 @@ def check(cond, msg):
 async def connectors():
     with mock.patch.dict(os.environ, {"DNS_RESOLVER": ""}):
         connector = http.make_connector()
-        check(type(connector._resolver).__name__ == "AsyncResolver" and connector._resolver_owner, f"lookups go through aiodns by default, and the connector owns (and closes) its resolver ({type(connector._resolver).__name__})")
-        check(connector.limit == 30 and connector._cached_hosts._ttl == 300.0, "the shared session's connector allows 30 connections and caches lookups for 300 s")
+        check(
+            type(connector._resolver).__name__ == "AsyncResolver" and connector._resolver_owner,
+            f"lookups go through aiodns by default, and the connector owns (and closes) its resolver ({type(connector._resolver).__name__})",
+        )
+        check(
+            connector.limit == 30 and connector._cached_hosts._ttl == 300.0,
+            "the shared session's connector allows 30 connections and caches lookups for 300 s",
+        )
         await connector.close()
         discord_side = http.make_connector(limit=0, ttl_dns_cache=300.0)
         check(discord_side.limit == 0, "discord.py's connector has no cap, as discord.py makes it")
         await discord_side.close()
     with mock.patch.dict(os.environ, {"DNS_RESOLVER": "Threaded "}):
         connector = http.make_connector()
-        check(isinstance(connector._resolver, aiohttp.ThreadedResolver), "DNS_RESOLVER=threaded looks addresses up in threads")
+        check(
+            isinstance(connector._resolver, aiohttp.ThreadedResolver),
+            "DNS_RESOLVER=threaded looks addresses up in threads",
+        )
         await connector.close()
     warned = []
-    with mock.patch.dict(os.environ, {"DNS_RESOLVER": ""}), mock.patch("aiohttp.connector.DefaultResolver", side_effect=RuntimeError("no channel")), mock.patch.object(http.log, "warning", lambda *a: warned.append(a)):
+    with (
+        mock.patch.dict(os.environ, {"DNS_RESOLVER": ""}),
+        mock.patch("aiohttp.connector.DefaultResolver", side_effect=RuntimeError("no channel")),
+        mock.patch.object(http.log, "warning", lambda *a: warned.append(a)),
+    ):
         connector = http.make_connector()
-        check(isinstance(connector._resolver, aiohttp.ThreadedResolver) and warned, "aiodns failing to start falls back to threads, with a warning")
+        check(
+            isinstance(connector._resolver, aiohttp.ThreadedResolver) and warned,
+            "aiodns failing to start falls back to threads, with a warning",
+        )
         await connector.close()
     session = http.get_session()
-    check(session.connector.limit == 30 and type(session.connector._resolver).__name__ == "AsyncResolver", "get_session is built on make_connector")
+    check(
+        session.connector.limit == 30 and type(session.connector._resolver).__name__ == "AsyncResolver",
+        "get_session is built on make_connector",
+    )
     await http.close_session()
+
+
+def code_of(obj):
+    """Every expression in an object's code, written back out by `ast.unparse`, so a check reads what the code does whatever line breaks the formatter chose. Comments and docstrings are not code and are left out."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(obj)))
+    return {
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.expr) and not isinstance(node, ast.Constant)
+    }
 
 
 def loops():
@@ -60,8 +92,12 @@ def loops():
             check(runtime.loop_factory("linux") is None, "UVLOOP=0 keeps asyncio's own loop")
     with mock.patch.dict(sys.modules, {"uvloop": None}):
         check(runtime.loop_factory("linux") is None, "without uvloop installed, asyncio's own loop")
-    source = inspect.getsource(runtime)
-    check("uvloop.install(" not in source.replace("`uvloop.install()`", "") and "loop_factory=factory" in source, "the loop goes to asyncio.run as loop_factory, never through uvloop.install")
+    code = code_of(runtime)
+    check(
+        not any(part.startswith("uvloop.install(") for part in code)
+        and "asyncio.run(runner(), loop_factory=factory)" in code,
+        "the loop goes to asyncio.run as loop_factory, never through uvloop.install",
+    )
 
 
 def runs():
@@ -89,18 +125,26 @@ def runs():
         coro.close()
 
     marker = object()
-    with mock.patch.object(runtime, "loop_factory", lambda: marker), mock.patch.object(runtime.asyncio, "run", fake_run):
+    with (
+        mock.patch.object(runtime, "loop_factory", lambda: marker),
+        mock.patch.object(runtime.asyncio, "run", fake_run),
+    ):
         runtime.run_bot(Bot(), "t")
     check(calls.get("factory") is marker, "run_bot passes loop_factory's choice to asyncio.run")
 
     calls.clear()
     with mock.patch.object(runtime, "loop_factory", lambda: None):
         runtime.run_bot(Bot(), "token")
-    check(calls == {"entered": True, "token": "token", "connected": True, "closed": True}, f"run_bot logs in and connects (reconnect on) inside `async with bot`, which closes it ({calls})")
+    check(
+        calls == {"entered": True, "token": "token", "connected": True, "closed": True},
+        f"run_bot logs in and connects (reconnect on) inside `async with bot`, which closes it ({calls})",
+    )
     for error in (KeyboardInterrupt, asyncio.CancelledError):
+
         def raising(coro, loop_factory=None, error=error):
             coro.close()
             raise error()
+
         with mock.patch.object(runtime.asyncio, "run", raising):
             try:
                 runtime.run_bot(Bot(), "t")
@@ -108,9 +152,17 @@ def runs():
             except BaseException:
                 quiet = False
         check(quiet, f"{error.__name__} out of the run ends it quietly")
-    source = inspect.getsource(runtime.run_bot)
-    check('sys.platform != "win32"' in source and "add_signal_handler(signal.SIGTERM, _stop)" in source and "add_signal_handler(signal.SIGINT, _stop)" in source, "off Windows, SIGTERM and SIGINT cancel the run once, which closes the bot through `async with bot`")
-    check("resilience.start_with_retry(bot, token, stop)" in source, "the run logs in through start_with_retry, with the stop event the signals set")
+    code = code_of(runtime.run_bot)
+    check(
+        "sys.platform != 'win32'" in code
+        and "loop.add_signal_handler(signal.SIGTERM, _stop)" in code
+        and "loop.add_signal_handler(signal.SIGINT, _stop)" in code,
+        "off Windows, SIGTERM and SIGINT cancel the run once, which closes the bot through `async with bot`",
+    )
+    check(
+        "resilience.start_with_retry(bot, token, stop)" in code,
+        "the run logs in through start_with_retry, with the stop event the signals set",
+    )
 
     # Simulate Linux SIGTERM firing twice: once during start() and again while close() is awaiting cleanup.
     handlers = {}
@@ -138,8 +190,6 @@ def runs():
                 state["cancelled_in_close"] = True
                 raise
 
-    real_run = asyncio.run
-
     def linux_run(coro, loop_factory=None):
         loop = asyncio.new_event_loop()
         loop.add_signal_handler = lambda sig, cb, *a: handlers.__setitem__(sig, lambda: cb(*a))
@@ -148,9 +198,16 @@ def runs():
         finally:
             loop.close()
 
-    with mock.patch.object(runtime, "loop_factory", lambda: None), mock.patch.object(runtime.sys, "platform", "linux"), mock.patch.object(runtime.asyncio, "run", linux_run):
+    with (
+        mock.patch.object(runtime, "loop_factory", lambda: None),
+        mock.patch.object(runtime.sys, "platform", "linux"),
+        mock.patch.object(runtime.asyncio, "run", linux_run),
+    ):
         runtime.run_bot(GracefulBot(), "token")
-    check(state["closed"] and not state["cancelled_in_close"], f"a second SIGTERM during shutdown does not cancel bot.close() ({state})")
+    check(
+        state["closed"] and not state["cancelled_in_close"],
+        f"a second SIGTERM during shutdown does not cancel bot.close() ({state})",
+    )
 
     # A start that can't reach Discord waits between logins; SIGTERM or SIGINT in that wait ends the run at once and closes the bot.
     for signame in ("SIGTERM", "SIGINT"):
@@ -177,6 +234,7 @@ def runs():
                 class Http:
                     async def close(self):
                         pass
+
                 return Http()
 
             async def __aexit__(self, *exc):
@@ -184,10 +242,18 @@ def runs():
                 offline["stopping"] = self.stopping.is_set()
 
         began = time.monotonic()
-        with mock.patch.object(runtime, "loop_factory", lambda: None), mock.patch.object(runtime.sys, "platform", "linux"), mock.patch.object(runtime.asyncio, "run", linux_run), mock.patch.object(runtime.resilience.Backoff, "next_delay", lambda self: 30.0):
+        with (
+            mock.patch.object(runtime, "loop_factory", lambda: None),
+            mock.patch.object(runtime.sys, "platform", "linux"),
+            mock.patch.object(runtime.asyncio, "run", linux_run),
+            mock.patch.object(runtime.resilience.Backoff, "next_delay", lambda self: 30.0),
+        ):
             runtime.run_bot(OfflineBot(), "token")
         took = time.monotonic() - began
-        check(offline["closed"] and offline["stopping"] and offline["logins"] == 1 and took < 5.0, f"{signame} during a 30 s wait between logins ends the run at once and closes the bot ({took:.2f} s, {offline})")
+        check(
+            offline["closed"] and offline["stopping"] and offline["logins"] == 1 and took < 5.0,
+            f"{signame} during a 30 s wait between logins ends the run at once and closes the bot ({took:.2f} s, {offline})",
+        )
     check(
         config._parse_pool_max("") == 8
         and config._parse_pool_max("--5") == 8
@@ -199,19 +265,43 @@ def runs():
     )
     flush = {raw: config._parse_flush_seconds(raw) for raw in ("2", "0", "0.5", "-3", "inf", "-inf", "nan", "soon", "")}
     main_source = pathlib.Path("main.py").read_text(encoding="utf-8")
-    handler = main_source[main_source.index("def handle_async_exception"):main_source.index("set_exception_handler(handle_async_exception)")]
-    check('"shielded future"' in handler and handler.index("log.warning") < handler.index("log.error"), "a lookup that fails after its request gave up is logged as a warning, before the error branch")
-    check(flush == {"2": 2.0, "0": 0.0, "0.5": 0.5, "-3": 0.0, "inf": 2.0, "-inf": 2.0, "nan": 2.0, "soon": 2.0, "": 2.0}, f"ACTIVITY_FLUSH_SECONDS falls back to 2 for inf, nan and text, and clamps negatives to 0 ({flush})")
+    handler = main_source[
+        main_source.index("def handle_async_exception") : main_source.index(
+            "set_exception_handler(handle_async_exception)"
+        )
+    ]
+    check(
+        '"shielded future"' in handler and handler.index("log.warning") < handler.index("log.error"),
+        "a lookup that fails after its request gave up is logged as a warning, before the error branch",
+    )
+    check(
+        flush == {"2": 2.0, "0": 0.0, "0.5": 0.5, "-3": 0.0, "inf": 2.0, "-inf": 2.0, "nan": 2.0, "soon": 2.0, "": 2.0},
+        f"ACTIVITY_FLUSH_SECONDS falls back to 2 for inf, nan and text, and clamps negatives to 0 ({flush})",
+    )
 
 
 def contexts():
-    check(runtime.build_ssl_context("disabled") is None and runtime.build_ssl_context("") is None and runtime.build_ssl_context(" Disabled ") is None, "disabled or empty: no TLS")
+    check(
+        runtime.build_ssl_context("disabled") is None
+        and runtime.build_ssl_context("") is None
+        and runtime.build_ssl_context(" Disabled ") is None,
+        "disabled or empty: no TLS",
+    )
     required = runtime.build_ssl_context("required")
-    check(isinstance(required, ssl.SSLContext) and not required.check_hostname and required.verify_mode == ssl.CERT_NONE, "required: encrypted, the certificate isn't checked")
+    check(
+        isinstance(required, ssl.SSLContext) and not required.check_hostname and required.verify_mode == ssl.CERT_NONE,
+        "required: encrypted, the certificate isn't checked",
+    )
     verify_ca = runtime.build_ssl_context("verify_ca")
-    check(not verify_ca.check_hostname and verify_ca.verify_mode == ssl.CERT_REQUIRED, "verify_ca: the certificate must be signed by a trusted CA, any host name")
+    check(
+        not verify_ca.check_hostname and verify_ca.verify_mode == ssl.CERT_REQUIRED,
+        "verify_ca: the certificate must be signed by a trusted CA, any host name",
+    )
     identity = runtime.build_ssl_context("VERIFY_IDENTITY")
-    check(identity.check_hostname and identity.verify_mode == ssl.CERT_REQUIRED, "verify_identity: the CA and the host name are checked")
+    check(
+        identity.check_hostname and identity.verify_mode == ssl.CERT_REQUIRED,
+        "verify_identity: the CA and the host name are checked",
+    )
     seen = []
     real = ssl.create_default_context
 
@@ -286,20 +376,31 @@ class Pool:
 async def tls_pools():
     given = {}
 
-    for cipher, label in (("", "a TLS mode on a connection that isn't encrypted stops the start and closes the pool"), (b"TLS_AES_256_GCM_SHA384", "an encrypted connection passes the check and the pool is used")):
+    for cipher, label in (
+        ("", "a TLS mode on a connection that isn't encrypted stops the start and closes the pool"),
+        (b"TLS_AES_256_GCM_SHA384", "an encrypted connection passes the check and the pool is used"),
+    ):
         pool = Pool(cipher)
 
         async def create_pool(**kwargs):
             given.update(kwargs)
             return pool
 
-        with mock.patch.object(M.asyncmy, "create_pool", create_pool), mock.patch.object(config, "MYSQL_HOST", "db"), mock.patch.object(config, "MYSQL_USER", "u"), mock.patch.object(config, "MYSQL_SSL_MODE", "required"):
+        with (
+            mock.patch.object(M.asyncmy, "create_pool", create_pool),
+            mock.patch.object(config, "MYSQL_HOST", "db"),
+            mock.patch.object(config, "MYSQL_USER", "u"),
+            mock.patch.object(config, "MYSQL_SSL_MODE", "required"),
+        ):
             try:
                 got = await M.create_pool()
                 error = None
             except RuntimeError as raised:
                 got, error = None, raised
-        check(isinstance(given.get("ssl"), ssl.SSLContext), "a TLS mode passes its context to every connection the pool opens")
+        check(
+            isinstance(given.get("ssl"), ssl.SSLContext),
+            "a TLS mode passes its context to every connection the pool opens",
+        )
         if cipher:
             check(got is pool and error is None and not pool.closed, label)
         else:
@@ -311,11 +412,23 @@ async def tls_pools():
         given.update(kwargs)
         return Pool("")
 
-    with mock.patch.object(M.asyncmy, "create_pool", plain_pool), mock.patch.object(config, "MYSQL_HOST", "db"), mock.patch.object(config, "MYSQL_USER", "u"), mock.patch.object(config, "MYSQL_SSL_MODE", "disabled"):
+    with (
+        mock.patch.object(M.asyncmy, "create_pool", plain_pool),
+        mock.patch.object(config, "MYSQL_HOST", "db"),
+        mock.patch.object(config, "MYSQL_USER", "u"),
+        mock.patch.object(config, "MYSQL_SSL_MODE", "disabled"),
+    ):
         pool = await M.create_pool()
-    check("ssl" in given and given["ssl"] is None and not pool.connection.cursors, "disabled: no TLS context and no check")
+    check(
+        "ssl" in given and given["ssl"] is None and not pool.connection.cursors, "disabled: no TLS context and no check"
+    )
 
-    with mock.patch.object(config, "MYSQL_HOST", "db"), mock.patch.object(config, "MYSQL_USER", "u"), mock.patch.object(config, "MYSQL_SSL_MODE", "requird"), mock.patch.object(M.asyncmy, "create_pool", plain_pool):
+    with (
+        mock.patch.object(config, "MYSQL_HOST", "db"),
+        mock.patch.object(config, "MYSQL_USER", "u"),
+        mock.patch.object(config, "MYSQL_SSL_MODE", "requird"),
+        mock.patch.object(M.asyncmy, "create_pool", plain_pool),
+    ):
         try:
             await M.create_pool()
             stopped = False

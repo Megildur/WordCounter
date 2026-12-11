@@ -4,10 +4,11 @@ Each page's <head> links `/embed/<page>.json` with `<link rel="discord:component
 
 Discord's rules (docs.discord.com, Link Previews > Component Embeds): the JSON is one object whose `component` is a single Container (type 17) holding no other Container, at most 40 components in all and 3,000 bytes; buttons are link buttons only (style 5) with no keys beyond id, type, url, style, label, emoji and disabled; the JSON's address must be on the page's own host. tests/wc_web_link_preview_check.py checks every payload against them.
 """
+
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any
 
 from cogs.utils.components import BRAND_COLOR
 from cogs.utils.config import SITE_URL, SUPPORT_URL
@@ -31,28 +32,32 @@ def embed_url(page: str) -> str:
     return SITE_URL + EMBED_PATH.format(page)
 
 
-def _text(content: str) -> Dict[str, Any]:
+def _text(content: str) -> dict[str, Any]:
     return {"type": 10, "content": content}
 
 
-def _link(label: str, url: str) -> Dict[str, Any]:
+def _link(label: str, url: str) -> dict[str, Any]:
     return {"type": 2, "style": 5, "label": label, "url": url}
 
 
-def _header(title: str, lede: str) -> Dict[str, Any]:
+def _header(title: str, lede: str) -> dict[str, Any]:
     """The top of every preview: the title and a short line, with WordCounter's icon beside them."""
     return {
         "type": 9,
         "components": [_text(f"## {title}"), _text(lede)],
-        "accessory": {"type": 11, "media": {"url": f"{SITE_URL}/static/img/wordcounter-256.png"}, "description": "WordCounter, an orange pixel-art flip counter"},
+        "accessory": {
+            "type": 11,
+            "media": {"url": f"{SITE_URL}/static/img/wordcounter-256.png"},
+            "description": "WordCounter, an orange pixel-art flip counter",
+        },
     }
 
 
-def _container(*components: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _container(*components: dict[str, Any] | None) -> dict[str, Any]:
     return {"component": {"type": 17, "accent_color": BRAND_COLOR.value, "components": [c for c in components if c]}}
 
 
-def _buttons(*pairs: tuple) -> Dict[str, Any]:
+def _buttons(*pairs: tuple) -> dict[str, Any]:
     return {"type": 1, "components": [_link(label, url) for label, url in pairs]}
 
 
@@ -63,26 +68,50 @@ SUPPORT = ("Support server", SUPPORT_URL)
 DIVIDER = {"type": 14, "divider": True, "spacing": 1}
 
 
-def _gallery(*shots: tuple) -> Dict[str, Any]:
-    return {"type": 12, "items": [{"media": {"url": f"{SITE_URL}/static/img/showcase/{name}"}, "description": alt} for name, alt in shots]}
+def _gallery(*shots: tuple) -> dict[str, Any]:
+    return {
+        "type": 12,
+        "items": [
+            {"media": {"url": f"{SITE_URL}/static/img/showcase/{name}"}, "description": alt} for name, alt in shots
+        ],
+    }
 
 
-def _payloads() -> Dict[str, Dict[str, Any]]:
+def _payloads() -> dict[str, dict[str, Any]]:
     return {
         "home": _container(
-            _header("WordCounter", "See who talks the most in your Discord server. Words, messages, attachments, emojis and your own keywords, counted for every member and channel. Free."),
-            _gallery(
-                ("leaderboard.webp", "The words leaderboard in Discord, with buttons for messages, attachments, emojis and keywords"),
-                ("member-stats.webp", "A member's stats from /stats user, channel by channel, with buttons to page through the months"),
-                ("analyze.webp", "The result of /analyze_chat whole_server, counting messages sent before WordCounter joined"),
+            _header(
+                "WordCounter",
+                "See who talks the most in your Discord server. Words, messages, attachments, emojis and your own keywords, counted for every member and channel. Free.",
             ),
-            _text("- **Leaderboards** for words, messages, emojis, keywords and swears\n- **Member and channel stats** with a month-by-month history\n- **Past messages** counted from before it joined, never twice\n- **A swear jar** and a **web dashboard** for your server"),
+            _gallery(
+                (
+                    "leaderboard.webp",
+                    "The words leaderboard in Discord, with buttons for messages, attachments, emojis and keywords",
+                ),
+                (
+                    "member-stats.webp",
+                    "A member's stats from /stats user, channel by channel, with buttons to page through the months",
+                ),
+                (
+                    "analyze.webp",
+                    "The result of /analyze_chat whole_server, counting messages sent before WordCounter joined",
+                ),
+            ),
+            _text(
+                "- **Leaderboards** for words, messages, emojis, voice time, keywords and swears\n- **Member and channel stats** with a month-by-month history\n- **Past messages** counted from before it joined, never twice\n- **A swear jar** and a **web dashboard** for your server"
+            ),
             DIVIDER,
             _buttons(ADD, COMMANDS, DASHBOARD, SUPPORT),
         ),
         "commands": _container(
-            _header("Every WordCounter command", "What each command and right-click app does, its options, who can use it and what WordCounter needs."),
-            _text("Stats and leaderboards, keywords, settings, counting past messages and the swear jar, all in one list."),
+            _header(
+                "Every WordCounter command",
+                "What each command and right-click app does, its options, who can use it and what WordCounter needs.",
+            ),
+            _text(
+                "Stats and leaderboards, keywords, settings, counting past messages and the swear jar, all in one list."
+            ),
             DIVIDER,
             _buttons(("Browse commands", f"{SITE_URL}/commands"), ADD, SUPPORT),
         ),
@@ -92,22 +121,30 @@ def _payloads() -> Dict[str, Dict[str, Any]]:
             _buttons(("Read the terms", f"{SITE_URL}/terms"), ("Privacy Policy", f"{SITE_URL}/privacy"), SUPPORT),
         ),
         "privacy": _container(
-            _header("WordCounter Privacy Policy", "What the WordCounter Discord bot and website store, why, who can see it, and how to have it deleted."),
+            _header(
+                "WordCounter Privacy Policy",
+                "What the WordCounter Discord bot and website store, why, who can see it, and how to have it deleted.",
+            ),
             DIVIDER,
             _buttons(("Read the policy", f"{SITE_URL}/privacy"), ("Terms of Service", f"{SITE_URL}/terms"), SUPPORT),
         ),
         "dashboard": _container(
-            _header("WordCounter dashboard", "Log in with Discord to see your stats in every server you share with WordCounter. Anyone with Manage Server also gets that server's leaderboards, member stats, settings and swear jar."),
+            _header(
+                "WordCounter dashboard",
+                "Log in with Discord to see your stats in every server you share with WordCounter. Anyone with Manage Server also gets that server's leaderboards, member stats, settings and swear jar.",
+            ),
             DIVIDER,
             _buttons(("Open the dashboard", f"{SITE_URL}/dashboard"), ADD, SUPPORT),
         ),
     }
 
 
-PAYLOADS: Dict[str, Dict[str, Any]] = _payloads()
+PAYLOADS: dict[str, dict[str, Any]] = _payloads()
 # The bytes each /embed/<page>.json answers with, compact so they stay well under Discord's 3,000.
-BODIES: Dict[str, bytes] = {page: json.dumps(payload, separators=(",", ":")).encode() for page, payload in PAYLOADS.items()}
+BODIES: dict[str, bytes] = {
+    page: json.dumps(payload, separators=(",", ":")).encode() for page, payload in PAYLOADS.items()
+}
 
 
-def body(page: str) -> Optional[bytes]:
+def body(page: str) -> bytes | None:
     return BODIES.get(page)

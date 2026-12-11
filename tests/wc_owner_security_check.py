@@ -1,4 +1,5 @@
 """Checks WordCounter OwnerCommands double-click guard on DataConfirmView and fail-closed setup when ALLOWED_GUILD_IDS is empty."""
+
 import asyncio
 import os
 import sys
@@ -40,6 +41,7 @@ async def main():
 
     view = OC.DataConfirmView(fake_bot, 111111111111111111, target, found)
     user = types.SimpleNamespace(id=111111111111111111)
+
     def _make_inter():
         state = {"done": False, "deferred": 0}
 
@@ -63,14 +65,23 @@ async def main():
     t1 = asyncio.create_task(view._confirm(i1))
     t2 = asyncio.create_task(view._confirm(i2))
     await asyncio.gather(t1, t2)
-    check(len(deletes) == 1 and view.is_finished(), f"DataConfirmView._confirm executes delete once on double-click ({len(deletes)})")
-    check(i2.response.is_done(), "DataConfirmView._confirm acknowledges duplicate click instead of leaving interaction failed")
+    check(
+        len(deletes) == 1 and view.is_finished(),
+        f"DataConfirmView._confirm executes delete once on double-click ({len(deletes)})",
+    )
+    check(
+        i2.response.is_done(),
+        "DataConfirmView._confirm acknowledges duplicate click instead of leaving interaction failed",
+    )
 
     # Cancel after confirm does nothing destructive, and still acknowledges the interaction cleanly.
     i3 = _make_inter()
     await view._cancel(i3)
     check(i3.response.edit_message.call_count == 0, "DataConfirmView._cancel ignored after _confirm claimed")
-    check(i3.response.is_done(), "DataConfirmView._cancel acknowledges duplicate click instead of leaving interaction failed")
+    check(
+        i3.response.is_done(),
+        "DataConfirmView._cancel acknowledges duplicate click instead of leaving interaction failed",
+    )
 
     # setup() refuses to register OwnerCog globally when ALLOWED_GUILD_IDS is empty.
     added = []

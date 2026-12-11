@@ -3,6 +3,7 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_health_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -73,8 +74,17 @@ class Database:
 def make_bot(ready=True):
     database = Database()
     tree = types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: [])
-    bot = types.SimpleNamespace(db=database, guilds=[], blacklisted=set(), application_id=1, user=types.SimpleNamespace(id=1), tree=tree,
-                                get_guild=lambda _: None, get_user=lambda _: None, get_cog=lambda _: None)
+    bot = types.SimpleNamespace(
+        db=database,
+        guilds=[],
+        blacklisted=set(),
+        application_id=1,
+        user=types.SimpleNamespace(id=1),
+        tree=tree,
+        get_guild=lambda _: None,
+        get_user=lambda _: None,
+        get_cog=lambda _: None,
+    )
     bot.ready = ready
     bot.is_ready = lambda: bot.ready
     return bot
@@ -90,11 +100,32 @@ async def main():
     app = wc_web.create_app(bot)
     async with TestClient(TestServer(app)) as client:
         response, body = await get(client)
-        check(response.status == 200 and body == {"status": "ok", "discord": "ready", "database": "ok"}, f"ready and the database answers: 200 ok ({response.status} {body})")
+        check(
+            response.status == 200 and body == {"status": "ok", "discord": "ready", "database": "ok"},
+            f"ready and the database answers: 200 ok ({response.status} {body})",
+        )
         csp = response.headers.get("Content-Security-Policy", "")
-        check("script-src 'none'" in csp and "object-src 'none'" in csp and "default-src 'self'" in csp, "the zero-JS CSP is on /health too")
-        check(all(response.headers.get(name) for name in ("X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options", "Permissions-Policy", "Cross-Origin-Opener-Policy")), "every other security header is there")
-        check(response.headers.get("Cache-Control") == "no-store", f"never stored ({response.headers.get('Cache-Control')})")
+        check(
+            "script-src 'none'" in csp and "object-src 'none'" in csp and "default-src 'self'" in csp,
+            "the zero-JS CSP is on /health too",
+        )
+        check(
+            all(
+                response.headers.get(name)
+                for name in (
+                    "X-Content-Type-Options",
+                    "Referrer-Policy",
+                    "X-Frame-Options",
+                    "Permissions-Policy",
+                    "Cross-Origin-Opener-Policy",
+                )
+            ),
+            "every other security header is there",
+        )
+        check(
+            response.headers.get("Cache-Control") == "no-store",
+            f"never stored ({response.headers.get('Cache-Control')})",
+        )
         check(response.headers.get("Content-Encoding") is None, "never compressed")
         check(response.content_type == "application/json", "it is JSON")
         check(set(body) == {"status", "discord", "database"}, "it names nothing but the three fields")
@@ -109,13 +140,23 @@ async def main():
         bot.db.delay = 0.2
         results = await asyncio.gather(*(get(client) for _ in range(12)))
         bot.db.delay = 0.0
-        check(len(bot.db.queries) == 1 and all(r.status == 200 for r, _ in results), f"12 requests at once send one query ({len(bot.db.queries)})")
+        check(
+            len(bot.db.queries) == 1 and all(r.status == 200 for r, _ in results),
+            f"12 requests at once send one query ({len(bot.db.queries)})",
+        )
 
         # Still starting: 503, database still checked.
         bot.ready = False
         response, body = await get(client)
-        check(response.status == 503 and body == {"status": "degraded", "discord": "starting", "database": "ok"}, f"not ready yet: 503 ({response.status} {body})")
-        check(response.headers.get("Cache-Control") == "no-store" and "script-src 'none'" in response.headers.get("Content-Security-Policy", ""), "a 503 has no-store and the CSP too")
+        check(
+            response.status == 503 and body == {"status": "degraded", "discord": "starting", "database": "ok"},
+            f"not ready yet: 503 ({response.status} {body})",
+        )
+        check(
+            response.headers.get("Cache-Control") == "no-store"
+            and "script-src 'none'" in response.headers.get("Content-Security-Policy", ""),
+            "a 503 has no-store and the CSP too",
+        )
         bot.ready = True
 
         # The database raises: 503, and nothing of the error is shown.
@@ -123,8 +164,14 @@ async def main():
         bot.db.fail = True
         response, body = await get(client)
         text = str(body)
-        check(response.status == 503 and body == {"status": "degraded", "discord": "ready", "database": "error"}, f"the database raises: 503 ({response.status} {body})")
-        check("hunter2" not in text and "10.0.0.1" not in text and "OSError" not in text, "the error's text never reaches the answer")
+        check(
+            response.status == 503 and body == {"status": "degraded", "discord": "ready", "database": "error"},
+            f"the database raises: 503 ({response.status} {body})",
+        )
+        check(
+            "hunter2" not in text and "10.0.0.1" not in text and "OSError" not in text,
+            "the error's text never reaches the answer",
+        )
         bot.db.fail = False
 
         # The check runs out of time: 503 after DATABASE_SECONDS, not the whole wait.
@@ -135,20 +182,29 @@ async def main():
             response, body = await get(client)
             took = asyncio.get_running_loop().time() - started
         bot.db.delay = 0.0
-        check(response.status == 503 and body["database"] == "error" and took < 1.0, f"a database that doesn't answer in time: 503 after {took:.2f} s")
+        check(
+            response.status == 503 and body["database"] == "error" and took < 1.0,
+            f"a database that doesn't answer in time: 503 after {took:.2f} s",
+        )
 
         # The kept answer ages out, and the next request asks again.
         with mock.patch.object(health, "CACHE_SECONDS", 0.0):
             bot.db.queries.clear()
             response, body = await get(client)
-        check(response.status == 200 and len(bot.db.queries) == 1, "once the kept answer is older than CACHE_SECONDS the next request asks again")
+        check(
+            response.status == 200 and len(bot.db.queries) == 1,
+            "once the kept answer is older than CACHE_SECONDS the next request asks again",
+        )
 
         # No database pool yet: 503 without triggering ensure_connected/connect.
         saved_pool = bot.db.pool
         bot.db.pool = None
         app[health.HEALTH]._checked_at = None
         response, body = await get(client)
-        check(response.status == 503 and body["database"] == "error" and bot.db.connect_calls == 0, f"no pool yet: 503 without opening a pool ({response.status} {body}, connects={bot.db.connect_calls})")
+        check(
+            response.status == 503 and body["database"] == "error" and bot.db.connect_calls == 0,
+            f"no pool yet: 503 without opening a pool ({response.status} {body}, connects={bot.db.connect_calls})",
+        )
         bot.db.pool = saved_pool
         app[health.HEALTH]._checked_at = None
 
@@ -173,17 +229,33 @@ async def main():
                     near_misses_limited.append(True)
             core.PAGE_LIMIT.hits.clear()
         check(bypassed_limit, "/health is exempt from PAGE_LIMIT rate limiting")
-        check(all(near_misses_limited), f"only the exact /health path skips the limit; /healthz, /health/x and /Health stay counted ({near_misses_limited})")
+        check(
+            all(near_misses_limited),
+            f"only the exact /health path skips the limit; /healthz, /health/x and /Health stay counted ({near_misses_limited})",
+        )
 
         # The origin secret still guards /health: without it, enforce mode answers a bare 403.
-        with mock.patch.object(core, "ORIGIN_SECRET", "s3cret"), mock.patch.object(core, "ORIGIN_SECRET_MODE", "enforce"):
+        with (
+            mock.patch.object(core, "ORIGIN_SECRET", "s3cret"),
+            mock.patch.object(core, "ORIGIN_SECRET_MODE", "enforce"),
+        ):
             refused = await client.get("/health")
             allowed = await client.get("/health", headers={core.ORIGIN_HEADER: "s3cret"})
-        check(refused.status == 403 and allowed.status == 200, f"/health keeps the origin-secret check ({refused.status} without it, {allowed.status} with it)")
+        check(
+            refused.status == 403 and allowed.status == 200,
+            f"/health keeps the origin-secret check ({refused.status} without it, {allowed.status} with it)",
+        )
 
-        alt_resp = await client.get("/health", headers={"Host": "other.example.com", "Accept-Encoding": "gzip, br"}, allow_redirects=False)
+        alt_resp = await client.get(
+            "/health", headers={"Host": "other.example.com", "Accept-Encoding": "gzip, br"}, allow_redirects=False
+        )
         alt_body = await alt_resp.json(content_type=None)
-        check(alt_resp.status == 200 and alt_body["status"] == "ok" and "script-src 'none'" in alt_resp.headers.get("Content-Security-Policy", ""), f"/health is not 301-redirected on alternate hosts and keeps the zero-JS CSP ({alt_resp.status})")
+        check(
+            alt_resp.status == 200
+            and alt_body["status"] == "ok"
+            and "script-src 'none'" in alt_resp.headers.get("Content-Security-Policy", ""),
+            f"/health is not 301-redirected on alternate hosts and keeps the zero-JS CSP ({alt_resp.status})",
+        )
 
         response, text = await get(client, "/sitemap.xml")
         check("/health" not in text, "it isn't in the sitemap")

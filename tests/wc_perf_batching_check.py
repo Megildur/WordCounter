@@ -1,4 +1,5 @@
 """Checks WordCounter Section 3 Group B query batching (round-trip and lock-hold reductions)."""
+
 import asyncio
 import decimal
 import os
@@ -120,8 +121,14 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     db, lock = make_db(handler)
     member, goal, delta, spam = await db.jar_record_fine(1, 2, 3, 100, swears=2, amount=5, day=50)
     s = lock.sessions[-1]
-    check(lock.acquires == 1 and s.round_trips == 2, f"jar_record_fine takes 1 lock hold and 2 RTs (got {lock.acquires}, {s.round_trips})")
-    check(member["balance"] == -5 and goal is not None and goal["completed_at"] == 200.0 and delta == 5 and not spam, "jar_record_fine returns member and completed goal")
+    check(
+        lock.acquires == 1 and s.round_trips == 2,
+        f"jar_record_fine takes 1 lock hold and 2 RTs (got {lock.acquires}, {s.round_trips})",
+    )
+    check(
+        member["balance"] == -5 and goal is not None and goal["completed_at"] == 200.0 and delta == 5 and not spam,
+        "jar_record_fine returns member and completed goal",
+    )
 
     # The daily pay holds the flush lock, so its writes go in one round trip after its read: 2 RTs and a commit for 30 credited members.
     def pay_handler(sql, params):
@@ -133,13 +140,22 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     credited = await dbp.jar_credit_day(1, 99, 3, lambda streak: streak)
     sp = lockp.sessions[-1]
     batch = sp.run_many_batches[0] if sp.run_many_batches else []
-    check(sp.round_trips == 2 and sp.commits == 1 and len(batch) == 3 and batch[0][0].count("(?, ?, ?, ?, ?)") == 30 and len(batch[0][1]) == 150 and credited[0] == (0, 2),
-          f"jar_credit_day pays 30 members in 2 RTs: the read, then one multi-row upsert with processed_day and the prune ({sp.round_trips} RTs, {len(batch)} statements)")
+    check(
+        sp.round_trips == 2
+        and sp.commits == 1
+        and len(batch) == 3
+        and batch[0][0].count("(?, ?, ?, ?, ?)") == 30
+        and len(batch[0][1]) == 150
+        and credited[0] == (0, 2),
+        f"jar_credit_day pays 30 members in 2 RTs: the read, then one multi-row upsert with processed_day and the prune ({sp.round_trips} RTs, {len(batch)} statements)",
+    )
 
     db2, lock2 = make_db(handler)
     jm = await db2.jar_member(1, 2, 0.0)
-    check(lock2.acquires == 1 and lock2.sessions[-1].round_trips == 1 and jm["week_fines"] == 4 and jm["swears"] == 7,
-          f"jar_member takes 1 lock hold and 1 RT (got {lock2.sessions[-1].round_trips})")
+    check(
+        lock2.acquires == 1 and lock2.sessions[-1].round_trips == 1 and jm["week_fines"] == 4 and jm["swears"] == 7,
+        f"jar_member takes 1 lock hold and 1 RT (got {lock2.sessions[-1].round_trips})",
+    )
 
     db3, lock3 = make_db(handler)
     jar = J.SwearJar.__new__(J.SwearJar)
@@ -147,8 +163,14 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     jar.bot = types.SimpleNamespace(db=db3)
     state = await jar.state(1)
     check(J.STATE_TTL == 300.0, f"SwearJar STATE_TTL is 300.0s (got {J.STATE_TTL})")
-    check(lock3.acquires == 1 and lock3.sessions[-1].round_trips == 1 and state.live_since == 1000 and state.watched == {1} and state.ignored == {88},
-          f"SwearJar._build_state takes 1 lock hold and 1 RT (got {lock3.acquires}, {lock3.sessions[-1].round_trips})")
+    check(
+        lock3.acquires == 1
+        and lock3.sessions[-1].round_trips == 1
+        and state.live_since == 1000
+        and state.watched == {1}
+        and state.ignored == {88},
+        f"SwearJar._build_state takes 1 lock hold and 1 RT (got {lock3.acquires}, {lock3.sessions[-1].round_trips})",
+    )
 
 
 async def test_database_batching() -> None:
@@ -161,23 +183,37 @@ async def test_database_batching() -> None:
     db, lock = make_db(kw_handler)
     added, skipped = await db.add_keywords(1, ["existing"] + [f"kw{i}" for i in range(50)])
     s = lock.sessions[-1]
-    check(len(added) == 50 and skipped == ["existing"] and s.round_trips == 2 and len(s.execmany_calls) == 1,
-          f"add_keywords(50) runs in 2 RTs ({s.round_trips})")
+    check(
+        len(added) == 50 and skipped == ["existing"] and s.round_trips == 2 and len(s.execmany_calls) == 1,
+        f"add_keywords(50) runs in 2 RTs ({s.round_trips})",
+    )
 
     # 2. reset_entire_server -> 1 RT
     db, lock = make_db()
     await db.reset_entire_server(1, counts=True, jar=True)
     s = lock.sessions[-1]
-    check(lock.acquires == 1 and s.round_trips == 1 and len(s.run_many_batches[0]) >= 25,
-          f"reset_entire_server runs all deletes in 1 RT ({s.round_trips}, {len(s.run_many_batches[0])} statements)")
+    check(
+        lock.acquires == 1 and s.round_trips == 1 and len(s.run_many_batches[0]) >= 25,
+        f"reset_entire_server runs all deletes in 1 RT ({s.round_trips}, {len(s.run_many_batches[0])} statements)",
+    )
 
     # 2b. start_analysis_run: the old run's three deletes and the new run row in 1 RT, then the members' executemany
     db, lock = make_db()
     await db.start_analysis_run(1, "member", 99, None, None, [5, 6])
     s = lock.sessions[-1]
     first = [sql.split(" WHERE")[0].split(" (")[0] for sql, _ in s.run_many_batches[0]] if s.run_many_batches else []
-    check(s.round_trips == 2 and first == ["DELETE FROM `analysis_runs`", "DELETE FROM `analysis_run_members`", "DELETE FROM `analysis_run_channels`", "INSERT INTO analysis_runs"] and len(s.execmany_calls[0][1]) == 2,
-          f"start_analysis_run runs in 2 RTs ({s.round_trips}, {first})")
+    check(
+        s.round_trips == 2
+        and first
+        == [
+            "DELETE FROM `analysis_runs`",
+            "DELETE FROM `analysis_run_members`",
+            "DELETE FROM `analysis_run_channels`",
+            "INSERT INTO analysis_runs",
+        ]
+        and len(s.execmany_calls[0][1]) == 2,
+        f"start_analysis_run runs in 2 RTs ({s.round_trips}, {first})",
+    )
 
     # 2c. finish_analysis_run clears the two remaining run tables in 1 RT
     db, lock = make_db()
@@ -185,8 +221,15 @@ async def test_database_batching() -> None:
     finished = await db.finish_analysis_run(1, {}, [])
     s = lock.sessions[-1]
     last = [sql for sql, _ in s.run_many_batches[-1]] if s.run_many_batches else []
-    check(finished and last == ["DELETE FROM `analysis_run_members` WHERE guild_id = ?", "DELETE FROM `analysis_run_channels` WHERE guild_id = ?"],
-          f"finish_analysis_run clears the run tables in one batch ({last})")
+    check(
+        finished
+        and last
+        == [
+            "DELETE FROM `analysis_run_members` WHERE guild_id = ?",
+            "DELETE FROM `analysis_run_channels` WHERE guild_id = ?",
+        ],
+        f"finish_analysis_run clears the run tables in one batch ({last})",
+    )
 
     # 3. _clear_counts guild vs channel
     db, lock = make_db()
@@ -210,8 +253,10 @@ async def test_database_batching() -> None:
     await db.save_retroactive_results(1, results, [10])
     s = lock.sessions[-1]
     # _write_results (1 run_many) + _mark_analyzed (1 executemany)
-    check(len(s.run_many_batches) == 1 and len(s.execmany_calls) == 1,
-          f"_write_results folds all upserts into 1 run_many RT ({len(s.run_many_batches)})")
+    check(
+        len(s.run_many_batches) == 1 and len(s.execmany_calls) == 1,
+        f"_write_results folds all upserts into 1 run_many RT ({len(s.run_many_batches)})",
+    )
 
     # 5. get_user_full_stats & get_global_totals -> 1 RT each
     def stats_handler(sql, params):
@@ -221,8 +266,10 @@ async def test_database_batching() -> None:
 
     db, lock = make_db(stats_handler)
     res = await db.get_user_full_stats(1, 2)
-    check(lock.sessions[-1].round_trips == 1 and res == (42, 42, 42, 42, [("hi", 3)]),
-          f"get_user_full_stats runs in 1 RT ({lock.sessions[-1].round_trips})")
+    check(
+        lock.sessions[-1].round_trips == 1 and res == (42, 42, 42, 42, [("hi", 3)]),
+        f"get_user_full_stats runs in 1 RT ({lock.sessions[-1].round_trips})",
+    )
 
     # 5b. /stats user: the totals and the months after one flush, in 1 RT, the same answers as the two reads it replaces
     def user_handler(sql, params):
@@ -232,6 +279,8 @@ async def test_database_batching() -> None:
             return Outcome(1, [(2026, 11, 55, 40, 4, 1, 0), (2026, 10, 55, 2, 1, 0, 0)], 0)
         if "FROM monthly_user_keywords" in sql:
             return Outcome(1, [(2026, 11, 55, "hi", 3)], 0)
+        if "FROM voice_monthly" in sql:
+            return Outcome(1, [(2026, 11, 600)], 0)
         return Outcome(1, [(42,)], 0)
 
     db, lock = make_db(user_handler)
@@ -244,10 +293,17 @@ async def test_database_batching() -> None:
     both = await db.get_user_stats_with_monthly(1, 2)
     one_trip = lock.sessions[-1].round_trips
     apart = (await db.get_user_full_stats(1, 2), await db.get_user_monthly_breakdown(1, 2))
-    check(one_trip == 1 and len(flushes) == 3 and both == apart and both[1][0]["keywords"] == {"hi": 3},
-          f"get_user_stats_with_monthly reads totals and months in 1 RT after 1 flush, matching the separate reads ({one_trip} RTs)")
+    check(
+        one_trip == 1
+        and len(flushes) == 3
+        and both[:2] == apart
+        and both[1][0]["keywords"] == {"hi": 3}
+        and both[2] == (42, {(2026, 11): 600}),
+        f"get_user_stats_with_monthly reads totals, months and voice time in 1 RT after 1 flush, matching the separate reads ({one_trip} RTs)",
+    )
 
     from cogs import counter as C
+
     calls = []
 
     class StatsDb:
@@ -256,7 +312,7 @@ async def test_database_batching() -> None:
 
         async def get_user_stats_with_monthly(self, guild_id, user_id):
             calls.append("both")
-            return (5, 1, 0, 0, []), []
+            return (5, 1, 0, 0, []), [], (0, {})
 
         async def get_user_full_stats(self, guild_id, user_id):
             calls.append("totals")
@@ -278,13 +334,21 @@ async def test_database_batching() -> None:
         return None
 
     press = types.SimpleNamespace(
-        guild_id=1, guild=types.SimpleNamespace(name="Lab"), user=types.SimpleNamespace(id=2),
-        app_permissions=types.SimpleNamespace(attach_files=True), response=types.SimpleNamespace(defer=deferred),
+        guild_id=1,
+        guild=types.SimpleNamespace(name="Lab"),
+        user=types.SimpleNamespace(id=2),
+        app_permissions=types.SimpleNamespace(attach_files=True),
+        response=types.SimpleNamespace(defer=deferred),
     )
     member = types.SimpleNamespace(id=2, bot=False, display_name="Ann")
     cog = C.Counter.__new__(C.Counter)
     cog.bot = types.SimpleNamespace(db=StatsDb())
-    with mock.patch.object(C.UserStatsPaginator, "start", fake_start), mock.patch.object(C.cards, "avatar", fake_avatar), mock.patch.object(C.cards, "stats_card", lambda *a: b""), mock.patch.object(C.cards, "picture_file", lambda *a: None):
+    with (
+        mock.patch.object(C.UserStatsPaginator, "start", fake_start),
+        mock.patch.object(C.cards, "avatar", fake_avatar),
+        mock.patch.object(C.cards, "stats_card", lambda *a: b""),
+        mock.patch.object(C.cards, "picture_file", lambda *a: None),
+    ):
         await cog._send_user_stats(press, member)
     check(calls == ["both"] and started == [[]], f"/stats user makes one stats read, the combined one ({calls})")
 
@@ -292,13 +356,17 @@ async def test_database_batching() -> None:
     db, lock = make_db(lambda sql, p: Outcome(1, [(7, 30)] if "FROM server" in sql else [(7, 4), (8, 1)], 0))
     db.flush_activity = counted_flush
     words_by, messages_by = await db.get_member_totals(1)
-    check(lock.sessions[-1].round_trips == 1 and words_by == {7: 30} and messages_by == {7: 4, 8: 1},
-          f"get_member_totals reads words and messages for the whole server in 1 RT ({lock.sessions[-1].round_trips})")
+    check(
+        lock.sessions[-1].round_trips == 1 and words_by == {7: 30} and messages_by == {7: 4, 8: 1},
+        f"get_member_totals reads words and messages for the whole server in 1 RT ({lock.sessions[-1].round_trips})",
+    )
 
     db, lock = make_db(lambda sql, p: Outcome(1, [(100,)], 0))
     totals = await db.get_global_totals()
-    check(lock.sessions[-1].round_trips == 1 and totals == (100, 100),
-          f"get_global_totals runs in 1 RT ({lock.sessions[-1].round_trips})")
+    check(
+        lock.sessions[-1].round_trips == 1 and totals == (100, 100),
+        f"get_global_totals runs in 1 RT ({lock.sessions[-1].round_trips})",
+    )
 
     # 6. create_web_session -> 1 lock hold, 1 RT; second login within 300s skips expired DELETE
     db, lock = make_db()
@@ -306,11 +374,14 @@ async def test_database_batching() -> None:
     b1 = lock.sessions[-1].run_many_batches[0]
     await db.create_web_session("hash2", 42, 3600)
     b2 = lock.sessions[-1].run_many_batches[0]
-    check(lock.acquires == 2 and len(b1) == 3 and len(b2) == 2,
-          f"create_web_session runs 1 RT per login and throttles expired cleanup ({len(b1)}, {len(b2)})")
+    check(
+        lock.acquires == 2 and len(b1) == 3 and len(b2) == 2,
+        f"create_web_session runs 1 RT per login and throttles expired cleanup ({len(b1)}, {len(b2)})",
+    )
 
     # Tidying is only tidying: when the batch fails (its block is rolled back), the session is saved by itself in a second block and the login stands; only a session that can't be saved raises.
     from cogs.utils import web_sessions as W
+
     KEEP_NEWEST = W.KEEP_NEWEST
     INSERT_SESSION = W.INSERT_SESSION
     INSERT_IF_MISSING = W.INSERT_SESSION_IF_MISSING
@@ -327,8 +398,13 @@ async def test_database_batching() -> None:
     except Exception as error:
         failed = error
     retry = lock.sessions[-1]
-    check(failed is None and lock.acquires == 2 and any(sql == INSERT_IF_MISSING and p[0] == "hash3" for sql, p in retry.exec_calls) and retry.commits == 1,
-          f"create_web_session keeps the login when the tidy fails (raised {failed!r}, blocks {lock.acquires})")
+    check(
+        failed is None
+        and lock.acquires == 2
+        and any(sql == INSERT_IF_MISSING and p[0] == "hash3" for sql, p in retry.exec_calls)
+        and retry.commits == 1,
+        f"create_web_session keeps the login when the tidy fails (raised {failed!r}, blocks {lock.acquires})",
+    )
 
     # The commit went through although the block raised: the session is already there, so the retry is an INSERT IGNORE that leaves it (a plain INSERT would hit the primary key and fail the login).
     def saved_anyway(sql, params):
@@ -345,8 +421,13 @@ async def test_database_batching() -> None:
     except Exception as error:
         failed = error
     retry = lock.sessions[-1]
-    check(failed is None and lock.acquires == 2 and not any(sql == INSERT_SESSION for sql, _ in retry.exec_calls) and any(sql == INSERT_IF_MISSING for sql, _ in retry.exec_calls),
-          f"create_web_session's retry is one INSERT IGNORE, never a plain INSERT of a session that may be saved already (raised {failed!r})")
+    check(
+        failed is None
+        and lock.acquires == 2
+        and not any(sql == INSERT_SESSION for sql, _ in retry.exec_calls)
+        and any(sql == INSERT_IF_MISSING for sql, _ in retry.exec_calls),
+        f"create_web_session's retry is one INSERT IGNORE, never a plain INSERT of a session that may be saved already (raised {failed!r})",
+    )
 
     def nothing_works(sql, params):
         raise RuntimeError("database down")

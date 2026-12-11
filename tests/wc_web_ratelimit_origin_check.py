@@ -3,6 +3,7 @@ r"""Checks for WordCounter RateLimit LRU eviction, Cloudflare NAT trust, proxy f
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_ratelimit_origin_check.py
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +11,6 @@ import ipaddress
 import os
 import sys
 import types
-from unittest import mock
 
 from aiohttp import web
 from multidict import CIMultiDict
@@ -40,7 +40,10 @@ async def main() -> None:
     t = 1000.0
     check(rl.wait("a", t) == 0.0 and rl.wait("b", t + 1) == 0.0 and rl.wait("c", t + 2) == 0.0, "first 3 keys admitted")
     check(rl.wait("a", t + 3) == 0.0 and rl.wait("a", t + 4) > 0.0, "'a' touched and limited")
-    check(rl.wait("d", t + 5) == 0.0 and rl.wait("d", t + 6) == 0.0 and rl.wait("d", t + 7) > 0.0, "new key at capacity evicts LRU and is still rate limited")
+    check(
+        rl.wait("d", t + 5) == 0.0 and rl.wait("d", t + 6) == 0.0 and rl.wait("d", t + 7) > 0.0,
+        "new key at capacity evicts LRU and is still rate limited",
+    )
     check(len(rl.hits) == 3 and "b" not in rl.hits and "d" in rl.hits, f"LRU evicted oldest key ({list(rl.hits)})")
 
     # 2. Cloudflare NAT origin-secret trust + direct public peer fallback + TRUSTED_PROXY_RANGES
@@ -50,16 +53,25 @@ async def main() -> None:
         core.ORIGIN_SECRET = "s" * 40
         core.ORIGIN_SECRET_MODE = "enforce"
         check(
-            core.client_address(fake_req("172.17.0.1", **{"CF-Connecting-IP": "198.51.100.7", "X-Origin-Secret": "s" * 40})) == "198.51.100.7",
+            core.client_address(
+                fake_req("172.17.0.1", **{"CF-Connecting-IP": "198.51.100.7", "X-Origin-Secret": "s" * 40})
+            )
+            == "198.51.100.7",
             "cloudflare mode trusts CF-Connecting-IP behind container NAT with verified enforcing X-Origin-Secret",
         )
         check(
-            core.client_address(fake_req("172.17.0.1", **{"CF-Connecting-IP": "198.51.100.7", "X-Origin-Secret": "bad"})) is None,
+            core.client_address(
+                fake_req("172.17.0.1", **{"CF-Connecting-IP": "198.51.100.7", "X-Origin-Secret": "bad"})
+            )
+            is None,
             "NAT peer with wrong secret does not trust CF-Connecting-IP",
         )
         core.ORIGIN_SECRET_MODE = "log"
         check(
-            core.client_address(fake_req("172.17.0.1", **{"CF-Connecting-IP": "198.51.100.7", "X-Origin-Secret": "s" * 40})) is None,
+            core.client_address(
+                fake_req("172.17.0.1", **{"CF-Connecting-IP": "198.51.100.7", "X-Origin-Secret": "s" * 40})
+            )
+            is None,
             "log mode does not grant NAT secret trust",
         )
         check(
@@ -104,9 +116,17 @@ async def main() -> None:
         check(core.sent_from_other_site(fake_req(Origin="http://192.168.1.5")), "RFC1918 refused on public HTTPS")
         check(core.sent_from_other_site(fake_req(Origin="https://10.0.0.2")), "RFC1918 10/8 refused on public HTTPS")
         core.SITE_URL = "http://localhost:8080"
-        check(not core.sent_from_other_site(fake_req(Origin="http://127.0.0.1:8080")), "loopback allowed on same HTTP port in local dev")
-        check(core.sent_from_other_site(fake_req(Origin="http://127.0.0.1:9000")), "wrong loopback port refused in local dev")
-        check(core.sent_from_other_site(fake_req(Origin="http://192.168.1.5:8080")), "RFC1918 refused even in local dev")
+        check(
+            not core.sent_from_other_site(fake_req(Origin="http://127.0.0.1:8080")),
+            "loopback allowed on same HTTP port in local dev",
+        )
+        check(
+            core.sent_from_other_site(fake_req(Origin="http://127.0.0.1:9000")),
+            "wrong loopback port refused in local dev",
+        )
+        check(
+            core.sent_from_other_site(fake_req(Origin="http://192.168.1.5:8080")), "RFC1918 refused even in local dev"
+        )
     finally:
         core.SITE_URL = orig_site
 

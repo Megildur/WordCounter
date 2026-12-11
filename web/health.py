@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Optional
+from typing import Any
 from aiohttp import web
 
 log = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ class HealthCheck:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
-        self._checked_at: Optional[float] = None
+        self._checked_at: float | None = None
         self._database_ok = False
 
     async def _probe(self, bot: Any) -> None:
@@ -62,7 +62,11 @@ async def health(request: web.Request) -> web.Response:
     discord_ready = bool(bot is not None and callable(getattr(bot, "is_ready", None)) and bot.is_ready())
     database = await request.app[HEALTH].database_ok(bot) if bot is not None else False
     ok = discord_ready and database
-    body = {"status": "ok" if ok else "degraded", "discord": "ready" if discord_ready else "starting", "database": "ok" if database else "error"}
+    body = {
+        "status": "ok" if ok else "degraded",
+        "discord": "ready" if discord_ready else "starting",
+        "database": "ok" if database else "error",
+    }
     return web.json_response(body, status=200 if ok else 503, headers={"Cache-Control": "no-store"})
 
 

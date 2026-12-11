@@ -6,7 +6,7 @@ A menu stops listening when its view times out, when the bot restarts, or when a
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Any, Optional, Set
+from typing import Any
 import discord
 from cogs.utils.components import NEUTRAL_COLOR, create_v2_view
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -16,15 +16,19 @@ log = logging.getLogger(__name__)
 # Interaction types: a press on a button or select, and a submitted form.
 COMPONENT, MODAL_SUBMIT = 3, 5
 # asyncio only keeps weak references to tasks, so the answers are held here until they finish.
-_TASKS: Set[asyncio.Task] = set()
+_TASKS: set[asyncio.Task] = set()
 
 
 def expired_view() -> discord.ui.LayoutView:
     # A new menu that replaces an old one on the same message gives its controls new IDs, so a press on the old one that was already on its way lands here too, which is why the text doesn't only say it timed out.
-    return create_v2_view("This menu has expired", "It timed out, or a newer version of it replaced it. Use the newest one, or run the command again to get a fresh one.", color=NEUTRAL_COLOR)
+    return create_v2_view(
+        "This menu has expired",
+        "It timed out, or a newer version of it replaced it. Use the newest one, or run the command again to get a fresh one.",
+        color=NEUTRAL_COLOR,
+    )
 
 
-def listening(state: Any, data: dict) -> Optional[bool]:
+def listening(state: Any, data: dict) -> bool | None:
     """Whether a view, a form or a button class is registered for the press in this raw INTERACTION_CREATE payload. None when that can't be told, which callers treat as "listening"."""
     try:
         store = state._view_store
@@ -49,7 +53,11 @@ def _check_works(state: Any) -> bool:
         button = discord.ui.Button(custom_id="wordcounter-expired-check")
         view.add_item(button)
         state.store_view(view, 1)
-        payload = {"type": COMPONENT, "data": {"custom_id": "wordcounter-expired-check", "component_type": 2}, "message": {"id": "1"}}
+        payload = {
+            "type": COMPONENT,
+            "data": {"custom_id": "wordcounter-expired-check", "component_type": 2},
+            "message": {"id": "1"},
+        }
         found = listening(state, payload)
         elsewhere = listening(state, {**payload, "message": {"id": "2"}})
         view.stop()
@@ -74,7 +82,9 @@ def install(bot: discord.Client) -> None:
         return
     original = state.parsers["INTERACTION_CREATE"]
     if not _check_works(state):
-        log.warning("This discord.py keeps its views differently than expected, so presses on expired menus are left to Discord")
+        log.warning(
+            "This discord.py keeps its views differently than expected, so presses on expired menus are left to Discord"
+        )
         return
 
     def parse(data: dict) -> None:

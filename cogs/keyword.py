@@ -7,7 +7,16 @@ from __future__ import annotations
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, SERVER_ONLY_MESSAGE, code_span, create_v2_container, error_view, explain_private, private_followup, reply_privately
+from cogs.utils.components import (
+    BRAND_COLOR,
+    SERVER_ONLY_MESSAGE,
+    code_span,
+    create_v2_container,
+    error_view,
+    explain_private,
+    private_followup,
+    reply_privately,
+)
 from cogs.utils.rules import rule_badges
 from paginator import ButtonPaginator
 
@@ -36,7 +45,11 @@ class Keyword(commands.Cog):
         await interaction.response.defer(ephemeral=hidden)
         rules = (await self.bot.db.get_rules(interaction.guild_id)).keywords
         if not rules:
-            await private_followup(interaction, error_view("No keywords are being tracked here yet. Add some in `/settings`."), public_defer=not hidden)
+            await private_followup(
+                interaction,
+                error_view("No keywords are being tracked here yet. Add some in `/settings`."),
+                public_defer=not hidden,
+            )
             return
 
         def line(rule) -> str:
@@ -47,7 +60,7 @@ class Keyword(commands.Cog):
             create_v2_container(
                 title="Tracked keywords",
                 description=f"{len(rules)} keyword(s) are counted in this server:\n\n"
-                + "\n".join(line(rule) for rule in rules[start:start + KEYWORDS_PER_PAGE]),
+                + "\n".join(line(rule) for rule in rules[start : start + KEYWORDS_PER_PAGE]),
                 footer="Admins can change these in /settings",
                 color=BRAND_COLOR,
             )

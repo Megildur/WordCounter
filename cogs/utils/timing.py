@@ -6,7 +6,6 @@ Discord gives a bot 3 seconds to answer an interaction. An answer that lands at 
 from __future__ import annotations
 import asyncio
 import logging
-from typing import Optional
 import discord
 from discord.ext import commands
 
@@ -22,7 +21,7 @@ INTERACTION_LATE = 2.0
 class Timing(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._watcher: Optional[asyncio.Task] = None
+        self._watcher: asyncio.Task | None = None
 
     async def cog_load(self) -> None:
         self._watcher = asyncio.get_running_loop().create_task(self._watch_loop())
@@ -46,8 +45,17 @@ class Timing(commands.Cog):
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
         if age > INTERACTION_LATE:
-            name = (interaction.data or {}).get("name") if interaction.type is discord.InteractionType.application_command else None
-            log.warning("An interaction (%s%s) reached its handler %.1f s after Discord sent it, and Discord wants the answer 3 s after it sent it", interaction.type.name, f", {name}" if name else "", age)
+            name = (
+                (interaction.data or {}).get("name")
+                if interaction.type is discord.InteractionType.application_command
+                else None
+            )
+            log.warning(
+                "An interaction (%s%s) reached its handler %.1f s after Discord sent it, and Discord wants the answer 3 s after it sent it",
+                interaction.type.name,
+                f", {name}" if name else "",
+                age,
+            )
 
 
 async def setup(bot: commands.Bot) -> None:

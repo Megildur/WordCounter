@@ -10,7 +10,8 @@ import os
 import signal
 import ssl
 import sys
-from typing import Any, Callable, Optional
+from typing import Any
+from collections.abc import Callable
 
 from cogs.utils import resilience
 
@@ -20,7 +21,7 @@ log = logging.getLogger(__name__)
 SSL_MODES = ("disabled", "required", "verify_ca", "verify_identity")
 
 
-def loop_factory(platform: Optional[str] = None) -> Optional[Callable[[], asyncio.AbstractEventLoop]]:
+def loop_factory(platform: str | None = None) -> Callable[[], asyncio.AbstractEventLoop] | None:
     """uvloop's `new_event_loop` when it can be used, otherwise None, which leaves asyncio's own loop. It is never used on Windows (uvloop has no Windows build), nor when UVLOOP is 0, nor when uvloop isn't installed."""
     if (platform or sys.platform) == "win32" or os.getenv("UVLOOP", "1").strip() == "0":
         return None
@@ -55,12 +56,12 @@ def run_bot(bot: Any, token: str) -> None:
     log.info("Start-up: running on %s", "uvloop" if factory is not None else "asyncio's own event loop")
     try:
         asyncio.run(runner(), loop_factory=factory)
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except KeyboardInterrupt, asyncio.CancelledError:
         # asyncio.run has cancelled what was left and closed the loop, and `async with bot` closed the bot.
         return
 
 
-def build_ssl_context(mode: str, ca_path: str = "") -> Optional[ssl.SSLContext]:
+def build_ssl_context(mode: str, ca_path: str = "") -> ssl.SSLContext | None:
     """The TLS settings for MySQL connections, from MYSQL_SSL_MODE and MYSQL_SSL_CA: None for `disabled` (or empty), so connections stay unencrypted; `required` encrypts without checking the certificate (for a self-signed one); `verify_ca` also checks it was signed by the CA (MYSQL_SSL_CA, or the system's); `verify_identity` also checks it was issued for the host name. Any other mode raises ValueError, so a typo stops the start instead of quietly connecting without TLS."""
     mode = (mode or "").strip().lower()
     if mode in ("", "disabled"):

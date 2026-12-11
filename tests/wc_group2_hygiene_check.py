@@ -39,10 +39,15 @@ def check_requirements() -> None:
         reqs[name.split("[", 1)[0].strip().lower()] = ver.strip()
 
     stdlib = set(sys.stdlib_module_names)
-    local = {p.stem for p in ROOT.glob("*.py")} | {p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith(".")}
+    local = {p.stem for p in ROOT.glob("*.py")} | {
+        p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith(".")
+    }
     direct = set()
     for p in ROOT.rglob("*.py"):
-        if any(part.startswith(".") or part in {"venv", "__pycache__", "tools", "tests"} for part in p.relative_to(ROOT).parts):
+        if any(
+            part.startswith(".") or part in {"venv", "__pycache__", "tools", "tests"}
+            for part in p.relative_to(ROOT).parts
+        ):
             continue
         tree = ast.parse(p.read_text(encoding="utf-8-sig"))
         for node in ast.walk(tree):
@@ -68,7 +73,9 @@ async def check_utilities() -> None:
     cog = Quicksync.QuickSync(bot)
     status_msg = SimpleNamespace(edit=AsyncMock())
     ctx = SimpleNamespace(
-        author=MagicMock(spec=discord.Member, guild_permissions=SimpleNamespace(administrator=True), is_timed_out=lambda: False),
+        author=MagicMock(
+            spec=discord.Member, guild_permissions=SimpleNamespace(administrator=True), is_timed_out=lambda: False
+        ),
         guild=SimpleNamespace(id=100, me=SimpleNamespace()),
         channel=SimpleNamespace(permissions_for=lambda _me: SimpleNamespace(send_messages=True)),
         send=AsyncMock(return_value=status_msg),
@@ -84,11 +91,15 @@ async def check_utilities() -> None:
     logger_cog = Server_log.ServerJoinLogger(SimpleNamespace())
     try:
         mock_wh = SimpleNamespace(send=AsyncMock())
-        with patch.object(Server_log, "WEBHOOK_URL", "https://discord.com/api/webhooks/1/abc"), patch.object(
-            Server_log, "get_session", return_value=object()
-        ), patch.object(discord.Webhook, "from_url", return_value=mock_wh):
+        with (
+            patch.object(Server_log, "WEBHOOK_URL", "https://discord.com/api/webhooks/1/abc"),
+            patch.object(Server_log, "get_session", return_value=object()),
+            patch.object(discord.Webhook, "from_url", return_value=mock_wh),
+        ):
             await logger_cog.send_webhook_message(discord.ui.LayoutView())
-        assert mock_wh.send.call_args.kwargs.get("allowed_mentions").to_dict() == discord.AllowedMentions.none().to_dict()
+        assert (
+            mock_wh.send.call_args.kwargs.get("allowed_mentions").to_dict() == discord.AllowedMentions.none().to_dict()
+        )
     finally:
         await logger_cog.cog_unload()
 

@@ -1418,6 +1418,8 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .settings-form { display: grid; gap: var(--s-5); }
 .settings-form .panel + .panel { margin-top: 0; }
 .settings-grid { display: grid; gap: var(--s-5); margin-top: var(--s-4); max-width: 44rem; }
+/* The banner preview shrinks to the page on phones and keeps its 16:9 shape. */
+.banner-preview { display: block; width: 100%; max-width: 960px; height: auto; margin-top: var(--s-4); border-radius: 8px; border: 1px solid var(--line); }
 .input--short { max-width: 12rem; }
 .input--select { appearance: auto; cursor: pointer; }
 .save-row { padding-top: var(--s-2); }

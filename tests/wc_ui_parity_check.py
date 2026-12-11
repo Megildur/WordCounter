@@ -115,22 +115,37 @@ async def run_checks() -> None:
     ann_args = getattr(ann, "__args__", ())
     assert set(ann_args) >= {discord.TextChannel, discord.ForumChannel, discord.VoiceChannel}, ann_args
     ch_types = set(lb_cmd._params["channel"].channel_types)
-    assert ch_types >= {discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.forum, discord.ChannelType.voice}, ch_types
+    assert ch_types >= {
+        discord.ChannelType.text,
+        discord.ChannelType.news,
+        discord.ChannelType.forum,
+        discord.ChannelType.voice,
+    }, ch_types
 
     # 5. Channel monthly history capped at 24 and UserStatsPaginator channels capped at 20
     rows_30 = [(2026 - (i // 12), 12 - (i % 12), 100, 10, 1, 2) for i in range(30)]
-    fake_bot = SimpleNamespace(db=SimpleNamespace(
-        get_channel_monthly_breakdown=AsyncMock(return_value=rows_30),
-        get_leaderboard=AsyncMock(return_value=[]),
-    ))
+    fake_bot = SimpleNamespace(
+        db=SimpleNamespace(
+            get_channel_monthly_breakdown=AsyncMock(return_value=rows_30),
+            get_leaderboard=AsyncMock(return_value=[]),
+        )
+    )
     lb = LeaderboardPaginator(fake_bot, guild, 1, SimpleNamespace(id=55, mention="<#55>"))
     await lb.load("words")
     assert len(lb.history) == 1
     assert "…and 6 more month(s)" in lb.history[0][1]
 
-    months = [{"year": 2026, "month": 11, "words": 500, "messages": 10, "attachments": 0, "emojis": 0, "channels": {
-        100 + i: {"words": 100 - i, "messages": 1, "attachments": 0, "emojis": 0} for i in range(25)
-    }}]
+    months = [
+        {
+            "year": 2026,
+            "month": 11,
+            "words": 500,
+            "messages": 10,
+            "attachments": 0,
+            "emojis": 0,
+            "channels": {100 + i: {"words": 100 - i, "messages": 1, "attachments": 0, "emojis": 0} for i in range(25)},
+        }
+    ]
     member = SimpleNamespace(id=1, mention="<@1>", display_name="User")
     usp = UserStatsPaginator(guild, member, 1, (500, 10, 0, 0, []), months)
     page_container = usp.format_page(months[0])
@@ -143,12 +158,16 @@ async def run_checks() -> None:
     # The lookup menus: outside a server the answer is a private error; with tracking off, Keyword Counts answers privately after a public defer (the loading message is deleted first).
     menus = Menus.__new__(Menus)
     rules_off = AsyncMock(return_value=ServerRules(GuildRules(private_replies=False)))
-    menus.cog = SimpleNamespace(bot=SimpleNamespace(db=SimpleNamespace(has_tracking_enabled=AsyncMock(return_value=False), get_rules=rules_off)))
+    menus.cog = SimpleNamespace(
+        bot=SimpleNamespace(db=SimpleNamespace(has_tracking_enabled=AsyncMock(return_value=False), get_rules=rules_off))
+    )
     inter_dm = _fake_interaction(guild_id=None)
     await menus.message_stats_callback(inter_dm, SimpleNamespace(author=SimpleNamespace(bot=False)))
     assert inter_dm.response.send_message.call_args.kwargs.get("ephemeral") is True
     inter_off = _fake_interaction(guild_id=123)
-    inter_off.guild = SimpleNamespace(id=123, name="Test Guild", get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None)
+    inter_off.guild = SimpleNamespace(
+        id=123, name="Test Guild", get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None
+    )
     inter_off.channel = None
     await menus.keyword_counts_callback(inter_off, SimpleNamespace(id=5, mention="<@5>"))
     inter_off.delete_original_response.assert_awaited_once()
@@ -163,7 +182,14 @@ async def run_checks() -> None:
     jar_view.rules = {50: "include"}
     c = discord.ui.Container()
     jar_view._populate_channels_tab(c)
-    select_opts = [opt.label for row in c.children if isinstance(row, discord.ui.ActionRow) for child in row.children if isinstance(child, discord.ui.Select) for opt in child.options]
+    select_opts = [
+        opt.label
+        for row in c.children
+        if isinstance(row, discord.ui.ActionRow)
+        for child in row.children
+        if isinstance(child, discord.ui.Select)
+        for opt in child.options
+    ]
     assert "General (category)" in select_opts, select_opts
 
     # 8. Errors.py logs MissingPermissions/CheckFailure/CommandOnCooldown at INFO without traceback, stops static ErrorDisplayView

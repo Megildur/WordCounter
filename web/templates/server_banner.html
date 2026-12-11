@@ -1,0 +1,34 @@
+{% extends "server_base.html" %}
+{% import "_macros.html" as ui with context %}
+{% block title %}Server banner, {{ guild.name }}, WordCounter{% endblock %}
+
+{% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">Server banner</h2>
+  <p>WordCounter can keep this server's Discord banner showing its top members and totals, with their display names and avatars, updated by itself. The same settings are in <code>/banner</code> in Discord.</p>
+  <p><strong>{{ banner_status }}</strong></p>
+  {% if level_two %}<p class="form-hint">{{ level_two }}</p>{% endif %}
+</div>
+
+{% if preview %}
+<section class="panel" aria-labelledby="banner-preview">
+  <h3 id="banner-preview">Preview</h3>
+  <p>The banner as it would look now with the saved settings. Discord lays the server's name over the top.</p>
+  <img class="banner-preview" src="/dashboard/{{ guild.id }}/banner.png?v={{ version }}" width="960" height="540" alt="A preview of the server banner: the top members and the server's totals" loading="lazy">
+</section>
+{% endif %}
+
+<form method="post" class="settings-form" aria-label="Server banner settings">
+  {{ ui.csrf_field() }}
+  <section class="panel" aria-labelledby="banner-settings">
+    <h3 id="banner-settings">Settings</h3>
+    <div class="settings-grid">
+      {% for field in fields %}{{ ui.setting_field(field) }}{% endfor %}
+    </div>
+  </section>
+  <div class="form-actions save-row">
+    <button type="submit" class="btn btn--primary">Save changes</button>
+    <span class="form-hint">A change shows on the banner within a minute or two.</span>
+  </div>
+</form>
+{% endblock %}

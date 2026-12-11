@@ -1,4 +1,5 @@
 """Checks WordCounter startup composite index migration (ADDED_INDEXES, 1-RT metadata read, and 1061 idempotency)."""
+
 import asyncio
 import os
 import sys
@@ -58,7 +59,15 @@ class FakeLock:
 
 async def test_indexes() -> None:
     all_tables = []
-    for stmt in (*D.SCHEMA, *S.JAR_SCHEMA, *D.BLACKLIST_SCHEMA, *D.META_SCHEMA, *D.WEB_SESSION_SCHEMA, *D.STATS_PANEL_SCHEMA):
+    for stmt in (
+        *D.SCHEMA,
+        *S.JAR_SCHEMA,
+        *D.BLACKLIST_SCHEMA,
+        *D.META_SCHEMA,
+        *D.WEB_SESSION_SCHEMA,
+        *D.STATS_PANEL_SCHEMA,
+        *D.BANNER_SCHEMA,
+    ):
         m = D.CREATED_TABLE.match(stmt)
         if m:
             all_tables.append(m.group(1))
@@ -72,7 +81,10 @@ async def test_indexes() -> None:
     db.db_session = FakeLock(session, db)
     await db.create_tables()
     alters = [sql for kind, sql in session.executed if kind == "execute" and "ADD INDEX" in sql]
-    check(session.run_many_calls == 1, f"create_tables reads COLUMNS + STATISTICS in 1 run_many RT ({session.run_many_calls})")
+    check(
+        session.run_many_calls == 1,
+        f"create_tables reads COLUMNS + STATISTICS in 1 run_many RT ({session.run_many_calls})",
+    )
     check(len(alters) == 7, f"create_tables adds all 7 missing indexes on pre-existing tables ({len(alters)})")
 
     # 2. All 7 indexes already present -> 0 DDL alters.
@@ -81,7 +93,10 @@ async def test_indexes() -> None:
     db.db_session = FakeLock(session2, db)
     await db.create_tables()
     alters2 = [sql for kind, sql in session2.executed if kind == "execute"]
-    check(session2.run_many_calls == 1 and len(alters2) == 0, f"create_tables skips all DDL when indexes already exist ({len(alters2)})")
+    check(
+        session2.run_many_calls == 1 and len(alters2) == 0,
+        f"create_tables skips all DDL when indexes already exist ({len(alters2)})",
+    )
 
     # 3. Duplicate key 1061 error is swallowed cleanly.
     session3 = FakeSession(col_rows, idx_rows=[], duplicate_on={"idx_jar_fines_at"})
@@ -92,7 +107,10 @@ async def test_indexes() -> None:
     # 4. Every ADDED_INDEXES entry is also declared in SCHEMA or JAR_SCHEMA.
     ddl_blob = "\n".join((*D.SCHEMA, *S.JAR_SCHEMA))
     for table, index_name, cols_sql in D.ADDED_INDEXES:
-        check(index_name in ddl_blob and cols_sql in ddl_blob, f"CREATE TABLE schema defines {table}.{index_name} ({cols_sql})")
+        check(
+            index_name in ddl_blob and cols_sql in ddl_blob,
+            f"CREATE TABLE schema defines {table}.{index_name} ({cols_sql})",
+        )
 
 
 async def main() -> int:

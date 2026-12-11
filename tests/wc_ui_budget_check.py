@@ -68,7 +68,11 @@ async def run_checks() -> None:
 
     # 2. fit_container_text with Section header + multiple TextDisplays
     container = discord.ui.Container()
-    container.add_item(discord.ui.Section(discord.ui.TextDisplay("Header " + "h" * 100), accessory=discord.ui.Thumbnail("https://example.com/a.png")))
+    container.add_item(
+        discord.ui.Section(
+            discord.ui.TextDisplay("Header " + "h" * 100), accessory=discord.ui.Thumbnail("https://example.com/a.png")
+        )
+    )
     container.add_item(discord.ui.TextDisplay("body1\n" * 700))
     container.add_item(discord.ui.TextDisplay("body2\n" * 300))
     container.add_item(discord.ui.TextDisplay("Footer note"))

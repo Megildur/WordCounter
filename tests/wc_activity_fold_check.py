@@ -3,6 +3,7 @@
 Random batches (additions, subtractions, mixed, zeros, rows that don't exist yet) for a counter table and the monthly table, through WordCounter's real _write_activity and _apply_change on SQLite (Botzilla's fake MySQL translation). Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_activity_fold_check.py
 """
+
 import asyncio
 import os
 import random
@@ -51,7 +52,11 @@ class Session:
     def dump(self):
         return (
             sorted(self.conn.execute("SELECT guild_id, user_id, channel_id, count FROM counters").fetchall()),
-            sorted(self.conn.execute("SELECT guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis FROM monthly_user_stats").fetchall()),
+            sorted(
+                self.conn.execute(
+                    "SELECT guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis FROM monthly_user_stats"
+                ).fetchall()
+            ),
         )
 
 
@@ -63,7 +68,10 @@ class Owner:
 def seed(session, rnd):
     for user in range(3):
         if rnd.random() < 0.7:
-            session.conn.execute("INSERT INTO counters (guild_id, user_id, channel_id, count) VALUES (1, ?, 5, ?)", (user, rnd.randint(1, 30)))
+            session.conn.execute(
+                "INSERT INTO counters (guild_id, user_id, channel_id, count) VALUES (1, ?, 5, ?)",
+                (user, rnd.randint(1, 30)),
+            )
         if rnd.random() < 0.7:
             session.conn.execute(
                 "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis) VALUES (1, ?, 5, 2026, 11, ?, ?, ?, ?)",
@@ -75,6 +83,7 @@ def batch(rnd):
     taken = {}
     for user in range(3):
         kind = rnd.choice(("add", "sub", "mixed", "zero"))
+
         def one():
             if kind == "add":
                 return rnd.randint(1, 9)
@@ -83,13 +92,16 @@ def batch(rnd):
             if kind == "zero":
                 return rnd.choice((0, -rnd.randint(1, 5)))
             return rnd.randint(-15, 9)
+
         taken[("counters", (1, user, 5))] = [one() for _ in range(rnd.randint(1, 6))]
+
         def month():
             if kind == "add":
                 return tuple(rnd.randint(0, 9) for _ in range(4))
             if kind in ("sub", "zero"):
                 return tuple(-rnd.randint(0, 15) for _ in range(4))
             return tuple(rnd.randint(-15, 9) for _ in range(4))
+
         taken[(D.MONTHLY_TABLE, (1, user, 5, 2026, 11))] = [month() for _ in range(rnd.randint(1, 6))]
     return taken
 
@@ -113,9 +125,16 @@ async def main():
         one_trip += getattr(batched, "trips", 0) - trips_before == 1
         if one_by_one.dump() == batched.dump():
             same += 1
-        folded_rows += sum(1 for (t, _), c in taken.items() if len(c) > 1 and all((max(x) if t == D.MONTHLY_TABLE else x) <= 0 for x in c))
+        folded_rows += sum(
+            1
+            for (t, _), c in taken.items()
+            if len(c) > 1 and all((max(x) if t == D.MONTHLY_TABLE else x) <= 0 for x in c)
+        )
         fewer += batched.statements < one_by_one.statements
-    check(same == runs, f"every random batch leaves the tables exactly as applying its changes one by one ({same} of {runs})")
+    check(
+        same == runs,
+        f"every random batch leaves the tables exactly as applying its changes one by one ({same} of {runs})",
+    )
     check(one_trip == runs, f"each batch goes to the server in one round trip ({one_trip} of {runs})")
     check(folded_rows > 1000, f"the batches include many rows of several subtractions that are folded ({folded_rows})")
 
@@ -123,11 +142,17 @@ async def main():
     session = Session()
     session.conn.execute("INSERT INTO counters (guild_id, user_id, channel_id, count) VALUES (1, 7, 5, 500)")
     await D.WordCounterDatabase._write_activity(Owner(), session, {("counters", (1, 7, 5)): [-3] * 100})
-    check(session.statements == 2 and session.dump()[0] == [(1, 7, 5, 200)], f"100 deletions on one row take 2 statements, not 200 ({session.statements})")
+    check(
+        session.statements == 2 and session.dump()[0] == [(1, 7, 5, 200)],
+        f"100 deletions on one row take 2 statements, not 200 ({session.statements})",
+    )
 
     # The per-message planner that queue_activity and apply_activity call, as they call it (v4.1.3 had a second method of the same name that replaced it).
     changes, month_key, monthly = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 11, 12, 1, 0, 0, {"hi": 2})
-    check(month_key == (1, 7, 5, 2026, 11) and monthly == (12, 1, 0, 0) and len(changes) == 7, f"one message plans its counter, keyword and monthly changes ({len(changes)} changes)")
+    check(
+        month_key == (1, 7, 5, 2026, 11) and monthly == (12, 1, 0, 0) and len(changes) == 7,
+        f"one message plans its counter, keyword and monthly changes ({len(changes)} changes)",
+    )
     print()
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 

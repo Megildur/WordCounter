@@ -1,4 +1,5 @@
 """Checks that WordCounter's cards.py keeps FreeTypeFont instances thread-local and synchronizes glyph caching across concurrent worker threads."""
+
 import concurrent.futures
 import os
 import sys
@@ -37,13 +38,21 @@ def main():
     check(len(tids) == 6, f"ran across 6 distinct threads ({len(tids)})")
     check(len(font_ids) == 6, f"each thread gets its own FreeTypeFont instance ({len(font_ids)})")
     check(all(r[1] == r[2] for r in results), "same thread reuses its cached FreeTypeFont instance")
-    check(all(r[3].startswith("User_") and "😀" not in r[3] for r in results), "drawable filters missing glyphs consistently under concurrency")
-    check(all(r[4] == b"\x89PNG\r\n\x1a\n" and r[5] == b"\x89PNG\r\n\x1a\n" for r in results), "concurrent stats_card and jar_card renders produce valid PNGs")
+    check(
+        all(r[3].startswith("User_") and "😀" not in r[3] for r in results),
+        "drawable filters missing glyphs consistently under concurrency",
+    )
+    check(
+        all(r[4] == b"\x89PNG\r\n\x1a\n" and r[5] == b"\x89PNG\r\n\x1a\n" for r in results),
+        "concurrent stats_card and jar_card renders produce valid PNGs",
+    )
 
     for size in range(10, 60):
         cards.font(False, size)
-    check(len(cards._thread_fonts.fonts) <= cards._FONT_CACHE_SIZE,
-          f"per-thread font cache stays bounded ({len(cards._thread_fonts.fonts)} <= {cards._FONT_CACHE_SIZE})")
+    check(
+        len(cards._thread_fonts.fonts) <= cards._FONT_CACHE_SIZE,
+        f"per-thread font cache stays bounded ({len(cards._thread_fonts.fonts)} <= {cards._FONT_CACHE_SIZE})",
+    )
 
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

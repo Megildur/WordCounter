@@ -13,14 +13,27 @@ import threading
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional, Tuple
+from typing import Any
 from urllib.parse import urlsplit
 import jinja2
 from aiohttp import web
 from aiohttp.http_exceptions import HttpProcessingError
 from multidict import MultiDict, MultiDictProxy
-from cogs.utils.config import BOTZILLA_URL, CLIENT_IP_HEADER, DEFAULT_CLIENT_ID, ORIGIN_SECRET, ORIGIN_SECRET_MODE, SITE_URL, SOURCE_URL, SUPPORT_EMAIL, SUPPORT_URL, TRUSTED_PROXY_CIDRS, invite_url
+from cogs.utils.config import (
+    BOTZILLA_URL,
+    CLIENT_IP_HEADER,
+    DEFAULT_CLIENT_ID,
+    ORIGIN_SECRET,
+    ORIGIN_SECRET_MODE,
+    SITE_URL,
+    SOURCE_URL,
+    SUPPORT_EMAIL,
+    SUPPORT_URL,
+    TRUSTED_PROXY_CIDRS,
+    invite_url,
+)
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
+from cogs.utils.voice_time import duration
 from web import auth, link_preview
 
 log = logging.getLogger("web")
@@ -67,6 +80,7 @@ def is_private(path: str) -> bool:
     """Whether `path` belongs to PRIVATE_PATHS."""
     return _under(path, *PRIVATE_PATHS)
 
+
 # Flash messages. After a form POST the site redirects to a page with `?msg=<code>`, and `render` shows the matching (kind, text). An unknown code shows nothing.
 MESSAGES = {
     "logged_out": ("success", "You're signed out."),
@@ -82,6 +96,7 @@ MESSAGES = {
     "keywords_saved": ("success", "Keyword list saved."),
     "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
     "counting_saved": ("success", "Settings saved."),
+    "banner_saved": ("success", "Banner settings saved. A change shows on the banner within a minute or two."),
     "keywords_added": ("success", "Keywords added."),
     "no_keywords": ("error", "Type at least one keyword first."),
     "keywords_known": ("error", "Those keywords are already tracked, or too long."),
@@ -106,9 +121,15 @@ MESSAGES = {
     "language_on": ("success", "That language's swears are fined now."),
     "language_off": ("success", "That language's swears aren't fined any more."),
     "need_language": ("error", "Keep at least one language on. Turn the other one on first."),
-    "bad_fines": ("error", "Check the fines: prices are whole units from 1 to 1000, a unit is worth 0.01 to 1000, and tokens need both names."),
+    "bad_fines": (
+        "error",
+        "Check the fines: prices are whole units from 1 to 1000, a unit is worth 0.01 to 1000, and tokens need both names.",
+    ),
     "words_saved": ("success", "Words added."),
-    "words_skipped": ("error", "Some words were skipped. A word has to start with a letter and be 40 characters or less."),
+    "words_skipped": (
+        "error",
+        "Some words were skipped. A word has to start with a letter and be 40 characters or less.",
+    ),
     "words_moved": ("success", "Moved the ticked words."),
     "words_dropped": ("success", "Took the ticked words off the list."),
     "words_back": ("success", "Put the ticked words back on the list."),
@@ -117,11 +138,17 @@ MESSAGES = {
     "words_restored": ("success", "The default word list is back."),
     "rules_saved": ("success", "Swear jar channels saved."),
     "roles_saved": ("success", "Roles saved."),
-    "role_problem": ("error", "WordCounter can't give that role out. It needs Manage Roles, the role must be below both WordCounter's and your highest role without moderator permissions, and Potty Mouth must be a dedicated role."),
+    "role_problem": (
+        "error",
+        "WordCounter can't give that role out. It needs Manage Roles, the role must be below both WordCounter's and your highest role without moderator permissions, and Potty Mouth must be a dedicated role.",
+    ),
     "goal_saved": ("success", "Goal saved."),
     "goal_updated": ("success", "Goal announcement settings saved. Progress kept."),
     "bad_goal": ("error", "Give the goal a name and an amount above zero."),
-    "bad_goal_channel": ("error", "WordCounter can't post in that channel. Pick a text channel it can send messages in."),
+    "bad_goal_channel": (
+        "error",
+        "WordCounter can't post in that channel. Pick a text channel it can send messages in.",
+    ),
     "need_mention_everyone": ("error", "WordCounter needs the Mention Everyone permission to ping @everyone."),
     "goal_ended": ("success", "Goal ended."),
     "jar_reset": ("success", "Swear jar reset."),
@@ -147,12 +174,13 @@ SESSION_NEEDED_PATHS = ("/dashboard", "/login", "/callback")
 
 class RateLimit:
     """Allows `limit` requests per `window` seconds for each key, using bounded LRU eviction so memory stays capped without failing open under key floods."""
+
     def __init__(self, limit: int, window: float, max_keys: int = 20_000) -> None:
         self.limit, self.window, self.max_keys = limit, window, max_keys
-        self.hits: "OrderedDict[Any, Deque[float]]" = OrderedDict()
+        self.hits: OrderedDict[Any, deque[float]] = OrderedDict()
         self._swept = float("-inf")
 
-    def wait(self, key: Any, now: Optional[float] = None) -> float:
+    def wait(self, key: Any, now: float | None = None) -> float:
         now = time.monotonic() if now is None else now
         if key in self.hits:
             self.hits.move_to_end(key)
@@ -193,8 +221,14 @@ def _script_version() -> str:
 
 
 ICON_FILES = (
-    "wordcounter-96.webp", "wordcounter-256.png", "wordcounter-256.webp", "wordcounter-512.png",
-    "wordcounter-512.webp", "favicon-32.png", "apple-touch-icon.png", "botzilla.webp",
+    "wordcounter-96.webp",
+    "wordcounter-256.png",
+    "wordcounter-256.webp",
+    "wordcounter-512.png",
+    "wordcounter-512.webp",
+    "favicon-32.png",
+    "apple-touch-icon.png",
+    "botzilla.webp",
 )
 
 
@@ -214,7 +248,7 @@ def _icon_version() -> str:
     return _files_version(IMG / name for name in ICON_FILES)
 
 
-def _image_size(data: bytes) -> Optional[Tuple[int, int]]:
+def _image_size(data: bytes) -> tuple[int, int] | None:
     """Returns (width, height) read from a PNG or WebP header, or None for any other data."""
     if data.startswith(PNG_SIGNATURE) and len(data) >= 24:
         return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
@@ -224,16 +258,18 @@ def _image_size(data: bytes) -> Optional[Tuple[int, int]]:
     if chunk == b"VP8X":
         return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
     if chunk == b"VP8 ":
-        return int.from_bytes(data[26:28], "little") & WEBP_SIZE_MASK, int.from_bytes(data[28:30], "little") & WEBP_SIZE_MASK
+        return int.from_bytes(data[26:28], "little") & WEBP_SIZE_MASK, int.from_bytes(
+            data[28:30], "little"
+        ) & WEBP_SIZE_MASK
     if chunk == b"VP8L":
         bits = int.from_bytes(data[21:25], "little")
         return 1 + (bits & WEBP_SIZE_MASK), 1 + ((bits >> 14) & WEBP_SIZE_MASK)
     return None
 
 
-def _showcase() -> Dict[str, Dict[str, Any]]:
+def _showcase() -> dict[str, dict[str, Any]]:
     """Returns {name: {src, width, height}} for the PNG and WebP screenshots in static/img/showcase, with a content hash on each URL. The folder can be empty, and the templates then show text only for a name with no file."""
-    found: Dict[str, Dict[str, Any]] = {}
+    found: dict[str, dict[str, Any]] = {}
     if not SHOWCASE_DIR.is_dir():
         return found
     for path in sorted(SHOWCASE_DIR.iterdir()):
@@ -255,7 +291,6 @@ def _number(value: Any) -> str:
     return f"{value:,}" if isinstance(value, int) and not isinstance(value, bool) else "–"
 
 
-
 # Autoescape is on, so a value is HTML-escaped unless a template marks it safe. auto_reload is off, so templates are read once at startup and an edit needs a restart.
 ENV = jinja2.Environment(
     loader=jinja2.FileSystemLoader(str(ROOT / "templates")),
@@ -265,6 +300,7 @@ ENV = jinja2.Environment(
     auto_reload=False,
 )
 ENV.filters["num"] = _number
+ENV.filters["duration"] = duration
 # Static globals are fixed; asset hashes and the showcase scan load lazily in load_templates() (a worker thread) or on first render(), so changed static files and new showcase images appear after a restart without stalling import time.
 ENV.globals.update(
     site_url=SITE_URL,
@@ -297,8 +333,8 @@ def _ensure_assets() -> None:
         _assets_loaded = True
 
 
-def _build_static_manifest() -> Dict[str, Path]:
-    manifest: Dict[str, Path] = {}
+def _build_static_manifest() -> dict[str, Path]:
+    manifest: dict[str, Path] = {}
     if not STATIC_DIR.is_dir():
         return manifest
     for path in STATIC_DIR.rglob("*"):
@@ -340,7 +376,7 @@ def client_id(bot) -> int:
     return getattr(bot, "application_id", None) or (bot.user.id if getattr(bot, "user", None) else DEFAULT_CLIENT_ID)
 
 
-def current_user(request: web.Request) -> Optional[auth.User]:
+def current_user(request: web.Request) -> auth.User | None:
     """The signed-in person. On the pages that act for someone (PRIVATE_PATHS) `site_middleware` has already checked that their session still exists. On a public page only the cookie is read, which is enough to show their name in the header, since nothing there changes anything."""
     if "user" in request:
         return request["user"]
@@ -351,7 +387,7 @@ def redirect(location: str) -> web.Response:
     return web.Response(status=302, headers={"Location": location})
 
 
-def _alert(code: Optional[str], user: Optional[auth.User]) -> Optional[Dict[str, str]]:
+def _alert(code: str | None, user: auth.User | None) -> dict[str, str] | None:
     if code == "login_success":
         name = user.get("name") if user else None
         return {"type": "success", "message": f"Signed in as {name}." if name else "Signed in."}
@@ -361,7 +397,14 @@ def _alert(code: Optional[str], user: Optional[auth.User]) -> Optional[Dict[str,
     return None
 
 
-def render(request: web.Request, template: str, active_page: str = "", status: int = 200, notice: Optional[Dict[str, str]] = None, **context: Any) -> web.Response:
+def render(
+    request: web.Request,
+    template: str,
+    active_page: str = "",
+    status: int = 200,
+    notice: dict[str, str] | None = None,
+    **context: Any,
+) -> web.Response:
     """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the flash message (`notice` when given, such as a form's error shown again with what was typed, otherwise the one for `?msg=`), the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
     _ensure_assets()
     user = current_user(request)
@@ -385,7 +428,7 @@ def error_page(request: web.Request, status: int, title: str, message: str) -> w
 
 
 STATIC_DIR = (ROOT / "static").resolve()
-_STATIC_FILES: Dict[str, Path] = {}
+_STATIC_FILES: dict[str, Path] = {}
 _static_manifest_ready = False
 
 
@@ -427,7 +470,7 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _origin_tuple(raw: str) -> Optional[Tuple[str, str, int]]:
+def _origin_tuple(raw: str) -> tuple[str, str, int] | None:
     """Normalizes an http/https URL or Origin header to (scheme, lowercase host, port), or None if invalid."""
     if not raw:
         return None
@@ -445,7 +488,7 @@ def _origin_tuple(raw: str) -> Optional[Tuple[str, str, int]]:
     return scheme, host, port
 
 
-def _parse_networks(raw: str) -> Tuple[Any, ...]:
+def _parse_networks(raw: str) -> tuple[Any, ...]:
     networks = []
     for part in raw.split(","):
         text = part.strip()
@@ -468,13 +511,43 @@ PAGE_LIMIT = RateLimit(240, 60.0)
 USER_WRITE_LIMIT = RateLimit(30, 60.0)
 GUILD_WRITE_LIMIT = RateLimit(60, 60.0)
 # Request headers that a proxy may use to pass on the visitor's address. Only their names are ever logged, never what they hold.
-PROXY_HEADERS = ("CF-Connecting-IP", "True-Client-IP", "X-Real-IP", "X-Forwarded-For", "Forwarded", "X-Forwarded-Proto", "Via")
+PROXY_HEADERS = (
+    "CF-Connecting-IP",
+    "True-Client-IP",
+    "X-Real-IP",
+    "X-Forwarded-For",
+    "Forwarded",
+    "X-Forwarded-Proto",
+    "Via",
+)
 # Cloudflare's published address ranges (cloudflare.com/ips-v4 and ips-v6). They change rarely, and a range missing from here only means visitors that come through it aren't limited by address, which the log says, never that they are turned away.
-CLOUDFLARE_RANGES = tuple(ipaddress.ip_network(text) for text in (
-    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20",
-    "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
-    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
-))
+CLOUDFLARE_RANGES = tuple(
+    ipaddress.ip_network(text)
+    for text in (
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+        "2400:cb00::/32",
+        "2606:4700::/32",
+        "2803:f800::/32",
+        "2405:b500::/32",
+        "2405:8100::/32",
+        "2a06:98c0::/29",
+        "2c0f:f248::/32",
+    )
+)
 _told = 0
 _confirmed = False
 TELL_LIMIT = 3
@@ -487,7 +560,7 @@ _origin_refused = 0
 _origin_noted = time.monotonic()
 
 
-def _ip(text: Optional[str]) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+def _ip(text: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
         address = ipaddress.ip_address((text or "").strip().strip("[]"))
     except ValueError:
@@ -506,11 +579,15 @@ def _grouped(address) -> str:
 
 
 def _from_cloudflare(peer) -> bool:
-    return peer is not None and any(peer.version == network.version and peer in network for network in CLOUDFLARE_RANGES)
+    return peer is not None and any(
+        peer.version == network.version and peer in network for network in CLOUDFLARE_RANGES
+    )
 
 
 def _from_trusted_proxy(peer) -> bool:
-    return peer is not None and any(peer.version == network.version and peer in network for network in TRUSTED_PROXY_RANGES)
+    return peer is not None and any(
+        peer.version == network.version and peer in network for network in TRUSTED_PROXY_RANGES
+    )
 
 
 def origin_verified(request: web.Request) -> bool:
@@ -521,7 +598,7 @@ def origin_verified(request: web.Request) -> bool:
     return given is not None and auth._same(given, ORIGIN_SECRET)
 
 
-def client_address(request: web.Request) -> Optional[str]:
+def client_address(request: web.Request) -> str | None:
     """The visitor's address, or None when it can't be trusted, and nothing is limited by address then. In `cloudflare` mode CF-Connecting-IP counts on a connection from Cloudflare's ranges or one carrying the verified X-Origin-Secret in `enforce` mode (a host such as Wispbyte connects through its own front, so the connecting address is the same for every visitor); a custom header name counts only from peers in TRUSTED_PROXY_RANGES. Anything else is None rather than the connecting address, because that address can be one shared by every visitor, and counting by it would lock them all out together."""
     if not CLIENT_IP_HEADER:
         return None
@@ -551,7 +628,10 @@ def _tell_about_proxy(request: web.Request) -> None:
     kind = "unknown" if peer is None else ("public" if peer.is_global else "private")
     if CLIENT_IP_HEADER.lower() == "cloudflare":
         if _from_cloudflare(peer):
-            log.info("A request from Cloudflare isn't limited by visitor address, because it has no usable CF-Connecting-IP (the header is %s).", "present but isn't an address" if "CF-Connecting-IP" in request.headers else "missing")
+            log.info(
+                "A request from Cloudflare isn't limited by visitor address, because it has no usable CF-Connecting-IP (the header is %s).",
+                "present but isn't an address" if "CF-Connecting-IP" in request.headers else "missing",
+            )
         else:
             log.info(
                 "A request isn't limited by visitor address, because CLIENT_IP_HEADER is cloudflare and the connection didn't come from one of Cloudflare's address ranges (the connecting address is %s, CF-Connecting-IP is %s). Visitors that reach the website through Cloudflare are limited as usual.",
@@ -563,7 +643,13 @@ def _tell_about_proxy(request: web.Request) -> None:
     log.info(
         "Requests aren't limited by visitor address, because limiting by address is off until CLIENT_IP_HEADER says where to find it: the connecting address is %s, CLIENT_IP_HEADER is %s, and the request has these headers that may carry the visitor's address: %s",
         kind,
-        ("peer" if CLIENT_IP_HEADER.lower() == "peer" else f"{CLIENT_IP_HEADER} ({'present' if CLIENT_IP_HEADER in request.headers else 'missing from this request'})") if CLIENT_IP_HEADER else "not set",
+        (
+            "peer"
+            if CLIENT_IP_HEADER.lower() == "peer"
+            else f"{CLIENT_IP_HEADER} ({'present' if CLIENT_IP_HEADER in request.headers else 'missing from this request'})"
+        )
+        if CLIENT_IP_HEADER
+        else "not set",
         ", ".join(present) or "none",
     )
 
@@ -586,7 +672,7 @@ def limit_by_address(request: web.Request) -> None:
         raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, int(wait) + 1))})
 
 
-def limit_write(user_id: int, guild_id: Optional[int] = None) -> None:
+def limit_write(user_id: int, guild_id: int | None = None) -> None:
     """Enforces per-user (30/60s) and per-guild (60/60s) budgets on mutating dashboard POSTs."""
     wait = USER_WRITE_LIMIT.wait(user_id)
     if wait:
@@ -634,7 +720,7 @@ async def post_form(request: web.Request) -> MultiDictProxy:
         return request["post_form"]
     try:
         form = await request.post()
-    except (ValueError, LookupError, RuntimeError, HttpProcessingError):
+    except ValueError, LookupError, RuntimeError, HttpProcessingError:
         parsed: MultiDictProxy = MultiDictProxy(MultiDict())
         request["post_form"] = parsed
         return parsed
@@ -657,7 +743,9 @@ async def post_form(request: web.Request) -> MultiDictProxy:
 def origin_status() -> str:
     """One sentence for the start-up log: whether the origin check is off, only logging, or refusing requests without the secret, so a restart shows which of the three is in force."""
     if not ORIGIN_SECRET:
-        return "The origin check is off (ORIGIN_SECRET isn't set), so the website answers requests that skip Cloudflare."
+        return (
+            "The origin check is off (ORIGIN_SECRET isn't set), so the website answers requests that skip Cloudflare."
+        )
     if ORIGIN_SECRET_MODE == "enforce":
         return f"The origin check is enforcing: a request without the right {ORIGIN_HEADER} gets a 403."
     return f"The origin check only logs (ORIGIN_SECRET_MODE is log): a request without the right {ORIGIN_HEADER} is let through."
@@ -681,13 +769,17 @@ def origin_allowed(request: web.Request) -> bool:
             ORIGIN_HEADER,
             "was refused" if ORIGIN_SECRET_MODE == "enforce" else "was let through",
             "missing" if given is None else "wrong",
-            "It didn't come through the owner's Cloudflare rule." if ORIGIN_SECRET_MODE == "enforce" else "ORIGIN_SECRET_MODE is log, so nothing is refused yet.",
+            "It didn't come through the owner's Cloudflare rule."
+            if ORIGIN_SECRET_MODE == "enforce"
+            else "ORIGIN_SECRET_MODE is log, so nothing is refused yet.",
         )
     elif ORIGIN_SECRET_MODE == "enforce":
         _origin_refused += 1
         now = time.monotonic()
         if now - _origin_noted >= ORIGIN_NOTE_SECONDS:
-            log.info("Requests refused for lacking the right %s since the last note: %d.", ORIGIN_HEADER, _origin_refused)
+            log.info(
+                "Requests refused for lacking the right %s since the last note: %d.", ORIGIN_HEADER, _origin_refused
+            )
             _origin_refused, _origin_noted = 0, now
     return ORIGIN_SECRET_MODE != "enforce"
 
@@ -698,7 +790,11 @@ async def _session_unchecked(request: web.Request) -> web.StreamResponse:
 
 def wants_json(request: web.Request) -> bool:
     """Whether a dashboard form was sent by the dashboard's script (web/static/js/dashboard.js), which asks for JSON so the page can change in place. A form sent by the browser itself never asks."""
-    return request.method == "POST" and _under(request.path, "/dashboard") and "application/json" in request.headers.get("Accept", "")
+    return (
+        request.method == "POST"
+        and _under(request.path, "/dashboard")
+        and "application/json" in request.headers.get("Accept", "")
+    )
 
 
 def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
@@ -716,12 +812,24 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
             kind, message = MESSAGES[codes[0]]
             body = {"ok": kind != "error", "message": message, "errors": {}, "location": clean, "navigate": False}
         else:
-            body = {"ok": False, "message": "Open the page again to carry on.", "errors": {}, "location": location, "navigate": True}
+            body = {
+                "ok": False,
+                "message": "Open the page again to carry on.",
+                "errors": {},
+                "location": location,
+                "navigate": True,
+            }
         answer = web.json_response(body)
     else:
         ok = response.status < 400
         answer = web.json_response(
-            {"ok": ok, "message": "Saved." if ok else request.get("problem") or "That didn't work. Try again.", "errors": {}, "location": None, "navigate": False},
+            {
+                "ok": ok,
+                "message": "Saved." if ok else request.get("problem") or "That didn't work. Try again.",
+                "errors": {},
+                "location": None,
+                "navigate": False,
+            },
             status=response.status if response.status >= 400 else 200,
         )
     for name in ("Retry-After", "Set-Cookie"):
@@ -739,7 +847,9 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     try:
         limit_by_address(request)
     except web.HTTPTooManyRequests as slow:
-        response = error_page(request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again.")
+        response = error_page(
+            request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again."
+        )
         response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
         response.headers["Cache-Control"] = "no-store"
         for name, value in SECURITY_HEADERS.items():
@@ -747,14 +857,18 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         return response
     if is_private(request.path):
         # These pages act for the signed-in person, so their session has to still exist (it is ended by logging out, by "sign out everywhere", by a data deletion and by a ban). It is kept in memory for a little while, so this isn't a database read on every click.
-        request["user"], request["session_ended"], unchecked = await auth.check_session(request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE))
+        request["user"], request["session_ended"], unchecked = await auth.check_session(
+            request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE)
+        )
         if unchecked and _under(request.path, *SESSION_NEEDED_PATHS):
             handler = _session_unchecked
     # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
     try:
         response = await handler(request)
     except web.HTTPNotFound:
-        response = error_page(request, 404, "Page not found", "That page doesn't exist, or you don't have access to it.")
+        response = error_page(
+            request, 404, "Page not found", "That page doesn't exist, or you don't have access to it."
+        )
     except Banned as banned:
         response = error_page(request, 403, "Banned from WordCounter", banned.text or "You can't use WordCounter.")
     except Refused as refused:
@@ -763,21 +877,39 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         # Raised by aiohttp itself, for example for a folder under /static/. Its text is the framework's, so it isn't shown.
         response = error_page(request, 403, "Not allowed", "You can't open that page.")
     except web.HTTPTooManyRequests as slow:
-        response = error_page(request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again.")
+        response = error_page(
+            request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again."
+        )
         response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
     except Unavailable:
         # The cookie is still good, so the header shows the person signed in; nothing on this page acts for them.
         request["user"] = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
-        response = error_page(request, 503, "Try again in a moment", "WordCounter's database didn't answer, so we couldn't check your sign-in. You're still signed in: refresh the page in a moment.")
+        response = error_page(
+            request,
+            503,
+            "Try again in a moment",
+            "WordCounter's database didn't answer, so we couldn't check your sign-in. You're still signed in: refresh the page in a moment.",
+        )
         response.headers["Retry-After"] = "30"
     except web.HTTPServiceUnavailable:
-        response = error_page(request, 503, "Try again in a moment", "Discord didn't answer in time, so we couldn't check your server access. Try refreshing the page.")
+        response = error_page(
+            request,
+            503,
+            "Try again in a moment",
+            "Discord didn't answer in time, so we couldn't check your server access. Try refreshing the page.",
+        )
     except web.HTTPRedirection as moved:
         # Built again instead of returning the exception, which aiohttp has deprecated. MultiDict keeps duplicate headers such as multiple Set-Cookie lines while dropping body headers.
-        headers = MultiDict((name, value) for name, value in moved.headers.items() if name.lower() not in ("content-type", "content-length"))
+        headers = MultiDict(
+            (name, value)
+            for name, value in moved.headers.items()
+            if name.lower() not in ("content-type", "content-length")
+        )
         response = web.Response(status=moved.status, headers=headers)
     except web.HTTPException as problem:
-        response = error_page(request, problem.status, problem.reason or "Something went wrong", "That request couldn't be handled.")
+        response = error_page(
+            request, problem.status, problem.reason or "Something went wrong", "That request couldn't be handled."
+        )
         if "Allow" in problem.headers:
             response.headers["Allow"] = problem.headers["Allow"]
     except asyncio.CancelledError:
@@ -786,12 +918,22 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500 with full security and no-store headers, without logging visitor IPs.
         log.exception("Unhandled error handling %s %s", request.method, request.path)
         try:
-            response = error_page(request, 500, "Something went wrong", "WordCounter couldn't load this page right now. Try refreshing in a moment.")
+            response = error_page(
+                request,
+                500,
+                "Something went wrong",
+                "WordCounter couldn't load this page right now. Try refreshing in a moment.",
+            )
         except Exception:
             response = web.Response(status=500, text="Something went wrong.", content_type="text/plain")
     if wants_json(request):
         response = json_answer(request, response)
-    elif _under(request.path, "/dashboard") and isinstance(response, web.Response) and response.content_type == "text/html" and response.status < 400:
+    elif (
+        _under(request.path, "/dashboard")
+        and isinstance(response, web.Response)
+        and response.content_type == "text/html"
+        and response.status < 400
+    ):
         response.headers["Content-Security-Policy"] = DASHBOARD_CSP
     # A cookie for a session that has ended is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
@@ -813,7 +955,12 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         else:
             response.headers.setdefault("Cache-Control", "no-cache")
         # A part of a file (Range) is sent as it is: compressing it would make its Content-Range wrong. An answer to HEAD has no body, and aiohttp asserts (dropping the connection) when one is compressed.
-        if request.path.endswith(".css") and "Range" not in request.headers and request.method != "HEAD" and (isinstance(response, web.FileResponse) or response.status == 200):
+        if (
+            request.path.endswith(".css")
+            and "Range" not in request.headers
+            and request.method != "HEAD"
+            and (isinstance(response, web.FileResponse) or response.status == 200)
+        ):
             response.enable_compression()
     elif isinstance(response, web.Response) and response.content_type in ("text/html", "text/plain", "application/xml"):
         response.headers.setdefault("Cache-Control", "private, no-cache")

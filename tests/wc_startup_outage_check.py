@@ -5,6 +5,7 @@ The website loads before the database, so /health answers 503 during the wait. T
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_startup_outage_check.py
 """
+
 import asyncio
 import logging
 import os
@@ -80,20 +81,44 @@ async def database_wait():
         return False
 
     try:
-        with mock.patch.object(main.resilience, "sleep_or_stop", no_wait), mock.patch.object(main.resilience.Backoff, "next_delay", lambda self: [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0][min(len(waits), 6)]):
-            db = FakeDb([mysql_errors.OperationalError(2003, "Can't connect to MySQL server")] * 6 + [mysql_errors.OperationalError(2013, "Lost connection")])
+        with (
+            mock.patch.object(main.resilience, "sleep_or_stop", no_wait),
+            mock.patch.object(
+                main.resilience.Backoff,
+                "next_delay",
+                lambda self: [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0][min(len(waits), 6)],
+            ),
+        ):
+            db = FakeDb(
+                [mysql_errors.OperationalError(2003, "Can't connect to MySQL server")] * 6
+                + [mysql_errors.OperationalError(2013, "Lost connection")]
+            )
             bot = bot_with(db)
             await bot._connect_database()
-        check(db.connects == 8 and 42 in bot.blacklisted, f"a database that stays down for 7 tries is waited for, with no limit, and the start goes on once it answers ({db.connects} tries)")
+        check(
+            db.connects == 8 and 42 in bot.blacklisted,
+            f"a database that stays down for 7 tries is waited for, with no limit, and the start goes on once it answers ({db.connects} tries)",
+        )
         check(waits == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0], f"the waits grow to the 60 s cap ({waits})")
-        check(all(db.seen_waiting) and db.waiting_at_start is False, "website requests fail fast while it waits, and only then")
+        check(
+            all(db.seen_waiting) and db.waiting_at_start is False,
+            "website requests fail fast while it waits, and only then",
+        )
         warnings = [r for r in tracked.records if r.levelno == logging.WARNING]
-        check(len(warnings) == 1 and "the database can't be reached" in warnings[0].getMessage() and any("is back" in r.getMessage() for r in tracked.records), f"the whole wait is one warning and one line when it's over ({len(tracked.records)} lines)")
+        check(
+            len(warnings) == 1
+            and "the database can't be reached" in warnings[0].getMessage()
+            and any("is back" in r.getMessage() for r in tracked.records),
+            f"the whole wait is one warning and one line when it's over ({len(tracked.records)} lines)",
+        )
 
         for error, what in (
             (mysql_errors.OperationalError(1045, "Access denied"), "a refused login"),
             (mysql_errors.OperationalError(1049, "Unknown database"), "a missing database"),
-            (RuntimeError("MYSQL_SSL_MODE asks for TLS, but the MySQL connection isn't encrypted"), "a TLS setting the server doesn't meet"),
+            (
+                RuntimeError("MYSQL_SSL_MODE asks for TLS, but the MySQL connection isn't encrypted"),
+                "a TLS setting the server doesn't meet",
+            ),
             (ValueError("MYSQL_SSL_MODE must be one of ..."), "a wrong setting"),
             (KeyError("bug"), "a bug"),
         ):
@@ -106,7 +131,10 @@ async def database_wait():
                     raised = None
                 except Exception as caught:
                     raised = caught
-            check(raised is error and db.connects == 1 and not waits and db.waiting_at_start is False, f"{what} ends the start at once")
+            check(
+                raised is error and db.connects == 1 and not waits and db.waiting_at_start is False,
+                f"{what} ends the start at once",
+            )
     finally:
         resilience.log.removeHandler(tracked)
 
@@ -122,9 +150,12 @@ async def database_wait():
         outcome = "returned"
     except asyncio.CancelledError:
         outcome = "cancelled"
-    except asyncio.TimeoutError:
+    except TimeoutError:
         outcome = "still waiting"
-    check(outcome == "cancelled" and time.monotonic() - began < 1.0 and db.waiting_at_start is False, f"the stop event ends the wait at once and the start doesn't go on ({outcome}, {time.monotonic() - began:.2f} s)")
+    check(
+        outcome == "cancelled" and time.monotonic() - began < 1.0 and db.waiting_at_start is False,
+        f"the stop event ends the wait at once and the start doesn't go on ({outcome}, {time.monotonic() - began:.2f} s)",
+    )
 
 
 async def website_during_wait():
@@ -136,7 +167,10 @@ async def website_during_wait():
         raised = None
     except ConnectionError as error:
         raised = error
-    check(raised is not None and time.monotonic() - began < 0.5, "a website request while the start waits for the database fails at once")
+    check(
+        raised is not None and time.monotonic() - began < 0.5,
+        "a website request while the start waits for the database fails at once",
+    )
 
 
 async def setup_order():
@@ -152,16 +186,33 @@ async def setup_order():
     async def connect():
         order.append("database")
 
-    with mock.patch.object(bot, "load_extension", load_extension), mock.patch.object(bot, "_connect_database", connect), mock.patch.object(main.expired, "install", lambda b: installs.append("expired")), mock.patch.object(main.blacklist, "install", lambda b: installs.append("blacklist")), mock.patch.object(main.startup, "install", lambda b: installs.append("startup")):
+    with (
+        mock.patch.object(bot, "load_extension", load_extension),
+        mock.patch.object(bot, "_connect_database", connect),
+        mock.patch.object(main.expired, "install", lambda b: installs.append("expired")),
+        mock.patch.object(main.blacklist, "install", lambda b: installs.append("blacklist")),
+        mock.patch.object(main.startup, "install", lambda b: installs.append("startup")),
+    ):
         await bot.setup_hook()
         first = list(order)
         order.clear()
         await bot.setup_hook()
     check(first[:2] == ["web", "database"], f"the website loads before the database connects ({first[:3]})")
-    check(first.count("web") == 1 and set(main.CORE_EXTENSIONS) <= set(first) and any(name.startswith("cogs.") for name in first), "then every core extension and cog loads once")
-    check(order == ["database"] and installs == ["expired", "blacklist", "startup"], f"setup_hook run again after a retried login loads nothing twice and wraps the parser once ({order}, {installs})")
+    check(
+        first.count("web") == 1
+        and set(main.CORE_EXTENSIONS) <= set(first)
+        and any(name.startswith("cogs.") for name in first),
+        "then every core extension and cog loads once",
+    )
+    check(
+        order == ["database"] and installs == ["expired", "blacklist", "startup"],
+        f"setup_hook run again after a retried login loads nothing twice and wraps the parser once ({order}, {installs})",
+    )
     root_filters = [type(f).__name__ for handler in logging.getLogger().handlers for f in handler.filters]
-    check(root_filters.count("OutageLogFilter") == 1, f"the outage filter is on the root log handler once ({root_filters})")
+    check(
+        root_filters.count("OutageLogFilter") == 1,
+        f"the outage filter is on the root log handler once ({root_filters})",
+    )
 
 
 async def recovery_events():
@@ -170,7 +221,10 @@ async def recovery_events():
     resilience.tracker("discord").record_failure(TimeoutError(), "gateway")
     resilience.tracker("network").record_failure(TimeoutError(), "a loop")
     await bot.on_resumed()
-    check(not resilience.tracker("discord").offline and not resilience.tracker("network").offline, "a resumed gateway session ends a Discord and a network outage")
+    check(
+        not resilience.tracker("discord").offline and not resilience.tracker("network").offline,
+        "a resumed gateway session ends a Discord and a network outage",
+    )
     resilience.tracker("discord").record_failure(TimeoutError(), "gateway")
     bot._told_ready = True
     await bot.on_ready()

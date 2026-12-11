@@ -3,12 +3,13 @@
 Parity is checked on thousands of generated messages against the old measure (`MessageStats.measure` with whole-word keywords). The database part runs `save_settings`, `save_keyword_rule`, `add_keywords`, `replace_keywords`, `remove_keywords`, `apply_preset` and `get_rules` on SQLite (the fake MySQL translation). Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rules_engine_check.py
 """
+
 import asyncio
 import os
 import random
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -30,7 +31,31 @@ def check(cond, msg):
 TRACKED = R.Place(5, frozenset({5, 50}), "text", True, True)
 UNTRACKED = R.Place(6, frozenset({6, 60}), "text", False, True)
 HUMAN = R.Author(7, frozenset({70}))
-PIECES = ["hi", "Hello", "c++", ":3", "https://x.y/z", "<@123>", "<#55>", "<:wave:42>", "😀", "👍🏽", "a", "bruh", "BRUH", "bruhh", "#1", "```code here```", "`x`", "lol", "!cmd", "it's", "🇵🇱", "word,", "(bruh)"]
+PIECES = [
+    "hi",
+    "Hello",
+    "c++",
+    ":3",
+    "https://x.y/z",
+    "<@123>",
+    "<#55>",
+    "<:wave:42>",
+    "😀",
+    "👍🏽",
+    "a",
+    "bruh",
+    "BRUH",
+    "bruhh",
+    "#1",
+    "```code here```",
+    "`x`",
+    "lol",
+    "!cmd",
+    "it's",
+    "🇵🇱",
+    "word,",
+    "(bruh)",
+]
 KEYWORDS = ["bruh", "c++", ":3", "#1", "hello world", "lol"]
 
 
@@ -48,19 +73,31 @@ def parity():
         files, stickers = rng.randint(0, 3), rng.randint(0, 2)
         old = MessageStats.measure(text, files + stickers, KEYWORDS)
         new = defaults.measure(text, files, stickers, TRACKED, HUMAN)
-        if (old.words, old.attachments, old.emojis, old.keywords, old.messages) != (new.words, new.attachments, new.emojis, new.keywords, new.messages):
+        if (old.words, old.attachments, old.emojis, old.keywords, old.messages) != (
+            new.words,
+            new.attachments,
+            new.emojis,
+            new.keywords,
+            new.messages,
+        ):
             mismatches += 1
     check(mismatches == 0, f"default rules count 4000 random messages exactly as before ({mismatches} differ)")
     # The proof fails when a default changes (a mutation): links as words off by default would change the word count.
     mutated = rules_with(words_skip_links=True)
-    differs = any(mutated.measure(t, 0, 0, TRACKED, HUMAN).words != MessageStats.measure(t, 0, KEYWORDS).words for t in ("see https://x.y now",))
+    differs = any(
+        mutated.measure(t, 0, 0, TRACKED, HUMAN).words != MessageStats.measure(t, 0, KEYWORDS).words
+        for t in ("see https://x.y now",)
+    )
     check(differs, "mutation: changing a default breaks parity")
 
 
 def metrics():
     text = "bruh look 😀 <:wa:1> https://a.b"
     base = rules_with().measure(text, 2, 1, TRACKED, HUMAN)
-    check((base.words, base.messages, base.attachments, base.emojis, base.keywords) == (5, 1, 4, 2, {"bruh": 1}), f"all metrics on ({base})")
+    check(
+        (base.words, base.messages, base.attachments, base.emojis, base.keywords) == (5, 1, 4, 2, {"bruh": 1}),
+        f"all metrics on ({base})",
+    )
     for name, expect in (
         ("track_words", lambda s: s.words == 0 and s.attachments == 4),
         ("track_messages", lambda s: s.messages == 0 and s.words == 5),
@@ -74,7 +111,10 @@ def metrics():
         stats = rules_with(**{name: False}).measure(text, 2, 1, TRACKED, HUMAN)
         check(expect(stats), f"{name} off changes only its own metric ({stats})")
     nothing = R.GuildRules(**{s.name: False for s in R.SETTINGS if s.name.startswith("track_")})
-    check(not nothing.counts_anything() and R.ServerRules(nothing).measure(text, 2, 1, TRACKED, HUMAN).words == 0, "everything off counts nothing but the empty shape")
+    check(
+        not nothing.counts_anything() and R.ServerRules(nothing).measure(text, 2, 1, TRACKED, HUMAN).words == 0,
+        "everything off counts nothing but the empty shape",
+    )
 
 
 def words():
@@ -84,28 +124,70 @@ def words():
     check(R.count_words(text, R.GuildRules(words_skip_mentions=True)) == 9, "words: mentions skipped")
     check(R.count_words(text, R.GuildRules(words_skip_custom_emojis=True)) == 9, "words: custom emojis skipped")
     check(R.count_words(text, R.GuildRules(words_skip_code=True)) == 6, "words: code skipped")
-    check(R.count_words(text, R.GuildRules(min_word_length=3)) == 6, f"words: short words skipped ({R.count_words(text, R.GuildRules(min_word_length=3))})")
+    check(
+        R.count_words(text, R.GuildRules(min_word_length=3)) == 6,
+        f"words: short words skipped ({R.count_words(text, R.GuildRules(min_word_length=3))})",
+    )
 
 
 def who_and_where():
     rules = rules_with()
     check(rules.measure("hi", 0, 0, TRACKED, R.Author(1, bot=True)) is None, "bots not counted by default")
-    check(rules_with(count_bots=True).measure("hi", 0, 0, TRACKED, R.Author(1, bot=True)) is not None, "bots counted when on")
-    check(rules_with(count_bots=True).measure("hi", 0, 0, TRACKED, R.Author(1, bot=True, webhook=True)) is None, "webhooks need their own switch")
-    check(rules_with(count_webhooks=True).measure("hi", 0, 0, TRACKED, R.Author(1, bot=True, webhook=True)) is not None, "webhooks counted when on")
-    check(R.ServerRules(R.GuildRules(ignored_users=frozenset({7}))).measure("hi", 0, 0, TRACKED, HUMAN) is None, "ignored member not counted")
-    check(R.ServerRules(R.GuildRules(ignored_roles=frozenset({70}))).measure("hi", 0, 0, TRACKED, HUMAN) is None, "ignored role not counted")
-    check(rules_with(ignore_prefixes="! ?").measure("!play bruh", 0, 0, TRACKED, HUMAN) is None, "command prefix skipped")
-    check(rules_with(ignore_prefixes="! ?").measure("hey !", 0, 0, TRACKED, HUMAN) is not None, "prefix only at the start")
+    check(
+        rules_with(count_bots=True).measure("hi", 0, 0, TRACKED, R.Author(1, bot=True)) is not None,
+        "bots counted when on",
+    )
+    check(
+        rules_with(count_bots=True).measure("hi", 0, 0, TRACKED, R.Author(1, bot=True, webhook=True)) is None,
+        "webhooks need their own switch",
+    )
+    check(
+        rules_with(count_webhooks=True).measure("hi", 0, 0, TRACKED, R.Author(1, bot=True, webhook=True)) is not None,
+        "webhooks counted when on",
+    )
+    check(
+        R.ServerRules(R.GuildRules(ignored_users=frozenset({7}))).measure("hi", 0, 0, TRACKED, HUMAN) is None,
+        "ignored member not counted",
+    )
+    check(
+        R.ServerRules(R.GuildRules(ignored_roles=frozenset({70}))).measure("hi", 0, 0, TRACKED, HUMAN) is None,
+        "ignored role not counted",
+    )
+    check(
+        rules_with(ignore_prefixes="! ?").measure("!play bruh", 0, 0, TRACKED, HUMAN) is None, "command prefix skipped"
+    )
+    check(
+        rules_with(ignore_prefixes="! ?").measure("hey !", 0, 0, TRACKED, HUMAN) is not None, "prefix only at the start"
+    )
     for kind, setting in (("thread", "count_threads"), ("forum_post", "count_forums"), ("voice", "count_voice_chats")):
         place = R.Place(5, frozenset({5}), kind, True, True)
-        check(rules.measure("hi", 0, 0, place, HUMAN) is not None and rules_with(**{setting: False}).measure("hi", 0, 0, place, HUMAN) is None, f"{setting} switches {kind} off")
-    check(rules.measure("hi", 0, 0, R.Place(5, frozenset({5}), "text", True, False), HUMAN) is None, "tracking off counts nothing, keywords included")
+        check(
+            rules.measure("hi", 0, 0, place, HUMAN) is not None
+            and rules_with(**{setting: False}).measure("hi", 0, 0, place, HUMAN) is None,
+            f"{setting} switches {kind} off",
+        )
+    check(
+        rules.measure("hi", 0, 0, R.Place(5, frozenset({5}), "text", True, False), HUMAN) is None,
+        "tracking off counts nothing, keywords included",
+    )
     reason = R.not_counted_reason
     check(reason(rules, HUMAN, "hi", TRACKED) == "", "a counted message has no reason")
-    check("Bot" in reason(rules, R.Author(1, bot=True), "hi", TRACKED) and "channel" in reason(rules, HUMAN, "hi", UNTRACKED), "reasons: a bot, an uncounted channel")
-    check("prefix" in reason(rules_with(ignore_prefixes="!"), HUMAN, "!x", TRACKED) and "off" in reason(rules, HUMAN, "hi", R.Place(5, frozenset({5}), "text", True, False)), "reasons: a prefix, tracking off")
-    check(R.rule_badges(R.KeywordRule("x")) == [] and R.rule_badges(R.KeywordRule("x", channel_mode="everywhere", alert_mode="milestone", alert_step=50)) == ["every channel", "milestone every 50"], "badges say only what differs")
+    check(
+        "Bot" in reason(rules, R.Author(1, bot=True), "hi", TRACKED)
+        and "channel" in reason(rules, HUMAN, "hi", UNTRACKED),
+        "reasons: a bot, an uncounted channel",
+    )
+    check(
+        "prefix" in reason(rules_with(ignore_prefixes="!"), HUMAN, "!x", TRACKED)
+        and "off" in reason(rules, HUMAN, "hi", R.Place(5, frozenset({5}), "text", True, False)),
+        "reasons: a prefix, tracking off",
+    )
+    check(
+        R.rule_badges(R.KeywordRule("x")) == []
+        and R.rule_badges(R.KeywordRule("x", channel_mode="everywhere", alert_mode="milestone", alert_step=50))
+        == ["every channel", "milestone every 50"],
+        "badges say only what differs",
+    )
 
 
 def keyword_rules():
@@ -122,7 +204,10 @@ def keyword_rules():
     check(one(R.KeywordRule("hello world"), "say hello world twice hello  world") == 1, "phrase as a whole")
     started = time.perf_counter()
     one(R.KeywordRule("a*a*a*b", match_mode="wildcard"), "a" * 4000)
-    check(time.perf_counter() - started < 1.0, f"a bad pattern on a long message stays fast ({time.perf_counter() - started:.3f}s)")
+    check(
+        time.perf_counter() - started < 1.0,
+        f"a bad pattern on a long message stays fast ({time.perf_counter() - started:.3f}s)",
+    )
     check(R.validate_keyword_rule(R.KeywordRule("a*b*c*d*e", match_mode="wildcard")), "more than three * refused")
     check(R.validate_keyword_rule(R.KeywordRule("x", channel_mode="only")), "'only' needs a channel")
     check(R.validate_keyword_rule(R.KeywordRule("x", people_mode="only")), "'only' people needs someone")
@@ -130,40 +215,98 @@ def keyword_rules():
 
     picked = frozenset({60})
     check(one(R.KeywordRule("bruh"), "bruh", UNTRACKED) == 0, "server mode: not where the server doesn't count")
-    check(one(R.KeywordRule("bruh", channel_mode="everywhere"), "bruh", UNTRACKED) == 1, "everywhere: counted where the server doesn't count")
-    check(one(R.KeywordRule("bruh", channel_mode="only", channels=picked), "bruh", UNTRACKED) == 1, "only: counted in a picked category the server ignores")
+    check(
+        one(R.KeywordRule("bruh", channel_mode="everywhere"), "bruh", UNTRACKED) == 1,
+        "everywhere: counted where the server doesn't count",
+    )
+    check(
+        one(R.KeywordRule("bruh", channel_mode="only", channels=picked), "bruh", UNTRACKED) == 1,
+        "only: counted in a picked category the server ignores",
+    )
     check(one(R.KeywordRule("bruh", channel_mode="only", channels=picked), "bruh", TRACKED) == 0, "only: not elsewhere")
-    check(one(R.KeywordRule("bruh", channel_mode="exclude", channels=frozenset({50})), "bruh", TRACKED) == 0, "exclude: not in the excluded category")
-    check(one(R.KeywordRule("bruh", channel_mode="exclude", channels=frozenset({50})), "bruh", R.Place(9, frozenset({9}), "text", True, True)) == 1, "exclude: still elsewhere")
-    stats = R.ServerRules(R.GuildRules(), (R.KeywordRule("bruh", channel_mode="everywhere"),)).measure("bruh hi", 1, 0, UNTRACKED, HUMAN)
-    check(stats is not None and (stats.words, stats.messages, stats.attachments) == (0, 0, 0), "outside the server's channels only the keyword counts")
-    check(one(R.KeywordRule("bruh", people_mode="only", users=frozenset({7})), "bruh") == 1 and one(R.KeywordRule("bruh", people_mode="only", users=frozenset({8})), "bruh") == 0, "people: only")
+    check(
+        one(R.KeywordRule("bruh", channel_mode="exclude", channels=frozenset({50})), "bruh", TRACKED) == 0,
+        "exclude: not in the excluded category",
+    )
+    check(
+        one(
+            R.KeywordRule("bruh", channel_mode="exclude", channels=frozenset({50})),
+            "bruh",
+            R.Place(9, frozenset({9}), "text", True, True),
+        )
+        == 1,
+        "exclude: still elsewhere",
+    )
+    stats = R.ServerRules(R.GuildRules(), (R.KeywordRule("bruh", channel_mode="everywhere"),)).measure(
+        "bruh hi", 1, 0, UNTRACKED, HUMAN
+    )
+    check(
+        stats is not None and (stats.words, stats.messages, stats.attachments) == (0, 0, 0),
+        "outside the server's channels only the keyword counts",
+    )
+    check(
+        one(R.KeywordRule("bruh", people_mode="only", users=frozenset({7})), "bruh") == 1
+        and one(R.KeywordRule("bruh", people_mode="only", users=frozenset({8})), "bruh") == 0,
+        "people: only",
+    )
     check(one(R.KeywordRule("bruh", people_mode="ignore", roles=frozenset({70})), "bruh") == 0, "people: ignore a role")
-    check(R.matching_changed(R.KeywordRule("x"), R.KeywordRule("x", once_per_message=True)) and not R.matching_changed(R.KeywordRule("x"), R.KeywordRule("x", alert_mode="every")), "only matching changes move a keyword's rules_at")
+    check(
+        R.matching_changed(R.KeywordRule("x"), R.KeywordRule("x", once_per_message=True))
+        and not R.matching_changed(R.KeywordRule("x"), R.KeywordRule("x", alert_mode="every")),
+        "only matching changes move a keyword's rules_at",
+    )
 
 
 def settings_values():
     check(R.with_settings(R.GuildRules(), {"track_words": "0"}).track_words is False, "text '0' turns a switch off")
-    for bad in ({"nope": 1}, {"min_word_length": 99}, {"default_timeframe": "decade"}, {"ignore_prefixes": "x" * 99}, {"utc_offset": "east"}):
+    for bad in (
+        {"nope": 1},
+        {"min_word_length": 99},
+        {"default_timeframe": "decade"},
+        {"ignore_prefixes": "x" * 99},
+        {"utc_offset": "east"},
+    ):
         try:
             R.with_settings(R.GuildRules(), bad)
             check(False, f"refused {bad}")
         except ValueError as error:
             check(bool(str(error)), f"refused {bad}: {error}")
-    check(R.GuildRules.from_row({"min_word_length": "999"}).min_word_length == 1, "a stored value out of range falls back to the default")
-    check(R.counting_changed(R.GuildRules(), R.GuildRules(track_words=False)) and not R.counting_changed(R.GuildRules(), R.GuildRules(show_global=True)), "only counting settings move rules_at")
-    check(R.day_number(datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc), 60) == 20270101 and R.day_number(datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc), -60) == 20251231, "day in the server's time zone")
+    check(
+        R.GuildRules.from_row({"min_word_length": "999"}).min_word_length == 1,
+        "a stored value out of range falls back to the default",
+    )
+    check(
+        R.counting_changed(R.GuildRules(), R.GuildRules(track_words=False))
+        and not R.counting_changed(R.GuildRules(), R.GuildRules(show_global=True)),
+        "only counting settings move rules_at",
+    )
+    check(
+        R.day_number(datetime(2026, 12, 31, 23, 30, tzinfo=UTC), 60) == 20270101
+        and R.day_number(datetime(2026, 1, 1, 0, 30, tzinfo=UTC), -60) == 20251231,
+        "day in the server's time zone",
+    )
 
 
 def planner():
     changes, _, _ = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 12, 3, 1, 0, 2, {"hi": 2}, 20261208)
     tables = sorted(table for table, _, _ in changes)
-    check(tables.count("daily_counts") == 3 and tables.count("daily_keywords") == 1, f"a day writes daily rows for each changed metric and keyword ({tables})")
+    check(
+        tables.count("daily_counts") == 3 and tables.count("daily_keywords") == 1,
+        f"a day writes daily rows for each changed metric and keyword ({tables})",
+    )
     changes, _, _ = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 12, 3, 1, 0, 2, {"hi": 2})
     check(not any(table.startswith("daily") for table, _, _ in changes), "no day, no daily rows (the analysis)")
-    check(all(M._KEPT_TABLE.search(f"DELETE FROM {table} WHERE guild_id = 1") for table in D.RULE_TABLES), "every rules table invalidates the kept rules")
-    check(not M._KEPT_TABLE.search("DELETE FROM daily_keywords WHERE guild_id = 1"), "count tables don't invalidate them")
-    check(set(D.RULE_TABLES) <= set(D.TRACKING_TABLES) and set(D.DAILY_TABLES) <= set(D.COUNT_DATA_TABLES), "a wipe clears the rules and a reset the daily counts")
+    check(
+        all(M._KEPT_TABLE.search(f"DELETE FROM {table} WHERE guild_id = 1") for table in D.RULE_TABLES),
+        "every rules table invalidates the kept rules",
+    )
+    check(
+        not M._KEPT_TABLE.search("DELETE FROM daily_keywords WHERE guild_id = 1"), "count tables don't invalidate them"
+    )
+    check(
+        set(D.RULE_TABLES) <= set(D.TRACKING_TABLES) and set(D.DAILY_TABLES) <= set(D.COUNT_DATA_TABLES),
+        "a wipe clears the rules and a reset the daily counts",
+    )
 
 
 async def database_round_trip():
@@ -172,12 +315,23 @@ async def database_round_trip():
 
     rules = await db.get_rules(guild)
     check(rules == R.ServerRules(), "a server without rows reads the defaults")
-    await db.save_settings(guild, {"track_words": False, "show_global": True}, ignored_roles=[70, 71], command_channels=[9])
+    await db.save_settings(
+        guild, {"track_words": False, "show_global": True}, ignored_roles=[70, 71], command_channels=[9]
+    )
     rules = await db.get_rules(guild)
-    check(not rules.settings.track_words and rules.settings.show_global and rules.settings.ignored_roles == {70, 71} and rules.settings.command_channels == {9}, "settings and lists round-trip")
+    check(
+        not rules.settings.track_words
+        and rules.settings.show_global
+        and rules.settings.ignored_roles == {70, 71}
+        and rules.settings.command_channels == {9},
+        "settings and lists round-trip",
+    )
     check(rules.settings.rules_at > 0, "a counting change sets rules_at")
     stored = conn.execute("SELECT name FROM guild_settings WHERE guild_id = 1 ORDER BY name").fetchall()
-    check([row[0] for row in stored] == ["rules_at", "show_global", "track_words"], f"only settings off their default are stored ({stored})")
+    check(
+        [row[0] for row in stored] == ["rules_at", "show_global", "track_words"],
+        f"only settings off their default are stored ({stored})",
+    )
     before = rules.settings.rules_at
     await db.save_settings(guild, {"private_replies": True})
     check((await db.get_rules(guild)).settings.rules_at == before, "a display change keeps rules_at")
@@ -185,24 +339,67 @@ async def database_round_trip():
         await db.save_settings(guild, {"min_word_length": 0})
         check(False, "an invalid value is refused")
     except ValueError:
-        check((await db.get_rules(guild)).settings.min_word_length == 1, "an invalid value is refused before anything is written")
+        check(
+            (await db.get_rules(guild)).settings.min_word_length == 1,
+            "an invalid value is refused before anything is written",
+        )
 
     added, skipped = await db.add_keywords(guild, ["Bruh", "bruh", "LOL"])
-    check(added == ["Bruh", "LOL"] and skipped == ["bruh"], f"keywords keep their spelling and repeats in another case are skipped ({added}, {skipped})")
-    problem = await db.save_keyword_rule(guild, R.KeywordRule("Bruh", match_mode="contains", channel_mode="only", channels=frozenset({60}), people_mode="ignore", users=frozenset({8}), alert_mode="milestone", alert_step=50))
+    check(
+        added == ["Bruh", "LOL"] and skipped == ["bruh"],
+        f"keywords keep their spelling and repeats in another case are skipped ({added}, {skipped})",
+    )
+    problem = await db.save_keyword_rule(
+        guild,
+        R.KeywordRule(
+            "Bruh",
+            match_mode="contains",
+            channel_mode="only",
+            channels=frozenset({60}),
+            people_mode="ignore",
+            users=frozenset({8}),
+            alert_mode="milestone",
+            alert_step=50,
+        ),
+    )
     rule = (await db.get_rules(guild)).keyword("Bruh")
-    check(problem is None and rule.match_mode == "contains" and rule.channels == {60} and rule.users == {8} and rule.alert_step == 50, "a keyword rule round-trips")
-    check(await db.save_keyword_rule(guild, R.KeywordRule("nope")) is not None, "a rule for an untracked keyword is refused")
-    check(await db.save_keyword_rule(guild, R.KeywordRule("LOL", channel_mode="only")) is not None, "an invalid rule is refused")
+    check(
+        problem is None
+        and rule.match_mode == "contains"
+        and rule.channels == {60}
+        and rule.users == {8}
+        and rule.alert_step == 50,
+        "a keyword rule round-trips",
+    )
+    check(
+        await db.save_keyword_rule(guild, R.KeywordRule("nope")) is not None,
+        "a rule for an untracked keyword is refused",
+    )
+    check(
+        await db.save_keyword_rule(guild, R.KeywordRule("LOL", channel_mode="only")) is not None,
+        "an invalid rule is refused",
+    )
     await db.replace_keywords(guild, ["bruh", "new"])
     rules = await db.get_rules(guild)
-    check([k.keyword for k in rules.keywords] == ["Bruh", "new"] and rules.keyword("Bruh").match_mode == "contains", "a bulk edit keeps existing keywords and their rules, drops the missing and adds the new")
+    check(
+        [k.keyword for k in rules.keywords] == ["Bruh", "new"] and rules.keyword("Bruh").match_mode == "contains",
+        "a bulk edit keeps existing keywords and their rules, drops the missing and adds the new",
+    )
     check(conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 1, "rule lists stay with a kept keyword")
     await db.remove_keywords(guild, ["Bruh"])
-    check(conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0 and conn.execute("SELECT COUNT(*) FROM keyword_users").fetchone()[0] == 0, "removing a keyword drops its lists")
+    check(
+        conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0
+        and conn.execute("SELECT COUNT(*) FROM keyword_users").fetchone()[0] == 0,
+        "removing a keyword drops its lists",
+    )
     await db.apply_preset(guild, "keywords_only")
     rules = await db.get_rules(guild)
-    check(not rules.settings.track_messages and rules.settings.track_keywords and all(k.channel_mode == "everywhere" for k in rules.keywords), "the keyword tracker preset")
+    check(
+        not rules.settings.track_messages
+        and rules.settings.track_keywords
+        and all(k.channel_mode == "everywhere" for k in rules.keywords),
+        "the keyword tracker preset",
+    )
 
 
 async def main():

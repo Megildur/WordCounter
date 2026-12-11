@@ -31,7 +31,7 @@
 
 <section id="reset-member" class="panel panel--danger" aria-labelledby="reset-member-title">
   <h3 id="reset-member-title">Reset counts</h3>
-  <p>Deletes this member's words, messages, attachments, emojis, keywords and monthly history. Pick a channel to reset only that channel. It can't be undone.</p>
+  <p>Deletes this member's words, messages, attachments, emojis, keywords, voice time and monthly history. Pick a channel to reset only that channel. It can't be undone.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reset_member">
@@ -45,7 +45,7 @@
 
 <section class="panel panel--danger" aria-labelledby="reanalyze-member-title">
   <h3 id="reanalyze-member-title">Re-analyze from scratch</h3>
-  <p>Clears all of this member's counts and lets <code>/analyze_chat single_user</code> run for them again, so their full history is rebuilt without counting anything twice.</p>
+  <p>Clears all of this member's counts but their voice time and lets <code>/analyze_chat single_user</code> run for them again, so their full history is rebuilt without counting anything twice.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reanalyze_member">

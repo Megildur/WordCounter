@@ -16,7 +16,8 @@ import logging
 import re
 import time
 import weakref
-from typing import Any, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any
+from collections.abc import Iterable, Sequence
 import asyncmy
 from asyncmy import errors
 from asyncmy.constants import CLIENT
@@ -45,7 +46,10 @@ _LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*\n|/\*.*?\*/)+", re.DOTALL)
 _WRITES = re.compile(r"^\s*(?:INSERT|REPLACE|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
 # A read that takes row locks, which only hold inside a transaction.
 _LOCKING_READ = re.compile(r"\bFOR\s+UPDATE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b", re.IGNORECASE)
-_KEPT_TABLE = re.compile(r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)", re.IGNORECASE)
+_KEPT_TABLE = re.compile(
+    r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)",
+    re.IGNORECASE,
+)
 
 # What a statement raises when the connection to the server is gone or was cut, as opposed to a mistake in the statement.
 BROKEN_CONNECTION = (errors.OperationalError, errors.InterfaceError, ConnectionError, TimeoutError, EOFError)
@@ -64,7 +68,7 @@ def _plain(value: Any) -> Any:
     return sql_batch.plain(value)
 
 
-def _row(row: Optional[Sequence[Any]]) -> Optional[Tuple[Any, ...]]:
+def _row(row: Sequence[Any] | None) -> tuple[Any, ...] | None:
     return None if row is None else tuple(_plain(value) for value in row)
 
 
@@ -81,10 +85,10 @@ class Cursor:
     def description(self):
         return self._cursor.description
 
-    async def fetchone(self) -> Optional[Tuple[Any, ...]]:
+    async def fetchone(self) -> tuple[Any, ...] | None:
         return _row(await self._cursor.fetchone())
 
-    async def fetchall(self) -> List[Tuple[Any, ...]]:
+    async def fetchall(self) -> list[tuple[Any, ...]]:
         return [_row(row) for row in await self._cursor.fetchall()]
 
     async def close(self) -> None:
@@ -101,17 +105,17 @@ class Session:
     def __init__(self, connection: asyncmy.Connection) -> None:
         self.connection = connection
         # The start of the first statement of the block, so a lock held for too long can say what held it. Never the values.
-        self.first_sql: Optional[str] = None
+        self.first_sql: str | None = None
         # True once the block has written to a table whose rows the database layer keeps in memory.
         self.touches_kept = False
         # When every kept-table write in the block sets `kept_scope = guild_id`, only those guilds are invalidated instead of every server.
-        self.kept_scope: Optional[int] = None
-        self._kept_guilds: Set[int] = set()
+        self.kept_scope: int | None = None
+        self._kept_guilds: set[int] = set()
         self._kept_all = False
         # How many round trips went to the server, so a slow block's warning can tell many trips from one slow one.
         self.trips = 0
         # Open raw cursors from execute/executemany, closed when the session ends so unread results can't poison the next block.
-        self._cursors: List[DriverCursor] = []
+        self._cursors: list[DriverCursor] = []
 
     def _note(self, sql: str) -> bool:
         """Keeps what the warnings and the kept tables need, and says whether this statement has to run inside the block's transaction (a write or a locking read)."""
@@ -141,7 +145,7 @@ class Session:
         if callable(close) and getattr(self.connection, "connected", True):
             close()
 
-    async def _run_single(self, cursor: DriverCursor, sql: str, params: Tuple[Any, ...], begin: bool) -> None:
+    async def _run_single(self, cursor: DriverCursor, sql: str, params: tuple[Any, ...], begin: bool) -> None:
         try:
             if begin:
                 # START TRANSACTION and the statement in one query; the cursor then moves on to the statement's own result.
@@ -167,7 +171,7 @@ class Session:
         self._cursors.append(cursor)
         return Cursor(cursor)
 
-    async def executemany(self, sql: str, rows: Iterable[Sequence[Any]]) -> Optional[Cursor]:
+    async def executemany(self, sql: str, rows: Iterable[Sequence[Any]]) -> Cursor | None:
         """Runs one statement for many rows and returns None when there are no rows.
 
         An `INSERT ... VALUES (...)` becomes multi-row statements, as asyncmy's executemany makes it, and fills in only the VALUES list; a big one is cut into several so none passes the server's packet limit (sql_batch.MAX_BYTES). A `?` anywhere else, such as in `ON DUPLICATE KEY UPDATE`, gets no value, so bulk upserts write `VALUES(col)` there. Anything else is one statement a row. Several statements go through run_many, one round trip for each MAX_BYTES of them; the cursor returned is the last statement's.
@@ -197,14 +201,16 @@ class Session:
         self._cursors.append(cursor)
         return Cursor(cursor)
 
-    async def run_many(self, statements: Sequence[Tuple[str, Sequence[Any]]]) -> List[sql_batch.Outcome]:
+    async def run_many(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[sql_batch.Outcome]:
         """Runs `statements` (with `?` placeholders) in one round trip (more only past sql_batch.MAX_BYTES), opening the block's transaction in it if one of them needs it, and returns each one's outcome with Decimal values normalized."""
         statements = [(sql, tuple(params)) for sql, params in statements]
         if not statements:
             return []
         needs = [self._note(sql) for sql, _ in statements]
         begin = self._beginning(any(needs))
-        batch = ([("START TRANSACTION", ())] if begin else []) + [(mysql_sql(sql), params) for sql, params in statements]
+        batch = ([("START TRANSACTION", ())] if begin else []) + [
+            (mysql_sql(sql), params) for sql, params in statements
+        ]
         cursor = self.connection.cursor()
         try:
             outcomes = await sql_batch.run_many(cursor, batch)
@@ -239,21 +245,31 @@ class Session:
 
 class _Block:
     """One open `async with db_session` block: the task that opened it, its session and connection, the pool the connection goes back to, when it asked for the connection, when it got it (`held_since`, so the time held includes the ping) and how long the ping took."""
+
     __slots__ = ("task", "session", "connection", "pool", "token", "owner_token", "asked", "held_since", "ping_took")
 
-    def __init__(self, task: Optional[asyncio.Task], session: Session, connection: Any, pool: Any, asked: float, held_since: float, ping_took: float) -> None:
+    def __init__(
+        self,
+        task: asyncio.Task | None,
+        session: Session,
+        connection: Any,
+        pool: Any,
+        asked: float,
+        held_since: float,
+        ping_took: float,
+    ) -> None:
         self.task = task
         self.session = session
         self.connection = connection
         self.pool = pool
-        self.token: Optional[contextvars.Token] = None
-        self.owner_token: Optional[contextvars.Token] = None
+        self.token: contextvars.Token | None = None
+        self.owner_token: contextvars.Token | None = None
         self.asked = asked
         self.held_since = held_since
         self.ping_took = ping_took
 
 
-def running_task() -> Optional[asyncio.Task]:
+def running_task() -> asyncio.Task | None:
     try:
         return asyncio.current_task()
     except RuntimeError:
@@ -265,12 +281,13 @@ class SessionPool:
 
     The open block is kept in a ContextVar with the task that opened it, so each task sees only its own session and a task started from inside a block (which copies the context) never sees its parent's. Both ContextVars are reset by their tokens when the block ends, however it ends. Opening a block inside a block of the same task raises RuntimeError, because the second would take a second connection and the first could wait on it forever.
     """
+
     def __init__(self, owner: Any) -> None:
         self.owner = owner
-        self._block: contextvars.ContextVar[Optional[_Block]] = contextvars.ContextVar("wc_db_session", default=None)
+        self._block: contextvars.ContextVar[_Block | None] = contextvars.ContextVar("wc_db_session", default=None)
         # When each connection last ended a block, and the connections that must be pinged before they are trusted again (one whose block ended in an error that means the connection broke). Weak, so a connection the pool dropped is forgotten with it.
-        self._last_used: "weakref.WeakKeyDictionary[Any, float]" = weakref.WeakKeyDictionary()
-        self._broken: "weakref.WeakSet[Any]" = weakref.WeakSet()
+        self._last_used: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+        self._broken: weakref.WeakSet[Any] = weakref.WeakSet()
 
     def mark_used(self, connection: Any) -> None:
         """Records that `connection` just answered (keep_warm pings it while it waits in the pool), so the next block that borrows it doesn't ping it again."""
@@ -278,7 +295,7 @@ class SessionPool:
         self._broken.discard(connection)
 
     @property
-    def session(self) -> Optional[Session]:
+    def session(self) -> Session | None:
         """The session of the block the current task has open, or None outside one."""
         block = self._block.get()
         return block.session if block is not None and block.task is running_task() else None
@@ -328,7 +345,11 @@ class SessionPool:
             if held > LOCK_SLOW_SECONDS:
                 _warn(
                     "A database block held its connection for %.1f s, beginning with: %s (waited %.2f s for a connection; ping %.2f s; %d round trips)",
-                    held, session.first_sql or "no statement", block.held_since - block.asked, block.ping_took, session.trips,
+                    held,
+                    session.first_sql or "no statement",
+                    block.held_since - block.asked,
+                    block.ping_took,
+                    session.trips,
                 )
             if kind is not None and not issubclass(kind, Exception):
                 # A cancelled block can leave an in-flight read on the socket; discard the connection so the pool opens a clean one.
@@ -401,7 +422,9 @@ def _warn(text: str, *args: Any) -> None:
 async def create_pool() -> asyncmy.Pool:
     """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
-        raise RuntimeError("MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env.")
+        raise RuntimeError(
+            "MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env."
+        )
     # Built before the try, so a mode that isn't one of the four stops the start at once.
     tls = runtime.build_ssl_context(config.MYSQL_SSL_MODE, config.MYSQL_SSL_CA)
     pool = await asyncmy.create_pool(

@@ -1,4 +1,5 @@
 """Checks WordCounter dashboard member bundle, targeted /members totals, and paginated /leaderboard."""
+
 import asyncio
 import os
 import sys
@@ -14,6 +15,7 @@ from cogs.utils import database as D
 from cogs.utils.sql_batch import Outcome
 import web as wc_web
 from web import auth, dashboard
+from cogs.utils.banner_store import BannerRow
 
 FAILS = []
 
@@ -78,7 +80,9 @@ def make_guild(member_count=30):
             bot=False,
             guild_permissions=perms if uid == 1 else discord.Permissions.none(),
             is_timed_out=lambda: False,
-            display_avatar=types.SimpleNamespace(with_size=lambda s: types.SimpleNamespace(url=f"https://cdn.example/{s}.png")),
+            display_avatar=types.SimpleNamespace(
+                with_size=lambda s: types.SimpleNamespace(url=f"https://cdn.example/{s}.png")
+            ),
         )
         members.append(m)
     ch = types.SimpleNamespace(id=501, name="general", type=discord.ChannelType.text, category=None, position=0)
@@ -161,8 +165,10 @@ async def main() -> int:
             lock.sessions.clear()
             r1 = await client.get("/dashboard/77", cookies=cookies)
             html1 = await r1.text()
-            check(r1.status == 200 and lock.acquires == 1 and len(lock.sessions[-1].batches) == 1,
-                  f"own_stats runs in 1 lock hold and 1 run_many RT (status={r1.status}, locks={lock.acquires})")
+            check(
+                r1.status == 200 and lock.acquires == 1 and len(lock.sessions[-1].batches) == 1,
+                f"own_stats runs in 1 lock hold and 1 run_many RT (status={r1.status}, locks={lock.acquires})",
+            )
             check("250" in html1 and "python" in html1, "own_stats renders bundled stats and keywords")
 
             # 2. member_page -> 1 lock hold, 1 run_many batch
@@ -170,8 +176,10 @@ async def main() -> int:
             lock.sessions.clear()
             r2 = await client.get("/dashboard/77/members/2", cookies=cookies)
             html2 = await r2.text()
-            check(r2.status == 200 and lock.acquires == 1 and len(lock.sessions[-1].batches) == 1,
-                  f"member_page runs in 1 lock hold and 1 run_many RT (status={r2.status}, locks={lock.acquires})")
+            check(
+                r2.status == 200 and lock.acquires == 1 and len(lock.sessions[-1].batches) == 1,
+                f"member_page runs in 1 lock hold and 1 run_many RT (status={r2.status}, locks={lock.acquires})",
+            )
             check("User02" in html2 and "250" in html2, "member_page renders target member bundled stats")
 
             # 3. /members -> queries only the 25 visible IDs, never get_leaderboard
@@ -180,22 +188,104 @@ async def main() -> int:
             r3 = await client.get("/dashboard/77/members", cookies=cookies)
             html3 = await r3.text()
             in_params = lock.sessions[-1].batches[0][0][1]
-            check(r3.status == 200 and lock.acquires == 1 and len(in_params) == 26,
-                  f"/members queries only 25 displayed user IDs in 1 RT (status={r3.status}, params={len(in_params)})")
-            check("User01" in html3 and "User25" in html3 and "User26" not in html3, "/members renders page 1 of 25 users")
+            check(
+                r3.status == 200 and lock.acquires == 1 and len(in_params) == 26,
+                f"/members queries only 25 displayed user IDs in 1 RT (status={r3.status}, params={len(in_params)})",
+            )
+            check(
+                "User01" in html3 and "User25" in html3 and "User26" not in html3, "/members renders page 1 of 25 users"
+            )
 
             # 4. /leaderboard -> SQL LIMIT/OFFSET + COUNT(*) in 1 RT, and clamps page=99 to page 2
             lock.acquires = 0
             lock.sessions.clear()
             r4 = await client.get("/dashboard/77/leaderboard?page=1", cookies=cookies)
-            check(r4.status == 200 and lock.acquires == 1 and "LIMIT ? OFFSET ?" in lock.sessions[-1].batches[0][1][0],
-                  f"/leaderboard page 1 uses SQL LIMIT/OFFSET in 1 RT (status={r4.status}, locks={lock.acquires})")
+            check(
+                r4.status == 200 and lock.acquires == 1 and "LIMIT ? OFFSET ?" in lock.sessions[-1].batches[0][1][0],
+                f"/leaderboard page 1 uses SQL LIMIT/OFFSET in 1 RT (status={r4.status}, locks={lock.acquires})",
+            )
 
             lock.acquires = 0
             lock.sessions.clear()
             r5 = await client.get("/dashboard/77/leaderboard?page=99", cookies=cookies)
-            check(r5.status == 200 and lock.acquires == 2,
-                  f"/leaderboard clamps out-of-range page 99 to last page (status={r5.status}, locks={lock.acquires})")
+            check(
+                r5.status == 200 and lock.acquires == 2,
+                f"/leaderboard clamps out-of-range page 99 to last page (status={r5.status}, locks={lock.acquires})",
+            )
+
+            # 5. the voice time leaderboard pages in SQL like the others and shows durations
+            lock.sessions.clear()
+            r6 = await client.get("/dashboard/77/leaderboard?metric=voice", cookies=cookies)
+            html6 = await r6.text()
+            check(
+                r6.status == 200
+                and "FROM voice_users" in lock.sessions[-1].batches[0][1][0]
+                and '<td class="num">1m</td>' in html6
+                and "Voice time in the whole server" in html6,
+                f"/leaderboard?metric=voice reads voice_users and shows durations (status={r6.status})",
+            )
+
+            # 6. the overall leaderboard is lookup.overall's ranking, paged in Python
+            async def fake_overall(db_, query):
+                return dashboard.lookup.Result(query, dashboard.lookup.Window("all"), rows=[(2, 70), (3, 50)])
+
+            with mock.patch.object(dashboard.lookup, "overall", fake_overall):
+                r7 = await client.get("/dashboard/77/leaderboard?metric=overall", cookies=cookies)
+                html7 = await r7.text()
+            check(
+                r7.status == 200
+                and html7.index("User02") < html7.index("User03")
+                and '<td class="num">70</td>' in html7
+                and "Overall in the whole server" in html7,
+                f"/leaderboard?metric=overall ranks by overall points (status={r7.status})",
+            )
+
+            # 7. the server banner page, its save and its preview picture
+            guild.features = []
+            db.banner = mock.AsyncMock(return_value=BannerRow(77))
+            db.save_banner_settings = mock.AsyncMock()
+            r8 = await client.get("/dashboard/77/banner", cookies=cookies)
+            html8 = await r8.text()
+            check(
+                r8.status == 200
+                and "Level 2 (7 boosts)" in html8
+                and 'name="refresh_minutes"' in html8
+                and "banner.png" not in html8,
+                f"/banner shows the settings and what Discord needs, and no preview without the cog (status={r8.status})",
+            )
+            token = auth.csrf_token({**base_user, "sid": sid})
+            form = {
+                "csrf": token,
+                "enabled": "1",
+                "show_voice": "1",
+                "timeframe": "30d",
+                "refresh_minutes": "5",
+                "accent": "pink",
+                "title": "Hi",
+            }
+            r9 = await client.post("/dashboard/77/banner", data=form, cookies=cookies, allow_redirects=False)
+            saved = db.save_banner_settings.await_args.args[1] if db.save_banner_settings.await_args else None
+            check(
+                r9.status == 302
+                and r9.headers["Location"].endswith("msg=banner_saved")
+                and saved is not None
+                and (saved.enabled, saved.show_text, saved.show_voice, saved.timeframe, saved.accent, saved.title)
+                == (True, False, True, "30d", "pink", "Hi"),
+                f"saving the banner form keeps what was ticked and picked (status={r9.status})",
+            )
+            pictures = types.SimpleNamespace(
+                picture=mock.AsyncMock(return_value=b"\x89PNGfake"), refresh_soon=lambda gid: None
+            )
+            bot.get_cog = lambda name: pictures if name == "ServerBanner" else None
+            r10 = await client.get("/dashboard/77/banner.png", cookies=cookies)
+            check(
+                r10.status == 200
+                and r10.content_type == "image/png"
+                and "no-store" in r10.headers.get("Cache-Control", "")
+                and await r10.read() == b"\x89PNGfake",
+                f"the preview is the cog's picture, never cached (status={r10.status})",
+            )
+            bot.get_cog = lambda name: None
 
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")

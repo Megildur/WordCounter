@@ -18,7 +18,7 @@ import logging
 import logging.handlers
 import queue
 import sys
-from typing import Any, Optional, Set
+from typing import Any
 import discord
 from discord.ext import commands
 from cogs.utils import blacklist, expired, nettrace, people, resilience, runtime, startup
@@ -42,7 +42,7 @@ console_handler.setLevel(logging.INFO)
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
 root_logger.handlers.clear()
-log_queue: "queue.SimpleQueue[logging.LogRecord]" = queue.SimpleQueue()
+log_queue: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
 root_logger.addHandler(logging.handlers.QueueHandler(log_queue))
 log_listener = logging.handlers.QueueListener(log_queue, file_handler, console_handler, respect_handler_level=True)
 log_listener.start()
@@ -64,21 +64,27 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 
 class MyBot(commands.Bot):
     """The bot. Nobody is pinged by default, so a message that must ping passes its own `allowed_mentions`."""
+
     def __init__(self) -> None:
-        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping server messages and their content (nothing reads DMs), members (for stats/dashboard) and presences (for the home-page developer card).
-        intents = discord.Intents(guilds=True, members=True, guild_messages=True, message_content=True, presences=True)
+        # The only text command WordCounter adds is !wcquicksync. Explicit minimal intents keep gateway traffic down while keeping server messages and their content (nothing reads DMs), members (for stats/dashboard), voice states (who is in which voice channel, for voice time; never audio) and presences (for the home-page developer card).
+        intents = discord.Intents(
+            guilds=True, members=True, guild_messages=True, message_content=True, voice_states=True, presences=True
+        )
         super().__init__(
-            command_prefix="!wc", intents=intents, allowed_mentions=discord.AllowedMentions.none(), http_trace=nettrace.trace_config(),
+            command_prefix="!wc",
+            intents=intents,
+            allowed_mentions=discord.AllowedMentions.none(),
+            http_trace=nettrace.trace_config(),
         )
         self.db = WordCounterDatabase(self)
         # When this process started, in Unix seconds, for the stats panel's "Online since".
         self.started_at = time.time()
         # Banned user and server IDs. Their events and interactions are stopped before the cogs, so cogs check it only for work they start themselves, or for events when they set acts_on_blacklisted.
-        self.blacklisted: Set[int] = set()
+        self.blacklisted: set[int] = set()
         self._told_ready = False
         self._shutting_down = False
         # Set by runtime.run_bot when SIGTERM or SIGINT asks the bot to stop, which ends a start-up wait for the database.
-        self.stopping: Optional[asyncio.Event] = None
+        self.stopping: asyncio.Event | None = None
         # Whether setup_hook has wrapped the interaction parser; it runs again when a failed login is retried.
         self._installed = False
 
@@ -118,7 +124,12 @@ class MyBot(commands.Bot):
         if self._told_ready:
             return
         self._told_ready = True
-        log.info("Start-up: ready %.1f s after launch, with %d servers and %s unique users in memory", time.monotonic() - LAUNCHED, len(self.guilds), f"{people.unique_users(self)[0]:,}")
+        log.info(
+            "Start-up: ready %.1f s after launch, with %d servers and %s unique users in memory",
+            time.monotonic() - LAUNCHED,
+            len(self.guilds),
+            f"{people.unique_users(self)[0]:,}",
+        )
 
     async def _connect_database(self) -> None:
         """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait."""
@@ -149,7 +160,9 @@ class MyBot(commands.Bot):
             error = context.get("exception")
             if isinstance(error, OSError) and "shielded future" in (context.get("message") or ""):
                 # aiohttp finishes looking up an address even after the request gave up (a timeout), so a host DNS or network blip lands here with nobody waiting for it. The caller already handled the failure; it's not a bug in WordCounter.
-                log.warning("A network request that had already given up failed afterwards: %s: %s", type(error).__name__, error)
+                log.warning(
+                    "A network request that had already given up failed afterwards: %s: %s", type(error).__name__, error
+                )
                 return
             task = context.get("task") or context.get("future")
             detail = f" ({task!r})" if task is not None else ""
@@ -172,7 +185,9 @@ class MyBot(commands.Bot):
 
         # The default for every command is server installs and server use only. A command can override it, like /help does.
         self.tree.allowed_installs = discord.app_commands.AppInstallationType(guild=True, user=False)
-        self.tree.allowed_contexts = discord.app_commands.AppCommandContext(guild=True, dm_channel=False, private_channel=False)
+        self.tree.allowed_contexts = discord.app_commands.AppCommandContext(
+            guild=True, dm_channel=False, private_channel=False
+        )
         loading = time.monotonic()
         for extension in CORE_EXTENSIONS:
             await self._load(extension)
@@ -180,7 +195,12 @@ class MyBot(commands.Bot):
         for filename in sorted(await asyncio.to_thread(os.listdir, COGS_DIR)):
             if filename.endswith(".py"):
                 await self._load(f"cogs.{filename[:-3]}")
-        log.info("Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s)", time.monotonic() - LAUNCHED, connected - began, web_took + time.monotonic() - loading)
+        log.info(
+            "Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s)",
+            time.monotonic() - LAUNCHED,
+            connected - began,
+            web_took + time.monotonic() - loading,
+        )
 
     async def close(self) -> None:
         if self._shutting_down:

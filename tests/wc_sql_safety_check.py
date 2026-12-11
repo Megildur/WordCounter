@@ -1,4 +1,5 @@
 """Checks WordCounter's mysql.py and sql_batch.py safety: cursor closing, multi-statement cancellation/desync connection discard, rollback failure reset, UTF-8 byte sizing, and Decimal normalization."""
+
 import asyncio
 import decimal
 import os
@@ -156,7 +157,10 @@ async def main():
     cur = FakeCursor(conn, mode="decimal")
     outcomes = await sql_batch.run_many(cur, [("SELECT 1", ())])
     row = outcomes[0].rows[0]
-    check(row == (42, 3.5, "text") and type(row[0]) is int and type(row[1]) is float, f"sql_batch.run_many normalizes Decimal ({row!r})")
+    check(
+        row == (42, 3.5, "text") and type(row[0]) is int and type(row[1]) is float,
+        f"sql_batch.run_many normalizes Decimal ({row!r})",
+    )
 
     # 3. UTF-8 byte sizing splits multi-byte emoji batches by encoded bytes.
     limit = sql_batch.MAX_BYTES
@@ -166,7 +170,10 @@ async def main():
         cur = FakeCursor(conn)
         s = "SELECT '" + ("😀" * 20) + "'"
         out = await sql_batch.run_many(cur, [(s, ()), (s, ())])
-        check(out.queries == 2 and len(cur.executed) == 2, f"sql_batch.run_many splits by UTF-8 bytes ({out.queries} queries)")
+        check(
+            out.queries == 2 and len(cur.executed) == 2,
+            f"sql_batch.run_many splits by UTF-8 bytes ({out.queries} queries)",
+        )
     finally:
         sql_batch.MAX_BYTES = limit
 
@@ -181,7 +188,10 @@ async def main():
         await db.executemany("INSERT INTO t (a) VALUES (?)", [(1,), (2,)])
         out = await db.run_many([("SELECT 1", ())])
         check(out[0].rows == [(42, 3.5, "text")], "Session.run_many returns normalized Decimal rows")
-    check(len(conn.cursors) == 3 and all(c.closed for c in conn.cursors), f"all 3 cursors closed on block exit ({[c.closed for c in conn.cursors]})")
+    check(
+        len(conn.cursors) == 3 and all(c.closed for c in conn.cursors),
+        f"all 3 cursors closed on block exit ({[c.closed for c in conn.cursors]})",
+    )
 
     # 5. CancelledError inside a SessionPool block closes the connection before it goes back to the pool.
     conn = FakeConn()
@@ -194,7 +204,10 @@ async def main():
             raise asyncio.CancelledError()
     except asyncio.CancelledError:
         pass
-    check(conn.closed and lock.session is None and pool.released == 1, "CancelledError in a SessionPool block closes the connection and gives it back once")
+    check(
+        conn.closed and lock.session is None and pool.released == 1,
+        "CancelledError in a SessionPool block closes the connection and gives it back once",
+    )
 
     # 6. Non-connection error after START TRANSACTION closes cursor, rolls back cleanly, and keeps connection healthy.
     conn = FakeConn(mode="begin_error")
@@ -206,7 +219,10 @@ async def main():
             await db.execute("INSERT INTO t (a) VALUES (?)", (1,))
     except errors.IntegrityError:
         pass
-    check(conn.cursors[0].closed and conn.rolled_back == 1 and not conn.closed, "IntegrityError after START TRANSACTION closes cursor and rolls back")
+    check(
+        conn.cursors[0].closed and conn.rolled_back == 1 and not conn.closed,
+        "IntegrityError after START TRANSACTION closes cursor and rolls back",
+    )
 
     # 7. Rollback failure closes the connection, so the pool drops it and the next block gets a clean one, without masking the block's own IntegrityError.
     conn = FakeConn(mode="begin_error", rollback_fails=True)
@@ -218,7 +234,10 @@ async def main():
             await db.execute("INSERT INTO t (a) VALUES (?)", (1,))
     except errors.IntegrityError:
         pass
-    check(conn.closed and lock.session is None and pool.released == 1, "failed rollback closes the connection and gives it back once without masking the original error")
+    check(
+        conn.closed and lock.session is None and pool.released == 1,
+        "failed rollback closes the connection and gives it back once without masking the original error",
+    )
 
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
 

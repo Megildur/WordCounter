@@ -3,6 +3,7 @@ r"""Checks the command documentation against Discord's limits and the website: e
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_docs_contract_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -58,7 +59,11 @@ def description_problems(bot) -> list:
 
 def missing_details(bot) -> list:
     """Commands and menus people use (everything but /owner, which only the bot's own staff see) without extras details."""
-    missing = [f"/{c.qualified_name}" for c in bot.tree.walk_commands() if not isinstance(c, app_commands.Group) and not (c.extras or {}).get("details")]
+    missing = [
+        f"/{c.qualified_name}"
+        for c in bot.tree.walk_commands()
+        if not isinstance(c, app_commands.Group) and not (c.extras or {}).get("details")
+    ]
     for kind in (discord.AppCommandType.message, discord.AppCommandType.user):
         missing += [menu.name for menu in bot.tree.get_commands(type=kind) if not (menu.extras or {}).get("details")]
     return missing
@@ -68,31 +73,49 @@ def unmapped(bot, modules=None, app_modules=None) -> list:
     modules = pages.MODULES if modules is None else modules
     app_modules = pages.APP_MODULES if app_modules is None else app_modules
     top = [c.name for c in bot.tree.get_commands(type=discord.AppCommandType.chat_input)]
-    menus = [m.name for kind in (discord.AppCommandType.message, discord.AppCommandType.user) for m in bot.tree.get_commands(type=kind)]
+    menus = [
+        m.name
+        for kind in (discord.AppCommandType.message, discord.AppCommandType.user)
+        for m in bot.tree.get_commands(type=kind)
+    ]
     return [f"/{name}" for name in top if name not in modules] + [name for name in menus if name not in app_modules]
 
 
 async def main():
     bot = await load_bot()
     commands_seen = len(list(bot.tree.walk_commands())) + len(list(bot.tree.walk_commands(guild=OWNER_GUILD)))
-    check(commands_seen > 20 and bot.tree.get_commands(guild=OWNER_GUILD), f"every cog and /owner load offline ({commands_seen} commands and groups)")
+    check(
+        commands_seen > 20 and bot.tree.get_commands(guild=OWNER_GUILD),
+        f"every cog and /owner load offline ({commands_seen} commands and groups)",
+    )
     problems = description_problems(bot)
     check(not problems, f"every description fits Discord's 1 to 100 characters ({problems})")
     missing = missing_details(bot)
     check(not missing, f"every command and menu people use has details for /help and /commands ({missing})")
     left_out = unmapped(bot)
     check(not left_out, f"every top-level command and menu is in MODULES or APP_MODULES ({left_out})")
-    check("ad" in pages.MODULES and "advertisement" not in pages.MODULES, "the renamed /ad is mapped, and the old name is gone")
+    check(
+        "ad" in pages.MODULES and "advertisement" not in pages.MODULES,
+        "the renamed /ad is mapped, and the old name is gone",
+    )
     reference = pages.command_reference(bot)
-    check(not any(item["module"] == "Other" for item in reference["slash"] + reference["apps"]), "so the /commands page puts nothing under Other")
+    check(
+        not any(item["module"] == "Other" for item in reference["slash"] + reference["apps"]),
+        "so the /commands page puts nothing under Other",
+    )
 
     # Mutations: the checks above must notice a command left out of MODULES and an over-long description.
-    check(unmapped(bot, modules={k: v for k, v in pages.MODULES.items() if k != "ad"}) == ["/ad"], "mutation: /ad missing from MODULES is caught")
+    check(
+        unmapped(bot, modules={k: v for k, v in pages.MODULES.items() if k != "ad"}) == ["/ad"],
+        "mutation: /ad missing from MODULES is caught",
+    )
     help_command = next(c for c in bot.tree.walk_commands() if c.qualified_name == "help")
     saved = help_command.description
     help_command.description = "x" * 101
     try:
-        check(description_problems(bot) == ["/help description (101)"], "mutation: a 101-character description is caught")
+        check(
+            description_problems(bot) == ["/help description (101)"], "mutation: a 101-character description is caught"
+        )
     finally:
         help_command.description = saved
     for task in asyncio.all_tasks():

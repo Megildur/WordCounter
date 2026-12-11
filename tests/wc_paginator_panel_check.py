@@ -5,6 +5,7 @@ A page is drawn across awaits (names, the podium) and reads `current_page` as it
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_paginator_panel_check.py
 """
+
 import asyncio
 import os
 import sys
@@ -12,7 +13,6 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.getcwd())
 
-import discord  # noqa: E402
 
 from cogs import stats_panel as SP  # noqa: E402
 from paginator import ButtonPaginator  # noqa: E402
@@ -99,7 +99,10 @@ async def select_and_defer():
     gate.set()
     pager = SlowPages(["a", "b", "c", "d"], gate)
     await pager.go_to(Interaction(), 9)
-    check(pager.current_page == 3 and pager.drawn[-1] == ("d", 3), f"go_to clamps a month past the end to the last page and draws it ({pager.drawn[-1]})")
+    check(
+        pager.current_page == 3 and pager.drawn[-1] == ("d", 3),
+        f"go_to clamps a month past the end to the last page and draws it ({pager.drawn[-1]})",
+    )
 
     gate = asyncio.Event()
     pager = SlowPages(["a", "b", "c"], gate, defers=True)
@@ -111,13 +114,19 @@ async def select_and_defer():
     answered = waiting.response.done
     gate.set()
     await asyncio.wait_for(asyncio.gather(first, second), 2)
-    check(answered and pager.answered_before_lock == [False, True], f"a press that waits behind a slow page is answered before it waits ({pager.answered_before_lock})")
+    check(
+        answered and pager.answered_before_lock == [False, True],
+        f"a press that waits behind a slow page is answered before it waits ({pager.answered_before_lock})",
+    )
 
     looped = ButtonPaginator(["x", "y"], author_id=1, loop=True)
     await looped._previous_callback(Interaction())
     first_turn = looped.current_page
     await looped._next_callback(Interaction())
-    check(first_turn == 1 and looped.current_page == 0, f"a looping paginator wraps both ways ({first_turn}, {looped.current_page})")
+    check(
+        first_turn == 1 and looped.current_page == 0,
+        f"a looping paginator wraps both ways ({first_turn}, {looped.current_page})",
+    )
 
 
 class PanelDb:
@@ -136,19 +145,33 @@ async def panel_guard():
         cog.bot = bot
         kept_going = await cog.refresh((10, 20, 30), None, b"")
         if ready:
-            check(kept_going and db.deleted == [10], f"a connected bot that can't find the server forgets its panel ({db.deleted})")
+            check(
+                kept_going and db.deleted == [10],
+                f"a connected bot that can't find the server forgets its panel ({db.deleted})",
+            )
         else:
-            check(kept_going and db.deleted == [], f"while the bot isn't connected a missing server's panel is kept ({db.deleted})")
+            check(
+                kept_going and db.deleted == [],
+                f"while the bot isn't connected a missing server's panel is kept ({db.deleted})",
+            )
 
 
 async def main():
     ok, drawn = await two_presses(mutate=False)
-    check(ok, f"two Next presses close together each draw a page whose content and number agree, ending on the last page ({drawn})")
+    check(
+        ok,
+        f"two Next presses close together each draw a page whose content and number agree, ending on the last page ({drawn})",
+    )
     ok, drawn = await two_presses(mutate=True)
-    check(not ok, f"mutation (the page moved before the lock): the first draw shows one page's content under another's number, so the check bites ({drawn})")
+    check(
+        not ok,
+        f"mutation (the page moved before the lock): the first draw shows one page's content under another's number, so the check bites ({drawn})",
+    )
     await select_and_defer()
     await panel_guard()
-    check(not hasattr(ButtonPaginator, "create_standard_paginator"), "the unused create_standard_paginator helper is gone")
+    check(
+        not hasattr(ButtonPaginator, "create_standard_paginator"), "the unused create_standard_paginator helper is gone"
+    )
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

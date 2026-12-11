@@ -76,11 +76,11 @@
 {%- endmacro %}
 
 {% macro activity(item) -%}
-{{ counted(item.words, "word") }} &middot; {{ counted(item.messages, "message") }} &middot; {{ counted(item.attachments, "attachment") }} &middot; {{ counted(item.emojis, "emoji") }}
+{{ counted(item.words, "word") }} &middot; {{ counted(item.messages, "message") }} &middot; {{ counted(item.attachments, "attachment") }} &middot; {{ counted(item.emojis, "emoji") }}{% if item.voice %} &middot; {{ item.voice|duration }} in voice{% endif %}
 {%- endmacro %}
 
 {% macro member_stats(stats, who) %}
-{{ stat_strip([("Words", stats.totals.words|num), ("Messages", stats.totals.messages|num), ("Attachments", stats.totals.attachments|num), ("Emojis", stats.totals.emojis|num)], who ~ " totals", "stats--tight") }}
+{{ stat_strip([("Words", stats.totals.words|num), ("Messages", stats.totals.messages|num), ("Attachments", stats.totals.attachments|num), ("Emojis", stats.totals.emojis|num)] + ([("Voice time", stats.totals.voice|duration)] if stats.totals.voice else []), who ~ " totals", "stats--tight") }}
 
 {% if stats.keywords %}
   <h2 class="subhead display section-gap">Keywords</h2>

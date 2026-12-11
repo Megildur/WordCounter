@@ -3,8 +3,8 @@
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_pool_concurrency_check.py
 """
+
 import asyncio
-import contextlib
 import os
 import sys
 from unittest import mock
@@ -31,7 +31,11 @@ def answer(sql):
         return [(42,)]
     if text.startswith("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members"):
         return [(-5, 0, 0, 5, 0.0)]
-    if text.startswith("SELECT swears, amount, units FROM jar_fines") or text.startswith("SELECT label, target") or text.startswith("SELECT d.user_id"):
+    if (
+        text.startswith("SELECT swears, amount, units FROM jar_fines")
+        or text.startswith("SELECT label, target")
+        or text.startswith("SELECT d.user_id")
+    ):
         return []
     if text.startswith("UPDATE analysis_runs"):
         return 1
@@ -105,13 +109,24 @@ async def reads_side_by_side():
     session_read = asyncio.create_task(db.web_session_user("token"))
     stats_read = asyncio.create_task(db.get_user_full_stats(8, 9))
     # Both reads have to reach the wire while the checkpoint still holds its connection: only then are they let go.
-    await asyncio.wait_for(asyncio.gather(wire.arrived["SELECT user_id FROM web_sessions"].wait(), wire.arrived["SELECT count FROM server WHERE guild_id"].wait()), 2)
-    check(wire.in_flight == 3 and not checkpoint.done(), f"two reads are on the wire at once, on their own connections, while a third is held inside a checkpoint ({wire.in_flight} in flight)")
+    await asyncio.wait_for(
+        asyncio.gather(
+            wire.arrived["SELECT user_id FROM web_sessions"].wait(),
+            wire.arrived["SELECT count FROM server WHERE guild_id"].wait(),
+        ),
+        2,
+    )
+    check(
+        wire.in_flight == 3 and not checkpoint.done(),
+        f"two reads are on the wire at once, on their own connections, while a third is held inside a checkpoint ({wire.in_flight} in flight)",
+    )
     both.set()
     stats.set()
     owner = await asyncio.wait_for(session_read, 2)
     totals = await asyncio.wait_for(stats_read, 2)
-    check(owner == 42 and totals[0] == 1 and not checkpoint.done(), "both reads finish while the checkpoint is still held")
+    check(
+        owner == 42 and totals[0] == 1 and not checkpoint.done(), "both reads finish while the checkpoint is still held"
+    )
     stuck.set()
     check(await asyncio.wait_for(checkpoint, 2) is True, "the checkpoint then finishes")
     check(wire.pool.freesize == 3, f"every connection went back to the pool ({wire.pool.freesize})")
@@ -139,9 +154,18 @@ async def sessions_are_per_task():
     await asyncio.sleep(STEP)
     leave.set()
     await asyncio.gather(one, two)
-    check(seen["one"][0] is seen["one"][1] and seen["two"][0] is seen["two"][1] and seen["one"][0] is not seen["two"][0], "two overlapping blocks each see their own session as db")
-    check(seen["one still"] is seen["one"][0] and seen["two still"] is seen["two"][0], "neither block's db changes while the other's is open")
-    check(seen["one after"] is None and seen["two after"] is None and db.db is None, "db is None once a block ends, and outside every block")
+    check(
+        seen["one"][0] is seen["one"][1] and seen["two"][0] is seen["two"][1] and seen["one"][0] is not seen["two"][0],
+        "two overlapping blocks each see their own session as db",
+    )
+    check(
+        seen["one still"] is seen["one"][0] and seen["two still"] is seen["two"][0],
+        "neither block's db changes while the other's is open",
+    )
+    check(
+        seen["one after"] is None and seen["two after"] is None and db.db is None,
+        "db is None once a block ends, and outside every block",
+    )
 
     refused = None
     child_saw = "unset"
@@ -158,7 +182,10 @@ async def sessions_are_per_task():
         child_saw = await asyncio.create_task(child())
     check(isinstance(refused, RuntimeError), "a second block in the same task raises RuntimeError")
     check(child_saw is None, "a task started inside a block doesn't see its parent's session")
-    check(db.session_var.get() is None and db.db_session._block.get() is None and wire.pool.freesize == 2, "both ContextVars are reset by their tokens and the connections are back")
+    check(
+        db.session_var.get() is None and db.db_session._block.get() is None and wire.pool.freesize == 2,
+        "both ContextVars are reset by their tokens and the connections are back",
+    )
 
 
 async def fines_and_pay(mutate):
@@ -201,7 +228,11 @@ async def jar_writes_against_deletion(which, mutate):
     db = database(wire)
 
     async def id_columns():
-        return {"jar_members": ["guild_id", "user_id"], "jar_days": ["guild_id", "user_id"], "swears_users": ["guild_id", "user_id"]}
+        return {
+            "jar_members": ["guild_id", "user_id"],
+            "jar_days": ["guild_id", "user_id"],
+            "swears_users": ["guild_id", "user_id"],
+        }
 
     db._id_columns = id_columns
     hold = wire.gate("SELECT COUNT(*) FROM `jar_members`")
@@ -239,6 +270,7 @@ async def reset_against_flush(mutate):
             async with db.db_session:
                 await db._clear_counts(5, None, None)
                 await db.db.commit()
+
         resetting = asyncio.create_task(reset())
     else:
         resetting = asyncio.create_task(db.reset_counts(5))
@@ -290,8 +322,10 @@ async def broken_pings():
         if fail == "cancel":
             task.cancel()
         result = await asyncio.gather(task, return_exceptions=True)
-        check(isinstance(result[0], BaseException) and conn.closed_when_released is True and sessions.session is None,
-              f"a ping that {'fails' if fail == 'error' else 'is cancelled'} closes the connection before it goes back to the pool, and no block opens")
+        check(
+            isinstance(result[0], BaseException) and conn.closed_when_released is True and sessions.session is None,
+            f"a ping that {'fails' if fail == 'error' else 'is cancelled'} closes the connection before it goes back to the pool, and no block opens",
+        )
 
 
 async def failed_rollback_preserves_error():
@@ -338,16 +372,28 @@ async def main():
         check(same_ok, "one server's daily pay waits until its fine has committed")
         check(other_ran, "another server's settings write (its own server lock only) runs while the fine is held")
         same_mutated, _ = await fines_and_pay(mutate=True)
-        check(not same_mutated, "mutation (no server lock, the pay without the flush lock): the daily pay reads the balances while the fine is still open, so the check bites")
+        check(
+            not same_mutated,
+            "mutation (no server lock, the pay without the flush lock): the daily pay reads the balances while the fine is still open, so the check bites",
+        )
         for which in ("fine", "pay"):
             ordered, where = await jar_writes_against_deletion(which, mutate=False)
-            check(ordered, f"a member's {which} waits for a data deletion that is between its count and its delete (flush lock), so it lands after the delete ({where})")
+            check(
+                ordered,
+                f"a member's {which} waits for a data deletion that is between its count and its delete (flush lock), so it lands after the delete ({where})",
+            )
             ordered, where = await jar_writes_against_deletion(which, mutate=True)
-            check(not ordered, f"mutation (the {which} without the deletion's flush lock): it lands before the delete, so the check bites ({where})")
+            check(
+                not ordered,
+                f"mutation (the {which} without the deletion's flush lock): it lands before the delete, so the check bites ({where})",
+            )
         ordered, where = await reset_against_flush(mutate=False)
         check(ordered, f"counts a flush already took are written before the reset's delete, never after it ({where})")
         ordered, where = await reset_against_flush(mutate=True)
-        check(not ordered, f"mutation (a reset with neither lock): the waiting counts land after the delete and bring the row back, so the check bites ({where})")
+        check(
+            not ordered,
+            f"mutation (a reset with neither lock): the waiting counts land after the delete and bring the row back, so the check bites ({where})",
+        )
         await broken_pings()
         await failed_rollback_preserves_error()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
