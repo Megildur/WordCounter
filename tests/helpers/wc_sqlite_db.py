@@ -105,7 +105,7 @@ def make_db():
     """Returns (database, sqlite connection) with every table of the tracking side created, and the blacklist and db_meta tables the data commands read."""
     conn = sqlite3.connect(":memory:")
     conn.create_function("GREATEST", -1, max)
-    for statement in (*D.SCHEMA, *S.BLACKLIST_SCHEMA, *S.META_SCHEMA):
+    for statement in (*D.SCHEMA, *S.BLACKLIST_SCHEMA, *S.META_SCHEMA, *D.BANNER_SCHEMA):
         plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, ""))
         conn.execute(translate(plain))
     db = D.WordCounterDatabase(None)

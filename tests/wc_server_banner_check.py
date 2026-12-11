@@ -1,0 +1,376 @@
+"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), what it collects (members who left, bots and voice time when it isn't counted are left out), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
+.venv\\Scripts\\python.exe tests\\wc_server_banner_check.py
+"""
+
+import ast
+import asyncio
+import io
+import os
+import pathlib
+import sys
+import types
+from unittest import mock
+
+import discord
+from PIL import Image
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from wc_sqlite_db import make_db  # noqa: E402
+from cogs import server_banner as SB  # noqa: E402
+from cogs.utils import cards, lookup  # noqa: E402
+from cogs.utils import server_banner as B  # noqa: E402
+from cogs.utils.banner_store import BannerRow  # noqa: E402
+from cogs.utils.rules import GuildRules  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def settings_checks():
+    odd = B.checked(
+        B.BannerSettings(
+            text_metric="emojis",
+            timeframe="year",
+            accent="purple",
+            refresh_minutes=1,
+            title="  Our\n  stats  " + "x" * 60,
+        )
+    )
+    check(
+        (odd.text_metric, odd.timeframe, odd.accent, odd.refresh_minutes)
+        == ("messages", "7d", "orange", B.REFRESH_RANGE[0])
+        and odd.title.startswith("Our stats x")
+        and len(odd.title) == B.TITLE_MAX,
+        "unknown choices go back to their defaults, the refresh to its floor, the title to one trimmed line",
+    )
+    check(
+        B.checked(B.BannerSettings(refresh_minutes=99999)).refresh_minutes == B.REFRESH_RANGE[1],
+        "the refresh has a ceiling",
+    )
+    check(
+        B.REFRESH_RANGE[0] >= 10 and min(B.REFRESH_CHOICES) >= B.REFRESH_RANGE[0],
+        "a banner never updates more than every 10 minutes",
+    )
+    check(
+        B.BannerSettings().heading() == "Top members · Last 7 days" and not B.BannerSettings().enabled,
+        "off by default, with a default title",
+    )
+
+
+def data(value="10 messages", face="a", accent="orange"):
+    return B.BannerData("T", (B.Block("Messages", (B.Entry(1, "Ann", value, face),)),), (("Members", "3"),), accent)
+
+
+def fingerprint_checks():
+    check(data().fingerprint() == data().fingerprint(), "equal banners have equal fingerprints")
+    check(
+        len(
+            {
+                data().fingerprint(),
+                data("11 messages").fingerprint(),
+                data(face="b").fingerprint(),
+                data(accent="cyan").fingerprint(),
+            }
+        )
+        == 4,
+        "a new number, a new avatar or a new colour changes the fingerprint",
+    )
+
+
+def render_checks():
+    face = pathlib.Path("assets/profile/avatar.png").read_bytes()
+    long = "W" * 80
+    for count in range(4):
+        blocks = tuple(
+            B.Block(
+                f"Block {k}", (B.Entry(1, long, "1,204 messages"), B.Entry(2, "🔥🔥", "3h 05m"), B.Entry(3, "Zoë", "9"))
+            )
+            for k in range(count)
+        )
+        png = B.render(
+            B.BannerData(
+                "A title " * 10,
+                blocks,
+                (("Members", "1,234"), ("Messages", "9,999,999"), ("Voice time", "999h 59m")),
+                "gold",
+            ),
+            B.Faces({1: face, 2: b"junk"}),
+        )
+        image = Image.open(io.BytesIO(png)).convert("RGB")
+        backdrop = cards.scaled(f"server_banner_{count}.png").convert("RGB")
+        clear = (0, 0, B.WIDTH, B.CLEAR * cards.SCALE)
+        check(
+            image.size == (B.WIDTH, B.HEIGHT)
+            and backdrop.size == image.size
+            and image.crop(clear).tobytes() == backdrop.crop(clear).tobytes(),
+            f"{count} panels: 960 x 540, nothing written in the top {B.CLEAR * cards.SCALE} rows Discord covers, long and emoji-only names drawn",
+        )
+    check(
+        B.panels(1) == [B.SOLO] and len(B.panels(3)) == 3 and B.panels(3)[-1][1] < 240,
+        "the panels sit where the art tool draws them",
+    )
+
+
+class Guild:
+    def __init__(self, features=("BANNER",), manage=True):
+        self.id = 77
+        self.features = list(features)
+        self.me = types.SimpleNamespace(guild_permissions=types.SimpleNamespace(manage_guild=manage))
+        self.edits = []
+        self.fail = None
+        self.unavailable = False
+
+    async def edit(self, **kwargs):
+        if self.fail:
+            raise self.fail
+        self.edits.append(kwargs)
+
+
+class Db:
+    def __init__(self):
+        self.paused, self.uploads = [], []
+
+    async def note_banner_paused(self, guild_id, reason):
+        self.paused.append(reason)
+
+    async def note_banner_upload(self, guild_id, fingerprint, at):
+        self.uploads.append(fingerprint)
+
+
+def http_error(status):
+    return discord.HTTPException(types.SimpleNamespace(status=status, reason="x"), "refused")
+
+
+async def update_checks():
+    bot = types.SimpleNamespace(db=Db(), blacklisted=set())
+    cog = SB.ServerBanner(bot)
+    on = B.BannerSettings(enabled=True)
+
+    async def fixed(guild, settings):
+        return data(), B.Faces()
+
+    cog.collect = fixed
+    guild = Guild()
+    await cog.update(guild, BannerRow(77, on))
+    check(
+        len(guild.edits) == 1
+        and guild.edits[0]["banner"][:4] == b"\x89PNG"
+        and bot.db.uploads == [data().fingerprint()],
+        "an update sends a PNG and records its fingerprint",
+    )
+    await cog.update(guild, BannerRow(77, on, fingerprint=data().fingerprint()))
+    check(len(guild.edits) == 1, "an unchanged banner isn't sent again")
+    await cog.update(guild, BannerRow(77, on, fingerprint=data().fingerprint(), paused=B.PAUSED_PERMISSION))
+    check(len(guild.edits) == 2, "a banner coming back from a pause is sent even when unchanged")
+    low = Guild(features=())
+    await cog.update(low, BannerRow(77, on))
+    check(
+        low.edits == [] and bot.db.paused[-1] == B.PAUSED_FEATURE,
+        "below Level 2 nothing is sent and the banner is paused",
+    )
+    bot.db.paused.clear()
+    await cog.update(low, BannerRow(77, on, paused=B.PAUSED_FEATURE))
+    check(bot.db.paused == [], "an already paused banner isn't written again")
+    no_perm = Guild(manage=False)
+    await cog.update(no_perm, BannerRow(77, on))
+    check(
+        no_perm.edits == [] and bot.db.paused[-1] == B.PAUSED_PERMISSION,
+        "without Manage Server nothing is sent and the banner is paused",
+    )
+    refused = Guild()
+    refused.fail = discord.Forbidden(types.SimpleNamespace(status=403, reason="x"), "no")
+    await cog.update(refused, BannerRow(77, on))
+    check(bot.db.paused[-1] == B.PAUSED_PERMISSION, "a 403 pauses the banner like a lost permission")
+    with mock.patch.object(SB.time, "time", lambda: 1000.0):
+        refused.fail = http_error(429)
+        await cog.update(refused, BannerRow(77, on))
+        check(cog._backoff[77][0] == 1000.0 + SB.RATE_LIMITED_WAIT, "a 429 waits RATE_LIMITED_WAIT")
+        cog._backoff.clear()
+        refused.fail = http_error(503)
+        await cog.update(refused, BannerRow(77, on))
+        first = cog._backoff[77][0]
+        await cog.update(refused, BannerRow(77, on))
+        check(
+            first == 1000.0 + SB.FIRST_BACKOFF and cog._backoff[77][0] == 1000.0 + 2 * SB.FIRST_BACKOFF,
+            "a 5xx waits FIRST_BACKOFF, then twice as long",
+        )
+        for _ in range(10):
+            await cog.update(refused, BannerRow(77, on))
+        check(cog._backoff[77][0] <= 1000.0 + SB.MAX_BACKOFF, "the wait never passes MAX_BACKOFF")
+        refused.fail = None
+        cog._backoff.clear()
+        await cog.update(refused, BannerRow(77, on))
+        check(77 not in cog._backoff, "a banner that goes up again ends the backoff")
+    row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
+    cog._tried[77] = 0.0
+    cog._backoff[77] = (5000.0, 1)
+    check(not cog._due(row, 4000.0) and cog._due(row, 5000.0), "a banner waiting out a refusal isn't due")
+    cog._backoff.clear()
+    cog._tried[77] = 1000.0
+    check(
+        not cog._due(row, 1000.0 + 29 * 60) and cog._due(row, 1000.0 + 30 * 60),
+        "a banner is due once its refresh time has passed",
+    )
+    cog.refresh_soon(77)
+    check(cog._due(row, 1001.0), "a settings change makes it due at once")
+    cog._faces[(5, "k")] = b"x"
+    cog._tried[77] = 1000.0
+    cog.forget(5)
+    check(
+        (5, "k") not in cog._faces and cog._due(row, 1001.0),
+        "forgetting a user drops their avatars and has every banner looked at again",
+    )
+
+
+async def collect_checks():
+    rules = GuildRules(track_voice=False)
+    db = types.SimpleNamespace(get_rules=mock.AsyncMock(return_value=types.SimpleNamespace(settings=rules)))
+    bot = types.SimpleNamespace(db=db, blacklisted=set())
+    cog = SB.ServerBanner(bot)
+
+    def member(uid, bot_=False):
+        return types.SimpleNamespace(
+            id=uid, bot=bot_, display_name=f"M{uid}", display_avatar=types.SimpleNamespace(key=f"k{uid}")
+        )
+
+    present = {1: member(1), 2: member(2), 9: member(9, True), 4: member(4), 5: member(5), 6: member(6), 7: member(7)}
+    present[7].roles = [types.SimpleNamespace(id=70)]
+    rules = GuildRules(track_voice=False, ignored_users=frozenset({6}), ignored_roles=frozenset({70}))
+    db.get_rules.return_value = types.SimpleNamespace(settings=rules)
+    bot.blacklisted.add(5)
+    guild = types.SimpleNamespace(id=77, member_count=40, members=[], get_member=present.get)
+    asked = []
+
+    async def fake_run(db_, query):
+        asked.append((query.metric, query.view, query.timeframe))
+        rows = [(3, 900), (9, 800), (6, 700), (7, 600), (1, 500), (5, 450), (2, 400), (4, 300)]
+        return lookup.Result(query, lookup.Window("all"), total=12345, rows=rows)
+
+    async def fake_overall(db_, query):
+        return lookup.Result(query, lookup.Window("all"), rows=[(1, 7)])
+
+    async def no_face(user):
+        return None
+
+    with (
+        mock.patch.object(lookup, "run", fake_run),
+        mock.patch.object(lookup, "overall", fake_overall),
+        mock.patch.object(cards, "avatar", no_face),
+    ):
+        found, faces = await cog.collect(guild, B.BannerSettings(timeframe="30d"))
+        names = [entry.name for entry in found.blocks[0].entries]
+        check(
+            names == ["M1", "M2", "M4"],
+            "members who left, bots, ignored members and roles and banned users are left out, three at most",
+        )
+        check(
+            [b.heading for b in found.blocks] == ["Messages", "Overall"],
+            "no voice panel while the server doesn't count voice time",
+        )
+        check(
+            found.counters == (("Members", "40"), ("Messages", "12,345")),
+            "the totals: members and messages, no voice time",
+        )
+        check(
+            all(tf == "30d" for _, _, tf in asked) and set(faces.by_user) == {1, 2, 4},
+            "every lookup uses the banner's time frame",
+        )
+        rules = GuildRules(track_voice=True)
+        db.get_rules.return_value = types.SimpleNamespace(settings=rules)
+        found, _ = await cog.collect(guild, B.BannerSettings(show_text=False, show_overall=False))
+        check(
+            [b.heading for b in found.blocks] == ["Voice time"]
+            and found.blocks[0].entries[0].value == "11m"
+            and found.counters[-1] == ("Voice time", "3h 25m"),
+            "with voice time counted it gets a panel and a total, as durations",
+        )
+
+
+async def store_checks():
+    db, _ = make_db()
+    check((await db.banner(5)) == BannerRow(5), "a server with no row has the defaults")
+    saved = await db.save_banner_settings(
+        5, B.BannerSettings(enabled=True, accent="nope", title="Hi 🎉", refresh_minutes=60)
+    )
+    await db.note_banner_upload(5, "f" * 64, 123.0)
+    row = await db.banner(5)
+    check(
+        saved.accent == "orange" and row.settings == saved and row.fingerprint == "f" * 64 and row.uploaded_at == 123.0,
+        "settings are saved checked and read back",
+    )
+    await db.save_banner_settings(5, row.settings)
+    check(
+        (await db.banner(5)).fingerprint is None,
+        "saving the settings forgets the last fingerprint, so the next update sends",
+    )
+    await db.note_banner_paused(5, B.PAUSED_FEATURE)
+    await db.save_banner_settings(6, B.BannerSettings())
+    enabled = await db.enabled_banners()
+    check(
+        [r.guild_id for r in enabled] == [5] and enabled[0].paused == B.PAUSED_FEATURE,
+        "only enabled banners are listed, with why they're paused",
+    )
+    await db.reset_entire_server(5, counts=True, jar=False)
+    check((await db.banner(5)) == BannerRow(5), "a stats and settings wipe deletes the banner settings")
+
+
+def gate_checks():
+    check(
+        B.gate(Guild(features=())) == B.PAUSED_FEATURE
+        and B.gate(Guild(manage=False)) == B.PAUSED_PERMISSION
+        and B.gate(Guild()) == "",
+        "the gate names what's missing",
+    )
+    off = B.status_text(Guild(features=()), B.BannerSettings(), None)
+    check(off.startswith("Off.") and "Level 2 (7 boosts)" in off, "below Level 2 the status says what Discord needs")
+    on = B.status_text(Guild(), B.BannerSettings(enabled=True), 1700000000.0)
+    check(
+        "<t:1700000000:R>" in on
+        and "<t:" not in B.status_text(Guild(), B.BannerSettings(enabled=True), 1.0, discord_time=False),
+        "the website's status has no Discord timestamp",
+    )
+
+
+def owner_delete_check():
+    tree = ast.parse(pathlib.Path("OwnerCommands.py").read_text(encoding="utf-8"))
+    calls = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and getattr(n.func, "attr", None) == "forget"
+        and getattr(n.func.value, "id", None) == "banner"
+    ]
+    asks = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and getattr(n.func, "attr", None) == "get_cog"
+        and n.args
+        and getattr(n.args[0], "value", None) == "ServerBanner"
+    ]
+    check(
+        calls and asks and SB.ServerBanner.__name__ == "ServerBanner",
+        "the owner data delete tells the banner cog to forget the ID",
+    )
+
+
+async def main():
+    settings_checks()
+    fingerprint_checks()
+    render_checks()
+    await update_checks()
+    await collect_checks()
+    await store_checks()
+    gate_checks()
+    owner_delete_check()
+
+
+asyncio.run(main())
+print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+sys.exit(1 if FAILS else 0)

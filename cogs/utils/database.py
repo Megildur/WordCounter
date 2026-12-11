@@ -49,6 +49,7 @@ from cogs.utils.mysql import (
 )
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
 from cogs.utils.stats_panel_store import STATS_PANEL_SCHEMA, StatsPanelQueries
+from cogs.utils.banner_store import BANNER_SCHEMA, BannerQueries
 from cogs.utils.swear_store import (
     JAR_DEFAULTS,
     JAR_SCHEMA,
@@ -355,6 +356,7 @@ TRACKING_TABLES = (
     "count_resets",
     *RULE_TABLES,
     "update_notice_seen",
+    "server_banners",
 )
 # The most (server, member) pairs kept in memory as having seen the update note; the rest are read from update_notice_seen.
 MAX_NOTICE_SEEN = 20_000
@@ -553,7 +555,7 @@ def _user_totals(outcomes: Sequence[sql_batch.Outcome]) -> tuple[int, int, int, 
     return words, messages, attachments, emojis, outcomes[4].rows
 
 
-class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries):
+class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries, BannerQueries):
     """The bot's database, available as `bot.db`.
 
     `self.db` is the open `Session` of the current task and exists only inside `async with self.db_session:`, which borrows a pool connection and commits when the block ends. Blocks of different tasks run side by side on their own connections. Public methods that read or write open their own block, so they can't be called from inside one: SessionPool refuses a second block in the same task.
@@ -756,6 +758,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 *META_SCHEMA,
                 *WEB_SESSION_SCHEMA,
                 *STATS_PANEL_SCHEMA,
+                *BANNER_SCHEMA,
             ):
                 named = CREATED_TABLE.match(statement)
                 if named is None or named.group(1).lower() not in existing:

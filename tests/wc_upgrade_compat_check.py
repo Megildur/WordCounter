@@ -133,7 +133,7 @@ def old_database():
     for statement in D.SCHEMA:
         if D.CREATED_TABLE.match(statement).group(1) in new_tables:
             conn.execute(plain(statement))
-    for statement in META_SCHEMA:
+    for statement in (*META_SCHEMA, *D.BANNER_SCHEMA):
         conn.execute(plain(statement))
     added = 0
     for table, column, definition in D.ADDED_COLUMNS:

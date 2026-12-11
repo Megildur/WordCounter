@@ -66,6 +66,7 @@ async def test_indexes() -> None:
         *D.META_SCHEMA,
         *D.WEB_SESSION_SCHEMA,
         *D.STATS_PANEL_SCHEMA,
+        *D.BANNER_SCHEMA,
     ):
         m = D.CREATED_TABLE.match(stmt)
         if m:

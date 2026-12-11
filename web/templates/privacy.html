@@ -38,7 +38,7 @@
       <div>
         <div class="legal__summary">
           <h2>The short version</h2>
-          <p>WordCounter stores counts, not conversations. It keeps how many words, messages, attachments, emojis and keywords each member sends in each channel, month by month and, for the last 120 days, day by day, plus your server's tracking settings. If a server turns on voice time, it also keeps how long each member spends in each voice channel, never audio. If a server turns on the swear jar, it also keeps each member's swear count, fines, wallet and clean streak. It reads messages to count them, then throws the text away. It never keeps message content, files or direct messages. When you ask us to delete your data, a ban from using WordCounter stays, and so does a server's choice not to count you (section 09). We never sell data or use it for ads.</p>
+          <p>WordCounter stores counts, not conversations. It keeps how many words, messages, attachments, emojis and keywords each member sends in each channel, month by month and, for the last 120 days, day by day, plus your server's tracking settings. If a server turns on voice time, it also keeps how long each member spends in each voice channel, never audio. If a server turns on the server banner, its top members' display names and avatars are shown on the server's Discord banner. If a server turns on the swear jar, it also keeps each member's swear count, fines, wallet and clean streak. It reads messages to count them, then throws the text away. It never keeps message content, files or direct messages. When you ask us to delete your data, a ban from using WordCounter stays, and so does a server's choice not to count you (section 09). We never sell data or use it for ads.</p>
         </div>
 
         <div class="prose">
@@ -120,6 +120,13 @@
                 <dd>How many seconds each member spent in each voice or stage channel: in total, per month and, for the last 120 days, per day (deleted after that, like the daily counts). Never audio, never what was said, and never who else was in the channel. Time in the AFK channel, in channels the server doesn't track, and of bots and the roles and members the server doesn't count isn't recorded.</dd>
               </div>
             </dl>
+            <p>For servers that set up the server banner (<code>/banner</code>), we also store:</p>
+            <dl>
+              <div>
+                <dt>Banner settings</dt>
+                <dd>Whether the banner is on, what it shows, its time frame, how often it updates, its colour and title, when it was last sent to Discord, a one-way fingerprint (a hash) of what it showed so an unchanged banner isn't sent again, and whether it is paused because the server lost Server Boost Level 2 or WordCounter lost Manage Server.</dd>
+              </div>
+            </dl>
             <p>Only in servers that turn on the swear jar, we also store:</p>
             <dl>
               <div>
@@ -148,6 +155,7 @@
               <li><strong>Live counting:</strong> each new, edited or deleted message is read, counted or recounted, and its text discarded. Only the numbers in section 03 are kept.</li>
               <li><strong>Past-message analysis (<code>/analyze_chat</code>):</strong> past messages are read the same way, either through Discord's message search for one member or by reading channel history for the whole server.</li>
               <li><strong>Voice channels:</strong> where a server counts voice time, Discord tells WordCounter when members join, leave, move between or mute and deafen in voice channels. WordCounter keeps who is in which channel since when in its memory while the call lasts, to work out the time, and saves only the seconds in section 03, at least every 5 minutes.</li>
+              <li><strong>Server banner:</strong> where a server turns it on, WordCounter reads its top members' server display names and downloads their avatars from Discord to draw the banner, then sends the picture to Discord as the server's banner. Avatars are kept only in the bot's memory, for at most 512 people at a time, so an unchanged banner doesn't download them again, and are gone when the bot restarts. The picture itself isn't kept; Discord keeps the server's banner. Members who left the server, and the members and roles the server doesn't count, aren't shown.</li>
               <li><strong>Message Stats (right-click app):</strong> the message you pick is measured and the result shown. Nothing is saved.</li>
               <li><strong>Swear jar:</strong> each message in a channel the jar listens in is checked against the server's word list, then its text is discarded. In delete mode, WordCounter deletes a message with swears and posts a short notice that deletes itself after 5 seconds. Past swears found by <code>/analyze_chat swears</code> are only added to swear counts and are never fined.</li>
             </ul>
@@ -163,6 +171,7 @@
             <h2><span class="num">06</span>Who can see your data</h2>
             <ul>
               <li><strong>Stats:</strong> anyone in a server can view that server's leaderboards, member stats and counts with WordCounter's commands. Stats from one server are never shown in another, except added into global totals that name no server or person: WordCounter's total words and messages (in its status and on this website) and, only when someone asks for it, a keyword's count across every server that shares its numbers, which is shown only once at least five such servers count that keyword. A server's staff can stop sharing its numbers in <code>/settings</code>. If staff turn on a keyword alert, WordCounter can post in a channel that a member said the keyword, without pinging them.</li>
+              <li><strong>Server banner:</strong> if a server turns it on, the display names, avatars and numbers of its top members (three per leaderboard) are shown on the server's Discord banner, which anyone who can see the server can see. Staff with Manage Server can turn it off; the last banner stays until someone changes it. A member left out of counting by the server, or whose data we delete, leaves the banner at its next update.</li>
               <li><strong>Server settings:</strong> members with the Manage Server permission can see and change the server's WordCounter settings with <code>/settings</code>.</li>
               <li><strong>Swear jar:</strong> anyone in a server with the swear jar on can see members' swear counts, wallets, debts and streaks with <code>/swearjar</code> and the Swears leaderboard. Fined messages get a 🫙 reaction, and the Potty Mouth and clean streak roles are visible like any other role.</li>
             </ul>

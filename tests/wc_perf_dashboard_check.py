@@ -15,6 +15,7 @@ from cogs.utils import database as D
 from cogs.utils.sql_batch import Outcome
 import web as wc_web
 from web import auth, dashboard
+from cogs.utils.banner_store import BannerRow
 
 FAILS = []
 
@@ -238,6 +239,53 @@ async def main() -> int:
                 and "Overall in the whole server" in html7,
                 f"/leaderboard?metric=overall ranks by overall points (status={r7.status})",
             )
+
+            # 7. the server banner page, its save and its preview picture
+            guild.features = []
+            db.banner = mock.AsyncMock(return_value=BannerRow(77))
+            db.save_banner_settings = mock.AsyncMock()
+            r8 = await client.get("/dashboard/77/banner", cookies=cookies)
+            html8 = await r8.text()
+            check(
+                r8.status == 200
+                and "Level 2 (7 boosts)" in html8
+                and 'name="refresh_minutes"' in html8
+                and "banner.png" not in html8,
+                f"/banner shows the settings and what Discord needs, and no preview without the cog (status={r8.status})",
+            )
+            token = auth.csrf_token({**base_user, "sid": sid})
+            form = {
+                "csrf": token,
+                "enabled": "1",
+                "show_voice": "1",
+                "timeframe": "30d",
+                "refresh_minutes": "5",
+                "accent": "pink",
+                "title": "Hi",
+            }
+            r9 = await client.post("/dashboard/77/banner", data=form, cookies=cookies, allow_redirects=False)
+            saved = db.save_banner_settings.await_args.args[1] if db.save_banner_settings.await_args else None
+            check(
+                r9.status == 302
+                and r9.headers["Location"].endswith("msg=banner_saved")
+                and saved is not None
+                and (saved.enabled, saved.show_text, saved.show_voice, saved.timeframe, saved.accent, saved.title)
+                == (True, False, True, "30d", "pink", "Hi"),
+                f"saving the banner form keeps what was ticked and picked (status={r9.status})",
+            )
+            pictures = types.SimpleNamespace(
+                picture=mock.AsyncMock(return_value=b"\x89PNGfake"), refresh_soon=lambda gid: None
+            )
+            bot.get_cog = lambda name: pictures if name == "ServerBanner" else None
+            r10 = await client.get("/dashboard/77/banner.png", cookies=cookies)
+            check(
+                r10.status == 200
+                and r10.content_type == "image/png"
+                and "no-store" in r10.headers.get("Cache-Control", "")
+                and await r10.read() == b"\x89PNGfake",
+                f"the preview is the cog's picture, never cached (status={r10.status})",
+            )
+            bot.get_cog = lambda name: None
 
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")

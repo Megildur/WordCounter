@@ -140,6 +140,10 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
                 "Data & Reset Tools",
                 "Reset all counts for a member, a channel or both, re-analyze a member from scratch, or reset the whole server: its stats and settings, its swear jar, or both.",
             ),
+            (
+                "/banner",
+                "Keep the server's Discord banner showing its top members and totals, updated by itself, with a preview. Discord shows banners from Server Boost Level 2, and WordCounter needs Manage Server to change it.",
+            ),
         ],
     ),
     (

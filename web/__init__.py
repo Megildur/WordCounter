@@ -9,7 +9,7 @@ import logging
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from cogs.utils.config import SITE_URL, WEB_HOST, WEB_PORT
-from web import auth, dashboard, health, pages, rules_pages, swearjar
+from web import auth, banner, dashboard, health, pages, rules_pages, swearjar
 from web.core import load_templates, origin_status, site_middleware, static_file
 
 log = logging.getLogger("web")
@@ -48,6 +48,7 @@ def create_app(bot) -> web.Application:
     app.router.add_routes(dashboard.routes)
     app.router.add_routes(swearjar.routes)
     app.router.add_routes(rules_pages.routes)
+    app.router.add_routes(banner.routes)
     health.install(app)
     return app
 

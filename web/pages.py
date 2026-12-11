@@ -45,6 +45,7 @@ MODULES = {
     "stats": "Stats",
     "keyword": "Keywords",
     "settings": "Settings",
+    "banner": "Settings",
     "analyze_chat": "Past messages",
     "swearjar": "Swear jar",
     "help": "About WordCounter",

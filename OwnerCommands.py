@@ -265,6 +265,10 @@ class DataConfirmView(AuthorOnlyView):
             analysis.forget(self.target.id)
         if voice is not None:
             voice.forget(self.target.id)
+        # The banners show members by name and avatar, so the avatars kept for this ID are dropped and every banner is looked at again on the next pass.
+        banner = self.bot.get_cog("ServerBanner")
+        if banner is not None:
+            banner.forget(self.target.id)
         # No ID in the log: a deletion that left the ID in a log file for 90 days would not be a deletion, and the Privacy Policy lists what the log can hold.
         log.info(
             "%s a %s: deleted %s, took the ID out of %s",

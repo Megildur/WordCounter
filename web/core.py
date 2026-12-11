@@ -96,6 +96,7 @@ MESSAGES = {
     "keywords_saved": ("success", "Keyword list saved."),
     "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
     "counting_saved": ("success", "Settings saved."),
+    "banner_saved": ("success", "Banner settings saved. A change shows on the banner within a minute or two."),
     "keywords_added": ("success", "Keywords added."),
     "no_keywords": ("error", "Type at least one keyword first."),
     "keywords_known": ("error", "Those keywords are already tracked, or too long."),
