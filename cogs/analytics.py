@@ -38,7 +38,8 @@ class Analytics(commands.Cog):
 
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.hand_over_regularly)
-        await self.hand_over()
+        # The answers join the waiting counts at once; only with ACTIVITY_FLUSH_SECONDS at 0 does this also write them.
+        await background.hand_over(self.hand_over(), "website answers")
 
     def answered(self, part: str, status: int) -> None:
         """Counts one answer of the website, by the part of the site it came from and the kind of status."""

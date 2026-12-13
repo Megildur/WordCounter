@@ -5,7 +5,7 @@
 - After the database closes nothing opens a new pool or starts a new flusher; its last write runs while it is still open and is bounded; a commit cancelled twice still counts once.
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
-- UNLOAD_LAST names real extension files, and MyBot.close stops the website, then the gateway, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS.
+- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS, and a whole shutdown against a database that never answers keeps to them, with every count that can still be saved in the last write.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_shutdown_check.py
@@ -23,6 +23,8 @@ from unittest import mock
 sys.path.insert(0, os.getcwd())
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
+import aiohttp  # noqa: E402
+from aiohttp import web as aiohttp_web  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 
 from cogs.utils import background, config  # noqa: E402
@@ -32,7 +34,7 @@ with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHan
     import main  # noqa: E402
 
 import web as wc_web  # noqa: E402
-from cogs import analyze_chat, voice  # noqa: E402
+from cogs import analyze_chat, swear_jar, voice  # noqa: E402
 from cogs.counter import Counter  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils.alerts import KeywordAlerts  # noqa: E402
@@ -472,10 +474,14 @@ async def unload_order_and_budget():
         f"analytics unloads last and the rest in load order ({order})",
     )
     budget = (
-        wc_web.WEB_SHUTDOWN_SECONDS
-        + main.GATEWAY_CLOSE_SECONDS
+        # Side by side; aiohttp waits for the requests, then for the ones it cancelled (`website_takes_twice`).
+        max(2 * wc_web.WEB_SHUTDOWN_SECONDS, main.GATEWAY_CLOSE_SECONDS)
         + analyze_chat.UNLOAD_WAIT
         + background.STOP_SECONDS
+        + swear_jar.UNLOAD_SAVE_SECONDS
+        # The voice time, then the website answers.
+        + 2 * background.HAND_OVER_SECONDS
+        # The commit that was on its way when the database stopped answering; everything after it stops at its first statement.
         + D.COMMIT_WAIT_SECONDS
         + D.SHUTDOWN_FLUSH_SECONDS
         + D.COMMIT_WAIT_SECONDS
@@ -483,7 +489,116 @@ async def unload_order_and_budget():
     )
     check(
         budget <= main.SHUTDOWN_BUDGET_SECONDS <= 10,
-        f"the shutdown's bounded waits add up to {budget:.1f} s, within {main.SHUTDOWN_BUDGET_SECONDS:.0f} s",
+        f"the shutdown's bounded waits add up to {budget:.2f} s, within {main.SHUTDOWN_BUDGET_SECONDS:.0f} s",
+    )
+    check(
+        background.STOP_SECONDS > D.COMMIT_WAIT_SECONDS,
+        "a loop cancelled in the middle of a commit has time to end before its unload stops waiting for it",
+    )
+
+
+async def website_takes_twice():
+    """What the budget counts for the website: a request that never ends, cancel or not, holds its shutdown for twice WEB_SHUTDOWN_SECONDS."""
+    reached, let_go = asyncio.Event(), asyncio.Event()
+
+    async def stubborn(request):
+        reached.set()
+        while not let_go.is_set():
+            try:
+                await asyncio.wait_for(let_go.wait(), 5)
+            except asyncio.CancelledError:
+                continue
+        return aiohttp_web.Response()
+
+    app = aiohttp_web.Application()
+    app.router.add_get("/", stubborn)
+    runner = aiohttp_web.AppRunner(app, shutdown_timeout=0.2)
+    await runner.setup()
+    site = aiohttp_web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = runner.addresses[0][1]
+    async with aiohttp.ClientSession() as session:
+        asking = asyncio.create_task(session.get(f"http://127.0.0.1:{port}/"))
+        await asyncio.wait_for(reached.wait(), 5)
+        began = time.monotonic()
+        await runner.cleanup()
+        took = time.monotonic() - began
+        let_go.set()
+        await asyncio.gather(asking, return_exceptions=True)
+    check(
+        0.15 < took < 0.55,
+        f"a request that won't end holds the website's shutdown for at most its bound twice ({took:.2f} s)",
+    )
+
+
+async def hung_database(flush_seconds):
+    """A whole shutdown while the database takes every statement and answers none."""
+    bot = main.MyBot()
+    db = bot.db
+    tries = []
+
+    async def hangs(*args):
+        tries.append(sorted({table for table, _key in db._activity.ops}))
+        await asyncio.sleep(5)
+
+    db._flush_held = db.jar_add_day_messages = db._apply_now = hangs
+    with (
+        mock.patch.object(D, "SHUTDOWN_FLUSH_SECONDS", 0.3),
+        mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", flush_seconds),
+        mock.patch.object(D.log, "error") as lost,
+        mock.patch.object(swear_jar.log, "error") as jar_lost,
+    ):
+        async with bot:
+            db.pool = empty_pool([])
+            for name in ("cogs.analytics", "cogs.swear_jar", "cogs.voice"):
+                await bot.load_extension(name)
+            # Loading an extension runs its file again, so this is the module the cog reads its bound from.
+            sys.modules["cogs.swear_jar"].UNLOAD_SAVE_SECONDS = 0.3
+            bot.get_cog("Analytics").answered("home page", 200)
+            bot.get_cog("SwearJar").day_counts[(1, 2, 20000)] += 4
+            # Forty people in voice: written one after another they would never fit in the bound.
+            bot.get_cog("VoiceTime").ledger.settle_guild(1, {10: set(range(100, 140))}, time.time() - 90)
+            began = time.monotonic()
+    took = time.monotonic() - began
+    # The jar's save, the last write, and with ACTIVITY_FLUSH_SECONDS at 0 the two hand-overs.
+    bound = 0.6 + (2 * background.HAND_OVER_SECONDS if flush_seconds <= 0 else 0)
+    check(
+        0.5 < took < bound + 0.5,
+        f"ACTIVITY_FLUSH_SECONDS {flush_seconds}: with a database that never answers the shutdown takes its bounds and no longer ({took:.2f} s, bounds {bound:.2f} s)",
+    )
+    last = tries[-1] if tries else []
+    check(
+        "analytics_daily_global" in last and "voice_users" in last,
+        f"and the last write still has the voice time and the website's answers to save ({last})",
+    )
+    people = sum(1 for table, _key in db._activity.ops if table == "voice_users")
+    check(
+        people == 40 and lost.call_count == 1 and "lost" in lost.call_args.args[0],
+        f"with every member's voice time in it, and what it can't save is reported lost once ({people} members, {lost.call_count} errors)",
+    )
+    check(
+        jar_lost.call_count == 1 and jar_lost.call_args.args[1:] == ("1", "not done in 0.3 s"),
+        f"the swear jar says which counts it couldn't save ({[call.args[1:] for call in jar_lost.call_args_list]})",
+    )
+
+
+async def straight_away():
+    """ACTIVITY_FLUSH_SECONDS at 0 with a database that answers: unloading one module, as a reload does, still saves what it held at once."""
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    db.pool = empty_pool([])
+    writes = []
+
+    async def flush_held():
+        writes.append(len([1 for table, _key in db._activity.take() if table == "voice_users"]))
+
+    db._flush_held = flush_held
+    cog = voice.VoiceTime(types.SimpleNamespace(db=db, blacklisted=set(), guilds=[]))
+    cog.ledger.settle_guild(1, {10: {100, 101, 102}}, time.time() - 90)
+    with mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 0):
+        await cog.cog_unload()
+    check(
+        writes == [3] and not db._activity,
+        f"ACTIVITY_FLUSH_SECONDS 0: a reload of voice time writes every member's time, in one write ({writes})",
     )
 
 
@@ -549,7 +664,7 @@ async def full_close():
     tables = flushes[-1][1] if flushes else []
     check(
         order[:2] == ["web", ("gateway", 1000)],
-        f"MyBot.close stops the website, then closes the gateway with 1000, before any unload ({order[:2]})",
+        f"MyBot.close stops the website and closes the gateway with 1000 before any unload ({order[:2]})",
     )
     check(
         ("jar", 1, False) in order and ("analytics", True, True) in order,
@@ -625,6 +740,10 @@ async def run():
     await closing_races()
     await second_cancel()
     await unload_order_and_budget()
+    await website_takes_twice()
+    await hung_database(2.0)
+    await hung_database(0)
+    await straight_away()
     await full_close()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

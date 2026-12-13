@@ -11,7 +11,7 @@ from collections import defaultdict
 import discord
 from discord.ext import commands, tasks
 
-from cogs.utils import background, resilience
+from cogs.utils import background, config, resilience
 from cogs.utils.components import place_of
 from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, pieces
 
@@ -42,7 +42,10 @@ class VoiceTime(commands.Cog):
     async def cog_unload(self) -> None:
         # The checkpoint cut off mid-run ends first, so the stretches it was settling are in the ledger when they are all closed and queued here.
         await background.cancel_loop(self.checkpoint)
-        await self._save(self.ledger.close_all(time.time()))
+        await self._save(self.ledger.close_all(time.time()), hold=True)
+        if config.ACTIVITY_FLUSH_SECONDS <= 0:
+            # Nothing else writes the waiting counts then, unless the database is closing.
+            await background.hand_over(self.bot.db.flush_activity(), "voice time")
 
     def forget(self, target_id: int) -> None:
         """Drops the open stretches of a user or a server without saving them, for a data deletion or a reset (called before the delete and again after it, like the swear jar's `forget`). A member still in a call starts a new stretch at the next settle, unless they are now banned or no longer counted."""
@@ -92,7 +95,8 @@ class VoiceTime(commands.Cog):
         # No await between reading the channels and changing the ledger, so two events can't interleave here.
         await self._save(self.ledger.settle_guild(guild.id, rooms, time.time()))
 
-    async def _save(self, credits: list[Credit]) -> None:
+    async def _save(self, credits: list[Credit], hold: bool = False) -> None:
+        """Queues the time of these stretches. With `hold` it always joins the waiting counts, without a write (`queue_activity`)."""
         if not credits:
             return
         totals: dict[tuple[int, int, int, int, int, int], int] = defaultdict(int)
@@ -104,7 +108,9 @@ class VoiceTime(commands.Cog):
         for (guild_id, user_id, channel_id, year, month, day), seconds in totals.items():
             if seconds > 0:
                 try:
-                    await self.bot.db.queue_activity(guild_id, user_id, channel_id, year, month, day=day, voice=seconds)
+                    await self.bot.db.queue_activity(
+                        guild_id, user_id, channel_id, year, month, day=day, voice=seconds, hold=hold
+                    )
                 except Exception as error:
                     log.error("Couldn't queue voice time: %s", error)
 

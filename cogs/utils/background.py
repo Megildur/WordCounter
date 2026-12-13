@@ -5,17 +5,21 @@ A cog's `cog_unload` saves what it holds only after the loops and tasks it cance
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.checkpoint)
         await self.save_what_is_held()
+
+That save is bounded too, so a database that stopped answering can't hold up the shutdown.
 """
 
 import asyncio
 import logging
-from collections.abc import Iterable
+from collections.abc import Awaitable, Iterable
 from typing import Any
 
 log = logging.getLogger(__name__)
 
 # How long an unload waits for the tasks it cancelled to end. A cancelled task usually ends at once; one that doesn't (a step that ignores cancellation) is left behind and logged, so one stuck task can't hold up the whole shutdown, which has to end before the host kills the process.
-STOP_SECONDS = 1.5
+STOP_SECONDS = 1.0
+# How long an unload waits for the counts it put with the database's waiting ones to be written (`hand_over`). Short, because nothing is lost when it runs out: they stay with the waiting counts.
+HAND_OVER_SECONDS = 0.25
 
 
 async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: float = STOP_SECONDS) -> None:
@@ -27,6 +31,14 @@ async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: f
     _, still = await asyncio.wait(pending, timeout=timeout)
     if still:
         log.warning("%d %s task(s) were still running %.1f s after being stopped", len(still), what, timeout)
+
+
+async def hand_over(save: Awaitable[Any], what: str, timeout: float = HAND_OVER_SECONDS) -> None:
+    """Waits up to `timeout` for an unload's last write of counts that are already with the database's waiting ones. One that fails or runs out of time is logged, not raised: what it didn't write stays with the waiting counts, for the next write or, at shutdown, the database's last one."""
+    try:
+        await asyncio.wait_for(save, timeout)
+    except Exception as error:
+        log.warning("The last %s couldn't be written as its module unloaded (%s)", what, type(error).__name__)
 
 
 async def cancel_loop(loop: Any, timeout: float = STOP_SECONDS) -> None:

@@ -13,8 +13,8 @@ from web import analytics, auth, banner, dashboard, health, pages, rules_pages, 
 from web.core import load_templates, origin_status, site_middleware, static_file
 
 log = logging.getLogger("web")
-# How long shutdown waits for the requests being answered before closing their connections; part of main.py's shutdown budget.
-WEB_SHUTDOWN_SECONDS = 1.5
+# How long shutdown waits for the requests being answered before it cancels them, and then again for the cancelled ones to end before it closes their connections (aiohttp gives each step this long). Twice this is part of main.py's shutdown budget.
+WEB_SHUTDOWN_SECONDS = 0.75
 
 
 class ErrorAccessLogger(AbstractAccessLogger):

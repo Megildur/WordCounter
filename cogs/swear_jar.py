@@ -100,6 +100,8 @@ NOTICE_SECONDS = 5
 STATE_TTL = 300.0
 # How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database's flush lock leaves the ID out.
 FORGET_SECONDS = 60.0
+# How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a few round trips (it writes the waiting counts first, then its own), so only a database that stopped answering reaches it.
+UNLOAD_SAVE_SECONDS = 1.5
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0
 # The most (server, member, day) message counts kept in memory while they can't be saved (the database is down). Past it the oldest day's counts are dropped first, with a warning, so a long outage can't take the bot's memory.
@@ -1055,9 +1057,14 @@ class SwearJar(commands.Cog):
         await background.cancel_loop(self.upkeep)
         self.bot.tree.remove_command(self.fine_menu.name, type=self.fine_menu.type)
         try:
-            await self._flush_days()
-        except Exception:
-            log.exception("Could not flush swear jar day counts on unload")
+            await asyncio.wait_for(self._flush_days(), UNLOAD_SAVE_SECONDS)
+        except Exception as error:
+            log.error(
+                "The swear jar's last day counts (%s) couldn't be saved on unload and may be lost: %s",
+                f"{len(self.day_counts):,}",
+                f"not done in {UNLOAD_SAVE_SECONDS:.1f} s" if isinstance(error, TimeoutError) else type(error).__name__,
+                exc_info=None if isinstance(error, TimeoutError) else error,
+            )
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:

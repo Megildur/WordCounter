@@ -64,7 +64,7 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 UNLOAD_LAST = ("cogs.analytics",)
 # How long shutdown waits for Discord to answer the gateway's close.
 GATEWAY_CLOSE_SECONDS = 1.0
-# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS), the gateway (GATEWAY_CLOSE_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the flusher's commit and the last write with its commit (database.COMMIT_WAIT_SECONDS twice and SHUTDOWN_FLUSH_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
+# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS twice) beside the gateway (GATEWAY_CLOSE_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the swear jar's last day counts (swear_jar.UNLOAD_SAVE_SECONDS), the last voice time and website answers (background.HAND_OVER_SECONDS each), the commit that was on its way when the database stopped answering (database.COMMIT_WAIT_SECONDS), the last write with its commit (database.SHUTDOWN_FLUSH_SECONDS and COMMIT_WAIT_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
 SHUTDOWN_BUDGET_SECONDS = 10.0
 
 
@@ -237,16 +237,9 @@ class MyBot(commands.Bot):
         # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
         self._shutting_down = True
         began = time.monotonic()
-        # The website stops first, so no request races the unloads; then the gateway, so Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
+        # The website and the gateway stop first, side by side, so no request races the unloads and Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
         try:
-            runner = getattr(self, "web_runner", None)
-            if runner is not None:
-                self.web_runner = None
-                try:
-                    await runner.cleanup()
-                except Exception:
-                    log.exception("Error closing web server")
-            await self._close_gateway()
+            await asyncio.gather(self._close_website(), self._close_gateway())
             for name in unload_order(tuple(self.extensions)):
                 try:
                     await self.unload_extension(name)
@@ -258,6 +251,16 @@ class MyBot(commands.Bot):
         finally:
             await asyncio.gather(close_session(), self.db.close())
             log.info("Shut down cleanly in %.1f s", time.monotonic() - began)
+
+    async def _close_website(self) -> None:
+        runner = getattr(self, "web_runner", None)
+        if runner is None:
+            return
+        self.web_runner = None
+        try:
+            await runner.cleanup()
+        except Exception:
+            log.exception("Error closing web server")
 
     async def _close_gateway(self) -> None:
         """Ends the gateway session with code 1000 before the extensions unload. Safe only because close() runs from runtime.run_bot's `async with bot` once connect() has returned: while connect() runs, discord.py answers a close it didn't start by resuming the session (Botzilla's MyBot._close_gateway is the same)."""

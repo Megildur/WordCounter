@@ -430,11 +430,11 @@ ACTIVITY_LIMIT = 50_000
 # While the database can't be reached, the waiting counts are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
 ACTIVITY_RETRY_SECONDS = 5.0
 ACTIVITY_RETRY_MAX_SECONDS = 60.0
-# The longest a cancelled flush waits for the commit it had already sent (one round trip, about 90 ms), after which its connection is closed. Only a cancel reaches it, which is shutdown.
-COMMIT_WAIT_SECONDS = 1.0
-# How long shutdown's last write of the waiting counts may take (plus COMMIT_WAIT_SECONDS for a commit it had sent), and how long the pool's connections get to close before they are forced. A last write is a round trip or two; these bound a database that stopped answering, so the shutdown ends before the host kills the process (main.py has the whole budget).
-SHUTDOWN_FLUSH_SECONDS = 1.5
-POOL_CLOSE_SECONDS = 1.0
+# The longest a cancelled flush waits for the commit it had already sent (one round trip, about 90 ms), after which its connection is closed. Only a cancel reaches it: shutdown, or a write that ran out of its time.
+COMMIT_WAIT_SECONDS = 0.5
+# How long shutdown's last write of the waiting counts may take (plus COMMIT_WAIT_SECONDS for a commit it had sent), and how long a pool still being opened and the pool's connections get to close before they are forced. A last write is a round trip or two, but after an outage it can hold hours of counts; these bound a database that stopped answering, so the shutdown ends before the host kills the process (main.py has the whole budget).
+SHUTDOWN_FLUSH_SECONDS = 3.0
+POOL_CLOSE_SECONDS = 0.5
 # A change that couldn't be saved is logged at most this often.
 ACTIVITY_LOG_SECONDS = 60.0
 
@@ -1310,14 +1310,15 @@ class WordCounterDatabase(
         day: int | None = None,
         voice: int = 0,
         hour: int | None = None,
+        hold: bool = False,
     ) -> None:
-        """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away as before."""
+        """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away, unless `hold` is set: the changes then wait all the same, and the caller calls `flush_activity`."""
         changes, month_key, monthly = self._plan_activity(
             guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
         )
         if any(monthly):
             changes.append((MONTHLY_TABLE, month_key, monthly))
-        await self._queue(changes)
+        await self._queue(changes, hold)
 
     async def count_events(self, events: Iterable[Event]) -> None:
         """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count. With ACTIVITY_FLUSH_SECONDS at 0 they are written before this returns; either way they are the database layer's from here on, so a caller never sends them again after an error, which could count them twice."""
@@ -1325,9 +1326,9 @@ class WordCounterDatabase(
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
             await self.flush_activity()
 
-    async def _queue(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
-        """Puts changes to the counter tables with the waiting counts and makes sure they are written soon, or writes them now with ACTIVITY_FLUSH_SECONDS at 0."""
-        if config.ACTIVITY_FLUSH_SECONDS <= 0:
+    async def _queue(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]], hold: bool = False) -> None:
+        """Puts changes to the counter tables with the waiting counts and makes sure they are written soon, or writes them now with ACTIVITY_FLUSH_SECONDS at 0 and no `hold`."""
+        if config.ACTIVITY_FLUSH_SECONDS <= 0 and not hold:
             await self._apply_now(changes)
             return
         self._hold(changes)
@@ -1447,7 +1448,7 @@ class WordCounterDatabase(
                     except Exception:
                         pass
                     log.error(
-                        "Waiting counts: the commit didn't finish in %.0f s and the connection was closed",
+                        "Waiting counts: the commit didn't finish in %.1f s and the connection was closed",
                         COMMIT_WAIT_SECONDS,
                     )
                     break
