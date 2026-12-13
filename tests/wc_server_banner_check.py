@@ -360,6 +360,35 @@ def owner_delete_check():
     )
 
 
+async def save_form_checks():
+    from web import banner as web_banner
+
+    saved = []
+
+    async def save(guild_id, settings):
+        saved.append(settings.refresh_minutes)
+
+    bot = types.SimpleNamespace(db=types.SimpleNamespace(save_banner_settings=save), get_cog=lambda name: None)
+    request = types.SimpleNamespace(app={"bot": bot})
+    guild = types.SimpleNamespace(id=5)
+    answers = []
+    for value in ("60", "\u00b2", "\u0663\u0660", "9" * 5000, "-5", ""):
+
+        async def form(_request, value=value):
+            return {"refresh_minutes": value}, True
+
+        async def access(_request):
+            return guild, None, True
+
+        with mock.patch.object(web_banner, "member_access", access), mock.patch.object(web_banner, "read_form", form):
+            answers.append((await web_banner.banner_save(request)).status)
+    default = B.BannerSettings().refresh_minutes
+    check(
+        answers == [302] * 6 and saved == [60, default, default, default, default, default],
+        f"the banner form takes plain digits only: a superscript, Arabic digits, 5,000 digits, a minus or nothing save the default instead of a server error ({answers}, {saved})",
+    )
+
+
 async def main():
     settings_checks()
     fingerprint_checks()
@@ -369,6 +398,7 @@ async def main():
     await store_checks()
     gate_checks()
     owner_delete_check()
+    await save_form_checks()
 
 
 asyncio.run(main())
