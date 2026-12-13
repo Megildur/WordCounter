@@ -144,24 +144,21 @@ class MyBot(commands.Bot):
         )
 
     async def _connect_database(self) -> None:
-        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait."""
+        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait. `db.waiting_at_start`, which setup_hook sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
         backoff = resilience.Backoff()
         outage = resilience.tracker("database")
-        self.db.waiting_at_start = True
-        try:
-            while True:
-                try:
-                    # The banned IDs come back with the schema check, in the same round trip.
-                    self.blacklisted.update(await self.db.connect())
-                    break
-                except Exception as error:
-                    if not resilience.is_transient_error(error):
-                        raise
-                    outage.record_failure(error, "start-up")
-                if await resilience.sleep_or_stop(backoff.next_delay(), self.stopping):
-                    raise asyncio.CancelledError
-        finally:
-            self.db.waiting_at_start = False
+        while True:
+            try:
+                # The banned IDs come back with the schema check, in the same round trip.
+                self.blacklisted.update(await self.db.connect())
+                break
+            except Exception as error:
+                if not resilience.is_transient_error(error):
+                    raise
+                outage.record_failure(error, "start-up")
+            if await resilience.sleep_or_stop(backoff.next_delay(), self.stopping):
+                raise asyncio.CancelledError
+        self.db.waiting_at_start = False
         outage.record_recovery()
 
     async def setup_hook(self) -> None:
@@ -182,6 +179,8 @@ class MyBot(commands.Bot):
 
         asyncio.get_running_loop().set_exception_handler(handle_async_exception)
 
+        # Set before the website can take a request, so none of them connects the database itself or reads it before its tables and the blacklist are ready (`ensure_connected`); `_connect_database` clears it.
+        self.db.waiting_at_start = True
         # The website first, so /health answers (503, "starting") during a start that waits for the database or Discord.
         web_took = await self._load("web")
         # The database connects while the extensions load: none of them reads it while loading (a loop that does waits for ready, and tests/wc_shutdown_check.py checks the ones that don't), and Discord sends no event before setup_hook returns, which waits for both.

@@ -485,8 +485,7 @@ class StoredDataQueries:
         return sorted(entries, key=lambda entry: (entry.guild_id, entry.table, entry.keyword or ""))
 
     async def blacklisted_ids(self) -> set[int]:
-        """Returns every banned user and server id, which main.py loads into bot.blacklisted at startup."""
-        await self.ensure_connected()
+        """Returns every banned user and server id, for `initialize_database` on a new database. It doesn't call `ensure_connected`, which refuses everyone until the start-up that is waiting for this answer is done."""
         async with self.db_session:
             cursor = await self.db.execute("SELECT target_id FROM blacklist")
             return {row[0] for row in await cursor.fetchall()}

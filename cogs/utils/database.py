@@ -602,7 +602,7 @@ class WordCounterDatabase(
         self.db_session = SessionPool(self)
         # Opening the pool is done once even when several blocks ask for it at the same moment.
         self._connect_lock = asyncio.Lock()
-        # Set while main.py's start-up waits for the database, so a website request meanwhile fails at once (ensure_connected) instead of waiting with it.
+        # Set by main.py from before the website loads until the tables are ready and the blacklist is loaded, so a website request meanwhile fails at once (ensure_connected) instead of waiting, racing the set-up or being answered without the blacklist.
         self.waiting_at_start = False
         # Set by `close` once its last write is done, so nothing still running at shutdown (a website request, a straggling task) opens a new pool or starts a new flusher after it.
         self._closed = False
@@ -687,12 +687,12 @@ class WordCounterDatabase(
         return await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), and once `close` has run, it raises ConnectionError at once instead of waiting or opening a new pool."""
+        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that), and once `close` has run, it raises ConnectionError at once instead of waiting or opening a new pool. The pool being open isn't enough during the start-up: it opens before the tables are checked, and stays open when that check fails and is tried again."""
         if self._closed:
             raise ConnectionError("database is closed")
+        if self.waiting_at_start:
+            raise ConnectionError("the database isn't ready yet")
         if self.pool is None:
-            if self.waiting_at_start:
-                raise ConnectionError("the database isn't connected yet")
             await self.connect()
 
     async def close(self) -> None:
