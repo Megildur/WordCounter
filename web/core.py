@@ -858,7 +858,11 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             refusal.headers["X-Robots-Tag"] = NO_ROBOTS
         return refusal
     if _old_address(request) and request.path != "/health":
-        return web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}", **SECURITY_HEADERS})
+        moved = web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}", **SECURITY_HEADERS})
+        if is_private(request.path):
+            moved.headers["Cache-Control"] = "no-store"
+            moved.headers["X-Robots-Tag"] = NO_ROBOTS
+        return moved
     try:
         limit_by_address(request)
     except web.HTTPTooManyRequests as slow:

@@ -404,14 +404,58 @@ async def cog_checks() -> None:
     check(found["/x"] == offset_day, "a command counts on the day in the server's time zone")
     check(found["/y"] == TODAY, "a command still counts, on the UTC day, while the server's rules can't be read")
 
-    cog.answered("home page", 200)
-    with mock.patch.object(db, "count_events", side_effect=DOWN):
+    # With ACTIVITY_FLUSH_SECONDS at 0 everything is written straight away.
+    conn.execute("DELETE FROM analytics_daily_global")
+    conn.commit()
+    answered = lambda: [row[3] for row in rows(conn, "analytics_daily_global") if row[1] == A.WEB]
+    write, trouble = db.flush_into, [DOWN]
+    db.flush_into = lambda session: write(TroubledSession(conn, lambda sql, args: trouble[0]))
+    change = db._apply_change
+
+    async def apply_change(*args):
+        if trouble[0] is not None:
+            raise trouble[0]
+        await change(*args)
+
+    db._apply_change = apply_change
+    with mock.patch.object(D.config, "ACTIVITY_FLUSH_SECONDS", 0):
+        cog.answered("home page", 200)
         try:
             await cog.hand_over()
         except mysql_errors.OperationalError:
             pass
+        trouble[0] = None
+        cog.answered("home page", 200)
+        await cog.hand_over()
+        check(answered() == [2], f"answers an outage kept from being written are written once, later ({answered()})")
+        commit = db._commit_batch
+
+        async def lost(session):
+            await commit(session)
+            raise DOWN
+
+        cog.answered("home page", 200)
+        with mock.patch.object(db, "_commit_batch", lost):
+            try:
+                await cog.hand_over()
+            except mysql_errors.OperationalError:
+                pass
+        await cog.hand_over()
+        check(answered() == [3], f"and a commit whose answer is lost isn't written twice ({answered()})")
+    db.flush_into, db._apply_change = write, change
+
+    # The owner is looked up before anyone can ask for the owner's page, and once.
+    bot.user, bot.owner_id, bot.owner_ids = who, None, set()
+
+    async def is_owner(user):
+        bot.owner_id = OWNER
+        return False
+
+    bot.is_owner = mock.AsyncMock(side_effect=is_owner)
+    for _ in range(2):
+        await type(cog).hand_over_regularly.coro(cog)
+    check(bot.is_owner.await_count == 1, "the bot learns who owns it from the cog's loop, once")
     cog.answered("home page", 200)
-    check(list(cog.answers.values()) == [2], "answers the database didn't take are put back and added to")
     cog.hand_over_regularly = mock.Mock()
     db.db_session = None
     await cog.cog_load()
@@ -557,6 +601,7 @@ def calm():
     dashboard.REQUESTS.hits.clear()
     core.PAGE_LIMIT.hits.clear()
     core.USER_WRITE_LIMIT.hits.clear()
+    page_module._member_lists.clear()
 
 
 def section(html: str, name: str) -> str:
@@ -792,6 +837,100 @@ async def server_page_checks() -> None:
         check(column_total(section(html, "an-messages")) == 113, "and the same forum once they are")
         await db.reset_counts(GID, channel_id=103)
 
+        # A deleted channel: nobody can tell its category or kind any more.
+        await say(db, 42, 120, n=500, hour=2, keywords={"hi": 500})
+        await db.queue_activity(GID, 43, 121, NOW.year, NOW.month, day=TODAY, voice=36000)
+        _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 513
+            and "Deleted channels" in section(html, "an-channels")
+            and "10h 00m" in html,
+            "a deleted channel is in the totals while the server leaves no channel out",
+        )
+        for leave_out, undo, what, voice in (
+            ("INSERT INTO `ignore` VALUES (1, 900)", "DELETE FROM `ignore`", "a channel or category", False),
+            ("INSERT OR REPLACE INTO guild_settings VALUES (1, 'count_forums', '0')", None, "forums", True),
+            ("INSERT OR REPLACE INTO guild_settings VALUES (1, 'count_voice_chats', '0')", None, "voice chats", True),
+        ):
+            world.run(leave_out)
+            _, html = await get("?days=7")
+            check(
+                column_total(section(html, "an-messages")) == 13
+                and column_total(section(html, "an-hours")) == 13
+                and "Deleted channels" not in section(html, "an-channels")
+                and ">504<" not in html
+                and ("10h 00m" in html) == voice,
+                f"and isn't while it leaves out {what}",
+            )
+            world.run(
+                undo or "UPDATE guild_settings SET value = '1' WHERE name IN ('count_forums', 'count_voice_chats')"
+            )
+        world.run("UPDATE keyword SET channel_mode = 'exclude'")
+        world.run("INSERT INTO keyword_scope (guild_id, keyword, channel_id) VALUES (1, 'hi', 900)")
+        _, html = await get("?days=7")
+        check(
+            ">4<" in section(html, "an-keywords") and ">504<" not in html,
+            "nor in a keyword's total while that keyword leaves out a channel or category",
+        )
+        world.run("UPDATE keyword SET channel_mode = 'server'")
+        world.run("DELETE FROM keyword_scope")
+        await db.reset_counts(GID, channel_id=120)
+        await db.reset_counts(GID, channel_id=121)
+
+        # Channels that share a name keep rows of their own.
+        world.guild.channels.append(Channel(122, "quiet"))
+        await say(db, 42, 122, n=9, hour=2)
+        _, html = await get("?days=7")
+        part = section(html, "an-channels")
+        check(
+            part.count("#quiet") == 2 and part.find("#general") < part.find("#quiet") and ">12<" not in part,
+            "two channels with the same name aren't added together",
+        )
+        world.guild.channels.pop()
+        await db.reset_counts(GID, channel_id=122)
+        check(
+            "what was counted before you left one of those out can stay in" in html
+            and "Commands are everyone's" in html,
+            "the page says what the totals can't tell apart",
+        )
+
+        # Who has left the server.
+        await say(db, 60, 102, n=70, hour=4)
+        _, html = await get("?days=7")
+        check(column_total(section(html, "an-messages")) == 83, "a former member's messages stay in")
+        with mock.patch.object(world.bot, "get_user", lambda uid: person(60, bot=True) if uid == 60 else None):
+            _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 13, "a bot that has left doesn't, while bots aren't counted"
+        )
+        world.guild.chunked = False
+        world.guild.chunk.reset_mock()
+        for _ in range(5):
+            response = await client.get(path, headers=boss)
+            check(response.status == 200, "a member list that can't hold someone who has left doesn't stop the page")
+        check(world.guild.chunk.await_count == 1, "and Discord is asked for it once, not on every view")
+        started, finished = [], []
+
+        async def slow():
+            started.append(1)
+            await asyncio.sleep(0.3)
+            finished.append(1)
+
+        calm()
+        with mock.patch.object(page_module, "MEMBER_LIST_SECONDS", 0.05), mock.patch.object(world.guild, "chunk", slow):
+            first = await client.get(path, headers=boss)
+            second = await client.get(path, headers=boss)
+            check((first.status, second.status) == (503, 503), "a list that doesn't come in time is a 503")
+            await asyncio.sleep(0.4)
+            third = await client.get(path, headers=boss)
+        check(
+            len(started) == len(finished) == 1 and third.status == 200,
+            f"the request a view gave up on isn't cancelled and serves the next one ({len(started)}, {len(finished)}, {third.status})",
+        )
+        world.guild.chunked = True
+        world.guild.chunk.reset_mock()
+        await db.reset_counts(GID, user_id=60)
+
         # People who aren't counted.
         await say(db, 44, 102, n=1000, hour=9, words=1000, keywords={"hi": 1000})
         await say(db, 45, 102, n=2000, hour=9)
@@ -996,6 +1135,9 @@ async def owner_page_checks() -> None:
                 response.status == 200 and "owner/analytics" not in text,
                 f"{address} doesn't mention the page ({response.status})",
             )
+        for address in (path, unknown):
+            response, _, _ = await ask("GET", address, {"Host": "old-address.example"})
+            guarded(response, f"the redirect from the site's old address to {address}", 301)
 
         # What is on it.
         await say(db, 42, 101, n=12, words=40)

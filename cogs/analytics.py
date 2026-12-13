@@ -1,6 +1,6 @@
 """Counts for the website's analytics pages that no other table has: how often each command is used, which days servers add or remove WordCounter, and how the website answers.
 
-Each is a daily total (cogs/utils/analytics_store.py) and goes to `bot.db.count_events`, which writes it with the waiting message counts. A command counts once for its server, on the day in that server's time zone, and once in the whole bot's totals, which name no server. Nothing here sees who used a command, who visited a page, or any address. The website's answers arrive many at a time, so they are added up in memory and handed over once a minute, before the owner's page is shown and when the module unloads.
+Each is a daily total (cogs/utils/analytics_store.py) and goes to `bot.db.count_events`, which writes it with the waiting message counts. A command counts once for its server, on the day in that server's time zone, and once in the whole bot's totals, which name no server. Nothing here sees who used a command, who visited a page, or any address. The website's answers arrive many at a time, so they are added up in memory and handed over once a minute, before the owner's page is shown and when the module unloads. The events of a server banned from WordCounter never reach a cog, so it isn't counted as joining or leaving after the ban.
 
 Messages per hour, the fourth thing the pages need, are counted by cogs/counter.py with the message itself.
 """
@@ -46,19 +46,17 @@ class Analytics(commands.Cog):
         self.answers[key] = self.answers.get(key, 0) + 1
 
     async def hand_over(self) -> None:
-        """Gives the website's answers counted so far to the database's waiting counts. They are put back when it doesn't take them."""
+        """Gives the website's answers counted so far to the database's waiting counts, which keep them through an outage."""
         answers, self.answers = self.answers, {}
-        try:
-            await self.bot.db.count_events([(None, day, WEB, item, count) for (day, item), count in answers.items()])
-        except BaseException:
-            for key, count in answers.items():
-                self.answers[key] = self.answers.get(key, 0) + count
-            raise
+        await self.bot.db.count_events([(None, day, WEB, item, count) for (day, item), count in answers.items()])
 
     @tasks.loop(minutes=1)
     @resilience.keep_running
     async def hand_over_regularly(self) -> None:
         await self.hand_over()
+        if self.bot.user is not None and not (self.bot.owner_id or self.bot.owner_ids):
+            # discord.py looks the owner up the first time anyone asks and then remembers. Asked here, a stranger who opens the owner's page never waits for it, which would show that the page isn't like an address that doesn't exist.
+            await self.bot.is_owner(self.bot.user)
 
     @commands.Cog.listener()
     async def on_app_command_completion(self, interaction: discord.Interaction, command: Any) -> None:

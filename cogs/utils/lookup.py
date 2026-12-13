@@ -47,7 +47,7 @@ OVERALL_LABEL = "Overall"
 KEYWORD_PREFIX = "kw:"
 VIEWS = {"total": "Total", "members": "Top members", "channels": "Top channels"}
 SCOPES = {"server": "This server", "global": "Every server"}
-# How many days of daily counts a lookup may read (database.DAILY_KEEP_DAYS keeps a day more for servers ahead of UTC).
+# How many days of daily counts a lookup may read (database.DAILY_KEEP_DAYS keeps a day more for servers behind UTC).
 DAILY_DAYS = 120
 GLOBAL_MIN_SERVERS = 5
 GLOBAL_SECONDS = 600.0

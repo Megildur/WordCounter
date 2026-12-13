@@ -50,6 +50,10 @@ DATABASE_DOWN = (
 MEMBERS_UNKNOWN = "WordCounter couldn't get this server's member list from Discord, so it can't tell whose messages to leave out. Refresh the page in a moment."
 
 _failure_logged: dict[str, float] = {}
+# How long an answer to "send this server's member list" is used. People who have left never come with it, so without this every view of a page that counts one would ask Discord again.
+MEMBER_LIST_AGAIN_SECONDS = 300.0
+# Server -> when its list was asked for, and the request.
+_member_lists: dict[int, tuple[float, asyncio.Task[Any]]] = {}
 
 
 def period(value: str | None) -> int:
@@ -171,8 +175,28 @@ def page(request: web.Request, template: str, days: int, path: str, **context: A
     return response
 
 
+async def ask_for_members(guild: discord.Guild) -> None:
+    """Has Discord send a server's whole member list, at most once in MEMBER_LIST_AGAIN_SECONDS while it succeeds, and waits MEMBER_LIST_SECONDS for it. A view that gives up leaves the request running: discord.py notes a request before sending it, so one cancelled in between would keep everyone who asks for that list later (like /analyze_chat) waiting for an answer that never comes."""
+    now = time.monotonic()
+    for guild_id, (asked, request) in list(_member_lists.items()):
+        if now - asked >= MEMBER_LIST_AGAIN_SECONDS:
+            # Long sent by now, so stopping the wait is safe.
+            request.cancel()
+            del _member_lists[guild_id]
+    if guild.id not in _member_lists:
+        request = asyncio.ensure_future(guild.chunk())
+
+        def forget_failure(done: asyncio.Task[Any]) -> None:
+            if (done.cancelled() or done.exception()) and _member_lists.get(guild.id, (0, None))[1] is done:
+                del _member_lists[guild.id]
+
+        request.add_done_callback(forget_failure)
+        _member_lists[guild.id] = now, request
+    await asyncio.wait_for(asyncio.shield(_member_lists[guild.id][1]), MEMBER_LIST_SECONDS)
+
+
 async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, user_ids: Iterable[int]) -> list[int]:
-    """Which of these members the server doesn't count now: the ones it left out by name or by role, bots unless it counts them, and anyone banned from WordCounter. Roles and bots are known only from the member list, so when that isn't complete Discord is asked for it first, and if it doesn't come the page answers 503 instead of showing someone who was left out."""
+    """Which of these members the server doesn't count now: the ones it left out by name or by role, bots unless it counts them, and anyone banned from WordCounter. Roles and bots are known only from the member list, so when that isn't complete Discord is asked for it first, and if it doesn't come the page answers 503 instead of showing someone who was left out. Someone who has left the server is a bot only if the bot still knows their account; a webhook can't be told from them, which the page says."""
     user_ids = list(user_ids)
     settings = rules.settings
     by_list = (
@@ -182,14 +206,15 @@ async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, u
     )
     if by_list and not guild.chunked and any(guild.get_member(user_id) is None for user_id in user_ids):
         try:
-            await asyncio.wait_for(guild.chunk(), MEMBER_LIST_SECONDS)
+            await ask_for_members(guild)
         except (discord.DiscordException, *resilience.NETWORK_ERRORS) as error:
             log.warning("A server's member list couldn't be read for its analytics (%s)", type(error).__name__)
             raise TryAgain(text=MEMBERS_UNKNOWN) from error
     left_out = []
     for user_id in user_ids:
         member = guild.get_member(user_id)
-        author = author_of(member) if member is not None else Author(user_id)
+        known = member if member is not None else bot.get_user(user_id)
+        author = author_of(known) if known is not None else Author(user_id)
         if (
             user_id in settings.ignored_users
             or user_id in bot.blacklisted
@@ -203,9 +228,12 @@ async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, u
 def shown_place(
     guild: discord.Guild, channel_id: int, settings: GuildRules, watched: set[int], ignored: set[int]
 ) -> Place | None:
-    """Where a channel's message counts come from, by the server's channel rules now, or None when the server doesn't count that kind of channel (its forums, or the chats of its voice channels)."""
+    """Where a channel's message counts come from, by the server's channel rules now, or None when the server doesn't count that kind of channel (its forums, or the chats of its voice channels). A deleted channel's category and kind aren't known any more, so it is None too while the server leaves any of those out."""
+    channel = guild.get_channel(channel_id)
+    if channel is None and (ignored or not settings.count_forums or not settings.count_voice_chats):
+        return None
     place = place_of(guild, channel_id, watched, ignored)
-    kind = getattr(guild.get_channel(channel_id), "type", None)
+    kind = getattr(channel, "type", None)
     if kind in (discord.ChannelType.forum, discord.ChannelType.media) and not settings.count_forums:
         return None
     if kind in (discord.ChannelType.voice, discord.ChannelType.stage_voice) and not settings.count_voice_chats:
@@ -240,6 +268,9 @@ def keyword_totals(
         rule = rules.keyword(keyword)
         where = place(channel_id)
         if rule is None or where is None or not where.server_on or not rule.in_scope(where):
+            continue
+        if rule.channel_mode == "exclude" and guild.get_channel(channel_id) is None:
+            # It may have been in a category the keyword leaves out.
             continue
         if user_id is not None:
             member = guild.get_member(user_id)
@@ -282,8 +313,12 @@ async def server_analytics(request: web.Request) -> web.Response:
     per_day: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     per_channel: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     for day, channel_id, metric, count in activity:
-        # Voice time has its own switch, so it only needs the channel itself to be counted, not its chat.
-        tracked = place_of(guild, channel_id, watched, ignored).tracked if metric == "voice" else counted(channel_id)
+        if metric == "voice":
+            # Voice time has its own switch, so it only needs the channel itself to be counted, not its chat. A deleted one may have been in a category that is left out.
+            gone = guild.get_channel(channel_id) is None
+            tracked = place_of(guild, channel_id, watched, ignored).tracked and not (gone and ignored)
+        else:
+            tracked = counted(channel_id)
         if metric in on and tracked:
             per_day[metric][day] += count
             per_channel[metric][channel_id] += count
@@ -314,12 +349,15 @@ async def server_analytics(request: web.Request) -> web.Response:
         return chart(labels, [(name, [per_day[metric].get(number(day), 0) for day in dates])], text)
 
     def channels(metric: str, text: Callable[[int], str] = _count) -> list[dict]:
-        named: dict[str, int] = defaultdict(int)
+        # By channel and not by name, since channels can share one. The deleted ones, whose names are gone, share a row.
+        rows = []
+        deleted = 0
         for channel_id, count in per_channel[metric].items():
-            named[
-                "Deleted channels" if guild.get_channel(channel_id) is None else channel_label(guild, channel_id)
-            ] += count
-        return ranking(named, text)
+            if guild.get_channel(channel_id) is None:
+                deleted += count
+            else:
+                rows.append((channel_label(guild, channel_id), count))
+        return ranking([*rows, ("Deleted channels", deleted)], text)
 
     per_command: dict[str, int] = defaultdict(int)
     command_days: dict[int, int] = defaultdict(int)

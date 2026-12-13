@@ -11,7 +11,7 @@
   <h2 class="subhead display an-title">The last {{ days }} days</h2>
   {{ an.period_links(periods) }}
 </div>
-<p class="an-lede">Totals per day in this server's time zone ({{ zone }}), today included. They show what the server counts now: channels, roles and members it leaves out aren't in them, and nobody is named.</p>
+<p class="an-lede">Totals per day in this server's time zone ({{ zone }}), today included. They show what the server counts now: channels, roles and members it leaves out aren't in them, as far as the stored totals can tell them apart (see the end of the page), and nobody is named.</p>
 
 {% if not tracking %}
 <div class="empty">
@@ -111,4 +111,5 @@
 </section>
 
 <p class="form-hint an-section">Hours and command counts are kept for 90 days and began when this page was added. The other daily counts are kept for 120 days.</p>
+<p class="form-hint">Some things can't be told apart once they are added up. Threads are stored under their channel, and a webhook, or a bot that has left, looks like a former member, so what was counted before you left one of those out can stay in until it's too old. A deleted channel's category and type are gone, so while you leave out any channel, category, forums or voice channels' chats, deleted channels are left out too. Commands are everyone's, in every channel, since who used them isn't stored.</p>
 {% endblock %}

@@ -1252,14 +1252,20 @@ class WordCounterDatabase(
         await self._queue(changes)
 
     async def count_events(self, events: Iterable[Event]) -> None:
-        """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count."""
-        await self._queue([event_change(event) for event in events])
+        """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count. With ACTIVITY_FLUSH_SECONDS at 0 they are written before this returns; either way they are the database layer's from here on, so a caller never sends them again after an error, which could count them twice."""
+        self._hold([event_change(event) for event in events])
+        if config.ACTIVITY_FLUSH_SECONDS <= 0:
+            await self.flush_activity()
 
     async def _queue(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
         """Puts changes to the counter tables with the waiting counts and makes sure they are written soon, or writes them now with ACTIVITY_FLUSH_SECONDS at 0."""
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
             await self._apply_now(changes)
             return
+        self._hold(changes)
+
+    def _hold(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
+        """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0), or drops them and says so when too many wait already."""
         if not changes:
             return
         if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
@@ -1273,7 +1279,7 @@ class WordCounterDatabase(
             return
         for table, key, delta in changes:
             self._activity.add((table, key), delta)
-        if self._flusher is None or self._flusher.done():
+        if config.ACTIVITY_FLUSH_SECONDS > 0 and (self._flusher is None or self._flusher.done()):
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
     async def _flush_regularly(self) -> None:
