@@ -75,7 +75,8 @@ CRAWL_GIVE_UP_SECONDS = 15 * 60.0
 STARTUP_RETRY_SECONDS = 5.0
 STARTUP_RETRY_MAX_SECONDS = 300.0
 CHECKPOINT_INTERVAL = 60.0
-UNLOAD_WAIT = 5.0
+# How long unloading waits for the analyses it cancelled to stop; part of main.py's shutdown budget. A crawl stops at its next await, and what it counted since its last checkpoint is read again when the run resumes.
+UNLOAD_WAIT = 1.5
 # Seconds between edits of the progress message.
 PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15

@@ -13,8 +13,8 @@ from web import analytics, auth, banner, dashboard, health, pages, rules_pages, 
 from web.core import load_templates, origin_status, site_middleware, static_file
 
 log = logging.getLogger("web")
-# Bound how long shutdown waits for open HTTP connections before closing them.
-WEB_SHUTDOWN_SECONDS = 5.0
+# How long shutdown waits for the requests being answered before closing their connections; part of main.py's shutdown budget.
+WEB_SHUTDOWN_SECONDS = 1.5
 
 
 class ErrorAccessLogger(AbstractAccessLogger):

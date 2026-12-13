@@ -60,6 +60,18 @@ DNS_CACHE_SECONDS = 300.0
 COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
 # The extensions loaded before the cogs: the ones at the repo root, `web` (the website) and the timing log lines in cogs/utils.
 CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands", "web", "cogs.utils.timing")
+# Unloaded after every other extension, so it still counts the commands that finish while the others stop, and its last hand-over joins the waiting counts after theirs (the voice time closed at unload goes in there too), all written as the database closes. discord.py would unload in load order, which puts analytics first.
+UNLOAD_LAST = ("cogs.analytics",)
+# How long shutdown waits for Discord to answer the gateway's close.
+GATEWAY_CLOSE_SECONDS = 1.0
+# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS), the gateway (GATEWAY_CLOSE_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the flusher's commit and the last write with its commit (database.COMMIT_WAIT_SECONDS twice and SHUTDOWN_FLUSH_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
+SHUTDOWN_BUDGET_SECONDS = 10.0
+
+
+def unload_order(loaded: tuple[str, ...]) -> list[str]:
+    """The loaded extensions in the order shutdown unloads them: the order they loaded, then UNLOAD_LAST."""
+    last = [name for name in UNLOAD_LAST if name in loaded]
+    return [name for name in loaded if name not in last] + last
 
 
 class MyBot(commands.Bot):
@@ -206,9 +218,10 @@ class MyBot(commands.Bot):
         if self._shutting_down:
             await super().close()
             return
+        # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
         self._shutting_down = True
         began = time.monotonic()
-        # Stop the website first so incoming requests don't race cog unloads, then unload cogs in super().close(), and finally close the HTTP session and database pool together.
+        # The website stops first, so no request races the unloads; then the gateway, so Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
         try:
             runner = getattr(self, "web_runner", None)
             if runner is not None:
@@ -217,10 +230,28 @@ class MyBot(commands.Bot):
                     await runner.cleanup()
                 except Exception:
                     log.exception("Error closing web server")
+            await self._close_gateway()
+            for name in unload_order(tuple(self.extensions)):
+                try:
+                    await self.unload_extension(name)
+                except Exception:
+                    # discord.py logs a cog_unload that raises by itself; its own close() drops anything else unload_extension raises without a word.
+                    log.exception("Error unloading %s while shutting down", name)
+            # Closes the HTTP session; the extensions are already gone, and a cog added without one is removed here.
             await super().close()
         finally:
             await asyncio.gather(close_session(), self.db.close())
             log.info("Shut down cleanly in %.1f s", time.monotonic() - began)
+
+    async def _close_gateway(self) -> None:
+        """Ends the gateway session with code 1000 before the extensions unload. Safe only because close() runs from runtime.run_bot's `async with bot` once connect() has returned: while connect() runs, discord.py answers a close it didn't start by resuming the session (Botzilla's MyBot._close_gateway is the same)."""
+        ws = self.ws
+        if ws is None or not ws.open:
+            return
+        try:
+            await asyncio.wait_for(ws.close(code=1000), GATEWAY_CLOSE_SECONDS)
+        except Exception:
+            log.warning("Could not close the gateway connection cleanly", exc_info=True)
 
 
 bot = MyBot()
