@@ -55,8 +55,13 @@ class Analytics(commands.Cog):
     async def hand_over_regularly(self) -> None:
         await self.hand_over()
         if self.bot.user is not None and not (self.bot.owner_id or self.bot.owner_ids):
-            # discord.py looks the owner up the first time anyone asks and then remembers. Asked here, a stranger who opens the owner's page never waits for it, which would show that the page isn't like an address that doesn't exist.
+            # discord.py looks the owner up the first time anyone asks and then remembers. Asked here, as soon as the bot is ready, a stranger who opens the owner's page doesn't wait for it, which would show that the page isn't like an address that doesn't exist.
             await self.bot.is_owner(self.bot.user)
+
+    @hand_over_regularly.before_loop
+    async def _before_hand_over(self) -> None:
+        # The website answers while the start still waits for the database. What it counted meanwhile waits here, so nothing is written before the tables are ready; the first run comes as soon as the bot is.
+        await self.bot.wait_until_ready()
 
     @commands.Cog.listener()
     async def on_app_command_completion(self, interaction: discord.Interaction, command: Any) -> None:

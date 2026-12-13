@@ -696,7 +696,7 @@ class WordCounterDatabase(
             await self.connect()
 
     async def close(self) -> None:
-        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed and closes the pool. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
+        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed and closes the pool. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
         keeper, self._keeper = self._keeper, None
         if keeper is not None:
             keeper.cancel()
@@ -706,17 +706,27 @@ class WordCounterDatabase(
             flusher.cancel()
             # Waited for, because a flusher that is in the middle of a write would otherwise put its batch back in memory after the last write took what was waiting.
             await asyncio.gather(flusher, return_exceptions=True)
-        try:
-            # While the database is still open, or the counts that were still waiting would be lost. A write cut off by the time limit puts its counts back (or, mid-commit, waits for the commit), and they are reported lost below.
-            await asyncio.wait_for(self.flush_activity(), SHUTDOWN_FLUSH_SECONDS)
-        except Exception as error:
-            log.error(
-                "Counts that were still waiting couldn't be saved at shutdown and are lost: %s", _error_summary(error)
-            )
-        else:
-            # Queued while the last write ran, by something that was still running.
+        if self.pool is None:
+            # A start that ended before the database answered. Writing would open a pool and set the database up in the middle of the shutdown, for the website's few answers during the wait.
             if self._activity:
-                log.error("%s counts queued during the last write at shutdown are lost", f"{self._activity.count:,}")
+                log.warning(
+                    "%s counts are lost: WordCounter stopped before its database connected", f"{self._activity.count:,}"
+                )
+        else:
+            try:
+                # While the database is still open, or the counts that were still waiting would be lost. A write cut off by the time limit puts its counts back (or, mid-commit, waits for the commit), and they are reported lost below.
+                await asyncio.wait_for(self.flush_activity(), SHUTDOWN_FLUSH_SECONDS)
+            except Exception as error:
+                log.error(
+                    "Counts that were still waiting couldn't be saved at shutdown and are lost: %s",
+                    _error_summary(error),
+                )
+            else:
+                # Queued while the last write ran, by something that was still running.
+                if self._activity:
+                    log.error(
+                        "%s counts queued during the last write at shutdown are lost", f"{self._activity.count:,}"
+                    )
         self._closed = True
         pool, self.pool = self.pool, None
         if pool is not None:

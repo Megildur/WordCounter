@@ -3,6 +3,7 @@
 - background.wait_ended and cancel_loop wait for what they cancelled, and give up after their bound on a task that ignores its cancel.
 - Counter's unload cancels and waits for its keyword alerts and its prune loop; VoiceTime's waits for its checkpoint before it closes every stretch; the other loops' unloads wait too.
 - After the database closes nothing opens a new pool or starts a new flusher; its last write runs while it is still open and is bounded; a commit cancelled twice still counts once.
+- The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
 - UNLOAD_LAST names real extension files, and MyBot.close stops the website, then the gateway, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS.
 
@@ -462,8 +463,57 @@ async def full_close():
     )
 
 
+async def before_ready():
+    """The analytics loop while the start still waits: it hands nothing over before the bot is ready, and a start that ends there opens no database pool to write the website's answers."""
+    opened = []
+
+    async def create_pool():
+        opened.append(1)
+        raise ConnectionError("no database in this check")
+
+    async def is_owner(user):
+        bot.owner_id = 1
+        return False
+
+    with mock.patch.object(D, "create_pool", create_pool):
+        bot = main.MyBot()
+        async with bot:
+            bot.is_owner = mock.AsyncMock(side_effect=is_owner)
+            bot._connection.user = types.SimpleNamespace(id=5)
+            await bot.load_extension("cogs.analytics")
+            cog = bot.get_cog("Analytics")
+            cog.answered("home page", 200)
+            await asyncio.sleep(0.05)
+            check(
+                cog.answers and not bot.db._activity and bot.db._flusher is None and not bot.is_owner.await_count,
+                f"before the bot is ready the website's answers stay with the cog ({len(cog.answers)} held, {bot.db._activity.count} handed over)",
+            )
+            bot._ready.set()
+            await asyncio.sleep(0.05)
+            check(
+                not cog.answers and bot.db._activity.count == 1 and bot.is_owner.await_count == 1,
+                f"as soon as it is ready they are handed over and the owner is looked up, not a minute later ({bot.db._activity.count} handed over, {bot.is_owner.await_count} look-up)",
+            )
+            bot.db._activity.take()
+
+        for waiting in (True, False):
+            bot = main.MyBot()
+            bot.db.waiting_at_start = waiting
+            with mock.patch.object(D.log, "warning") as logged:
+                async with bot:
+                    await bot.load_extension("cogs.analytics")
+                    bot.get_cog("Analytics").answered("home page", 200)
+                    await asyncio.sleep(0)
+            told = [call.args for call in logged.call_args_list if "before its database connected" in call.args[0]]
+            check(
+                opened == [] and bot.db._closed and told and told[0][1] == "1",
+                f"a start that ends before the database connected opens no pool at shutdown and says what is lost ({len(opened)} opened, {told})",
+            )
+
+
 async def run():
     await helpers()
+    await before_ready()
     await counter_unload()
     await voice_ready_and_unload()
     await database_closed()
