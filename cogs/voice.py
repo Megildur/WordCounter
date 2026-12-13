@@ -116,9 +116,11 @@ class VoiceTime(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        # A new gateway session: voice changes during the gap weren't sent, so every server is read again.
+        # A new gateway session: voice changes during the gap weren't sent, so every server is read again. As in the checkpoint, a server with nobody in voice and no open stretch has nothing to settle, so it costs no database read: at start-up that is almost every server.
+        busy = self.ledger.guilds()
         for guild in list(self.bot.guilds):
-            await self.settle(guild)
+            if guild.id in busy or any(channel.members for channel in (*guild.voice_channels, *guild.stage_channels)):
+                await self.settle(guild)
 
     @commands.Cog.listener()
     async def on_guild_available(self, guild: discord.Guild) -> None:
