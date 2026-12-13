@@ -258,7 +258,71 @@ async def cog_checks():
         await cog.checkpoint.coro(cog)
         check(
             len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 600,
-            "an unavailable server's stretches close at the next checkpoint, and nothing more is credited while it's away",
+            "a server found unavailable at a checkpoint has its stretches closed, and nothing more is credited while it's away",
+        )
+
+        # The gateway was down and a new session began. Each way a server can be out of sight by then, with two people who were in voice before.
+        async def in_voice():
+            """Starts over with both members in voice in server 1, and returns a moment later."""
+            guild.unavailable = False
+            bot.guilds = [guild]
+            await cog.on_guild_available(guild)
+            db.queued.clear()
+            clock[0] += 60
+
+        async def later():
+            """What two more checkpoints, ten minutes apart, credit."""
+            before = sum(q[4] for q in db.queued)
+            for _ in range(2):
+                clock[0] += 600
+                await cog.checkpoint.coro(cog)
+            return sum(q[4] for q in db.queued) - before
+
+        for what, event in (("the new session", cog.on_ready), ("a checkpoint", lambda: cog.checkpoint.coro(cog))):
+            await in_voice()
+            bot.guilds = []
+            await event()
+            check(
+                len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120 and 1 not in cog._offsets,
+                f"{what} closes the stretches of a server WordCounter is no longer in and saves the time up to then ({len(cog.ledger)} open)",
+            )
+            extra = await later()
+            check(extra == 0, f"and nobody there is credited again ({extra} s more)")
+        await in_voice()
+        guild.unavailable = True
+        await cog.on_ready()
+        check(
+            len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120,
+            f"the new session closes the stretches of a server in an outage ({len(cog.ledger)} open)",
+        )
+        check(await later() == 0, "and nobody there is credited until it is back")
+        await in_voice()
+        check(set(cog.ledger.open_in(1)) == {100, 101}, "when it is back, both count again")
+        guild.unavailable = True
+        await cog.on_guild_unavailable(guild)
+        check(
+            len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120,
+            "a server that goes into an outage while connected has its stretches closed at once",
+        )
+        check(await later() == 0, "and nobody there is credited until it is back")
+
+        # While the closed time is being written, the server comes back and its members start again.
+        await in_voice()
+        bot.guilds = []
+        saving = cog._save
+
+        async def slow_save(credits):
+            if credits and not bot.guilds:
+                bot.guilds = [guild]
+                await cog.settle(guild)
+            await saving(credits)
+
+        cog._save = slow_save
+        await cog.on_ready()
+        cog._save = saving
+        check(
+            set(cog.ledger.open_in(1)) == {100, 101},
+            f"a server that comes back while its old time is saved keeps the stretches it started again ({cog.ledger.open_in(1)})",
         )
 
 
