@@ -74,7 +74,7 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import cards, resilience
+from cogs.utils import background, cards, resilience
 from cogs.utils.menus import SectionMenu
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, TRACKABLE_CHANNEL_TYPES, analysis_state, parse_keywords
 from cogs.utils.swear_filter import (
@@ -1051,11 +1051,8 @@ class SwearJar(commands.Cog):
         self.upkeep.start()
 
     async def cog_unload(self) -> None:
-        loop_task = self.upkeep.get_task()
-        self.upkeep.cancel()
-        if loop_task is not None:
-            # Waited for: a flush that is cancelled in the middle of its write puts its counts back, and that has to happen before the last flush below takes them.
-            await asyncio.gather(loop_task, return_exceptions=True)
+        # Waited for: a flush that is cancelled in the middle of its write puts its counts back, and that has to happen before the last flush below takes them.
+        await background.cancel_loop(self.upkeep)
         self.bot.tree.remove_command(self.fine_menu.name, type=self.fine_menu.type)
         try:
             await self._flush_days()

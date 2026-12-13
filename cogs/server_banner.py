@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.utils import cards, lookup, resilience
+from cogs.utils import background, cards, lookup, resilience
 from cogs.utils.components import (
     BRAND_COLOR,
     AuthorOnlyView,
@@ -73,7 +73,7 @@ class ServerBanner(commands.Cog):
         self.updates.start()
 
     async def cog_unload(self) -> None:
-        self.updates.cancel()
+        await background.cancel_loop(self.updates)
 
     def forget(self, target_id: int) -> None:
         """Drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""

@@ -12,7 +12,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.utils import resilience
+from cogs.utils import background, resilience
 from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
 from cogs.utils.rules import day_number
 
@@ -37,7 +37,7 @@ class Analytics(commands.Cog):
         self.hand_over_regularly.start()
 
     async def cog_unload(self) -> None:
-        self.hand_over_regularly.cancel()
+        await background.cancel_loop(self.hand_over_regularly)
         await self.hand_over()
 
     def answered(self, part: str, status: int) -> None:

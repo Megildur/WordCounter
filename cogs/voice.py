@@ -11,7 +11,7 @@ from collections import defaultdict
 import discord
 from discord.ext import commands, tasks
 
-from cogs.utils import resilience
+from cogs.utils import background, resilience
 from cogs.utils.components import place_of
 from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, pieces
 
@@ -40,7 +40,8 @@ class VoiceTime(commands.Cog):
         self.checkpoint.start()
 
     async def cog_unload(self) -> None:
-        self.checkpoint.cancel()
+        # The checkpoint cut off mid-run ends first, so the stretches it was settling are in the ledger when they are all closed and queued here.
+        await background.cancel_loop(self.checkpoint)
         await self._save(self.ledger.close_all(time.time()))
 
     def forget(self, target_id: int) -> None:

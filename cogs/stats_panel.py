@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 import discord
 from discord.ext import commands, tasks
-from cogs.utils import cards, people, resilience
+from cogs.utils import background, cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -122,8 +122,8 @@ class StatsPanel(commands.Cog):
         self._mutated: set[int] = set()
         self.updates.start()
 
-    def cog_unload(self) -> None:
-        self.updates.cancel()
+    async def cog_unload(self) -> None:
+        await background.cancel_loop(self.updates)
 
     async def figures(self) -> Figures:
         count, complete = people.unique_users(self.bot)

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 
 import discord
 
+from cogs.utils import background
 from cogs.utils.components import BRAND_COLOR, code_span, create_v2_view
 from cogs.utils.rules import KeywordRule, ServerRules
 
@@ -45,6 +46,13 @@ class KeywordAlerts:
         task = asyncio.get_running_loop().create_task(self._run(message, wanted))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+
+    async def close(self, timeout: float = background.STOP_SECONDS) -> None:
+        """Cancels the alerts still running and waits up to `timeout` for them to end, so none reads the database after it closes."""
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await background.wait_ended(tasks, "keyword alert", timeout)
 
     def forget(self, guild_id: int | None = None) -> None:
         """Drops kept totals (for one server, or all), so the next milestone reads the database again. A reset or a deletion needs no call: `_total` sees the server's counts_version change."""

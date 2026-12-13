@@ -28,7 +28,7 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.analyze_chat import LiveCoverage
-from cogs.utils import cards, resilience
+from cogs.utils import background, cards, resilience
 from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
@@ -157,8 +157,10 @@ class Counter(commands.Cog):
         self.prune_daily.start()
 
     async def cog_unload(self) -> None:
-        self.prune_daily.cancel()
         self.bot.tree.remove_command(self.user_stats_menu.name, type=self.user_stats_menu.type)
+        # The prune and the alerts still running end before the database closes, so none asks it for a connection afterwards.
+        await background.cancel_loop(self.prune_daily)
+        await self.alerts.close()
 
     async def _send_user_stats(
         self, interaction: discord.Interaction, user: discord.Member, private: bool | None = None
