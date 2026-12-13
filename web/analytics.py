@@ -52,8 +52,8 @@ MEMBERS_UNKNOWN = "WordCounter couldn't get this server's member list from Disco
 _failure_logged: dict[str, float] = {}
 # How long an answer to "send this server's member list" is used. People who have left never come with it, so without this every view of a page that counts one would ask Discord again.
 MEMBER_LIST_AGAIN_SECONDS = 300.0
-# Server -> when its list was asked for, and the request.
-_member_lists: dict[int, tuple[float, asyncio.Task[Any]]] = {}
+# Server -> when its list was asked for, the server object it was asked for, and the request.
+_member_lists: dict[int, tuple[float, discord.Guild, asyncio.Task[Any]]] = {}
 
 
 def period(value: str | None) -> int:
@@ -176,23 +176,28 @@ def page(request: web.Request, template: str, days: int, path: str, **context: A
 
 
 async def ask_for_members(guild: discord.Guild) -> None:
-    """Has Discord send a server's whole member list, at most once in MEMBER_LIST_AGAIN_SECONDS while it succeeds, and waits MEMBER_LIST_SECONDS for it. A view that gives up leaves the request running: discord.py notes a request before sending it, so one cancelled in between would keep everyone who asks for that list later (like /analyze_chat) waiting for an answer that never comes."""
+    """Has Discord send a server's whole member list, at most once in MEMBER_LIST_AGAIN_SECONDS while it succeeds, and waits MEMBER_LIST_SECONDS for it. A view that gives up leaves the request running: discord.py notes a request before sending it, so one cancelled in between would keep everyone who asks for that list later (like /analyze_chat) waiting for an answer that never comes.
+
+    An answer counts only for the server object it was asked for. After a reconnect that starts a new session discord.py makes every server again with an empty member list, and ends the requests it had under way with whatever part of the list had come."""
     now = time.monotonic()
-    for guild_id, (asked, request) in list(_member_lists.items()):
+    for guild_id, (asked, _, request) in list(_member_lists.items()):
         if now - asked >= MEMBER_LIST_AGAIN_SECONDS:
             # Long sent by now, so stopping the wait is safe.
             request.cancel()
             del _member_lists[guild_id]
+    if guild.id in _member_lists and _member_lists[guild.id][1] is not guild:
+        # Not cancelled, for the reason above: it ends by itself.
+        del _member_lists[guild.id]
     if guild.id not in _member_lists:
         request = asyncio.ensure_future(guild.chunk())
 
         def forget_failure(done: asyncio.Task[Any]) -> None:
-            if (done.cancelled() or done.exception()) and _member_lists.get(guild.id, (0, None))[1] is done:
+            if (done.cancelled() or done.exception()) and _member_lists.get(guild.id, (0, None, None))[2] is done:
                 del _member_lists[guild.id]
 
         request.add_done_callback(forget_failure)
-        _member_lists[guild.id] = now, request
-    await asyncio.wait_for(asyncio.shield(_member_lists[guild.id][1]), MEMBER_LIST_SECONDS)
+        _member_lists[guild.id] = now, guild, request
+    await asyncio.wait_for(asyncio.shield(_member_lists[guild.id][2]), MEMBER_LIST_SECONDS)
 
 
 async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, user_ids: Iterable[int]) -> list[int]:
@@ -210,6 +215,10 @@ async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, u
         except (discord.DiscordException, *resilience.NETWORK_ERRORS) as error:
             log.warning("A server's member list couldn't be read for its analytics (%s)", type(error).__name__)
             raise TryAgain(text=MEMBERS_UNKNOWN) from error
+        if bot.get_guild(guild.id) is not guild:
+            # A new gateway session replaced the server while its list was coming, so what came may be a part of it. `guild.chunked` can't tell: it compares the list with Discord's own count, which can be off for good, and a page that waited for the two to match might never open.
+            log.warning("A server was loaded again while its member list was coming, so its analytics weren't shown")
+            raise TryAgain(text=MEMBERS_UNKNOWN)
     left_out = []
     for user_id in user_ids:
         member = guild.get_member(user_id)

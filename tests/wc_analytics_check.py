@@ -1000,6 +1000,54 @@ async def server_page_checks() -> None:
             world.guild.chunk.await_count == 1 and column_total(section(html, "an-messages")) == 13,
             "an incomplete member list is asked for before anyone's role is judged",
         )
+
+        # A reconnect that starts a new session: discord.py makes the server again, with the same ID and an empty member list, moments after the list was asked for.
+        def made_again():
+            new = Guild()
+            new.chunked = False
+            new._members.pop(44)
+            new.chunk = mock.AsyncMock(side_effect=lambda: new._members.update({44: person(44, roles=(301,))}))
+            return new
+
+        async def view():
+            """A view right after the last one, with what was kept of the member list still there."""
+            response = await client.get(path + "?days=7", headers=boss)
+            html = await response.text()
+            return response.status, column_total(section(html, "an-messages"))
+
+        before, world.guild = world.guild, made_again()
+        check(
+            page_module._member_lists[GID][1] is before and await view() == (200, 13),
+            "after a reconnect a member the server leaves out is still left out",
+        )
+        check(
+            world.guild.chunk.await_count == 1 and before.chunk.await_count == 1,
+            f"because the new server's list is asked for, not taken as already there ({world.guild.chunk.await_count})",
+        )
+        check(
+            await view() == (200, 13) and world.guild.chunk.await_count == 1,
+            "and only once, though the server's own count of members still doesn't match the list",
+        )
+
+        # The reconnect comes while the list is on its way: discord.py ends the request with the part that had come, which here is nothing.
+        cut_off, after = made_again(), made_again()
+
+        async def ended_by_reconnect():
+            world.guild = after
+            return []
+
+        cut_off.chunk = ended_by_reconnect
+        world.guild = cut_off
+        response = await client.get(path + "?days=7", headers=boss)
+        html = await response.text()
+        check(
+            response.status == 503 and "member list" in html and "1,0" not in html,
+            f"a list cut off by a reconnect is a 503, never a page that shows who was left out ({response.status})",
+        )
+        check(
+            await view() == (200, 13) and after.chunk.await_count == 1,
+            "and the next view asks for the whole list again",
+        )
         world.guild.chunked = True
 
         # Resets.
