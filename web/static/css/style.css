@@ -299,6 +299,8 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 
 .site-header__actions { display: none; align-items: center; gap: var(--s-3); }
 .site-header__mobile { display: flex; align-items: center; gap: var(--s-3); }
+/* The name, a signed-in person's picture and the menu button are a few pixels too wide together on the narrowest phones. */
+@media (max-width: 359px) { .site-header__bar { gap: var(--s-2); } }
 
 @media (min-width: 1024px) {
   .site-nav { display: flex; gap: var(--s-1); }
