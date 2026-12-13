@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+          # Downloaded packages are kept between runs, keyed on both pin files, so a run whose pins didn't change installs from the cache.
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install the pinned packages
         # Every package in requirements.txt has a Linux wheel for Python 3.14, so nothing is built from source.
