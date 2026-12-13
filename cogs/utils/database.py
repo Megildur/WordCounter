@@ -1,6 +1,6 @@
 """Every MySQL read and write WordCounter makes, as methods on `WordCounterDatabase` (`bot.db`).
 
-This file holds the schema, the counter upserts, tracking periods, resets and the analysis run tables that `/analyze_chat` checkpoints into. The swear jar and the owner data tools add their own methods through `SwearJarQueries` (swear_store.py) and `StoredDataQueries` (stored_data.py).
+This file holds the schema, the counter upserts, tracking periods, resets and the analysis run tables that `/analyze_chat` checkpoints into. The swear jar, the owner data tools and the analytics pages add their own methods through `SwearJarQueries` (swear_store.py), `StoredDataQueries` (stored_data.py) and `AnalyticsQueries` (analytics_store.py).
 
 The connection and `?` placeholder handling live in mysql.py.
 """
@@ -37,6 +37,14 @@ from cogs.utils.rules import (
     with_settings,
 )
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
+from cogs.utils.analytics_store import (
+    ANALYTICS_COUNT_TABLES,
+    ANALYTICS_SCHEMA,
+    AnalyticsQueries,
+    Event,
+    event_change,
+    member_hours_delete,
+)
 from cogs.utils.lookup import forget_global
 from cogs.utils.mysql import (
     BROKEN_CONNECTION,
@@ -97,6 +105,7 @@ COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
     "voice_users": (("guild_id", "user_id"), "seconds"),
     "voice_monthly": (("guild_id", "user_id", "channel_id", "year", "month"), "seconds"),
     **SWEAR_COUNT_TABLES,
+    **ANALYTICS_COUNT_TABLES,
 }
 
 # Each metric's (per-channel table, per-user table). A message adds to both, and a channel reset subtracts from the per-user one because it has no channel column.
@@ -298,6 +307,7 @@ SCHEMA = tuple(
         year INT NOT NULL, month INT NOT NULL, seconds BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, year, month),
         INDEX idx_voice_monthly_month (guild_id, year, month))""",
+        *ANALYTICS_SCHEMA,
     )
 )
 
@@ -320,6 +330,7 @@ COUNT_DATA_TABLES = (
     "voice_channels",
     "voice_users",
     "voice_monthly",
+    "hourly_counts",
 )
 # Voice time's own tables. A re-analysis keeps them (and the voice rows of daily_counts), since an analysis reads messages and can't count calls again.
 VOICE_TABLES = ("voice_channels", "voice_users", "voice_monthly")
@@ -357,6 +368,7 @@ TRACKING_TABLES = (
     *RULE_TABLES,
     "update_notice_seen",
     "server_banners",
+    "analytics_daily_guild",
 )
 # The most (server, member) pairs kept in memory as having seen the update note; the rest are read from update_notice_seen.
 MAX_NOTICE_SEEN = 20_000
@@ -555,7 +567,9 @@ def _user_totals(outcomes: Sequence[sql_batch.Outcome]) -> tuple[int, int, int, 
     return words, messages, attachments, emojis, outcomes[4].rows
 
 
-class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries, BannerQueries):
+class WordCounterDatabase(
+    SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries, BannerQueries, AnalyticsQueries
+):
     """The bot's database, available as `bot.db`.
 
     `self.db` is the open `Session` of the current task and exists only inside `async with self.db_session:`, which borrows a pool connection and commits when the block ends. Blocks of different tasks run side by side on their own connections. Public methods that read or write open their own block, so they can't be called from inside one: SessionPool refuses a second block in the same task.
@@ -1116,8 +1130,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         keywords: Mapping[str, int] | None,
         day: int | None = None,
         voice: int = 0,
+        hour: int | None = None,
     ) -> tuple[list[tuple[str, tuple[Any, ...], int]], tuple[int, ...], tuple[int, int, int, int]]:
-        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes. `voice` is seconds spent in a voice channel (cogs/voice.py), which go to the voice tables, voice_monthly and the daily counts. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
+        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes, and with `hour` too (0 to 23, in the same time zone) the message count goes to hourly_counts, which names the channel and never the member. `voice` is seconds spent in a voice channel (cogs/voice.py), which go to the voice tables, voice_monthly and the daily counts. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
         ids: dict[str, Any] = {
             "guild_id": guild_id,
             "user_id": user_id,
@@ -1142,6 +1157,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 ]
                 if day is not None:
                     changes.append(("daily_counts", _key_values("daily_counts", {**ids, "metric": metric}), delta))
+        if messages and day is not None and hour is not None:
+            changes.append(("hourly_counts", _key_values("hourly_counts", {**ids, "hour": hour}), messages))
         for keyword, delta in (keywords or {}).items():
             if delta:
                 keyword_ids = {**ids, "keyword": keyword}
@@ -1187,12 +1204,19 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         keywords: Mapping[str, int] | None = None,
         day: int | None = None,
         voice: int = 0,
+        hour: int | None = None,
     ) -> None:
         """Applies one message's effect (or a stretch of voice time) to every counter table in a single transaction, now. `queue_activity` takes the same values and writes them a moment later together with other messages'."""
         changes, month_key, monthly = self._plan_activity(
-            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice
+            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
         )
-        if not changes and not any(monthly):
+        if any(monthly):
+            changes.append((MONTHLY_TABLE, month_key, monthly))
+        await self._apply_now(changes)
+
+    async def _apply_now(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
+        """Writes changes to the counter tables in one transaction, after whatever was waiting."""
+        if not changes:
             return
         await self.ensure_connected()
         async with self._flush_lock:
@@ -1200,8 +1224,6 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             async with self.db_session:
                 for table, key, delta in changes:
                     await self._apply_change(self.db, table, key, delta)
-                if any(monthly):
-                    await self._apply_change(self.db, MONTHLY_TABLE, month_key, monthly)
                 await self.db.commit()
 
     async def queue_activity(
@@ -1219,28 +1241,26 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         keywords: Mapping[str, int] | None = None,
         day: int | None = None,
         voice: int = 0,
+        hour: int | None = None,
     ) -> None:
         """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away as before."""
-        if config.ACTIVITY_FLUSH_SECONDS <= 0:
-            await self.apply_activity(
-                guild_id,
-                user_id,
-                channel_id,
-                year,
-                month,
-                words=words,
-                messages=messages,
-                attachments=attachments,
-                emojis=emojis,
-                keywords=keywords,
-                day=day,
-                voice=voice,
-            )
-            return
         changes, month_key, monthly = self._plan_activity(
-            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice
+            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
         )
-        if not changes and not any(monthly):
+        if any(monthly):
+            changes.append((MONTHLY_TABLE, month_key, monthly))
+        await self._queue(changes)
+
+    async def count_events(self, events: Iterable[Event]) -> None:
+        """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count."""
+        await self._queue([event_change(event) for event in events])
+
+    async def _queue(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
+        """Puts changes to the counter tables with the waiting counts and makes sure they are written soon, or writes them now with ACTIVITY_FLUSH_SECONDS at 0."""
+        if config.ACTIVITY_FLUSH_SECONDS <= 0:
+            await self._apply_now(changes)
+            return
+        if not changes:
             return
         if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
             now = time.monotonic()
@@ -1253,8 +1273,6 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             return
         for table, key, delta in changes:
             self._activity.add((table, key), delta)
-        if any(monthly):
-            self._activity.add((MONTHLY_TABLE, month_key), monthly)
         if self._flusher is None or self._flusher.done():
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
@@ -1444,8 +1462,16 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 await self._apply_change(session, table, key, change)
 
     def forget_activity(self, target_id: int) -> int:
-        """Drops the waiting counts of a user, a server or a channel, for `/owner delete_data` and `/owner blacklist`: what is only in memory can't be reached by the database delete. Returns how many were dropped."""
-        return self._activity.forget(target_id)
+        """Drops the waiting counts of a user, a server or a channel, for `/owner delete_data` and `/owner blacklist`: what is only in memory can't be reached by the database delete. A member's waiting messages are part of hourly counts that don't name them, so those days of their channels are dropped too, as `member_hours_delete` does in the database. Returns how many were dropped."""
+        cells = {
+            (guild_id, channel_id, day)
+            for table, key in self._activity.ops
+            if table == "daily_counts"
+            for guild_id, user_id, channel_id, day, metric in [key]
+            if user_id == target_id and metric == "messages"
+        }
+        hours = self._activity.drop(lambda table, key: table == "hourly_counts" and key[:3] in cells) if cells else 0
+        return hours + self._activity.forget(target_id)
 
     async def _write_results(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
         """Adds analysis results, a `UserActivity` per user, to the counter tables, the daily ones included when it has them. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""
@@ -2195,11 +2221,11 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 or 0
             )
 
-    async def prune_daily(self, before_day: int, batch: int = 5000) -> int:
-        """Deletes daily counts older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""
+    async def prune_daily(self, before_day: int, batch: int = 5000, tables: Sequence[str] = DAILY_TABLES) -> int:
+        """Deletes the rows of `tables` (the daily counts, or analytics_store.ANALYTICS_TABLES) older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""
         await self.ensure_connected()
         removed = 0
-        for table in DAILY_TABLES:
+        for table in tables:
             while True:
                 async with self._flush_lock:
                     async with self.db_session:
@@ -2260,7 +2286,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self.note_counts_cleared(guild_id)
 
     async def allow_reanalysis(self, guild_id: int, user_id: int | None = None) -> None:
-        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again."""
+        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again. The hourly counts they were part of go with the rest, and no analysis fills those: they come from live messages only."""
         await self.ensure_connected()
         if user_id is None:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,)), _notice_reset(guild_id)]
@@ -2291,7 +2317,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if channel_id is None:
             scope = "guild_id = ?" + (" AND user_id = ?" if user_id is not None else "")
             params = (guild_id,) + ((user_id,) if user_id is not None else ())
-            statements: list[tuple[str, Sequence[Any]]] = [
+            statements: list[tuple[str, Sequence[Any]]] = [member_hours_delete(user_id, guild_id)] if user_id else []
+            statements += [
                 (
                     f"DELETE FROM `{table}` WHERE {scope}"
                     + (" AND metric <> 'voice'" if keep_voice and table == "daily_counts" else ""),
@@ -2299,6 +2326,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 )
                 for table in COUNT_DATA_TABLES
                 if not (keep_voice and table in VOICE_TABLES)
+                # hourly_counts has no member to match, so one member's reset is the statement above.
+                and not (user_id and table == "hourly_counts")
             ]
             statements.append(reset_stmt)
             statements.extend(extra_statements)
@@ -2328,6 +2357,14 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await planned.execute(f"DELETE FROM keyword_channel WHERE {scope}", params)
         await self._subtract("keyword_user", kw_removed, target=planned)
 
+        # Before daily_counts below, which is where a member's days are found.
+        await planned.execute(
+            *(
+                member_hours_delete(user_id, guild_id, channel_id)
+                if user_id
+                else (f"DELETE FROM hourly_counts WHERE {scope}", params)
+            )
+        )
         for table in ("monthly_user_stats", "monthly_user_keywords", "voice_monthly", *DAILY_TABLES):
             await planned.execute(f"DELETE FROM `{table}` WHERE {scope}", params)
 

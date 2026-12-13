@@ -7,7 +7,7 @@
 {% block og_image_alt %}WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Your stats in every server{% endblock %}
 {% block robots %}<meta name="robots" content="noindex">{% endblock %}
 
-{% set server_links = [("stats", "", "Your stats")] + ([("leaderboard", "/leaderboard", "Leaderboard"), ("members", "/members", "Members"), ("count", "/count", "Count lookup")] if can_manage else []) %}
+{% set server_links = [("stats", "", "Your stats")] + ([("leaderboard", "/leaderboard", "Leaderboard"), ("members", "/members", "Members"), ("count", "/count", "Count lookup"), ("analytics", "/analytics", "Analytics")] if can_manage else []) %}
 {% set settings_links = [("settings", "/settings", "Tracking & channels"), ("counted", "/rules/counted", "What's counted"), ("keywords", "/keywords", "Keywords"), ("who", "/rules/who", "Who & where"), ("voice", "/rules/voice", "Voice time"), ("display", "/rules/display", "Replies & display"), ("presets", "/presets", "Quick setups"), ("swearjar", "/swearjar", "Swear jar"), ("banner", "/banner", "Server banner"), ("resets", "/settings#resets", "Data & resets")] %}
 {% set current_label = (server_links + settings_links)|selectattr(0, "equalto", tab)|map(attribute=2)|first|default("Menu") %}
 

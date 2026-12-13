@@ -1,6 +1,6 @@
 """Shared website plumbing.
 
-The Jinja environment and its globals, `render` and `error_page`, the signed-in user lookup, the flash messages shown from a `?msg=` code, the security headers, and `site_middleware`, which every request passes through. Pages in `web/pages.py`, `web/dashboard.py` and `web/swearjar.py` build on it.
+The Jinja environment and its globals, `render` and `error_page`, the signed-in user lookup, the flash messages shown from a `?msg=` code, the security headers, and `site_middleware`, which every request passes through. Pages in `web/pages.py`, `web/dashboard.py`, `web/analytics.py` and `web/swearjar.py` build on it.
 """
 
 from __future__ import annotations
@@ -62,13 +62,15 @@ SECURITY_HEADERS = {
 if SECURE_COOKIES:
     SECURITY_HEADERS["Strict-Transport-Security"] = "max-age=31536000"
 
-# The one difference on a dashboard page that loaded (an HTML answer under /dashboard below 400): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, error pages included, keeps script-src 'none'.
+# The one difference on a dashboard page that loaded (an HTML answer under /dashboard below 400, except the analytics pages, which load no script): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, error pages included, keeps script-src 'none'.
 DASHBOARD_CSP = SECURITY_HEADERS["Content-Security-Policy"].replace("script-src 'none'", "script-src 'self'")
 # Python's mimetypes reads the Windows registry, which can call .js text/plain, and nosniff would then stop the browser running it.
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8"}
 
 # Pages that belong to a signed-in person, or start the login. They are never stored (so Back after signing out doesn't show them) and never indexed.
 PRIVATE_PATHS = ("/dashboard", "/login", "/callback", "/logout")
+# The X-Robots-Tag every answer on them carries, whatever its status.
+NO_ROBOTS = "noindex, nofollow"
 
 
 def _under(path: str, *folders: str) -> bool:
@@ -162,6 +164,10 @@ class Banned(web.HTTPForbidden):
 
 class Refused(web.HTTPForbidden):
     """Raised for a 403 that has nothing to do with a ban, such as a form sent from another site. Its text is shown to the person."""
+
+
+class TryAgain(web.HTTPServiceUnavailable):
+    """Raised for a 503 that a refresh in a moment can fix. Its text says what didn't answer and is shown to the person."""
 
 
 class Unavailable(Exception):
@@ -847,7 +853,10 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
 @web.middleware
 async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     if not origin_allowed(request):
-        return web.Response(status=403, text="Forbidden", headers={"Cache-Control": "no-store", **SECURITY_HEADERS})
+        refusal = web.Response(status=403, text="Forbidden", headers={"Cache-Control": "no-store", **SECURITY_HEADERS})
+        if is_private(request.path):
+            refusal.headers["X-Robots-Tag"] = NO_ROBOTS
+        return refusal
     if _old_address(request) and request.path != "/health":
         return web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}", **SECURITY_HEADERS})
     try:
@@ -858,6 +867,8 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         )
         response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
         response.headers["Cache-Control"] = "no-store"
+        if is_private(request.path):
+            response.headers["X-Robots-Tag"] = NO_ROBOTS
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
         return response
@@ -895,6 +906,11 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             503,
             "Try again in a moment",
             "WordCounter's database didn't answer, so we couldn't check your sign-in. You're still signed in: refresh the page in a moment.",
+        )
+        response.headers["Retry-After"] = "30"
+    except TryAgain as later:
+        response = error_page(
+            request, 503, "Try again in a moment", later.text or "That didn't load. Try refreshing the page."
         )
         response.headers["Retry-After"] = "30"
     except web.HTTPServiceUnavailable:
@@ -940,7 +956,8 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         and response.content_type == "text/html"
         and response.status < 400
     ):
-        response.headers["Content-Security-Policy"] = DASHBOARD_CSP
+        # A page that loads no script (the analytics pages) has set the stricter policy itself, and keeps it.
+        response.headers.setdefault("Content-Security-Policy", DASHBOARD_CSP)
     # A cookie for a session that has ended is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
         response.del_cookie(auth.SESSION_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")
@@ -950,7 +967,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     is_error = isinstance(response, web.Response) and response.status >= 400
     if private or (isinstance(response, web.Response) and response.status >= 500):
         response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        response.headers["X-Robots-Tag"] = NO_ROBOTS
     elif authenticated and not request.path.startswith("/static/"):
         response.headers.setdefault("Cache-Control", "no-store")
     if request.path.startswith("/static/"):

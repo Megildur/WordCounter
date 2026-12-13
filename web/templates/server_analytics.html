@@ -1,0 +1,114 @@
+{% extends "server_base.html" %}
+{% import "_analytics.html" as an %}
+{% block title %}Analytics for {{ guild.name }}, WordCounter{% endblock %}
+{% block meta_description %}Daily messages, words, voice time, busiest hours and commands in {{ guild.name }}.{% endblock %}
+{% block robots %}<meta name="robots" content="noindex, nofollow">{% endblock %}
+{# Nothing here is saved, so the page loads no script. #}
+{% block scripts %}{% endblock %}
+
+{% block server_content %}
+<div class="toolbar">
+  <h2 class="subhead display an-title">The last {{ days }} days</h2>
+  {{ an.period_links(periods) }}
+</div>
+<p class="an-lede">Totals per day in this server's time zone ({{ zone }}), today included. They show what the server counts now: channels, roles and members it leaves out aren't in them, and nobody is named.</p>
+
+{% if not tracking %}
+<div class="empty">
+  <p class="empty__title">Counting is off in this server.</p>
+  <p>Turn it on and choose the channels to count, and the charts fill in from then on.</p>
+  <a class="btn btn--primary" href="/dashboard/{{ guild.id }}/settings">Open tracking settings</a>
+</div>
+{% else %}
+{{ an.tiles(tiles, "Totals for the last " ~ days ~ " days") }}
+
+{% if nothing %}
+<div class="empty">
+  <p class="empty__title">Nothing was counted in these days.</p>
+  <p>The charts fill in as messages arrive in the channels this server counts. Pick a longer time frame to look further back.</p>
+</div>
+{% endif %}
+
+<section class="an-section" aria-labelledby="an-messages">
+  <h3 id="an-messages" class="display">Messages</h3>
+  {% if "messages" in on %}
+    {{ an.columns(messages_chart, "Messages each day", "No messages were counted in these days.") }}
+  {% else %}
+    <p class="form-hint">This server doesn't count messages, so there are no message totals or busiest hours to show. <a class="link" href="/dashboard/{{ guild.id }}/rules/counted">Change what's counted</a>.</p>
+  {% endif %}
+</section>
+
+{% if "words" in on %}
+<section class="an-section" aria-labelledby="an-words">
+  <h3 id="an-words" class="display">Words</h3>
+  {{ an.columns(words_chart, "Words each day", "No words were counted in these days.") }}
+</section>
+{% endif %}
+
+{% if "messages" in on or "words" in on %}
+<section class="an-section" aria-labelledby="an-channels">
+  <h3 id="an-channels" class="display">Top channels</h3>
+  <p class="form-hint">By {{ top_channels_by }}. A thread counts under its channel.</p>
+  {{ an.ranked(top_channels, "No channel has any in these days.") }}
+</section>
+{% endif %}
+
+{% if "messages" in on %}
+<section class="an-section" aria-labelledby="an-hours">
+  <h3 id="an-hours" class="display">Busiest hours</h3>
+  {% if not hours_read %}
+    {{ an.unread() }}
+  {% else %}
+    <p class="form-hint">{% if peak %}Most messages came between {{ peak }} ({{ zone }}). {% endif %}Hours are counted from new messages only, so past messages added by /analyze_chat aren't here. They don't record whose messages they were, so a day in a channel is left out when someone the server doesn't count wrote in it.</p>
+    {{ an.columns(hours_chart, "Messages by hour of the day", "No hours were counted in these days.", "Hour") }}
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="an-section" aria-labelledby="an-voice">
+  <h3 id="an-voice" class="display">Voice time</h3>
+  {% if "voice" in on %}
+    {{ an.columns(voice_chart, "Voice time each day", "Nobody spent time in a counted voice channel in these days.") }}
+    <h4>Top voice channels</h4>
+    {{ an.ranked(voice_channels, "No voice channel has any in these days.") }}
+  {% else %}
+    <p class="form-hint">Voice time is off. <a class="link" href="/dashboard/{{ guild.id }}/rules/voice">Turn it on</a> to see it here.</p>
+  {% endif %}
+</section>
+
+<section class="an-section" aria-labelledby="an-keywords">
+  <h3 id="an-keywords" class="display">Top keywords</h3>
+  {% if not keywords_on %}
+    <p class="form-hint">This server doesn't count keywords.</p>
+  {% elif not has_keywords %}
+    <p class="form-hint">No keywords are tracked. <a class="link" href="/dashboard/{{ guild.id }}/keywords">Add some</a> and they're counted from then on.</p>
+  {% elif top_keywords is none %}
+    {{ an.unread() }}
+  {% else %}
+    {{ an.ranked(top_keywords, "No tracked keyword was said in these days.") }}
+  {% endif %}
+</section>
+
+{% if "attachments" in on %}
+<section class="an-section" aria-labelledby="an-attachments">
+  <h3 id="an-attachments" class="display">Attachments</h3>
+  <p class="form-hint">Files, stickers and links together, as the server counts them.</p>
+  {{ an.columns(attachments_chart, "Attachments each day", "No attachments were counted in these days.") }}
+  <h4>By channel</h4>
+  {{ an.ranked(attachment_channels, "No channel has any in these days.") }}
+</section>
+{% endif %}
+{% endif %}
+
+<section class="an-section" aria-labelledby="an-commands">
+  <h3 id="an-commands" class="display">WordCounter's commands</h3>
+  {% if not commands_read %}
+    {{ an.unread() }}
+  {% else %}
+    {{ an.columns(commands_chart, "Commands used each day", "No commands were used in these days.") }}
+    {% if top_commands %}<h4>Most used</h4>{{ an.ranked(top_commands, "") }}{% endif %}
+  {% endif %}
+</section>
+
+<p class="form-hint an-section">Hours and command counts are kept for 90 days and began when this page was added. The other daily counts are kept for 120 days.</p>
+{% endblock %}

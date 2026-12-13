@@ -11,6 +11,7 @@ import time
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any
+from cogs.utils.analytics_store import member_hours_delete
 from cogs.utils.mysql import TABLE_OPTIONS
 
 BLACKLIST_TABLE = "blacklist"
@@ -385,7 +386,7 @@ class StoredDataQueries:
         return changed
 
     async def delete_by_id(self, target_id: int) -> Deleted:
-        """Deletes every row find_by_id would return, except the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS that only a user's id names, which stay whole (counted in `kept`). The blacklist table is not touched.
+        """Deletes every row find_by_id would return, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS that only a user's id names, which stay whole (counted in `kept`). The blacklist table is not touched.
 
         It holds the id's own lock (a server's is the one its read-then-write blocks take) and then `_flush_lock`, so no write to the counter tables runs meanwhile, and the id's waiting counts are dropped under it before the delete, so none of them land after it.
         """
@@ -423,6 +424,11 @@ class StoredDataQueries:
                         hit_names.append(name)
                     if name in KEPT_ROWS and int(row[1] or 0) > int(row[0] or 0):
                         deleted.kept[name] = int(row[1]) - int(row[0] or 0)
+                if "daily_counts" in hit_names and "hourly_counts" in id_columns:
+                    # The hourly counts name no member, so the days of the channels this one wrote in go, found through the daily counts deleted next.
+                    hours = await self.db.execute(*member_hours_delete(target_id))
+                    if hours.rowcount and hours.rowcount > 0:
+                        deleted.removed["hourly_counts"] = hours.rowcount
                 if hit_names:
                     del_outcomes = await self.db.run_many(
                         [
@@ -432,7 +438,7 @@ class StoredDataQueries:
                     )
                     for name, outcome in zip(hit_names, del_outcomes):
                         if outcome.rowcount and outcome.rowcount > 0:
-                            deleted.removed[name] = outcome.rowcount
+                            deleted.removed[name] = deleted.removed.get(name, 0) + outcome.rowcount
                 # After the deletes, so a server's own run is gone and not rewritten. An interrupted run isn't running in memory for `AnalyzeChat.forget` to clean, and a resume reads its members back from this row.
                 for entry in ID_LISTS:
                     if entry.table in id_columns:

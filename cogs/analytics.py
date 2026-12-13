@@ -1,0 +1,92 @@
+"""Counts for the website's analytics pages that no other table has: how often each command is used, which days servers add or remove WordCounter, and how the website answers.
+
+Each is a daily total (cogs/utils/analytics_store.py) and goes to `bot.db.count_events`, which writes it with the waiting message counts. A command counts once for its server, on the day in that server's time zone, and once in the whole bot's totals, which name no server. Nothing here sees who used a command, who visited a page, or any address. The website's answers arrive many at a time, so they are added up in memory and handed over once a minute, before the owner's page is shown and when the module unloads.
+
+Messages per hour, the fourth thing the pages need, are counted by cogs/counter.py with the message itself.
+"""
+
+from __future__ import annotations
+from typing import Any
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from cogs.utils import resilience
+from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
+from cogs.utils.rules import day_number
+
+
+def command_name(command: Any) -> str | None:
+    """The command as people use it: "/stats user" for a slash command, "User Stats" for a right-click menu. None for /owner, whose use says nothing about the servers."""
+    name = getattr(command, "qualified_name", None) or getattr(command, "name", None)
+    if not name:
+        return None
+    if isinstance(command, app_commands.ContextMenu):
+        return name
+    return None if name.split()[0] == "owner" else f"/{name}"
+
+
+class Analytics(commands.Cog):
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        # The website's answers not handed over yet: (UTC day, "<part of the site> <2xx to 5xx>") -> how many.
+        self.answers: dict[tuple[int, str], int] = {}
+
+    async def cog_load(self) -> None:
+        self.hand_over_regularly.start()
+
+    async def cog_unload(self) -> None:
+        self.hand_over_regularly.cancel()
+        await self.hand_over()
+
+    def answered(self, part: str, status: int) -> None:
+        """Counts one answer of the website, by the part of the site it came from and the kind of status."""
+        key = day_number(discord.utils.utcnow()), f"{part} {status // 100}xx"
+        self.answers[key] = self.answers.get(key, 0) + 1
+
+    async def hand_over(self) -> None:
+        """Gives the website's answers counted so far to the database's waiting counts. They are put back when it doesn't take them."""
+        answers, self.answers = self.answers, {}
+        try:
+            await self.bot.db.count_events([(None, day, WEB, item, count) for (day, item), count in answers.items()])
+        except BaseException:
+            for key, count in answers.items():
+                self.answers[key] = self.answers.get(key, 0) + count
+            raise
+
+    @tasks.loop(minutes=1)
+    @resilience.keep_running
+    async def hand_over_regularly(self) -> None:
+        await self.hand_over()
+
+    @commands.Cog.listener()
+    async def on_app_command_completion(self, interaction: discord.Interaction, command: Any) -> None:
+        name = command_name(command)
+        if name is None:
+            return
+        now = discord.utils.utcnow()
+        events = [(None, day_number(now), COMMAND, name, 1)]
+        guild_id = interaction.guild_id
+        if guild_id and self.bot.get_guild(guild_id) is not None:
+            try:
+                offset = (await self.bot.db.get_rules(guild_id)).settings.utc_offset
+            except Exception as error:
+                # The rules couldn't be read, so the day is the UTC one: off by a day at most, near midnight.
+                if not resilience.is_transient_error(error):
+                    raise
+                offset = 0
+            events.append((guild_id, day_number(now, offset), COMMAND, name, 1))
+        await self.bot.db.count_events(events)
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self.bot.db.count_events([(None, day_number(discord.utils.utcnow()), GUILD_JOIN, "", 1)])
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        await self.bot.db.count_events([(None, day_number(discord.utils.utcnow()), GUILD_LEAVE, "", 1)])
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Analytics(bot))

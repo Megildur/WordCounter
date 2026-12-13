@@ -1,0 +1,228 @@
+"""The database side of the analytics pages (web/analytics.py), mixed into WordCounterDatabase: three small tables of daily totals, and the reads that add up what the other tables already hold.
+
+Most of what the pages show comes from `daily_counts` and `daily_keywords`, which every counted message and stretch of voice time already adds to. Only what nothing else records has a table here, and no row names a person:
+- `analytics_daily_guild`: how often each command was used in a server, per day.
+- `analytics_daily_global`: the same for the whole bot, with the servers that added it or that it left, and the website's answers by part of the site and kind of status. It names no server.
+- `hourly_counts`: messages counted per channel, day and hour, for the busiest hours.
+
+They are written with the waiting counts (`WordCounterDatabase.queue_activity` and `count_events`), so they share everything those do: a save that is cancelled or finds the database gone keeps them for the next one, a row the database refuses is dropped and logged without holding up the rest, and a reset or deletion never runs at the same time as a save. Rows are kept ANALYTICS_KEEP_DAYS.
+
+Public methods open their own database block, so don't call them from inside one.
+"""
+
+from __future__ import annotations
+from collections.abc import Collection, Sequence
+from typing import Any
+
+from cogs.utils.lookup import SHARING_SERVERS
+
+# How many days the tables here are kept, as the Privacy Policy says, and the longest time frame the pages offer.
+ANALYTICS_KEEP_DAYS = 90
+# What a row of the two event tables counts.
+COMMAND = "command"
+GUILD_JOIN = "guild_join"
+GUILD_LEAVE = "guild_leave"
+WEB = "web"
+# The width of the `item` columns.
+ITEM_LIMIT = 100
+
+ANALYTICS_SCHEMA = (
+    # Commands used in a server per day (day is YYYYMMDD in the server's time zone). `item` is the command as people type it.
+    """CREATE TABLE IF NOT EXISTS analytics_daily_guild (
+        guild_id BIGINT NOT NULL, day INT NOT NULL, metric VARCHAR(16) NOT NULL, item VARCHAR(100) NOT NULL,
+        count BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, day, metric, item),
+        INDEX idx_analytics_daily_guild_day (day))""",
+    # The whole bot's totals per UTC day: commands, servers joined and left, website answers. No server or person is named.
+    """CREATE TABLE IF NOT EXISTS analytics_daily_global (
+        day INT NOT NULL, metric VARCHAR(16) NOT NULL, item VARCHAR(100) NOT NULL, count BIGINT NOT NULL,
+        PRIMARY KEY (day, metric, item))""",
+    # Messages counted per channel and hour (day and hour in the server's time zone), never whose.
+    """CREATE TABLE IF NOT EXISTS hourly_counts (
+        guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, day INT NOT NULL, hour TINYINT NOT NULL, count BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, channel_id, day, hour),
+        INDEX idx_hourly_counts_day (day))""",
+)
+ANALYTICS_TABLES = ("analytics_daily_guild", "analytics_daily_global", "hourly_counts")
+# Same shape as COUNT_TABLES in database.py, which includes these so the waiting counts write them like the others.
+ANALYTICS_COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
+    "analytics_daily_guild": (("guild_id", "day", "metric", "item"), "count"),
+    "analytics_daily_global": (("day", "metric", "item"), "count"),
+    "hourly_counts": (("guild_id", "channel_id", "day", "hour"), "count"),
+}
+
+# One event to count: (server, or None for the whole bot's totals; day as YYYYMMDD; metric; item; how many).
+Event = tuple[int | None, int, str, str, int]
+
+
+def event_change(event: Event) -> tuple[str, tuple[Any, ...], int]:
+    """The waiting change (table, key values, amount) that counts one event."""
+    guild_id, day, metric, item, amount = event
+    if guild_id is None:
+        return "analytics_daily_global", (day, metric, item[:ITEM_LIMIT]), amount
+    return "analytics_daily_guild", (guild_id, day, metric, item[:ITEM_LIMIT]), amount
+
+
+def member_hours_delete(
+    user_id: int, guild_id: int | None = None, channel_id: int | None = None
+) -> tuple[str, tuple[Any, ...]]:
+    """The statement that deletes every hourly count a member's messages may be part of, in one server or channel or everywhere. The hours name nobody, so the whole day of each channel the member wrote in goes. It finds those days in daily_counts, so it has to run before the member's rows there are deleted."""
+    scope = [(column, value) for column, value in (("guild_id", guild_id), ("channel_id", channel_id)) if value]
+    where = "".join(f"hourly_counts.{column} = ? AND " for column, _ in scope)
+    return (
+        f"DELETE FROM hourly_counts WHERE {where}EXISTS (SELECT 1 FROM daily_counts WHERE daily_counts.guild_id = hourly_counts.guild_id "
+        "AND daily_counts.channel_id = hourly_counts.channel_id AND daily_counts.day = hourly_counts.day "
+        "AND daily_counts.user_id = ? AND daily_counts.metric = 'messages')",
+        (*(value for _, value in scope), user_id),
+    )
+
+
+def _marks(values: Collection[Any]) -> str:
+    return ", ".join("?" * len(values))
+
+
+# What the owner's page counts servers by, as (key, the statement's FROM and WHERE). Each is asked as COUNT(DISTINCT guild_id) over the servers WordCounter is in now.
+ADOPTION: tuple[tuple[str, str], ...] = (
+    ("tracking", "channels WHERE 1 = 1"),
+    (
+        "messages_off",
+        "guild_settings WHERE name = 'track_messages' AND value = '0' AND guild_id IN (SELECT guild_id FROM channels)",
+    ),
+    ("keywords", "keyword WHERE 1 = 1"),
+    ("alerts", "keyword WHERE alert_mode <> 'off'"),
+    ("voice", "guild_settings WHERE name = 'track_voice' AND value = '1'"),
+    ("banner", "server_banners WHERE enabled = 1"),
+    ("history", "analyzed_users WHERE 1 = 1"),
+    ("jar", "jar_settings WHERE enabled = 1"),
+)
+
+
+class AnalyticsQueries:
+    async def _analytics_rows(self, sql: str, params: Sequence[Any]) -> list[tuple[Any, ...]]:
+        await self.ensure_connected()
+        async with self.db_session:
+            cursor = await self.db.execute(sql, tuple(params))
+            return [tuple(row) for row in await cursor.fetchall()]
+
+    def waiting_counts(self) -> int:
+        """How many changes are in memory, not written yet."""
+        return self._activity.count
+
+    async def analytics_members(self, guild_id: int, first: int, last: int) -> list[int]:
+        """Everyone with daily counts or keyword counts in a server for the days from `first` to `last` (YYYYMMDD), so the caller can work out whom to leave out. The waiting counts are written first, so the reads after this one have every message counted so far."""
+        await self.ensure_connected()
+        await self.flush_activity()
+        rows = await self._analytics_rows(
+            "SELECT DISTINCT user_id FROM daily_counts WHERE guild_id = ? AND day BETWEEN ? AND ? UNION SELECT DISTINCT user_id FROM daily_keywords WHERE guild_id = ? AND day BETWEEN ? AND ?",
+            (guild_id, first, last) * 2,
+        )
+        return [int(user_id) for (user_id,) in rows]
+
+    async def analytics_activity(
+        self, guild_id: int, first: int, last: int, left_out: Collection[int] = ()
+    ) -> list[tuple[int, int, str, int]]:
+        """One server's counts as (day, channel, metric, total) without the members in `left_out`."""
+        skip = f" AND user_id NOT IN ({_marks(left_out)})" if left_out else ""
+        rows = await self._analytics_rows(
+            f"SELECT day, channel_id, metric, SUM(count) FROM daily_counts WHERE guild_id = ? AND day BETWEEN ? AND ?{skip} GROUP BY day, channel_id, metric",
+            (guild_id, first, last, *left_out),
+        )
+        return [(int(day), int(channel), str(metric), int(total)) for day, channel, metric, total in rows]
+
+    async def analytics_keywords(
+        self,
+        guild_id: int,
+        first: int,
+        last: int,
+        everyone: Collection[str],
+        picky: Collection[str],
+        left_out: Collection[int] = (),
+    ) -> list[tuple[str, int, int | None, int]]:
+        """Keyword totals as (keyword, channel, member, total) without the members in `left_out`: the keywords in `everyone` count all members alike, so their member is None and the database adds them up, and the ones in `picky` have a rule about whose messages count, so they come one row per member for the caller to check."""
+        await self.ensure_connected()
+        skip = f" AND user_id NOT IN ({_marks(left_out)})" if left_out else ""
+        statements = [
+            (
+                f"SELECT keyword, channel_id, {member}, SUM(count) FROM daily_keywords WHERE guild_id = ? AND day BETWEEN ? AND ? AND keyword IN ({_marks(names)}){skip} GROUP BY keyword, channel_id{grouped}",
+                (guild_id, first, last, *names, *left_out),
+            )
+            for names, member, grouped in ((everyone, "NULL", ""), (picky, "user_id", ", user_id"))
+            if names
+        ]
+        if not statements:
+            return []
+        async with self.db_session:
+            outcomes = await self.db.run_many(statements)
+        return [
+            (str(keyword), int(channel), None if member is None else int(member), int(total))
+            for outcome in outcomes
+            for keyword, channel, member, total in outcome.rows
+        ]
+
+    async def analytics_hours(
+        self, guild_id: int, first: int, last: int, left_out: Collection[int] = ()
+    ) -> list[tuple[int, int, int]]:
+        """Messages as (channel, hour, total). The hours don't say whose messages they are, so every day of a channel that a member in `left_out` has counts for is left out whole."""
+        skip, params = "", ()
+        if left_out:
+            skip = (
+                " AND NOT EXISTS (SELECT 1 FROM daily_counts WHERE daily_counts.guild_id = hourly_counts.guild_id AND daily_counts.channel_id = hourly_counts.channel_id "
+                f"AND daily_counts.day = hourly_counts.day AND daily_counts.metric = 'messages' AND daily_counts.user_id IN ({_marks(left_out)}))"
+            )
+            params = tuple(left_out)
+        rows = await self._analytics_rows(
+            f"SELECT channel_id, hour, SUM(count) FROM hourly_counts WHERE guild_id = ? AND day BETWEEN ? AND ?{skip} GROUP BY channel_id, hour",
+            (guild_id, first, last, *params),
+        )
+        return [(int(channel), int(hour), int(total)) for channel, hour, total in rows]
+
+    async def analytics_commands(self, guild_id: int, first: int, last: int) -> list[tuple[int, str, int]]:
+        """Commands used in a server, as (day, command, times)."""
+        rows = await self._analytics_rows(
+            "SELECT day, item, SUM(count) FROM analytics_daily_guild WHERE guild_id = ? AND metric = ? AND day BETWEEN ? AND ? GROUP BY day, item",
+            (guild_id, COMMAND, first, last),
+        )
+        return [(int(day), str(item), int(total)) for day, item, total in rows]
+
+    async def analytics_global(self, first: int, last: int) -> list[tuple[int, str, str, int]]:
+        """The whole bot's totals, as (day, metric, item, count). The waiting counts are written first."""
+        await self.ensure_connected()
+        await self.flush_activity()
+        rows = await self._analytics_rows(
+            "SELECT day, metric, item, SUM(count) FROM analytics_daily_global WHERE day BETWEEN ? AND ? GROUP BY day, metric, item",
+            (first, last),
+        )
+        return [(int(day), str(metric), str(item), int(total)) for day, metric, item, total in rows]
+
+    async def analytics_totals(self, first: int, last: int) -> list[tuple[int, str, int]]:
+        """Messages, words and voice seconds per day, added up over every server that shares its numbers (`contribute_global`), as (day, metric, total)."""
+        rows = await self._analytics_rows(
+            f"SELECT day, metric, SUM(count) FROM daily_counts WHERE day BETWEEN ? AND ? AND metric IN ('messages', 'words', 'voice') AND {SHARING_SERVERS} GROUP BY day, metric",
+            (first, last),
+        )
+        return [(int(day), str(metric), int(total)) for day, metric, total in rows]
+
+    async def analytics_adoption(self, guild_ids: Collection[int]) -> dict[str, int]:
+        """How many of these servers use each part of WordCounter (ADOPTION), in one round trip for all of them."""
+        if not guild_ids:
+            return {key: 0 for key, _ in ADOPTION}
+        await self.ensure_connected()
+        marks, ids = _marks(guild_ids), tuple(guild_ids)
+        async with self.db_session:
+            outcomes = await self.db.run_many(
+                [
+                    (f"SELECT COUNT(DISTINCT guild_id) FROM {source} AND guild_id IN ({marks})", ids)
+                    for _, source in ADOPTION
+                ]
+            )
+        return {key: int(outcome.rows[0][0] or 0) for (key, _), outcome in zip(ADOPTION, outcomes)}
+
+    async def analytics_tables(self) -> list[tuple[str, int]]:
+        """Every table with the database's own estimate of its rows, biggest first."""
+        rows = await self._analytics_rows(
+            "SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()", ()
+        )
+        return sorted(
+            ((name.decode() if isinstance(name, bytes) else str(name), int(count or 0)) for name, count in rows),
+            key=lambda row: (-row[1], row[0]),
+        )

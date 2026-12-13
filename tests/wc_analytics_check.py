@@ -1,0 +1,1146 @@
+r"""The analytics pages and the daily totals behind them: what is counted (messages per hour, commands, servers joined and left, the website's answers), how it is saved (a cancelled save and an outage keep the counts, a refused row is dropped alone), what resets, deletions and the 90-day pruning remove, what a server's page leaves out (metrics turned off, channels that aren't counted, members, roles and bots the server leaves out, banned accounts), who may open each page, and the headers and the 503 every answer carries. The app, its middleware and the real database methods run, on SQLite.
+
+Run from the WordCounter repo root:
+    .venv\Scripts\python.exe tests\wc_analytics_check.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import sys
+import types
+from datetime import UTC, datetime, timedelta
+from unittest import mock
+
+import aiohttp
+import discord
+from aiohttp.test_utils import TestClient, TestServer
+from discord import app_commands
+from asyncmy import errors as mysql_errors
+
+sys.path.insert(0, os.path.abspath("."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+os.environ.setdefault("API_TOKEN", "test-bot-token")
+
+import web as wc_web  # noqa: E402
+from cogs import analytics as cog_module  # noqa: E402
+from cogs import counter  # noqa: E402
+from cogs.utils import analytics_store as A  # noqa: E402
+from cogs.utils import database as D  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+from cogs.utils import swear_store  # noqa: E402
+from fake_mysql import translate  # noqa: E402
+from web import analytics as page_module  # noqa: E402
+from web import auth, core, dashboard  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
+
+FAILS = []
+GID, OTHER = 1, 2
+NOW = discord.utils.utcnow()
+TODAY = R.day_number(NOW)
+OWNER = 99
+DOWN = mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
+STRICT = "script-src 'none'"
+
+
+def check(cond, msg: str) -> None:
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def day(back: int) -> int:
+    return R.day_number(NOW - timedelta(days=back))
+
+
+def rows(conn, table: str, where: str = "1 = 1", params=()) -> list[tuple]:
+    return [tuple(row) for row in conn.execute(f"SELECT * FROM {table} WHERE {where} ORDER BY 1, 2, 3, 4", params)]
+
+
+def hours(conn, where: str = "1 = 1") -> dict[tuple, int]:
+    return {tuple(row[:4]): row[4] for row in rows(conn, "hourly_counts", where)}
+
+
+def fresh():
+    """A database with the swear jar's tables too, since the owner's page counts servers that use the jar."""
+    db, conn = make_db()
+    for statement in swear_store.JAR_SCHEMA:
+        plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, ""))
+        conn.execute(translate(plain))
+    return db, conn
+
+
+async def say(db, user, channel, *, back=0, hour=12, guild=GID, n=1, words=0, **more):
+    """Counts `n` messages the way the live counter queues them."""
+    when = NOW - timedelta(days=back)
+    await db.queue_activity(
+        guild, user, channel, when.year, when.month, words=words, messages=n, day=day(back), hour=hour, **more
+    )
+
+
+async def settle(db):
+    """Writes what is waiting and ends the task that would do it later."""
+    await db.flush_activity()
+    if db._flusher is not None:
+        db._flusher.cancel()
+        await asyncio.gather(db._flusher, return_exceptions=True)
+
+
+# ---- Counting and saving ----
+
+
+async def counting_checks() -> None:
+    moment = datetime(2026, 12, 13, 23, 40, tzinfo=UTC)
+    check(
+        [R.hour_number(moment, offset) for offset in (0, 60, -60, 330, -570)] == [23, 0, 22, 5, 14],
+        "an hour is worked out in the server's time zone, half-hour zones and midnight included",
+    )
+    changes, _, _ = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 12, 3, 2, 0, 0, None, 20261213, 0, 23)
+    check(("hourly_counts", (1, 5, 20261213, 23), 2) in changes, "a message goes to its channel's hour")
+    check(
+        not any(7 in key for table, key, _ in changes if table == "hourly_counts"),
+        "the hourly row doesn't hold the member's ID",
+    )
+    voice_only, _, _ = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 12, 0, 0, 0, 0, None, 20261213, 60, 23)
+    check(not [c for c in voice_only if c[0] == "hourly_counts"], "voice time and edits add no hourly count")
+
+    db, conn = fresh()
+    await say(db, 7, 5, n=3, hour=9)
+    await say(db, 8, 5, n=-1, hour=9)
+    await settle(db)
+    check(hours(conn) == {(1, 5, TODAY, 9): 2}, f"a deleted message comes off its hour ({hours(conn)})")
+    await say(db, 8, 5, n=-5, hour=9)
+    await settle(db)
+    check(hours(conn) == {}, "an hour that reaches zero is removed and never goes below it")
+
+    # The live counter passes the hour of the message, in the server's zone.
+    bot = types.SimpleNamespace(db=types.SimpleNamespace(queue_activity=mock.AsyncMock()))
+    message = types.SimpleNamespace(
+        guild=types.SimpleNamespace(id=1), author=types.SimpleNamespace(id=7), created_at=moment
+    )
+    await counter.Counter._apply(
+        types.SimpleNamespace(bot=bot),
+        message,
+        R.ServerRules(R.GuildRules(utc_offset=60)),
+        5,
+        messages=1,
+    )
+    sent = bot.db.queue_activity.await_args.kwargs
+    check(sent["hour"] == 0 and sent["day"] == 20261214, f"the live counter counts day and hour in one zone ({sent})")
+
+    for table in A.ANALYTICS_TABLES:
+        statement = next(s for s in D.SCHEMA if f"CREATE TABLE IF NOT EXISTS {table} (" in s)
+        names = set(re.findall(r"(\w+) (?:BIGINT|INT|TINYINT|VARCHAR)", statement))
+        check(
+            not names & {"user_id", "author_id", "member_id", "ip", "address", "path", "content", "name"},
+            f"{table} has no column for a person, an address or a text ({sorted(names)})",
+        )
+    check(
+        "guild_id" not in next(s for s in D.SCHEMA if "analytics_daily_global (" in s),
+        "the whole bot's totals name no server",
+    )
+
+
+class Connection:
+    connected = True
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def rollback(self):
+        self.conn.rollback()
+
+    def close(self):
+        self.connected = False
+
+
+class TroubledSession(SqliteSession):
+    """A session whose statements can fail as MySQL's would: `fail(sql, args)` returns the error to raise, or None."""
+
+    def __init__(self, conn, fail):
+        super().__init__(conn)
+        self.connection = Connection(conn)
+        self.fail = fail
+
+    async def execute(self, sql, args=()):
+        error = self.fail(sql, args)
+        if error is not None:
+            raise error
+        return await super().execute(sql, args)
+
+    async def run_many(self, statements):
+        out = []
+        for sql, args in statements:
+            many = re.match(r"(?s)(.*VALUES )\(", sql)
+            width = sql.count("?")
+            # sql_batch folds an executemany into one statement with the values of every row.
+            check_width = many is not None and width and len(args) > width
+            for start in range(0, len(args), width) if check_width else (0,):
+                out.append(await self.execute(sql, args[start : start + width] if check_width else args))
+        return out
+
+
+async def saving_checks() -> None:
+    events = [(GID, TODAY, A.COMMAND, "/count", 2), (None, TODAY, A.COMMAND, "/count", 2)]
+
+    async def waiting():
+        db, conn = fresh()
+        await db.count_events(events)
+        await say(db, 7, 5, n=4, hour=3)
+        if db._flusher is not None:
+            db._flusher.cancel()
+        return db, conn
+
+    for what, error in (
+        ("a save cancelled by a shutdown", asyncio.CancelledError()),
+        ("an outage", mysql_errors.OperationalError(2013, "Lost connection")),
+    ):
+        db, conn = await waiting()
+        before = db.waiting_counts()
+        try:
+            await db.flush_into(TroubledSession(conn, lambda sql, args, error=error: error))
+        except BaseException as raised:
+            check(raised is error, f"{what} is raised to the caller")
+        check(
+            db.waiting_counts() == before and not rows(conn, "analytics_daily_guild"),
+            f"{what} keeps every count waiting",
+        )
+        await db.flush_into(TroubledSession(conn, lambda sql, args: None))
+        check(
+            rows(conn, "analytics_daily_guild") == [(GID, TODAY, A.COMMAND, "/count", 2)]
+            and rows(conn, "analytics_daily_global") == [(TODAY, A.COMMAND, "/count", 2)]
+            and hours(conn) == {(GID, 5, TODAY, 3): 4}
+            and db.waiting_counts() == 0,
+            f"after {what}, the next save writes each count once",
+        )
+
+    db, conn = await waiting()
+    refuse = lambda sql, args: (
+        mysql_errors.DataError(1406, "Data too long for column 'item'") if "analytics_daily_guild" in sql else None
+    )
+    with mock.patch.object(D.log, "warning") as warned:
+        await db.flush_into(TroubledSession(conn, refuse))
+    check(
+        db.waiting_counts() == 0
+        and hours(conn) == {(GID, 5, TODAY, 3): 4}
+        and rows(conn, "analytics_daily_global") == [(TODAY, A.COMMAND, "/count", 2)],
+        "a row the database refuses is dropped alone, so it can't hold up the next saves",
+    )
+    logged = [str(call.args) for call in warned.call_args_list]
+    check(
+        len(logged) == 1 and "analytics_daily_guild" in logged[0] and "/count" not in logged[0],
+        f"the dropped row is logged once, without what was in it ({logged})",
+    )
+
+    # A deletion waits for a save under way, and nothing lands after it.
+    db, conn = await waiting()
+    gate, entered = asyncio.Event(), asyncio.Event()
+    real = db.flush_into
+
+    async def slow(session):
+        entered.set()
+        await gate.wait()
+        await real(TroubledSession(conn, lambda sql, args: None))
+
+    db.flush_into = slow
+    saving = asyncio.create_task(db.flush_activity())
+    await entered.wait()
+    deleting = asyncio.create_task(db.delete_by_id(GID))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    check(not deleting.done(), "a server's deletion waits for the save that is under way")
+    gate.set()
+    await saving
+    await deleting
+    check(
+        not rows(conn, "analytics_daily_guild") and not hours(conn) and db.waiting_counts() == 0,
+        "after it, none of the server's rows are left and none come back",
+    )
+    check(rows(conn, "analytics_daily_global") != [], "the whole bot's totals, which name no server, stay")
+
+
+# ---- Resets, deletions and pruning ----
+
+
+async def seeded():
+    """Member 7 wrote in channel 5 today and yesterday, member 8 in 5 today and in 6 two days ago."""
+    db, conn = fresh()
+    await say(db, 7, 5, n=2, hour=9, words=4)
+    await say(db, 7, 5, n=1, hour=10, back=1)
+    await say(db, 8, 5, n=3, hour=11)
+    await say(db, 8, 6, n=4, hour=12, back=2)
+    await say(db, 7, 5, n=5, hour=13, guild=OTHER)
+    await db.count_events([(GID, TODAY, A.COMMAND, "/count", 1), (OTHER, TODAY, A.COMMAND, "/count", 1)])
+    await settle(db)
+    return db, conn
+
+
+async def deletion_checks() -> None:
+    left = {(GID, 6, day(2), 12): 4}
+    other = {(OTHER, 5, TODAY, 13): 5}
+
+    db, conn = await seeded()
+    await db.reset_counts(GID, user_id=7)
+    check(
+        hours(conn) == {**left, **other},
+        f"a member's reset removes every hour of the days and channels they wrote in, and nothing else ({hours(conn)})",
+    )
+    db, conn = await seeded()
+    await db.reset_counts(GID, channel_id=5)
+    check(hours(conn) == {**left, **other}, "a channel's reset removes its hours")
+    db, conn = await seeded()
+    await db.reset_counts(GID, user_id=7, channel_id=6)
+    check(len(hours(conn)) == 5, "a member's reset in a channel they never wrote in changes no hours")
+    db, conn = await seeded()
+    await db.reset_counts(GID, user_id=8, channel_id=6)
+    check((GID, 6, day(2), 12) not in hours(conn) and len(hours(conn)) == 4, "one in a channel they did removes it")
+    db, conn = await seeded()
+    await db.reset_counts(GID)
+    check(
+        hours(conn) == other and len(rows(conn, "analytics_daily_guild")) == 2,
+        "a server's counts reset removes its hours and keeps its command counts",
+    )
+    db, conn = await seeded()
+    await db.allow_reanalysis(GID, 7)
+    check(hours(conn) == {**left, **other}, "a re-analysis removes the hours of the counts it clears")
+    db, conn = await seeded()
+    await db.reset_entire_server(GID, counts=True, jar=False)
+    check(
+        hours(conn) == other and [row[0] for row in rows(conn, "analytics_daily_guild")] == [OTHER],
+        "a reset of everything removes the command counts too, and no other server's",
+    )
+
+    db, conn = await seeded()
+    deleted = await db.delete_by_id(7)
+    check(hours(conn) == left, f"deleting a person removes the hours they are part of, in every server ({hours(conn)})")
+    check(deleted.removed.get("hourly_counts") == 4, f"and says how many rows that was ({deleted.removed})")
+    db, conn = await seeded()
+    deleted = await db.delete_by_id(GID)
+    check(
+        hours(conn) == other and [row[0] for row in rows(conn, "analytics_daily_guild")] == [OTHER],
+        "deleting a server removes its hours and command counts",
+    )
+    check(deleted.removed.get("hourly_counts") == 4, f"each row is counted once ({deleted.removed})")
+
+    # Counts still in memory.
+    db, conn = fresh()
+    await say(db, 7, 5, n=2, hour=9)
+    await say(db, 8, 5, n=2, hour=9)
+    await say(db, 8, 6, n=2, hour=9)
+    db._flusher.cancel()
+    await db.delete_by_id(7)
+    await settle(db)
+    check(hours(conn) == {(GID, 6, TODAY, 9): 2}, "a deleted person's waiting hours are dropped, not saved afterwards")
+
+    db, conn = fresh()
+    for back in (0, 89, 90, 91, 92, 119, 121, 122):
+        await say(db, 7, 5, back=back, hour=9)
+        await db.count_events([(None, day(back), A.WEB, "home page 2xx", 1), (GID, day(back), A.COMMAND, "/count", 1)])
+    await settle(db)
+    fake = types.SimpleNamespace(bot=types.SimpleNamespace(db=db))
+    with mock.patch.object(db, "prune_daily", wraps=db.prune_daily) as pruned:
+        await counter.Counter.prune_daily.coro(fake)
+    check(pruned.await_count == 2, "the six-hourly prune covers the daily counts and the analytics tables")
+    for table in A.ANALYTICS_TABLES:
+        kept = {row[0] for row in conn.execute(f"SELECT day FROM {table}")}
+        check(kept == {day(back) for back in (0, 89, 90, 91)}, f"{table} keeps 90 days and a day for other time zones")
+    kept = {row[0] for row in conn.execute("SELECT day FROM daily_counts")}
+    check(kept == {day(back) for back in (0, 89, 90, 91, 92, 119, 121)}, "the daily counts still keep 120")
+
+
+# ---- The cog ----
+
+
+async def cog_checks() -> None:
+    db, conn = fresh()
+    bot = types.SimpleNamespace(db=db, get_guild=lambda gid: object() if gid == GID else None)
+    cog = cog_module.Analytics(bot)
+    slash = types.SimpleNamespace(qualified_name="stats user")
+    menu = mock.Mock(spec=app_commands.ContextMenu)
+    menu.qualified_name = "User Stats"
+    who = types.SimpleNamespace(id=7)
+    for command, guild_id in ((slash, GID), (slash, GID), (menu, GID), (slash, 555), (slash, None)):
+        await cog.on_app_command_completion(types.SimpleNamespace(guild_id=guild_id, user=who), command)
+    await cog.on_app_command_completion(
+        types.SimpleNamespace(guild_id=GID, user=who), types.SimpleNamespace(qualified_name="owner delete_data")
+    )
+    await cog.on_guild_join(object())
+    await cog.on_guild_remove(object())
+    cog.answered("home page", 200)
+    cog.answered("home page", 204)
+    cog.answered("dashboard", 503)
+    await cog.hand_over()
+    await settle(db)
+    check(
+        rows(conn, "analytics_daily_guild")
+        == [(GID, TODAY, A.COMMAND, "/stats user", 2), (GID, TODAY, A.COMMAND, "User Stats", 1)],
+        f"commands count once each for the server they were used in, and /owner never ({rows(conn, 'analytics_daily_guild')})",
+    )
+    totals = {(row[1], row[2]): row[3] for row in rows(conn, "analytics_daily_global")}
+    check(
+        totals
+        == {
+            (A.COMMAND, "/stats user"): 4,
+            (A.COMMAND, "User Stats"): 1,
+            (A.GUILD_JOIN, ""): 1,
+            (A.GUILD_LEAVE, ""): 1,
+            (A.WEB, "home page 2xx"): 2,
+            (A.WEB, "dashboard 5xx"): 1,
+        },
+        f"the whole bot's totals hold commands, joins, leaves and answers ({totals})",
+    )
+
+    offset_day = R.day_number(NOW, 14 * 60)
+    db.get_rules = mock.AsyncMock(return_value=R.ServerRules(R.GuildRules(utc_offset=14 * 60)))
+    await cog.on_app_command_completion(types.SimpleNamespace(guild_id=GID), types.SimpleNamespace(qualified_name="x"))
+    db.get_rules = mock.AsyncMock(side_effect=DOWN)
+    await cog.on_app_command_completion(types.SimpleNamespace(guild_id=GID), types.SimpleNamespace(qualified_name="y"))
+    await settle(db)
+    found = {row[3]: row[1] for row in rows(conn, "analytics_daily_guild")}
+    check(found["/x"] == offset_day, "a command counts on the day in the server's time zone")
+    check(found["/y"] == TODAY, "a command still counts, on the UTC day, while the server's rules can't be read")
+
+    cog.answered("home page", 200)
+    with mock.patch.object(db, "count_events", side_effect=DOWN):
+        try:
+            await cog.hand_over()
+        except mysql_errors.OperationalError:
+            pass
+    cog.answered("home page", 200)
+    check(list(cog.answers.values()) == [2], "answers the database didn't take are put back and added to")
+    cog.hand_over_regularly = mock.Mock()
+    db.db_session = None
+    await cog.cog_load()
+    check(cog.hand_over_regularly.start.called, "loading the cog starts its loop and asks the database nothing")
+    await cog.cog_unload()
+    check(not cog.answers and db.waiting_counts() == 1, "unloading hands the last answers over to be saved")
+
+
+# ---- The pages ----
+
+
+def person(uid, manage=False, bot=False, roles=(), timed_out=False, admin=False):
+    avatar = types.SimpleNamespace(
+        with_size=lambda size: types.SimpleNamespace(url="https://cdn.discordapp.com/embed/avatars/0.png")
+    )
+    perms = discord.Permissions(manage_guild=manage, administrator=admin)
+    if admin:
+        perms = discord.Permissions.all()
+    return types.SimpleNamespace(
+        id=uid,
+        name=f"Member{uid}",
+        display_name=f"Member{uid}",
+        bot=bot,
+        roles=[types.SimpleNamespace(id=role, permissions=discord.Permissions.none()) for role in roles],
+        display_avatar=avatar,
+        guild_permissions=perms,
+        is_timed_out=lambda: timed_out,
+    )
+
+
+class Channel:
+    def __init__(self, cid, name, kind=discord.ChannelType.text):
+        self.id, self.name, self.type, self.category, self.category_id = cid, name, kind, None, None
+
+
+class Guild:
+    def __init__(self, gid=GID, name="Secret Server <b>"):
+        self.id, self.name, self.icon, self.chunked, self.member_count, self.unavailable = (
+            gid,
+            name,
+            None,
+            True,
+            40,
+            False,
+        )
+        self.channels = [
+            Channel(101, "general"),
+            Channel(102, "quiet"),
+            Channel(103, "forum", discord.ChannelType.forum),
+            Channel(104, "Lounge", discord.ChannelType.voice),
+        ]
+        people = [
+            person(42, manage=True),
+            person(43),
+            person(44, roles=(301,)),
+            person(45, bot=True),
+            person(46, admin=True),
+            person(47, manage=True, timed_out=True),
+            person(48, manage=True),
+            person(OWNER),
+        ]
+        self._members = {one.id: one for one in people}
+        self.chunk = mock.AsyncMock()
+
+    def get_member(self, uid):
+        return self._members.get(uid)
+
+    async def fetch_member(self, uid):
+        raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
+
+    def get_channel(self, cid):
+        return next((c for c in self.channels if c.id == cid), None)
+
+    get_channel_or_thread = get_channel
+    roles: tuple = ()
+
+    @property
+    def members(self):
+        return list(self._members.values())
+
+    def get_role(self, rid):
+        return None
+
+    def by_category(self):
+        return [(None, self.channels)]
+
+
+class World:
+    """One bot with one server, its database and a test client."""
+
+    def __init__(self):
+        self.db, self.conn = fresh()
+        self.guild = Guild()
+        self.sessions = {}
+        self.db.web_session_user = mock.AsyncMock(side_effect=lambda th: self.sessions.get(th))
+        self.db.web_servers = lambda uid: []
+        self.db.analytics_tables = mock.AsyncMock(return_value=[("daily_counts", 12345), ("keyword", 2)])
+        self.bot = types.SimpleNamespace(
+            db=self.db,
+            guilds=[self.guild],
+            blacklisted=set(),
+            application_id=123456,
+            user=types.SimpleNamespace(id=123456),
+            get_guild=lambda gid: self.guild if gid == GID else None,
+            get_user=lambda _: None,
+            get_cog=lambda name: self.cog if name == "Analytics" else None,
+            cogs={},
+            extensions={},
+            latency=0.042,
+            started_at=None,
+            is_ready=lambda: True,
+            is_owner=mock.AsyncMock(side_effect=lambda user: user.id == OWNER),
+            tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
+        )
+        self.cog = cog_module.Analytics(self.bot)
+        self.bot.cogs = {"Analytics": self.cog}
+        self.conn.execute("INSERT INTO channels VALUES (?, 1)", (GID,))
+        self.conn.commit()
+
+    def cookie(self, uid):
+        user = {
+            "id": str(uid),
+            "username": f"u{uid}",
+            "name": f"U{uid}",
+            "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png",
+        }
+        sid = auth.new_session_id()
+        self.sessions[auth.session_hash(sid)] = uid
+        return {"Cookie": f"{auth.SESSION_COOKIE}={auth.sign_session(user, sid)}"}
+
+    def setting(self, name, value):
+        self.conn.execute("INSERT OR REPLACE INTO guild_settings VALUES (?, ?, ?)", (GID, name, value))
+        self.conn.commit()
+        self.db.forget_kept()
+
+    def run(self, sql, *params):
+        self.conn.execute(sql, params)
+        self.conn.commit()
+        self.db.forget_kept()
+
+
+def calm():
+    dashboard.REQUESTS.hits.clear()
+    core.PAGE_LIMIT.hits.clear()
+    core.USER_WRITE_LIMIT.hits.clear()
+
+
+def section(html: str, name: str) -> str:
+    """One section of a page, by the id of its heading."""
+    start = html.find(f'id="{name}"')
+    return html[start : html.find("</section>", start)] if start >= 0 else ""
+
+
+def column_total(part: str) -> int:
+    """The sum of the numbers in a chart's table."""
+    return sum(int(text.replace(",", "")) for text in re.findall(r'<td class="num">([\d,]+)</td>', part))
+
+
+def guarded(response, what: str, status: int, strict: bool = True) -> None:
+    headers = response.headers
+    check(
+        response.status == status
+        and headers.get("Cache-Control") == "no-store"
+        and headers.get("X-Robots-Tag") == "noindex, nofollow"
+        and (not strict or STRICT in headers.get("Content-Security-Policy", "")),
+        f"{what}: {status}, never stored, never indexed, no script ({response.status} {headers.get('Cache-Control')} {headers.get('X-Robots-Tag')})",
+    )
+
+
+def scriptless(html: str, what: str) -> None:
+    check(
+        "<script" not in html.lower()
+        and not re.search(r"<[^>]*\son[a-z]+\s*=", html, re.I)
+        and "javascript:" not in html.lower()
+        and not re.search(r"<[^>]*\sstyle\s*=", html, re.I),
+        f"{what} has no script tag, event handler or inline style",
+    )
+    outside = [
+        address
+        for address in re.findall(r'<(?:link|img|script|iframe)[^>]*(?:src|href)="(https?://[^"]+)"', html)
+        if not address.startswith(("https://cdn.discordapp.com/", core.SITE_URL))
+    ]
+    check(not outside, f"{what} loads nothing from another site ({outside})")
+
+
+async def server_page_checks() -> None:
+    world = World()
+    db = world.db
+    path = f"/dashboard/{GID}/analytics"
+    boss = world.cookie(42)
+    async with TestClient(TestServer(wc_web.create_app(world.bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
+        async def get(query="", headers=boss, **more):
+            calm()
+            response = await client.get(path + query, headers=headers, allow_redirects=False, **more)
+            return response, await response.text()
+
+        # Who may open it.
+        response, html = await get()
+        guarded(response, "a manager", 200)
+        scriptless(html, "the server's page")
+        check("Nothing was counted in these days." in html, "a server with no data gets the empty state")
+        check('aria-current="page">Analytics' in html, "the server menu marks the page")
+        response, _ = await get(headers=world.cookie(46))
+        guarded(response, "an administrator", 200)
+        for uid, status, who in ((43, 403, "a member without Manage Server"), (47, 403, "a timed-out manager")):
+            response, html = await get(headers=world.cookie(uid))
+            guarded(response, who, status)
+            check("an-tiles" not in html, f"{who} sees no numbers")
+        response, _ = await get(headers=world.cookie(1234))
+        guarded(response, "someone who isn't in the server", 404)
+        response = await client.get("/dashboard/777/analytics", headers=boss)
+        guarded(response, "a server WordCounter isn't in", 404)
+        for odd in ("²", "9" * 4301, "1x", "-1"):
+            response = await client.get(f"/dashboard/{odd}/analytics", headers=boss)
+            guarded(response, f"a server ID of {odd[:6]!r}", 404)
+        response, _ = await get(headers={})
+        check(response.status == 302 and "/login" in response.headers["Location"], "signed out, it asks to log in")
+        world.bot.blacklisted = {42}
+        response, _ = await get()
+        guarded(response, "a banned person", 403)
+        world.bot.blacklisted = {GID}
+        response, _ = await get()
+        guarded(response, "a banned server", 403)
+        world.bot.blacklisted = set()
+        response = await client.head(path, headers=boss)
+        guarded(response, "HEAD", 200)
+        response = await client.get("/dashboard/1/settings", headers=boss)
+        check(
+            "script-src 'self'" in response.headers["Content-Security-Policy"], "the settings pages keep their script"
+        )
+        response = await client.get("/dashboard/1", headers=world.cookie(43))
+        check("/analytics" not in await response.text(), "a member without Manage Server isn't shown the link")
+
+        # The time frame.
+        for query, days in (
+            ("", 30),
+            ("?days=7", 7),
+            ("?days=90", 90),
+            ("?days=30", 30),
+            ("?days=8", 30),
+            ("?days=" + "9" * 4301, 30),
+            ("?days=%C2%B2", 30),
+            ("?days=%D9%A7", 30),
+            ("?days=007", 7),
+            ("?days=-7", 30),
+            ("?days=", 30),
+        ):
+            response, html = await get(query)
+            check(
+                response.status == 200 and f"The last {days} days" in html,
+                f"{query[:16] or 'no days'} shows {days} days ({response.status})",
+            )
+
+        # What is on it.
+        await say(db, 42, 101, n=10, hour=18, words=50, attachments=2, emojis=3, keywords={"hi": 4})
+        await say(db, 42, 101, n=5, hour=18, back=20, words=7)
+        await say(db, 43, 102, n=3, hour=9, words=9)
+        await db.queue_activity(GID, 43, 104, NOW.year, NOW.month, day=TODAY, voice=7260)
+        await db.count_events([(GID, TODAY, A.COMMAND, "/count", 6), (OTHER, TODAY, A.COMMAND, "/secret", 1)])
+        world.run("INSERT INTO keyword (guild_id, keyword) VALUES (1, 'hi')")
+        response, html = await get("?days=7")
+        check(column_total(section(html, "an-messages")) == 13, "messages in the last 7 days")
+        check(column_total(section(html, "an-words")) == 59, "words in the last 7 days")
+        check(column_total(section(html, "an-hours")) == 13 and "18:00 to 19:00" in html, "the busiest hour")
+        check(column_total(section(html, "an-attachments")) == 2, "attachments")
+        channels = section(html, "an-channels")
+        check("#general" in channels and channels.find("#general") < channels.find("#quiet"), "top channels in order")
+        check("hi" in section(html, "an-keywords") and ">4<" in section(html, "an-keywords"), "top keywords")
+        check("/count" in section(html, "an-commands") and "/secret" not in html, "this server's commands only")
+        check("Voice time is off" in html and "2h 01m" not in html, "voice time is hidden while it's off")
+        check("Member42" not in html and "Member43" not in html, "no member is named")
+        check("Secret Server &lt;b&gt;" in html and "Secret Server <b>" not in html, "the server's name is escaped")
+        response, html = await get("?days=30")
+        check(column_total(section(html, "an-messages")) == 18, "30 days reaches further back than 7")
+        world.setting("track_voice", "1")
+        _, html = await get("?days=7")
+        check(
+            "2h 01m" in section(html, "an-voice") and "#Lounge" in section(html, "an-voice"), "voice time once it's on"
+        )
+        world.setting("count_voice_chats", "0")
+        _, html = await get("?days=7")
+        check("2h 01m" in section(html, "an-voice"), "leaving out voice channels' chats keeps their voice time")
+        await say(db, 42, 104, n=100, hour=2)
+        _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 13
+            and column_total(section(html, "an-hours")) == 13
+            and "#Lounge" not in section(html, "an-channels"),
+            "the messages in a voice channel's chat are left out while those chats aren't counted",
+        )
+        world.setting("count_voice_chats", "1")
+        _, html = await get("?days=7")
+        check(column_total(section(html, "an-messages")) == 113, "and are in the totals once they are")
+        world.run("INSERT INTO `ignore` VALUES (1, 104)")
+        _, html = await get("?days=7")
+        check(
+            "2h 01m" not in html and column_total(section(html, "an-messages")) == 13,
+            "an ignored voice channel is out of the voice time and the messages",
+        )
+        world.run("DELETE FROM `ignore`")
+        await db.reset_counts(GID, channel_id=104)
+
+        # The reads themselves keep to one server, even for a channel ID both servers have rows for.
+        await say(db, 42, 101, n=900, hour=3, guild=OTHER, keywords={"hi": 900})
+        await settle(db)
+        activity = await db.analytics_activity(GID, TODAY, TODAY)
+        check(
+            sum(count for _, channel, metric, count in activity if (channel, metric) == (101, "messages")) == 10,
+            "a server's daily counts are read for that server only",
+        )
+        check(
+            3 not in {hour for _, hour, _ in await db.analytics_hours(GID, TODAY, TODAY)},
+            "and so are its hours",
+        )
+        check(
+            [count for _, _, _, count in await db.analytics_keywords(GID, TODAY, TODAY, ["hi"], [])] == [4],
+            "and its keywords",
+        )
+        await db.reset_counts(OTHER)
+
+        # Settings that are off.
+        world.setting("track_messages", "0")
+        response, html = await get("?days=7")
+        check(
+            response.status == 200
+            and "This server doesn't count messages" in html
+            and not section(html, "an-hours")
+            and "<dt>Messages</dt>" not in html,
+            "with messages off there are no message totals or hours, and the page says why",
+        )
+        check("By words." in html and column_total(section(html, "an-words")) == 59, "the rest of the page still shows")
+        world.setting("track_messages", "1")
+        for name, heading in (("track_words", "an-words"), ("track_keywords", None)):
+            world.setting(name, "0")
+            _, html = await get("?days=7")
+            check(
+                not section(html, heading) if heading else "doesn't count keywords" in html and ">4<" not in html,
+                f"with {name} off its counts aren't shown",
+            )
+            world.setting(name, "1")
+        for name in ("track_files", "track_stickers", "track_links"):
+            world.setting(name, "0")
+        _, html = await get("?days=7")
+        check(not section(html, "an-attachments"), "with files, stickers and links off there are no attachments")
+        for name in ("track_files", "track_stickers", "track_links"):
+            world.setting(name, "1")
+
+        # Channels that aren't counted.
+        world.run("INSERT INTO `ignore` VALUES (1, 102)")
+        _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 10
+            and "#quiet" not in html
+            and column_total(section(html, "an-hours")) == 10,
+            "an ignored channel is out of the totals, the hours and the lists",
+        )
+        world.run("DELETE FROM `ignore`")
+        world.run("UPDATE channels SET channel_id = 102")
+        _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 3 and "#general" not in html and ">4<" not in html,
+            "with picked channels only, the others are left out, and their keywords too",
+        )
+        world.run("DELETE FROM channels")
+        response, html = await get("?days=7")
+        check(
+            response.status == 200 and "Counting is off in this server." in html and "an-tiles" not in html,
+            "with counting off the page says so and shows no counts",
+        )
+        world.run("INSERT INTO channels VALUES (1, 1)")
+        await say(db, 42, 103, n=100, hour=1)
+        world.setting("count_forums", "0")
+        _, html = await get("?days=7")
+        check(column_total(section(html, "an-messages")) == 13 and "#forum" not in html, "forums that aren't counted")
+        world.setting("count_forums", "1")
+        _, html = await get("?days=7")
+        check(column_total(section(html, "an-messages")) == 113, "and the same forum once they are")
+        await db.reset_counts(GID, channel_id=103)
+
+        # People who aren't counted.
+        await say(db, 44, 102, n=1000, hour=9, words=1000, keywords={"hi": 1000})
+        await say(db, 45, 102, n=2000, hour=9)
+        _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 1013,
+            "a bot's older counts aren't shown while bots aren't counted",
+        )
+        check(column_total(section(html, "an-hours")) == 10, "the hours leave out the channel's day the bot wrote in")
+        for what, sql, undo in (
+            (
+                "a role the server leaves out",
+                "INSERT INTO count_ignored_roles VALUES (1, 301)",
+                "DELETE FROM count_ignored_roles",
+            ),
+            (
+                "a member the server leaves out",
+                "INSERT INTO count_ignored_users VALUES (1, 44)",
+                "DELETE FROM count_ignored_users",
+            ),
+        ):
+            world.run(sql)
+            _, html = await get("?days=7")
+            check(
+                column_total(section(html, "an-messages")) == 13
+                and column_total(section(html, "an-words")) == 59
+                and "1,004" not in html
+                and "1,000" not in html,
+                f"{what} is out of every total",
+            )
+            world.run(undo)
+        world.bot.blacklisted = {44}
+        _, html = await get("?days=7")
+        check(column_total(section(html, "an-messages")) == 13, "someone banned from WordCounter is left out")
+        world.bot.blacklisted = set()
+
+        # A keyword's own rule.
+        world.run("UPDATE keyword SET people_mode = 'ignore'")
+        world.run("INSERT INTO keyword_users VALUES (1, 'hi', 44)")
+        _, html = await get("?days=7")
+        part = section(html, "an-keywords")
+        check(">4<" in part and "1,00" not in part, "a member a keyword leaves out isn't in its total")
+        world.run("UPDATE keyword SET channel_mode = 'only'")
+        world.run("INSERT INTO keyword_scope VALUES (1, 'hi', 102)")
+        _, html = await get("?days=7")
+        check("No tracked keyword was said" in html, "nor is a channel it doesn't count in")
+        world.run("DELETE FROM keyword_scope")
+        world.run("UPDATE keyword SET channel_mode = 'server'")
+        world.run("DELETE FROM keyword")
+        _, html = await get("?days=7")
+        check("No keywords are tracked." in html and ">4<" not in html, "a keyword that was removed isn't shown")
+        world.run("INSERT INTO keyword (guild_id, keyword) VALUES (1, 'hi')")
+
+        # An incomplete member list.
+        world.guild.chunked = False
+        world.guild._members.pop(44)
+        world.guild.chunk = mock.AsyncMock(side_effect=discord.ClientException("no"))
+        response, html = await get("?days=7")
+        guarded(response, "a member list that can't be read", 503)
+        check("member list" in html and response.headers.get("Retry-After") == "30", "and it says what is missing")
+        world.guild.chunk = mock.AsyncMock(
+            side_effect=lambda: world.guild._members.update({44: person(44, roles=(301,))})
+        )
+        world.run("INSERT INTO count_ignored_roles VALUES (1, 301)")
+        _, html = await get("?days=7")
+        check(
+            world.guild.chunk.await_count == 1 and column_total(section(html, "an-messages")) == 13,
+            "an incomplete member list is asked for before anyone's role is judged",
+        )
+        world.guild.chunked = True
+
+        # Resets.
+        await db.reset_counts(GID, user_id=44)
+        await db.reset_counts(GID, user_id=45)
+        world.run("DELETE FROM count_ignored_roles")
+        _, html = await get("?days=7")
+        check(
+            column_total(section(html, "an-messages")) == 13 and column_total(section(html, "an-hours")) == 10,
+            "counts that were reset are gone, and so are the hours they were part of",
+        )
+
+        # A database that doesn't answer.
+        with mock.patch.object(page_module.resilience, "tracker") as tracker:
+            for name in ("get_rules", "get_guild_tracking_config", "analytics_members", "analytics_activity"):
+                with mock.patch.object(db, name, side_effect=DOWN):
+                    response, html = await get("?days=7")
+                guarded(response, f"{name} failing", 503)
+                check(
+                    "Try again in a moment" in html and "t connect to MySQL" not in html,
+                    "with a plain sentence and no error text",
+                )
+            check(tracker.return_value.record_failure.call_count == 4, "each is counted on the outage tracker")
+        with mock.patch.object(db, "flush_activity", side_effect=ConnectionError("down")):
+            response, _ = await get("?days=7")
+        guarded(response, "the waiting counts not saving", 503)
+        for name, part in (
+            ("analytics_keywords", "an-keywords"),
+            ("analytics_hours", "an-hours"),
+            ("analytics_commands", "an-commands"),
+        ):
+            with (
+                mock.patch.object(db, name, side_effect=mysql_errors.ProgrammingError(1146, "Table doesn't exist")),
+                mock.patch.object(page_module.log, "warning") as warned,
+            ):
+                page_module._failure_logged.clear()
+                for _ in range(5):
+                    response, html = await get("?days=7")
+            check(
+                response.status == 200
+                and "can't be read right now" in section(html, part)
+                and column_total(section(html, "an-messages")) == 13,
+                f"{name} failing leaves the rest of the page",
+            )
+            check(warned.call_count == 1, f"and five failures log one line ({warned.call_count})")
+        resilience._trackers.clear()
+
+        # The early answers.
+        with mock.patch.object(core, "limit_by_address", side_effect=core.web.HTTPTooManyRequests()):
+            response, _ = await get()
+        guarded(response, "the request limit", 429)
+        with mock.patch.object(core, "origin_allowed", return_value=False):
+            response, _ = await get()
+        guarded(response, "a request that skipped Cloudflare", 403)
+        world.db.web_session_user = mock.AsyncMock(side_effect=DOWN)
+        auth_checked = world.cookie(42)
+        response, _ = await get(headers=auth_checked)
+        guarded(response, "a sign-in that can't be checked", 503)
+    await settle(db)
+
+
+async def owner_page_checks() -> None:
+    world = World()
+    db = world.db
+    path = dashboard.OWNER_PAGE
+    unknown = "/dashboard/owner/nothing-here"
+    owner, boss = world.cookie(OWNER), world.cookie(42)
+    async with TestClient(TestServer(wc_web.create_app(world.bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
+        async def ask(method, address, headers):
+            calm()
+            response = await client.request(method, address, headers=headers, allow_redirects=False)
+            text = (await response.text()).replace(address, "/X")
+            kept = {
+                key: value
+                for key, value in response.headers.items()
+                if key not in ("Date", "Content-Length", "Set-Cookie")
+            }
+            return response, text, kept
+
+        strangers = [("signed out", {}), ("a server's manager", boss), ("an administrator", world.cookie(46))]
+        for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "PROPFIND"):
+            for who, headers in strangers:
+                response, text, kept = await ask(method, path, headers)
+                _, other_text, other_kept = await ask(method, unknown, headers)
+                guarded(response, f"{who}, {method}", 404)
+                csrf = lambda html: re.sub(r'name="csrf" value="[^"]*"', "", html)
+                check(
+                    csrf(text) == csrf(other_text) and kept == other_kept and "Allow" not in response.headers,
+                    f"{who}, {method}: the same answer as an address that doesn't exist",
+                )
+            if method not in ("GET", "HEAD"):
+                response, _, _ = await ask(method, path, owner)
+                guarded(response, f"the owner, {method}", 404)
+        for method in ("GET", "HEAD"):
+            response, text, _ = await ask(method, path, owner)
+            guarded(response, f"the owner, {method}", 200)
+
+        world.bot.blacklisted = {42, OWNER}
+        for who, headers in (("a banned person", boss), ("a banned owner", owner)):
+            response, _, _ = await ask("GET", path, headers)
+            guarded(response, who, 404)
+        world.bot.blacklisted = set()
+
+        async def never(user):
+            # Long past the limit set below, and the answer would be yes.
+            await asyncio.sleep(1)
+            return True
+
+        for what, failing in (
+            ("fails", mock.AsyncMock(side_effect=discord.DiscordException("no"))),
+            ("never answers", mock.AsyncMock(side_effect=never)),
+        ):
+            with (
+                mock.patch.object(world.bot, "is_owner", failing),
+                mock.patch.object(dashboard, "OWNER_LOOKUP_SECONDS", 0.01),
+            ):
+                response, _, _ = await ask("GET", path, owner)
+                guarded(response, f"an owner lookup that {what}", 404)
+                response, text, _ = await ask("GET", "/dashboard", owner)
+                check(
+                    response.status == 200 and "owner/analytics" not in text, f"and the link is hidden when it {what}"
+                )
+        for who, headers, shown in (("the owner", owner, True), ("a manager", boss, False)):
+            response, text, _ = await ask("GET", "/dashboard", headers)
+            check(
+                ("owner/analytics" in text) == shown,
+                f"the dashboard {'shows' if shown else 'never shows'} {who} the link",
+            )
+        for address in ("/", "/commands", "/privacy", "/robots.txt", "/sitemap.xml"):
+            response, text, _ = await ask("GET", address, {})
+            check(
+                response.status == 200 and "owner/analytics" not in text,
+                f"{address} doesn't mention the page ({response.status})",
+            )
+
+        # What is on it.
+        await say(db, 42, 101, n=12, words=40)
+        await say(db, 42, 101, n=900, words=900, guild=OTHER)
+        world.run("INSERT INTO guild_settings VALUES (?, 'contribute_global', '0')", OTHER)
+        await db.queue_activity(GID, 43, 104, NOW.year, NOW.month, day=TODAY, voice=3600)
+        await db.count_events(
+            [
+                (None, TODAY, A.GUILD_JOIN, "", 5),
+                (None, TODAY, A.GUILD_LEAVE, "", 2),
+                (None, TODAY, A.COMMAND, "/count", 8),
+                (None, day(40), A.COMMAND, "/old", 3),
+            ]
+        )
+        world.run("INSERT INTO guild_settings VALUES (1, 'track_voice', '1')")
+        world.run("INSERT INTO server_banners (guild_id, enabled) VALUES (1, 1)")
+        world.run("INSERT INTO keyword (guild_id, keyword, alert_mode) VALUES (1, 'privateword', 'each')")
+        world.run("INSERT INTO keyword (guild_id, keyword, alert_mode) VALUES (3, 'gone', 'each')")
+        response, text, _ = await ask("GET", path, owner)
+        scriptless(text, "the owner's page")
+        check(
+            "Secret Server" not in text and "privateword" not in text and "#general" not in text, "it names no server"
+        )
+        check("<dt>Net growth</dt><dd>+3</dd>" in text, "joins, leaves and net growth")
+        check(
+            # 12 messages and 40 words; the other server's 900 of each would show here.
+            "<dt>Messages</dt><dd>12</dd>" in text and column_total(section(text, "ow-counted")) == 52,
+            "servers that don't share aren't added in",
+        )
+        check("<dt>Voice time</dt><dd>1h 00m</dd>" in text, "voice time")
+        check("<dt>Members in them</dt><dd>40</dd>" in text, "member reach")
+        check("/count" in section(text, "ow-commands") and "/old" not in text, "top commands in the time frame")
+        _, text90, _ = await ask("GET", path + "?days=90", owner)
+        check("/old" in text90, "90 days reaches further back")
+        for bad in ("?days=" + "9" * 4301, "?days=%C2%B2"):
+            response, text, _ = await ask("GET", path + bad, owner)
+            guarded(response, f"the owner's page with {bad[:12]}", 200)
+        adoption = await db.analytics_adoption([GID])
+        check(
+            adoption
+            == {
+                "tracking": 1,
+                "messages_off": 0,
+                "keywords": 1,
+                "alerts": 1,
+                "voice": 1,
+                "banner": 1,
+                "history": 0,
+                "jar": 0,
+            },
+            f"adoption counts each server once, and only servers WordCounter is in ({adoption})",
+        )
+        check(await db.analytics_adoption([]) == dict.fromkeys(adoption, 0), "adoption with no servers")
+        world.run("INSERT INTO guild_settings VALUES (1, 'track_messages', '0')")
+        _, text, _ = await ask("GET", path, owner)
+        part = section(text, "ow-adoption")
+        check(
+            re.search(r"Counting messages</bdi></span>\s*<span[^>]*>0<", part) is not None
+            and re.search(r"messages turned off</bdi></span>\s*<span[^>]*>1<", part) is not None,
+            "servers with messages on and off",
+        )
+        part = section(text, "ow-web")
+        check("home page" in part and "dashboard" in part and "/dashboard/1" not in text, "answers by part of the site")
+        check("12,347 rows" in text and "daily_counts" in text, "table sizes")
+        check("42 ms" in text and "not running: Analytics.hand_over_regularly" in text, "health and stopped loops")
+
+        with mock.patch.object(db, "analytics_global", side_effect=DOWN):
+            response, _, _ = await ask("GET", path, owner)
+        guarded(response, "the owner's page while the database is down", 503)
+        for name, part in (
+            ("analytics_totals", "ow-counted"),
+            ("analytics_adoption", "ow-adoption"),
+            ("analytics_tables", "ow-tables"),
+        ):
+            page_module._failure_logged.clear()
+            with (
+                mock.patch.object(db, name, side_effect=mysql_errors.ProgrammingError(1146, "Table doesn't exist")),
+                mock.patch.object(page_module.log, "warning") as warned,
+            ):
+                for _ in range(20):
+                    response, text, _ = await ask("GET", path, owner)
+            check(
+                response.status == 200 and "can't be read right now" in section(text, part) and "/count" in text,
+                f"{name} failing leaves the rest of the owner's page",
+            )
+            check(warned.call_count == 1, f"and twenty failures log one line ({warned.call_count})")
+        resilience._trackers.clear()
+        with (
+            mock.patch.object(db, "analytics_adoption", side_effect=DOWN),
+            mock.patch.object(resilience.log, "warning") as warned,
+        ):
+            for _ in range(20):
+                await ask("GET", path, owner)
+        check(warned.call_count == 1, f"an outage logs one line for all its failures ({warned.call_count})")
+        resilience._trackers.clear()
+
+        # The website's answers.
+        world.cog.answers.clear()
+        for address in ("/", "/nope-42-secret", "/dashboard/1/members/43?page=2", "/static/css/style.css", "/health"):
+            await ask("GET", address, boss)
+        items = {item for _, item in world.cog.answers}
+        check(
+            items == {"home page 2xx", "unknown address 4xx", "a server's dashboard 2xx", "health 2xx"}
+            or items == {"home page 2xx", "unknown address 4xx", "a server's dashboard 2xx", "health 5xx"},
+            f"answers are counted by part of the site, with no address, ID or file ({items})",
+        )
+        with (
+            mock.patch.object(world.cog, "answered", side_effect=RuntimeError("bug")),
+            mock.patch.object(page_module.log, "exception"),
+        ):
+            response, _, _ = await ask("GET", "/", {})
+        check(response.status == 200, "a count that fails never costs the visitor the page")
+    await settle(db)
+
+
+def chart_checks() -> None:
+    drawn = page_module.chart(["a", "b", "c"], [("In", [0, 1, 1000])])
+    heights = [sum(bar["h"] for bar in column["bars"]) for column in drawn["columns"]]
+    check(
+        heights == [0, 1.0, 92.0] and drawn["top"] == "1,000",
+        f"bars are drawn to scale, small ones still seen ({heights})",
+    )
+    check(drawn["width"] == 12 and [c["x"] for c in drawn["columns"]] == [0, 4, 8], "one column per day")
+    drawn = page_module.chart(["a"], [("In", [5]), ("Out", [10])], mirrored=True)
+    up, down = drawn["columns"][0]["bars"]
+    check(up["h"] == 23.0 and up["y"] == 27.0 and down["h"] == 46.0 and down["y"] == 50.5, "leaves hang below joins")
+    check(page_module.chart(["a"], [("In", [0])])["empty"], "a chart with nothing in it is empty")
+    check(page_module.chart([], [("In", [])])["empty"], "a chart with no days is empty")
+    ranked = page_module.ranking({f"n{n}": n for n in range(30)})
+    check(len(ranked) == 10 and ranked[0] == {"name": "n29", "value": "29", "width": 100.0}, "a list shows the top 10")
+    check(page_module.ranking({}) == [] and page_module.ranking({"a": 0}) == [], "a list with nothing in it is empty")
+
+
+async def main() -> None:
+    if "--log" not in sys.argv:
+        logging.disable(logging.CRITICAL)
+    await counting_checks()
+    await saving_checks()
+    await deletion_checks()
+    await cog_checks()
+    chart_checks()
+    await server_page_checks()
+    await owner_page_checks()
+
+
+asyncio.run(main())
+print(f"\n{'ALL PASS' if not FAILS else f'{len(FAILS)} FAILED'}")
+sys.exit(1 if FAILS else 0)

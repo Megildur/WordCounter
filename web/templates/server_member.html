@@ -45,7 +45,7 @@
 
 <section class="panel panel--danger" aria-labelledby="reanalyze-member-title">
   <h3 id="reanalyze-member-title">Re-analyze from scratch</h3>
-  <p>Clears all of this member's counts but their voice time and lets <code>/analyze_chat single_user</code> run for them again, so their full history is rebuilt without counting anything twice.</p>
+  <p>Clears all of this member's counts but their voice time and lets <code>/analyze_chat single_user</code> run for them again, so their full history is rebuilt without counting anything twice. The busiest hours on the Analytics page lose the days they wrote in.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reanalyze_member">

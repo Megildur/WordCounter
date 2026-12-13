@@ -1,0 +1,69 @@
+{# The pieces of the analytics pages: the time frame links, number tiles, a column chart and a ranked list. The charts are SVG with no script: each column has a tooltip (its <title>), and the same numbers are in the table under it. #}
+
+{% macro period_links(periods) %}
+<nav class="segmented" aria-label="Time frame">
+  {% for choice in periods %}<a href="{{ choice.href }}"{% if choice.active %} aria-current="true"{% endif %}>{{ choice.days }} days</a>{% endfor %}
+</nav>
+{% endmacro %}
+
+{% macro tiles(items, label) %}
+<dl class="an-tiles" aria-label="{{ label }}">
+  {% for name, value in items %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}
+</dl>
+{% endmacro %}
+
+{% macro unread() %}<p class="form-hint">This can't be read right now. Try again in a moment.</p>{% endmacro %}
+
+{% macro columns(c, label, empty, first_heading="Day") %}
+{% if c.empty %}
+<p class="form-hint">{{ empty }}</p>
+{% else %}
+<figure class="an-chart">
+  {% if c.names|length > 1 %}
+  <ul class="an-chart__legend">
+    {% for name in c.names %}<li><svg viewBox="0 0 10 10" aria-hidden="true"><rect class="an-bar-{{ loop.index }}" width="10" height="10"/></svg>{{ name }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  <p class="an-chart__top" aria-hidden="true">{{ c.top }}</p>
+  <svg class="an-chart__plot" viewBox="0 0 {{ c.width }} 100" preserveAspectRatio="none" role="img" aria-label="{{ label }}. The numbers are in the table below.">
+    {% for column in c.columns %}
+    <g class="an-chart__column">
+      <title>{{ column.title }}</title>
+      <rect class="an-chart__hit" x="{{ column.x }}" y="0" width="4" height="100"/>
+      {% for bar in column.bars %}<rect class="an-bar-{{ bar.slot }}" x="{{ column.x + 0.5 }}" y="{{ bar.y }}" width="3" height="{{ bar.h }}"/>{% endfor %}
+    </g>
+    {% endfor %}
+    <rect class="an-chart__line" x="0" y="{{ c.line if c.mirrored else 99.5 }}" width="{{ c.width }}" height="0.5"/>
+  </svg>
+  <p class="an-chart__ticks" aria-hidden="true">{% for tick in c.ticks %}<span>{{ tick }}</span>{% endfor %}</p>
+  <details class="an-chart__numbers">
+    <summary>Show the numbers</summary>
+    <div class="table-wrap">
+      <table class="table">
+        <caption class="sr-only">{{ label }}</caption>
+        <thead><tr><th scope="col">{{ first_heading }}</th>{% for name in c.names %}<th scope="col" class="num">{{ name }}</th>{% endfor %}</tr></thead>
+        <tbody>
+          {% for column in c.columns %}<tr><th scope="row">{{ column.label }}</th>{% for text in column.texts %}<td class="num">{{ text }}</td>{% endfor %}</tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</figure>
+{% endif %}
+{% endmacro %}
+
+{% macro ranked(rows, empty) %}
+{% if rows %}
+<ol class="an-rank">
+  {% for row in rows %}
+  <li>
+    <span class="an-rank__name"><bdi>{{ row.name }}</bdi></span>
+    <span class="an-rank__value">{{ row.value }}</span>
+    <svg class="an-rank__bar" viewBox="0 0 100 4" preserveAspectRatio="none" aria-hidden="true"><rect class="an-bar-1" width="{{ row.width }}" height="4"/></svg>
+  </li>
+  {% endfor %}
+</ol>
+{% else %}
+<p class="form-hint">{{ empty }}</p>
+{% endif %}
+{% endmacro %}

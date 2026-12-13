@@ -1,6 +1,6 @@
 """The signed-in dashboard at /dashboard.
 
-Everyone sees their own stats in the servers they share with the bot, and the servers they manage that don't have the bot yet, each with a link to add it (from the server list Discord sends at login, which only decides what the page offers). People with Manage Server also get that server's leaderboard, members, per-member resets and settings, which do the same things as /settings in Discord. Pages are Jinja templates, and every change is an HTML form POST that redirects back with a `?msg=` code. The dashboard's script (web/static/js/dashboard.js) sends the same forms with fetch and asking for JSON, which `json_answer` in web/core.py makes of that redirect, so a save doesn't reload the page; without the script the forms work as they are. The counting-rule pages, keyword rules, quick setups and count lookup are in web/rules_pages.py.
+Everyone sees their own stats in the servers they share with the bot, and the servers they manage that don't have the bot yet, each with a link to add it (from the server list Discord sends at login, which only decides what the page offers). People with Manage Server also get that server's leaderboard, members, analytics, per-member resets and settings, which do the same things as /settings in Discord. Pages are Jinja templates, and every change is an HTML form POST that redirects back with a `?msg=` code. The dashboard's script (web/static/js/dashboard.js) sends the same forms with fetch and asking for JSON, which `json_answer` in web/core.py makes of that redirect, so a save doesn't reload the page; without the script the forms work as they are. The counting-rule pages, keyword rules, quick setups and count lookup are in web/rules_pages.py, and the analytics pages in web/analytics.py.
 """
 
 from __future__ import annotations
@@ -42,6 +42,11 @@ log = logging.getLogger(__name__)
 
 # The only page under /dashboard/{guild_id} that a member without Manage Server may open: their own stats. `dashboard_guard` closes every other page under a server to non-managers, so a page added later is for managers until it is listed here.
 MEMBER_PAGES = {"/dashboard/{guild_id}"}
+
+# WordCounter's own numbers (web/analytics.py), for the bot's owner alone. `dashboard_guard` answers anyone else as if the address didn't exist.
+OWNER_PAGE = "/dashboard/owner/analytics"
+# How long the owner check may wait when discord.py hasn't asked Discord who owns the application yet.
+OWNER_LOOKUP_SECONDS = 1.0
 
 PAGE_SIZE = 25
 KEYWORD_TOP = 10
@@ -169,6 +174,19 @@ async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Me
     return request["access"]
 
 
+async def is_bot_owner(request: web.Request) -> bool:
+    """Whether the signed-in person owns WordCounter's Discord application (or is on its team), by discord.py's `is_owner`. Nobody signed in, a banned account, and a lookup that fails or takes too long all count as no."""
+    user = current_user(request)
+    bot = request.app["bot"]
+    if user is None or int(user["id"]) in bot.blacklisted:
+        return False
+    try:
+        return bool(await asyncio.wait_for(bot.is_owner(discord.Object(int(user["id"]))), OWNER_LOOKUP_SECONDS))
+    except Exception:
+        log.debug("Owner lookup failed for a dashboard page", exc_info=True)
+        return False
+
+
 def manager_only(request: web.Request) -> web.Response:
     if request.get("timed_out"):
         return error_page(
@@ -196,11 +214,17 @@ def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
 async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
     """Runs before every handler under /dashboard, so none of them can forget the checks: the person is signed in and not banned, a mutating request sent from another site is refused, the person is in the server and (for every page but their own stats) may manage it, and a mutating request carries their CSRF token. One with a bad token is sent back to a safe GET page with the "form expired" message and changes nothing.
 
-    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added.
+    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. The one page with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist.
     """
     resource = request.match_info.route.resource
     pattern = resource.canonical if resource is not None else ""
     if pattern != "/dashboard" and not pattern.startswith("/dashboard/"):
+        return await handler(request)
+    if pattern == OWNER_PAGE:
+        # Checked before anything that answers differently from an address that doesn't exist (the login redirect, the ban page, the request limit, a 405), so none of them tells anyone the page is there.
+        if request.method not in ("GET", "HEAD") or not await is_bot_owner(request):
+            raise web.HTTPNotFound()
+        require_user(request)
         return await handler(request)
     user = require_user(request)
     if pattern != "/dashboard" and "guild_id" not in request.match_info:
@@ -476,7 +500,13 @@ async def dashboard(request: web.Request) -> web.Response:
         if bot.get_guild(server["id"]) is None and server["id"] not in bot.blacklisted
     ]
     return render(
-        request, "dashboard.html", "dashboard", servers=servers, invitable=invitable, loaded=managed is not None
+        request,
+        "dashboard.html",
+        "dashboard",
+        servers=servers,
+        invitable=invitable,
+        loaded=managed is not None,
+        owner_page=OWNER_PAGE if await is_bot_owner(request) else None,
     )
 
 

@@ -1,6 +1,6 @@
 """The live counter and /stats.
 
-Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats` and the daily tables). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back. The Message Stats menu, which measures one message, is in cogs/count.py.
+Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats`, the daily tables and the hourly message counts). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back. The Message Stats menu, which measures one message, is in cogs/count.py.
 """
 
 from __future__ import annotations
@@ -29,10 +29,11 @@ from cogs.utils.components import (
 )
 from cogs.analyze_chat import LiveCoverage
 from cogs.utils import cards, resilience
+from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS
-from cogs.utils.rules import Place, ServerRules, day_number
+from cogs.utils.rules import Place, ServerRules, day_number, hour_number
 from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
@@ -285,7 +286,7 @@ class Counter(commands.Cog):
         return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
 
     async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> None:
-        # The month (UTC) and the day (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
+        # The month (UTC) and the day and hour (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
         created = message.created_at
         await self.bot.db.queue_activity(
             message.guild.id,
@@ -294,6 +295,7 @@ class Counter(commands.Cog):
             created.year,
             created.month,
             day=day_number(created, rules.settings.utc_offset),
+            hour=hour_number(created, rules.settings.utc_offset),
             **changes,
         )
 
@@ -377,9 +379,11 @@ class Counter(commands.Cog):
     @tasks.loop(hours=6)
     @resilience.keep_running
     async def prune_daily(self) -> None:
-        """Deletes daily counts older than DAILY_KEEP_DAYS (a day more, for servers ahead of UTC); months and all-time totals keep them."""
+        """Deletes daily counts older than DAILY_KEEP_DAYS and the analytics tables' rows older than ANALYTICS_KEEP_DAYS (each a day more, for servers behind UTC); months and all-time totals stay."""
+        now = discord.utils.utcnow()
+        await self.bot.db.prune_daily(day_number(now - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0))
         await self.bot.db.prune_daily(
-            day_number(discord.utils.utcnow() - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0)
+            day_number(now - datetime.timedelta(days=ANALYTICS_KEEP_DAYS + 1), 0), tables=ANALYTICS_TABLES
         )
 
     @prune_daily.before_loop

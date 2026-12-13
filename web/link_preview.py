@@ -177,7 +177,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
         "dashboard": _container(
             _header(
                 "WordCounter dashboard",
-                "Log in with Discord to see your stats in every server you share with WordCounter. Anyone with Manage Server also gets that server's leaderboards, member stats, settings and swear jar.",
+                "Log in with Discord to see your stats in every server you share with WordCounter. Anyone with Manage Server also gets that server's leaderboards, member stats, analytics, settings and swear jar.",
             ),
             DIVIDER,
             _buttons(("Open the dashboard", f"{SITE_URL}/dashboard"), ADD, SUPPORT),
