@@ -313,6 +313,9 @@ class SessionPool:
             await self.owner.connect_pool()
         # Kept with the block, so the connection goes back to the pool it came from even if `owner.pool` was set to None by `close` while the block ran. asyncmy's `wait_closed` waits for every connection to be given back.
         pool = self.owner.pool
+        if pool is None:
+            # An outage error, which every caller handles, rather than an AttributeError on None.
+            raise ConnectionError("database is closed")
         connection = await pool.acquire()
         ping_took = 0.0
         try:

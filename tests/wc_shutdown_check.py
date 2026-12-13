@@ -319,6 +319,111 @@ async def database_closed():
     )
 
 
+def empty_pool(order):
+    async def wait_closed():
+        order.append("wait_closed")
+
+    return types.SimpleNamespace(
+        close=lambda: order.append("pool.close"), wait_closed=wait_closed, terminate=lambda: order.append("terminate")
+    )
+
+
+async def closing_races():
+    # The last write's commit gets through just as its time runs out: every count is saved, so none is reported lost.
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    db.pool = empty_pool([])
+    session = CommitSession()
+
+    async def write(session, taken):
+        return None
+
+    async def flush_held():
+        await db.flush_into(session)
+
+    db._write_activity, db._flush_held = write, flush_held
+    db._activity.add(("server", (1, 2)), 3)
+    with mock.patch.object(D, "SHUTDOWN_FLUSH_SECONDS", 0.05), mock.patch.object(D.log, "error") as logged:
+        await db.close()
+    check(
+        session.commits == 1 and not logged.called,
+        f"a commit that ends after the bound was saved, so nothing is reported lost ({session.commits} commit, {logged.call_count} errors)",
+    )
+
+    # A count that arrives while the last write runs, from something still going: it is reported lost and starts no flusher.
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    db.pool = empty_pool([])
+    flushers = []
+
+    async def flush_and_count():
+        db._activity.take()
+        await asyncio.sleep(0)
+        db._hold([("server", (1, 2), 1)])
+        flushers.append(db._flusher)
+
+    db._flush_held = flush_and_count
+    with mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 2.0), mock.patch.object(D.log, "error") as logged:
+        db._hold([("server", (1, 2), 3)])
+        flusher = db._flusher
+        await db.close()
+    check(
+        flushers == [None] and db._flusher is None and flusher.done(),
+        f"a count that arrives during the last write starts no flusher ({flushers})",
+    )
+    check(
+        logged.call_count == 1 and logged.call_args.args[1] == "1",
+        f"and is reported lost ({[call.args for call in logged.call_args_list]})",
+    )
+
+    # close comes while another task is still opening the pool.
+    for seconds, name in ((0.05, "in time"), (0.6, "too late")):
+        db = D.WordCounterDatabase(types.SimpleNamespace())
+        order = []
+        opening = asyncio.Event()
+
+        async def create_pool():
+            opening.set()
+            await asyncio.sleep(seconds)
+            return empty_pool(order)
+
+        with (
+            mock.patch.object(D, "create_pool", create_pool),
+            mock.patch.object(D, "POOL_CLOSE_SECONDS", 0.3),
+            mock.patch.object(D.log, "warning"),
+        ):
+            connecting = asyncio.create_task(db.connect_pool())
+            await opening.wait()
+            began = time.monotonic()
+            await db.close()
+            took = time.monotonic() - began
+            closed_by_then = list(order)
+            result = (await asyncio.gather(connecting, return_exceptions=True))[0]
+        check(
+            isinstance(result, ConnectionError)
+            and db.pool is None
+            and db._keeper is None
+            and order == ["pool.close", "wait_closed"],
+            f"a pool that finishes opening {name} for the shutdown is closed and never used ({result!r}, {order})",
+        )
+        check(
+            took < 0.5 and (closed_by_then == order) == (name == "in time"),
+            f"and the shutdown waits for it only within its bound ({took:.2f} s)",
+        )
+
+    # A block that finds no pool raises what an outage raises, which its callers handle.
+    async def connect_pool():
+        return None
+
+    block = D.SessionPool(types.SimpleNamespace(pool=None, connect_pool=connect_pool))
+    try:
+        await block.__aenter__()
+        raised = None
+    except Exception as error:
+        raised = error
+    check(
+        isinstance(raised, ConnectionError), f"a block with no pool to borrow from raises ConnectionError ({raised!r})"
+    )
+
+
 class CommitSession:
     def __init__(self):
         self.commits = 0
@@ -517,6 +622,7 @@ async def run():
     await counter_unload()
     await voice_ready_and_unload()
     await database_closed()
+    await closing_races()
     await second_cancel()
     await unload_order_and_budget()
     await full_close()
