@@ -314,6 +314,12 @@ _assets_lock = threading.Lock()
 _assets_loaded = False
 
 
+def social_version() -> str:
+    """The ?v= of the link preview banners in static/img/social, as the og:image tags use it."""
+    _ensure_assets()
+    return ENV.globals["social_version"]
+
+
 def _ensure_assets() -> None:
     """Computes static asset hashes and showcase dimensions once, deferred out of module import time."""
     global _assets_loaded

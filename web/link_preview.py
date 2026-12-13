@@ -1,6 +1,6 @@
 """Discord's component-embed link previews for the public pages.
 
-Each page's <head> links `/embed/<page>.json` with `<link rel="discord:component-embed">`, and Discord's crawler builds the preview from that JSON: one Container with a header, screenshots and link buttons. A link tag, not an inline JSON script, keeps the site free of <script> tags under its `script-src 'none'` policy. The payloads are built once from constants when this module is imported, so serving one reads no database and can't fail while MySQL is down. The Open Graph and Twitter tags in base.html stay as the fallback Discord and other apps use when a component embed can't be shown.
+Each page's <head> links `/embed/<page>.json` with `<link rel="discord:component-embed">`, and Discord's crawler builds the preview from that JSON: one Container with the page's banner on top (the same picture as its og:image), a header, screenshots and link buttons. A link tag, not an inline JSON script, keeps the site free of <script> tags under its `script-src 'none'` policy. The payloads are built from constants the first time each is asked for, with the banners' version for ?v= (the same one the og:image tags use, so a redrawn banner shows at once), so serving one reads no database and can't fail while MySQL is down. The Open Graph and Twitter tags in base.html stay as the fallback Discord and other apps use when a component embed can't be shown.
 
 Discord's rules (docs.discord.com, Link Previews > Component Embeds): the JSON is one object whose `component` is a single Container (type 17) holding no other Container, at most 40 components in all and 3,000 bytes; buttons are link buttons only (style 5) with no keys beyond id, type, url, style, label, emoji and disabled; the JSON's address must be on the page's own host. tests/wc_web_link_preview_check.py checks every payload against them.
 """
@@ -8,6 +8,7 @@ Discord's rules (docs.discord.com, Link Previews > Component Embeds): the JSON i
 from __future__ import annotations
 
 import json
+from functools import cache
 from typing import Any
 
 from cogs.utils.components import BRAND_COLOR
@@ -17,6 +18,30 @@ from cogs.utils.config import SITE_URL, SUPPORT_URL
 EMBED_PATH = "/embed/{}.json"
 # The public paths with a preview of their own. Any other page that renders (the dashboard's pages, for a signed-in person) gets the generic "dashboard" one, which names no server and no person.
 PAGE_FOR_PATH = {"/": "home", "/commands": "commands", "/terms": "terms", "/tos": "terms", "/privacy": "privacy"}
+PAGES = ("home", "commands", "terms", "privacy", "dashboard")
+# Each preview's banner in web/static/img/social, and what it shows, as its page's og:image and og:image:alt say.
+BANNERS = {
+    "home": (
+        "home.png",
+        "WordCounter, an orange pixel-art flip counter showing 02, floating above Earth beside its name and the words Who talks the most",
+    ),
+    "commands": (
+        "commands.png",
+        "WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Your guide to every command",
+    ),
+    "terms": (
+        "legal.png",
+        "WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Terms and privacy",
+    ),
+    "privacy": (
+        "legal.png",
+        "WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Terms and privacy",
+    ),
+    "dashboard": (
+        "dashboard.png",
+        "WordCounter, an orange pixel-art flip counter, floating above Earth beside its name and the words Your stats in every server",
+    ),
+}
 
 
 def page_for(path: str) -> str:
@@ -75,6 +100,27 @@ def _gallery(*shots: tuple) -> dict[str, Any]:
             {"media": {"url": f"{SITE_URL}/static/img/showcase/{name}"}, "description": alt} for name, alt in shots
         ],
     }
+
+
+def _banner(page: str, version: str) -> dict[str, Any]:
+    name, alt = BANNERS[page]
+    return {
+        "type": 12,
+        "items": [{"media": {"url": f"{SITE_URL}/static/img/social/{name}?v={version}"}, "description": alt}],
+    }
+
+
+def _with_banners(payloads: dict[str, dict[str, Any]], version: str) -> dict[str, dict[str, Any]]:
+    """Puts each page's banner at the top of its preview, above the header, like the banner over /help and the welcome."""
+    for page, payload in payloads.items():
+        payload["component"]["components"].insert(0, _banner(page, version))
+    return payloads
+
+
+@cache
+def payloads(version: str) -> dict[str, dict[str, Any]]:
+    """Every preview by page, its banner's address carrying `version` (web.core's social_version)."""
+    return _with_banners(_payloads(), version)
 
 
 def _payloads() -> dict[str, dict[str, Any]]:
@@ -139,12 +185,11 @@ def _payloads() -> dict[str, dict[str, Any]]:
     }
 
 
-PAYLOADS: dict[str, dict[str, Any]] = _payloads()
-# The bytes each /embed/<page>.json answers with, compact so they stay well under Discord's 3,000.
-BODIES: dict[str, bytes] = {
-    page: json.dumps(payload, separators=(",", ":")).encode() for page, payload in PAYLOADS.items()
-}
+@cache
+def _body(page: str, version: str) -> bytes:
+    return json.dumps(payloads(version)[page], separators=(",", ":")).encode()
 
 
-def body(page: str) -> bytes | None:
-    return BODIES.get(page)
+def body(page: str, version: str) -> bytes | None:
+    """The bytes /embed/<page>.json answers with, compact so they stay well under Discord's 3,000, or None for a page with no preview. Only known pages are kept, so made-up addresses can't fill the cache."""
+    return _body(page, version) if page in PAGES else None

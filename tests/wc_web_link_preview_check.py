@@ -26,6 +26,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 import web as wc_web  # noqa: E402
 from cogs.utils.config import SITE_URL, SUPPORT_URL  # noqa: E402
 from web import auth, link_preview  # noqa: E402
+from web.core import social_version  # noqa: E402
 
 FAILS = []
 STATIC = Path("web/static")
@@ -208,19 +209,32 @@ def make_bot(db):
 
 
 async def main() -> None:
+    version = social_version()
+    PAYLOADS = link_preview.payloads(version)
+    BODIES = {page: link_preview.body(page, version) for page in link_preview.PAGES}
     # 1. Every payload against Discord's rules, and its addresses against this repo.
     check(
-        set(link_preview.BODIES) == {"home", "commands", "terms", "privacy", "dashboard"},
-        f"one payload per preview ({sorted(link_preview.BODIES)})",
+        set(PAYLOADS) == set(link_preview.BANNERS) == {"home", "commands", "terms", "privacy", "dashboard"},
+        f"one payload and one banner per preview ({sorted(PAYLOADS)})",
     )
-    for page, raw in link_preview.BODIES.items():
+    check(link_preview.body("nope", version) is None, "an unknown page has no preview")
+    for page, raw in BODIES.items():
         payload = json.loads(raw)
         found = problems(payload, len(raw))
         check(
             not found,
             f"{page}.json follows Discord's component-embed rules ({len(raw)} bytes){': ' + '; '.join(found) if found else ''}",
         )
-        check(payload == link_preview.PAYLOADS[page], f"{page}.json is the compact form of its payload")
+        check(payload == PAYLOADS[page], f"{page}.json is the compact form of its payload")
+        top = payload["component"]["components"][0]
+        name, alt = link_preview.BANNERS[page]
+        check(
+            top.get("type") == 12
+            and len(top["items"]) == 1
+            and top["items"][0]["media"]["url"] == f"{SITE_URL}/static/img/social/{name}?v={version}"
+            and top["items"][0]["description"] == alt,
+            f"{page}.json opens with its banner, versioned like og:image",
+        )
         for url in urls_in(payload):
             if url == SUPPORT_URL:
                 continue
@@ -236,7 +250,7 @@ async def main() -> None:
         check("—" not in json.dumps(payload, ensure_ascii=False), f"{page}.json has no em dash")
 
     # 2. The validator catches what Discord refuses (each mutation must fail it).
-    home = link_preview.PAYLOADS["home"]
+    home = PAYLOADS["home"]
     mutations = {
         "a non-link button": lambda p: p["component"]["components"][-1]["components"][0].update(style=1),
         "an extra button key": lambda p: p["component"]["components"][-1]["components"][0].update(custom_id="x"),
@@ -244,11 +258,11 @@ async def main() -> None:
         "six buttons in a row": lambda p: p["component"]["components"][-1]["components"].extend(
             [dict(p["component"]["components"][-1]["components"][0])] * 2
         ),
-        "an http image": lambda p: p["component"]["components"][0]["accessory"]["media"].update(
+        "an http image": lambda p: p["component"]["components"][1]["accessory"]["media"].update(
             url="http://wordcounter.dev/x.png"
         ),
-        "eleven gallery items": lambda p: p["component"]["components"][1]["items"].extend(
-            [p["component"]["components"][1]["items"][0]] * 8
+        "eleven gallery items": lambda p: p["component"]["components"][2]["items"].extend(
+            [p["component"]["components"][2]["items"][0]] * 7
         ),
         "a second top-level key": lambda p: p.update(extra=1),
         "41 components": lambda p: p["component"]["components"].extend([{"type": 14}] * 30),
@@ -277,7 +291,7 @@ async def main() -> None:
     cookie = f"{auth.SESSION_COOKIE}={auth.sign_session(user, auth.new_session_id())}"
     async with TestClient(TestServer(app)) as client:
         # 4. The JSON route: 200, JSON, cacheable, security headers, the same bytes for everyone, and no database.
-        for page, raw in link_preview.BODIES.items():
+        for page, raw in BODIES.items():
             db.touched.clear()
             resp = await client.get(f"/embed/{page}.json", headers={"User-Agent": "Discordbot/2.0"})
             body = await resp.read()
@@ -306,16 +320,11 @@ async def main() -> None:
 
         # 5. Every link in the payloads that points here leads somewhere real.
         for url in sorted(
-            {
-                u
-                for p in link_preview.PAYLOADS.values()
-                for u in urls_in(p)
-                if u.startswith(SITE_URL + "/") and "/static/" not in u
-            }
+            {u for p in PAYLOADS.values() for u in urls_in(p) if u.startswith(SITE_URL + "/") and "/static/" not in u}
         ):
             resp = await client.get(urlsplit(url).path, allow_redirects=False)
             check(resp.status in (200, 301, 302, 303), f"{urlsplit(url).path} is a live route ({resp.status})")
-        for path in {u for p in link_preview.PAYLOADS.values() for u in urls_in(p) if "/static/" in u}:
+        for path in {u for p in PAYLOADS.values() for u in urls_in(p) if "/static/" in u}:
             resp = await client.get(urlsplit(path).path)
             check(resp.status == 200, f"{urlsplit(path).path} is served ({resp.status})")
 
@@ -364,6 +373,11 @@ async def main() -> None:
                 and re.fullmatch(r"#[0-9A-Fa-f]{6}", meta.get("theme-color") or "") is not None,
                 f"{path}: og:url is the page and theme-color is #RRGGBB",
             )
+            banner = PAYLOADS[page]["component"]["components"][0]["items"][0]
+            check(
+                banner["media"]["url"] == meta.get("og:image") and banner["description"] == meta.get("og:image:alt"),
+                f"{path}: the preview's banner is the page's og:image, with its alt text",
+            )
             image = urlsplit(meta.get("og:image") or "").path
             check((STATIC / image[len("/static/") :]).is_file(), f"{path}: og:image {image} is a tracked file")
             check(head.scripts == 0 and "<script" not in html.lower(), f"{path}: no script tag")
@@ -385,7 +399,7 @@ async def main() -> None:
             dash.status == 200 and f'href="{SITE_URL}/embed/dashboard.json"' in html and "/embed/home.json" not in html,
             f"a signed-in /dashboard links the generic dashboard preview ({dash.status})",
         )
-        raw = link_preview.BODIES["dashboard"].decode()
+        raw = BODIES["dashboard"].decode()
         check(
             not re.search(r"\d{15,}", raw) and "guild" not in raw.lower() and "42" not in raw,
             "the dashboard preview carries no ids or session data",

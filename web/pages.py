@@ -14,7 +14,17 @@ from cogs.utils.config import DISCORD_CLIENT_SECRET, SITE_URL, SUPPORT_URL, invi
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.stored_data import KEPT_POLICY
 from web import auth, link_preview
-from web.core import SECURE_COOKIES, Refused, client_id, current_user, post_form, redirect, render, sent_from_other_site
+from web.core import (
+    SECURE_COOKIES,
+    Refused,
+    client_id,
+    current_user,
+    post_form,
+    redirect,
+    render,
+    sent_from_other_site,
+    social_version,
+)
 from web.developer import developer_profile
 
 log = logging.getLogger("web.pages")
@@ -225,8 +235,8 @@ async def support(request: web.Request) -> web.Response:
 
 @routes.get("/embed/{page:[a-z]+}.json")
 async def link_preview_json(request: web.Request) -> web.Response:
-    # Built at import from constants (web/link_preview.py), so it answers the same for everyone and reads no database. Discord keeps a preview about 30 minutes, so an hour here costs nothing.
-    data = link_preview.body(request.match_info["page"])
+    # Built from constants and the banners' version (web/link_preview.py), so it answers the same for everyone and reads no database. Discord keeps a preview about 30 minutes, so an hour here costs nothing.
+    data = link_preview.body(request.match_info["page"], social_version())
     if data is None:
         raise web.HTTPNotFound()
     return web.Response(
