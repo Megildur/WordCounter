@@ -1,4 +1,4 @@
-"""Checks WordCounter startup composite index migration (ADDED_INDEXES, 1-RT metadata read, and 1061 idempotency)."""
+"""Checks WordCounter startup composite index migration (ADDED_INDEXES, 1-RT metadata read, and 1061 idempotency), and that the start-up's other reads (the update note's mark and the blacklist) ride in the same round trip, with a new database that lacks their tables going the long way once (MySQL error 1146)."""
 
 import asyncio
 import os
@@ -22,9 +22,13 @@ def check(cond, msg):
 
 
 class FakeSession:
-    def __init__(self, col_rows, idx_rows, duplicate_on=()):
+    def __init__(self, col_rows, idx_rows, duplicate_on=(), mark_rows=(), banned_rows=(), missing_tables=False):
         self.col_rows = list(col_rows)
         self.idx_rows = list(idx_rows)
+        self.mark_rows = list(mark_rows)
+        self.banned_rows = list(banned_rows)
+        # A new database: db_meta and blacklist aren't there, so a read of either fails with 1146 as MySQL's does.
+        self.missing_tables = missing_tables
         self.duplicate_on = set(duplicate_on)
         self.executed = []
         self.run_many_calls = 0
@@ -32,7 +36,19 @@ class FakeSession:
     async def run_many(self, statements):
         self.run_many_calls += 1
         self.executed.append(("run_many", [sql for sql, _ in statements]))
-        return [Outcome(0, self.col_rows, 0), Outcome(0, self.idx_rows, 0)]
+        answers = []
+        for sql, _ in statements:
+            if "information_schema.COLUMNS" in sql:
+                answers.append(Outcome(0, self.col_rows, 0))
+            elif "information_schema.STATISTICS" in sql:
+                answers.append(Outcome(0, self.idx_rows, 0))
+            elif self.missing_tables:
+                raise errors.ProgrammingError(1146, "Table 'wc.db_meta' doesn't exist")
+            elif "db_meta" in sql:
+                answers.append(Outcome(0, self.mark_rows, 0))
+            elif "blacklist" in sql:
+                answers.append(Outcome(0, self.banned_rows, 0))
+        return answers
 
     async def execute(self, sql, params=()):
         self.executed.append(("execute", sql))
@@ -104,7 +120,70 @@ async def test_indexes() -> None:
     await db.create_tables()
     check(True, "create_tables handles MySQL 1061 duplicate key name idempotently")
 
-    # 4. Every ADDED_INDEXES entry is also declared in SCHEMA or JAR_SCHEMA.
+    # 4. The mark and the banned IDs come back from the same round trip; nothing else is read.
+    session4 = FakeSession(col_rows, idx_rows=idx_rows, mark_rows=[("1700000000",)], banned_rows=[(11,), (22,)])
+    db.db_session = FakeLock(session4, db)
+    startup = await db.create_tables()
+    check(
+        session4.run_many_calls == 1 and len(session4.executed[0][1]) == 4 and startup == (True, {11, 22}),
+        f"create_tables reads the schema, the update note's mark and the blacklist in 1 round trip ({session4.run_many_calls}, {startup})",
+    )
+    session5 = FakeSession(col_rows, idx_rows=idx_rows, banned_rows=[])
+    db.db_session = FakeLock(session5, db)
+    check(await db.create_tables() == (False, set()), "an unmarked database with nobody banned reads as (False, set())")
+
+    # 5. A new database lacks db_meta and blacklist: the schema is read again without them and None tells the caller to read them once the tables exist.
+    session6 = FakeSession([], idx_rows=[], missing_tables=True)
+    db.db_session = FakeLock(session6, db)
+    startup6 = await db.create_tables()
+    creates = [sql for kind, sql in session6.executed if kind == "execute" and "CREATE TABLE" in sql]
+    check(
+        startup6 is None and session6.run_many_calls == 2 and len(creates) == len(all_tables),
+        f"a new database: 1146 sends the start the long way ({startup6}, {session6.run_many_calls} round trips, {len(creates)} tables made)",
+    )
+    session7 = FakeSession([], idx_rows=[], missing_tables=True)
+
+    async def refuse(statements):
+        # Only the first try is refused, so only the 1146 condition can stop the start going the long way.
+        if len(statements) == 4:
+            raise errors.ProgrammingError(1064, "You have an error in your SQL syntax")
+        return [Outcome(0, [], 0), Outcome(0, [], 0)]
+
+    session7.run_many = refuse
+    db.db_session = FakeLock(session7, db)
+    try:
+        await db.create_tables()
+        check(False, "any other refusal than 1146 still stops the start")
+    except errors.ProgrammingError:
+        check(True, "any other refusal than 1146 still stops the start")
+
+    # 6. initialize_database: a marked database needs no other round trip; an unmarked one skips re-reading the mark; a new one reads the mark and the blacklist after making the tables.
+    calls = []
+
+    async def fake_create(result):
+        calls.append("create")
+        return result
+
+    async def fake_mark(marked=None):
+        calls.append(("mark", marked))
+
+    async def fake_banned():
+        calls.append("blacklist")
+        return {99}
+
+    db._mark_update_notice = fake_mark
+    db.blacklisted_ids = fake_banned
+    for result, want_calls, want in (
+        ((True, {5}), ["create"], {5}),
+        ((False, {6}), ["create", ("mark", False)], {6}),
+        (None, ["create", ("mark", None), "blacklist"], {99}),
+    ):
+        calls.clear()
+        db.create_tables = lambda result=result: fake_create(result)
+        got = await db.initialize_database()
+        check(calls == want_calls and got == want, f"initialize_database with {result}: {calls} -> {got}")
+
+    # 7. Every ADDED_INDEXES entry is also declared in SCHEMA or JAR_SCHEMA.
     ddl_blob = "\n".join((*D.SCHEMA, *S.JAR_SCHEMA))
     for table, index_name, cols_sql in D.ADDED_INDEXES:
         check(

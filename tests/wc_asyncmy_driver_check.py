@@ -167,11 +167,15 @@ async def pool_flags():
     )
     check(
         given.get("autocommit") is True
-        and given.get("minsize") == 1
+        and given.get("minsize") == min(M.POOL_MIN, M.config.MYSQL_POOL_MAX)
         and given.get("maxsize") == M.config.MYSQL_POOL_MAX
         and given.get("database") is not None
         and given.get("charset") == "utf8mb4",
-        f"up to MYSQL_POOL_MAX connections ({given.get('maxsize')}), autocommit on, the database by asyncmy's `database` name, utf8mb4",
+        f"up to MYSQL_POOL_MAX connections ({given.get('maxsize')}), POOL_MIN kept open ({given.get('minsize')}), autocommit on, the database by asyncmy's `database` name, utf8mb4",
+    )
+    check(
+        M.POOL_MIN == 3 and [M.pool_min(n) for n in (1, 2, 3, 8, 15)] == [1, 2, 3, 3, 3],
+        "the pool keeps 3 connections open, or MYSQL_POOL_MAX when that is below 3, so asyncmy never gets a minsize above its maxsize",
     )
     check(
         given.get("read_timeout") == M.DATABASE_READ_SECONDS and M.DATABASE_READ_SECONDS > 50,

@@ -18,6 +18,8 @@ from functools import cache
 from typing import Any
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 import logging
+from asyncmy import errors as asyncmy_errors
+
 from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import (
@@ -499,6 +501,14 @@ ADDED_INDEXES = (
 )
 
 
+# What the start-up needs besides the schema, read in the same round trip as it (`create_tables`): whether the update note was turned on already (UPDATE_NOTICE_MARK), and every banned ID for bot.blacklisted. Both tables are in every database WordCounter has started on; a new one lacks them until `create_tables` makes them, and MySQL's error 1146 (no such table) then sends the start the long way, once.
+STARTUP_READS = (
+    ("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,)),
+    ("SELECT target_id FROM blacklist", ()),
+)
+NO_SUCH_TABLE = 1146
+
+
 def _schema_text(value: Any) -> str:
     return value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
 
@@ -671,9 +681,10 @@ class WordCounterDatabase(
                     keep_warm(self.pool, on_answer=self.db_session.mark_used)
                 )
 
-    async def connect(self) -> None:
+    async def connect(self) -> set[int]:
+        """Opens the pool and readies the database (`initialize_database`). Returns every banned user and server ID, which main.py loads into bot.blacklisted."""
         await self.connect_pool()
-        await self.initialize_database()
+        return await self.initialize_database()
 
     async def ensure_connected(self) -> None:
         """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), and once `close` has run, it raises ConnectionError at once instead of waiting or opening a new pool."""
@@ -755,21 +766,26 @@ class WordCounterDatabase(
                     raise
         return added
 
-    async def create_tables(self) -> None:
+    async def create_tables(self) -> tuple[bool, set[int]] | None:
+        """Makes the tables, columns and indexes the database lacks. Returns what STARTUP_READS read in the same round trip, as (whether the update note was turned on already, every banned ID), or None when the database lacked their tables before this (a new one), so the caller reads them now that they exist."""
+        schema_reads = [
+            ("SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()", ()),
+            (
+                "SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
+                (),
+            ),
+        ]
         async with self.db_session:
-            # CREATE TABLE IF NOT EXISTS does nothing to a table that is there, but each statement is still a round trip, and 33 of them held the lock for 7 seconds at every start. One run_many round trip against information_schema.COLUMNS and STATISTICS lists existing tables, columns, and indexes, so existing tables need zero DDL statements and newly created tables already include ADDED_COLUMNS and ADDED_INDEXES.
-            columns_out, indexes_out = await self.db.run_many(
-                [
-                    (
-                        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()",
-                        (),
-                    ),
-                    (
-                        "SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
-                        (),
-                    ),
-                ]
-            )
+            # CREATE TABLE IF NOT EXISTS does nothing to a table that is there, but each statement is still a round trip, and 33 of them held the lock for 7 seconds at every start. One run_many round trip against information_schema.COLUMNS and STATISTICS lists existing tables, columns, and indexes, so existing tables need zero DDL statements and newly created tables already include ADDED_COLUMNS and ADDED_INDEXES. The start-up's other reads ride along.
+            try:
+                columns_out, indexes_out, mark_out, banned_out = await self.db.run_many([*schema_reads, *STARTUP_READS])
+                startup: tuple[bool, set[int]] | None = (bool(mark_out.rows), {int(row[0]) for row in banned_out.rows})
+            except asyncmy_errors.ProgrammingError as error:
+                # MySQL ran the schema reads and stopped at the missing table, leaving nothing unread on the connection (sql_batch.must_close_connection), and nothing was written, so the block goes on.
+                if not (error.args and error.args[0] == NO_SUCH_TABLE):
+                    raise
+                columns_out, indexes_out = await self.db.run_many(schema_reads)
+                startup = None
             col_rows = [
                 (_schema_text(table).lower(), _schema_text(column).lower()) for table, column in columns_out.rows
             ]
@@ -797,17 +813,26 @@ class WordCounterDatabase(
                 if table_key in existing and (table_key, column.lower()) not in present:
                     await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
             await self._ensure_indexes(existing, present_indexes)
+        return startup
 
-    async def initialize_database(self) -> None:
-        """Creates the tables, adds the columns and indexes that older databases lack, and turns the update note on once for the servers that used WordCounter before it."""
-        await self.create_tables()
-        await self._mark_update_notice()
+    async def initialize_database(self) -> set[int]:
+        """Creates the tables, adds the columns and indexes that older databases lack, and turns the update note on once for the servers that used WordCounter before it. Returns every banned user and server ID. On a database that has its tables this is one round trip."""
+        startup = await self.create_tables()
+        if startup is None:
+            await self._mark_update_notice()
+            return await self.blacklisted_ids()
+        marked, banned = startup
+        if not marked:
+            await self._mark_update_notice(marked=False)
+        return banned
 
-    async def _mark_update_notice(self) -> None:
-        """Once per database (the `db_meta` row UPDATE_NOTICE_MARK), turns the update note on for every server that has tracked channels, keywords or word counts from before it. A server that starts using WordCounter later never sees it."""
+    async def _mark_update_notice(self, marked: bool | None = None) -> None:
+        """Once per database (the `db_meta` row UPDATE_NOTICE_MARK), turns the update note on for every server that has tracked channels, keywords or word counts from before it. A server that starts using WordCounter later never sees it. `marked` is whether the row is there, when the caller has read it already (False skips that read); None reads it."""
         async with self.db_session:
-            cursor = await self.db.execute("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,))
-            if await cursor.fetchone() is not None:
+            if marked is None:
+                cursor = await self.db.execute("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,))
+                marked = await cursor.fetchone() is not None
+            if marked:
                 return
             await self.db.execute(
                 "INSERT IGNORE INTO guild_settings (guild_id, name, value) SELECT guild_id, ?, '1' FROM "
