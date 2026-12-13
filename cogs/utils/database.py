@@ -428,10 +428,11 @@ ACTIVITY_LIMIT = 50_000
 # While the database can't be reached, the waiting counts are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
 ACTIVITY_RETRY_SECONDS = 5.0
 ACTIVITY_RETRY_MAX_SECONDS = 60.0
-# The longest a cancelled flush waits for the commit it had already sent.
-# How long shutdown waits for an in-flight activity commit and for the database connection to close before forcing it closed.
-COMMIT_WAIT_SECONDS = 10.0
-POOL_CLOSE_SECONDS = 5.0
+# The longest a cancelled flush waits for the commit it had already sent (one round trip, about 90 ms), after which its connection is closed. Only a cancel reaches it, which is shutdown.
+COMMIT_WAIT_SECONDS = 1.0
+# How long shutdown's last write of the waiting counts may take (plus COMMIT_WAIT_SECONDS for a commit it had sent), and how long the pool's connections get to close before they are forced. A last write is a round trip or two; these bound a database that stopped answering, so the shutdown ends before the host kills the process (main.py has the whole budget).
+SHUTDOWN_FLUSH_SECONDS = 1.5
+POOL_CLOSE_SECONDS = 1.0
 # A change that couldn't be saved is logged at most this often.
 ACTIVITY_LOG_SECONDS = 60.0
 
@@ -593,6 +594,8 @@ class WordCounterDatabase(
         self._connect_lock = asyncio.Lock()
         # Set while main.py's start-up waits for the database, so a website request meanwhile fails at once (ensure_connected) instead of waiting with it.
         self.waiting_at_start = False
+        # Set by `close` once its last write is done, so nothing still running at shutdown (a website request, a straggling task) opens a new pool or starts a new flusher after it.
+        self._closed = False
         # Writes to the counter tables, one at a time (see the class docstring). It is taken after a server's lock, never before.
         self._flush_lock = asyncio.Lock()
         # One lock per server, alive while it is held or waited for (never pruned by `locked()`, which is also false between a release and the next waiter running).
@@ -657,7 +660,10 @@ class WordCounterDatabase(
         return lock
 
     async def connect_pool(self) -> None:
+        """Opens the pool and its keep-warm task, once. Raises ConnectionError after `close`, which every block opening (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown."""
         async with self._connect_lock:
+            if self._closed:
+                raise ConnectionError("database is closed")
             if self.pool is None:
                 self.pool = await create_pool()
             if self._keeper is None or self._keeper.done():
@@ -670,13 +676,16 @@ class WordCounterDatabase(
         await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), it raises ConnectionError at once instead of waiting with it."""
+        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), and once `close` has run, it raises ConnectionError at once instead of waiting or opening a new pool."""
+        if self._closed:
+            raise ConnectionError("database is closed")
         if self.pool is None:
             if self.waiting_at_start:
                 raise ConnectionError("the database isn't connected yet")
             await self.connect()
 
     async def close(self) -> None:
+        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed and closes the pool. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
         keeper, self._keeper = self._keeper, None
         if keeper is not None:
             keeper.cancel()
@@ -684,15 +693,20 @@ class WordCounterDatabase(
         flusher, self._flusher = self._flusher, None
         if flusher is not None:
             flusher.cancel()
-            # Waited for, because a flusher that is in the middle of a write would otherwise put its batch back in memory after the pool is gone.
+            # Waited for, because a flusher that is in the middle of a write would otherwise put its batch back in memory after the last write took what was waiting.
             await asyncio.gather(flusher, return_exceptions=True)
         try:
-            # Before the pool closes, or the counts that were still waiting would be lost.
-            await self.flush_activity()
+            # While the database is still open, or the counts that were still waiting would be lost. A write cut off by the time limit puts its counts back (or, mid-commit, waits for the commit), and they are reported lost below.
+            await asyncio.wait_for(self.flush_activity(), SHUTDOWN_FLUSH_SECONDS)
         except Exception as error:
             log.error(
                 "Counts that were still waiting couldn't be saved at shutdown and are lost: %s", _error_summary(error)
             )
+        else:
+            # Queued while the last write ran, by something that was still running.
+            if self._activity:
+                log.error("%s counts queued during the last write at shutdown are lost", f"{self._activity.count:,}")
+        self._closed = True
         pool, self.pool = self.pool, None
         if pool is not None:
             pool.close()
@@ -1279,6 +1293,9 @@ class WordCounterDatabase(
             return
         for table, key, delta in changes:
             self._activity.add((table, key), delta)
+        # After `close` nothing will write them, and a flusher started now would only fail on the closed database.
+        if self._closed:
+            return
         if config.ACTIVITY_FLUSH_SECONDS > 0 and (self._flusher is None or self._flusher.done()):
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
