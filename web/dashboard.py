@@ -749,7 +749,7 @@ async def member_action(request: web.Request) -> web.Response:
     db = request.app["bot"].db
     form, csrf_ok = await read_form(request)
     action = form.get("action")
-    # Nothing changes unless the CSRF token matches. Every outcome ends in a redirect with a `?msg=` code, so refreshing the page never repeats the action.
+    # Nothing changes unless the CSRF token matches. Every action that ran ends in a redirect with a `?msg=` code, so refreshing the page never repeats it.
     if not csrf_ok:
         result = "expired_form"
     elif action not in ("reset_member", "reanalyze_member", "reset_jar"):
@@ -758,7 +758,16 @@ async def member_action(request: web.Request) -> web.Response:
         # Per-member swear jar reset waits only for a running analysis (matching /swearjar and Discord), while count resets also wait for an interrupted analysis.
         result = await confirmed_and_free(request, form, guild, running_only=(action == "reset_jar"))
         if result is None and action == "reset_member":
-            reset_channel = valid_channel(guild, form.get("channel"), include_categories=False)
+            # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, say) must not become None, which resets the member in the whole server.
+            picked = form.get("channel")
+            reset_channel = valid_channel(guild, picked, include_categories=False)
+            if picked and reset_channel is None:
+                return error_page(
+                    request,
+                    422,
+                    "That channel is gone",
+                    "The channel you picked isn't in this server any more, so nothing was reset. Open the member's page again and pick another one.",
+                )
             forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
             await db.reset_counts(guild.id, member_id, reset_channel)
             forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
