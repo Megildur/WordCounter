@@ -324,7 +324,7 @@ class LiveCoverage:
 
 @dataclass
 class Progress:
-    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones it found messages in that Discord wouldn't tell about."""
+    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones Discord wouldn't tell about where it found messages that weren't counted live."""
 
     started: float = field(default_factory=time.monotonic)
     note: str = ""
@@ -1103,7 +1103,12 @@ class AnalyzeChat(commands.Cog):
                 continue
             found_in = int(payload["channel_id"])
             channel_id = await scope.resolve(found_in)
-            if found_in in scope.unknown and found_in not in progress.unreadable:
+            # A message the live counter already counted isn't missing, so it doesn't list its thread.
+            if (
+                found_in in scope.unknown
+                and found_in not in progress.unreadable
+                and coverage.counts(author_id, found_in, message_id)
+            ):
                 progress.unreadable.append(found_in)
             if channel_id is None or not coverage.counts(author_id, channel_id, message_id):
                 continue
@@ -1486,11 +1491,18 @@ class AnalyzeChat(commands.Cog):
             fields.append(
                 ("Read", f"{progress.read:,} messages across {progress.channels_total:,} channels and threads")
             )
-        if progress.unreadable:
+        if progress.unreadable and progress.used_history:
             fields.append(
                 (
                     "Couldn't read",
                     f"{mention_list(progress.unreadable)}\n-# The bot needs View Channel and Read Message History there, plus Connect for voice channels.",
+                )
+            )
+        elif progress.unreadable:
+            fields.append(
+                (
+                    "Not counted",
+                    f"{mention_list(progress.unreadable)}\n-# These were deleted or are closed to the bot, so the server's thread, forum and ignore settings can't be checked for them.",
                 )
             )
         if progress.failed:
@@ -1860,7 +1872,7 @@ class AnalyzeChat(commands.Cog):
         name="single_user",
         description="Count one member's past messages",
         extras={
-            "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server, it reads channel history instead. Messages already counted live are skipped and gaps when tracking was off are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
+            "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server or Discord keeps failing to answer, it reads channel history instead. A thread that was deleted or is closed to the bot isn't counted and is listed at the end. Messages already counted live are skipped and gaps when tracking was off are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
             "user_perms": ("Manage Server"),
             "bot_perms": ("Read Message History in the channels it counts"),
         },

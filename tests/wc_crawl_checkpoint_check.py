@@ -462,7 +462,7 @@ async def threads_search_leaves_out():
     guild, threads = server_with_threads()
     sent = discord.utils.time_snowflake(NOV)
 
-    async def search(answers, ignored=(), learned=(), **settings):
+    async def search(answers, ignored=(), learned=(), coverage=None, **settings):
         """Runs one search page with a message in each thread of `answers` ({thread id: what each look-up gives, in order}); returns (the words counted under each channel, the progress, the look-ups made, the waits)."""
         asked, waits = [], []
         left = {thread_id: list(given) for thread_id, given in answers.items()}
@@ -499,9 +499,8 @@ async def threads_search_leaves_out():
             mock.patch.object(discord.Guild, "fetch_channel", fetch_channel),
             mock.patch.object(A.asyncio, "sleep", no_wait),
         ):
-            await cog._search_window(
-                guild, 1, 10**19, set(), tally, A.LiveCoverage([], {}, 10**19), scope, [], progress
-            )
+            coverage = coverage or A.LiveCoverage([], {}, 10**19)
+            await cog._search_window(guild, 1, 10**19, set(), tally, coverage, scope, [], progress)
         return {key[0]: counts[0] for key, counts in tally.monthly.items()}, progress, asked, waits
 
     found = {thread.id: [thread] for thread in threads.values()}
@@ -551,6 +550,28 @@ async def threads_search_leaves_out():
         words == {} and progress.unreadable == [901] and not asked,
         f"a thread whose parent channel isn't known can't be told from a forum post, so it isn't counted ({words}, {progress.unreadable})",
     )
+
+    gone = {101: [http_error(404)]}
+    for what, coverage, listed in (
+        ("counted live", A.LiveCoverage([(sent - 1, None)], {}, 10**19), []),
+        ("from before tracking", A.LiveCoverage([(sent + 10, None)], {}, 10**19), [101]),
+    ):
+        _, progress, _, _ = await search(gone, coverage=coverage)
+        check(
+            progress.unreadable == listed,
+            f"a deleted thread whose messages are {what} is {'listed' if listed else 'not listed as left out'} ({progress.unreadable})",
+        )
+
+    # The summary says why a channel is missing: the permissions to give help a crawl, and not a thread that is gone.
+    cog = cog_with(None)
+    with mock.patch.object(discord.Guild, "get_member", lambda *_: None):
+        for used_history, title in ((False, "Not counted"), (True, "Couldn't read")):
+            progress = A.Progress(unreadable=[101], used_history=used_history)
+            text = str(cog._summary_view(guild, "member", {1}, A.Tally(), 0, [], progress).to_components())
+            check(
+                title in text and "<#101>" in text and ("Read Message History" in text) == used_history,
+                f"a {'crawl' if used_history else 'search'} lists what it left out as {title!r}, with advice that fits",
+            )
 
 
 async def thread_listings():
