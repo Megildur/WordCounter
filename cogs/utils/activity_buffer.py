@@ -75,6 +75,15 @@ class ActivityBuffer:
             self.ops[key] = changes + self.ops.get(key, [])
             self.count += len(changes)
 
+    def waiting(self, table: str, wanted: Mapping[str, Any]) -> int:
+        """The sum of what is waiting for the rows of `table` whose key columns have the values in `wanted`."""
+        names = self.key_names[table]
+        return sum(
+            sum(changes)
+            for (name, values), changes in self.ops.items()
+            if name == table and all(values[names.index(column)] == value for column, value in wanted.items())
+        )
+
     def forget(self, target_id: int) -> int:
         """Drops every waiting change that has `target_id` in any of its `_id` key columns, the same rows `delete_by_id` removes from the database. Returns how many changes were dropped."""
         return self.drop(

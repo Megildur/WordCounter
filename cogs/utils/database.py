@@ -2287,17 +2287,19 @@ class WordCounterDatabase(
         return updated
 
     async def get_keyword_total(self, guild_id: int, keyword: str) -> int:
-        """The server's all-time count of one keyword, with the waiting counts written first."""
-        await self.flush_activity()
+        """The server's all-time count of one keyword, with every message counted until it returns. Messages go on being counted while it reads, so it holds `_flush_lock`, under which nothing they add can be written, and adds what is waiting once it has read."""
         await self.ensure_connected()
-        async with self.db_session:
-            return int(
-                await self._fetch_value(
-                    "SELECT COALESCE(SUM(count), 0) FROM keyword_user WHERE guild_id = ? AND keyword = ?",
-                    (guild_id, keyword),
+        async with self._flush_lock:
+            await self._flush_held()
+            async with self.db_session:
+                total = int(
+                    await self._fetch_value(
+                        "SELECT COALESCE(SUM(count), 0) FROM keyword_user WHERE guild_id = ? AND keyword = ?",
+                        (guild_id, keyword),
+                    )
+                    or 0
                 )
-                or 0
-            )
+            return total + self._activity.waiting("keyword_user", {"guild_id": guild_id, "keyword": keyword})
 
     async def prune_daily(self, before_day: int, batch: int = 5000, tables: Sequence[str] = DAILY_TABLES) -> int:
         """Deletes the rows of `tables` (the daily counts, or analytics_store.ANALYTICS_TABLES) older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""

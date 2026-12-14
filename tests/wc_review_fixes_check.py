@@ -214,7 +214,7 @@ async def alert_totals():
 
     async def said(times):
         await db.apply_activity(GUILD_ID, 7, 5, 2026, 12, messages=1, keywords={"bruh": times})
-        return await alerts._total(GUILD_ID, rule, times)
+        return await alerts._total(GUILD_ID, rule, times, 1)
 
     check(await said(10) == (0, 10), "the first total is read from the database")
     check(await said(5) == (10, 15), "then kept and added to")
@@ -246,6 +246,7 @@ async def alert_totals():
     alert_rule = R.replace(rule, alert_mode="every", alert_cooldown=0)
     ok_thread = FakeThread(can_thread=True, can_text=False)
     msg = SimpleNamespace(
+        id=1,
         guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None),
         channel=ok_thread,
         author=SimpleNamespace(mention="<@7>"),
@@ -257,6 +258,7 @@ async def alert_totals():
     )
     no_thread = FakeThread(can_thread=False, can_text=True)
     msg_no = SimpleNamespace(
+        id=2,
         guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None),
         channel=no_thread,
         author=SimpleNamespace(mention="<@7>"),
@@ -265,6 +267,145 @@ async def alert_totals():
     check(
         not no_thread.send.called,
         "keyword alert skips a thread when send_messages_in_threads is denied even if send_messages is on",
+    )
+
+
+class AlertRoom:
+    """A server whose keyword "bruh" was said 99 times, with an alert at every 100th, and the messages sent to it counted and heard as the counter does."""
+
+    def __init__(self, db, conn, rule):
+        from cogs.utils.alerts import KeywordAlerts
+
+        self.db, self.conn = db, conn
+        self.rules = SimpleNamespace(keywords=(rule,))
+        self.alerts = KeywordAlerts(SimpleNamespace(db=db))
+        self.posted = []
+        self.ids = 0
+
+    @classmethod
+    async def open(cls, mode="milestone", reaction=""):
+        db, conn = make_db()
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        rule = R.replace(rule, alert_mode=mode, alert_step=100, alert_cooldown=0, alert_reaction=reaction)
+        await db.apply_activity(GUILD_ID, 8, 5, 2026, 12, messages=99, keywords={"bruh": 99})
+        return cls(db, conn, rule)
+
+    async def say(self, times=1, react=None):
+        self.ids += 1
+
+        async def send(view, **_):
+            self.posted.append(text_of(view.children[0]))
+
+        perms = SimpleNamespace(send_messages=True, add_reactions=True)
+        channel = SimpleNamespace(id=5, send=send, permissions_for=lambda _me: perms)
+        message = SimpleNamespace(
+            id=self.ids,
+            guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=999)),
+            channel=channel,
+            author=SimpleNamespace(mention="<@7>"),
+            add_reaction=react or AsyncMock(),
+        )
+        await self.db.queue_activity(GUILD_ID, 7, 5, 2026, 12, messages=1, keywords={"bruh": times})
+        self.alerts.heard(message, self.rules, {"bruh": times})
+
+    async def settled_tasks(self):
+        while self.alerts.tasks:
+            await asyncio.gather(*self.alerts.tasks)
+
+    async def settled(self):
+        """Waits for every alert, then returns (the total kept, the total in the database)."""
+        await self.settled_tasks()
+        await self.db.flush_activity()
+        if self.db._flusher is not None:
+            self.db._flusher.cancel()
+        stored = self.conn.execute("SELECT SUM(count) FROM keyword_user WHERE keyword = 'bruh'").fetchone()[0]
+        return self.alerts.totals[(GUILD_ID, "bruh")][1], stored
+
+
+async def alert_bursts():
+    """Messages that say a keyword together, before its total is in memory or while it is being read, pass a milestone exactly once and leave the kept total equal to the database's."""
+    from cogs.utils import config as CFG
+
+    plain = wc_sqlite_db.SqliteSession.execute
+
+    for flush_seconds in (5, 0):
+        with patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", flush_seconds, create=True):
+            for burst in (2, 5):
+                room = await AlertRoom.open()
+                await asyncio.gather(*(room.say() for _ in range(burst)))
+                kept, stored = await room.settled()
+                check(
+                    len(room.posted) == 1 and "**100** times" in room.posted[0] and kept == stored == 99 + burst,
+                    f"{burst} messages at once pass 100 once (flush {flush_seconds} s, {len(room.posted)} posted, kept {kept}, stored {stored})",
+                )
+
+            # One more message at each step of the read of the first one: before it, between its statements and after it.
+            wrong, steps = [], 0
+            for step in range(40):
+                room = await AlertRoom.open()
+                seen = [0]
+                late = []
+
+                async def slow(self, sql, args=(), room=room, seen=seen, late=late, step=step):
+                    if seen[0] == step:
+                        late.append(asyncio.create_task(room.say()))
+                    seen[0] += 1
+                    await asyncio.sleep(0)
+                    answer = await plain(self, sql, args)
+                    await asyncio.sleep(0)
+                    return answer
+
+                with patch.object(wc_sqlite_db.SqliteSession, "execute", slow):
+                    await room.say()
+                    await room.settled_tasks()
+                if not late:
+                    break
+                steps += 1
+                await asyncio.gather(*late)
+                kept, stored = await room.settled()
+                if len(room.posted) != 1 or kept != 101 or stored != 101:
+                    wrong.append((step, len(room.posted), kept, stored))
+            check(
+                not wrong and steps > 3,
+                f"a message that arrives at any of the read's {steps} steps is counted once (flush {flush_seconds} s, wrong: {wrong})",
+            )
+
+    room = await AlertRoom.open(mode="every")
+    for times in (2, 3, 1):
+        await room.say(times)
+    kept, stored = await room.settled()
+    check(
+        kept == stored == 105
+        and [f"**{total}** times" in text for total, text in zip((101, 104, 105), room.posted)] == [True] * 3,
+        f"replies to every message name each one's own total ({room.posted}, kept {kept}, stored {stored})",
+    )
+
+    async def broken(_emoji):
+        raise OSError("connection lost")
+
+    room = await AlertRoom.open(reaction="👍")
+    await room.say()
+    await room.settled()
+    await room.say(react=broken)
+    await room.settled_tasks()
+    await room.say()
+    kept, stored = await room.settled()
+    check(
+        kept == stored == 102 and not room.alerts.waiting,
+        f"an alert that fails leaves the total right ({kept}, {stored})",
+    )
+
+    room = await AlertRoom.open()
+    down = AsyncMock(side_effect=OSError("database gone"))
+    with patch.object(room.db, "get_keyword_total", down):
+        await room.say()
+        await room.settled_tasks()
+    await room.say()
+    kept, stored = await room.settled()
+    check(
+        down.await_count == 1 and kept == stored == 101 and not room.alerts.waiting,
+        f"and so does a total that couldn't be read ({kept}, {stored})",
     )
 
 
@@ -711,7 +852,7 @@ async def alert_cooldown():
     )
     guild = SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=999), get_channel_or_thread=lambda cid: channel)
     message = SimpleNamespace(
-        guild=guild, channel=channel, author=SimpleNamespace(mention="<@7>"), add_reaction=AsyncMock()
+        id=1, guild=guild, channel=channel, author=SimpleNamespace(mention="<@7>"), add_reaction=AsyncMock()
     )
     for _ in range(3):
         await alerts._alert(message, rule, 1)
@@ -852,6 +993,7 @@ async def main():
     await message_stats(db)
     await concurrent_saves()
     await alert_totals()
+    await alert_bursts()
     await keyword_adds()
     await own_messages()
     await private_reasons()
