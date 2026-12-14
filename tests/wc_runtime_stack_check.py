@@ -362,15 +362,17 @@ class Pool:
     def __init__(self, cipher):
         self.connection = Connection(cipher)
         self.closed = False
+        self.cond = asyncio.Condition()
+        self._free = []
 
     def acquire(self):
         return Acquire(self.connection)
 
-    def close(self):
-        self.closed = True
-
-    async def wait_closed(self):
+    async def fill_free_pool(self, override_min):
         pass
+
+    def terminate(self):
+        self.closed = True
 
 
 async def tls_pools():
@@ -382,12 +384,12 @@ async def tls_pools():
     ):
         pool = Pool(cipher)
 
-        async def create_pool(**kwargs):
+        def make_pool(**kwargs):
             given.update(kwargs)
             return pool
 
         with (
-            mock.patch.object(M.asyncmy, "create_pool", create_pool),
+            mock.patch.object(M.asyncmy, "Pool", make_pool),
             mock.patch.object(config, "MYSQL_HOST", "db"),
             mock.patch.object(config, "MYSQL_USER", "u"),
             mock.patch.object(config, "MYSQL_SSL_MODE", "required"),
@@ -408,12 +410,12 @@ async def tls_pools():
 
     given.clear()
 
-    async def plain_pool(**kwargs):
+    def plain_pool(**kwargs):
         given.update(kwargs)
         return Pool("")
 
     with (
-        mock.patch.object(M.asyncmy, "create_pool", plain_pool),
+        mock.patch.object(M.asyncmy, "Pool", plain_pool),
         mock.patch.object(config, "MYSQL_HOST", "db"),
         mock.patch.object(config, "MYSQL_USER", "u"),
         mock.patch.object(config, "MYSQL_SSL_MODE", "disabled"),
@@ -427,7 +429,7 @@ async def tls_pools():
         mock.patch.object(config, "MYSQL_HOST", "db"),
         mock.patch.object(config, "MYSQL_USER", "u"),
         mock.patch.object(config, "MYSQL_SSL_MODE", "requird"),
-        mock.patch.object(M.asyncmy, "create_pool", plain_pool),
+        mock.patch.object(M.asyncmy, "Pool", plain_pool),
     ):
         try:
             await M.create_pool()

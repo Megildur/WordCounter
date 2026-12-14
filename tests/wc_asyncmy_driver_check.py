@@ -1,4 +1,4 @@
-"""WordCounter's database layer on asyncmy's own Connection, Pool and cursors, with only the wire faked (tests/helpers/asyncmy_wire.py): lazy transactions, the sync cursor(), connection_closed, run_many's multi-statement query with mogrify and nextset, Decimal values, the pool's flags, a cancelled read, keep_warm.fresh against the pool's recycle check, and the driver's escaping. Also that nothing imports aiomysql or PyMySQL any more.
+"""WordCounter's database layer on asyncmy's own Connection, Pool and cursors, with only the wire faked (tests/helpers/asyncmy_wire.py): lazy transactions, the sync cursor(), connection_closed, run_many's multi-statement query with mogrify and nextset, Decimal values, the pool's flags, a pool that fails or is cancelled partway through opening or can't be closed in time (no connection stays open), a cancelled read, keep_warm.fresh against the pool's recycle check, and the driver's escaping. Also that nothing imports aiomysql or PyMySQL any more.
 
 Run from the WordCounter root:
     .venv\\Scripts\\python.exe tests\\wc_asyncmy_driver_check.py
@@ -22,7 +22,7 @@ from asyncmy import errors  # noqa: E402
 from asyncmy.constants import CLIENT  # noqa: E402
 
 import asyncmy_wire as W  # noqa: E402
-from cogs.utils import keep_warm, mysql as M, sql_batch  # noqa: E402
+from cogs.utils import database as D, keep_warm, mysql as M, sql_batch  # noqa: E402
 
 FAILS = []
 
@@ -151,12 +151,12 @@ async def run_many_on_real_cursor():
 async def pool_flags():
     given = {}
 
-    async def create_pool(**kwargs):
+    def make_pool(**kwargs):
         given.update(kwargs)
-        return "pool"
+        return SimpleNamespace(cond=asyncio.Condition(), fill_free_pool=mock.AsyncMock())
 
     with (
-        mock.patch.object(asyncmy, "create_pool", create_pool),
+        mock.patch.object(asyncmy, "Pool", make_pool),
         mock.patch.object(M.config, "MYSQL_HOST", "db.example"),
         mock.patch.object(M.config, "MYSQL_USER", "u"),
     ):
@@ -186,7 +186,7 @@ async def pool_flags():
         raise errors.OperationalError(1045, "Access denied")
 
     with (
-        mock.patch.object(asyncmy, "create_pool", refuse),
+        mock.patch.object(W.asyncmy_pool, "connect", refuse),
         mock.patch.object(M.config, "MYSQL_HOST", "db.example"),
         mock.patch.object(M.config, "MYSQL_USER", "u"),
     ):
@@ -198,6 +198,82 @@ async def pool_flags():
     check(
         raised is not None and raised.args[0] == 1045,
         "a refused login (asyncmy's OperationalError 1045) is raised at once",
+    )
+
+
+async def partial_pools():
+    """asyncmy's own Pool opens its connections one by one; a try that ends before the last one closes those it opened."""
+
+    async def opening(at_third, tls=False):
+        """Opens the pool with a third connection that fails or hangs; returns (the pool or the error, the connections made)."""
+        made, third = [], asyncio.Event()
+
+        async def connect(**kwargs):
+            await asyncio.sleep(0)
+            if len(made) == 2 and at_third is not None:
+                third.set()
+                if isinstance(at_third, Exception):
+                    raise at_third
+                await asyncio.Event().wait()
+            made.append(W.make_connection(lambda sql: [("Ssl_cipher", "")], columns=("name", "value")))
+            return made[-1]
+
+        with (
+            mock.patch.object(W.asyncmy_pool, "connect", connect),
+            mock.patch.object(M.config, "MYSQL_HOST", "db.example"),
+            mock.patch.object(M.config, "MYSQL_USER", "u"),
+            mock.patch.object(M.config, "MYSQL_POOL_MAX", 8),
+            mock.patch.object(M.config, "MYSQL_SSL_CA", ""),
+            mock.patch.object(M.config, "MYSQL_SSL_MODE", "required" if tls else "disabled"),
+        ):
+            task = asyncio.create_task(M.create_pool())
+            if at_third == "hangs":
+                await asyncio.wait_for(third.wait(), 2)
+                task.cancel()
+            got = (await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2))[0]
+        return got, made
+
+    unreachable = errors.OperationalError(2003, "Can't connect to MySQL server")
+    for at_third, tls, expected, count, what in (
+        (unreachable, False, errors.OperationalError, 2, "the third connection fails"),
+        ("hangs", False, asyncio.CancelledError, 2, "the start is cancelled while the third connection opens"),
+        (None, True, RuntimeError, 3, "the connection isn't encrypted though MYSQL_SSL_MODE asks for it"),
+    ):
+        got, made = await opening(at_third, tls)
+        left = [conn for conn in made if conn.connected]
+        check(
+            isinstance(got, expected) and len(made) == count and not left,
+            f"when {what}, every connection already open is closed ({type(got).__name__}, {len(made)} made, {len(left)} left open)",
+        )
+    got, made = await opening(None)
+    check(
+        isinstance(got, asyncmy.Pool)
+        and got.minsize == M.POOL_MIN == got.freesize == len(made)
+        and all(conn.connected for conn in made),
+        "a pool that opens whole keeps its first connections open and free",
+    )
+    for conn in made:
+        conn.close()
+
+
+async def close_cut_off():
+    """A database that stopped answering as the bot stops: the pool's goodbye hangs, and once its time is up every connection is closed, the free ones too."""
+    conns = [W.make_connection() for _ in range(4)]
+
+    async def silent():
+        await asyncio.Event().wait()
+
+    for conn in conns:
+        conn.ensure_closed = silent
+    db = D.WordCounterDatabase(SimpleNamespace())
+    db.pool = W.make_pool(conns)
+    in_use = await db.pool.acquire()
+    with mock.patch.object(D, "POOL_CLOSE_SECONDS", 0.05), mock.patch.object(D.log, "warning") as warned:
+        await asyncio.wait_for(db.close(), 2)
+    left = [conn for conn in conns if conn.connected]
+    check(
+        not in_use.connected and not left and warned.call_count == 1,
+        f"a pool that can't be closed in time leaves no connection open, in use or free ({len(left)} left open)",
     )
 
 
@@ -414,6 +490,8 @@ async def main():
     await sync_cursor_and_closed()
     await run_many_on_real_cursor()
     await pool_flags()
+    await partial_pools()
+    await close_cut_off()
     await cancelled_read()
     await keep_warm_against_recycle()
     await escaping_and_logger()

@@ -431,15 +431,23 @@ def pool_min(pool_max: int) -> int:
     return max(1, min(POOL_MIN, pool_max))
 
 
+def close_at_once(pool: asyncmy.Pool) -> None:
+    """Closes the pool and every connection it holds here and now, without the goodbye `wait_closed` sends and waits on, for when the server may not be answering. asyncmy's `terminate` alone closes only the connections in use and leaves the free ones open."""
+    pool.terminate()
+    for connection in list(pool._free):
+        _close(connection)
+
+
 async def create_pool() -> asyncmy.Pool:
-    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be."""
+    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be. A try that fails or is cancelled partway closes every connection it opened."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
         raise RuntimeError(
             "MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env."
         )
     # Built before the try, so a mode that isn't one of the four stops the start at once.
     tls = runtime.build_ssl_context(config.MYSQL_SSL_MODE, config.MYSQL_SSL_CA)
-    pool = await asyncmy.create_pool(
+    # Pool and not create_pool, which fills the pool itself and, when a connection fails or the start is cancelled partway, drops the ones it has opened without closing them.
+    pool = asyncmy.Pool(
         host=config.MYSQL_HOST,
         port=config.MYSQL_PORT,
         user=config.MYSQL_USER,
@@ -458,12 +466,13 @@ async def create_pool() -> asyncmy.Pool:
         pool_recycle=RECYCLE_SECONDS,
         ssl=tls,
     )
-    if tls is not None:
-        try:
+    try:
+        async with pool.cond:
+            await pool.fill_free_pool(False)
+        if tls is not None:
             async with pool.acquire() as connection:
                 await runtime.require_tls(connection)
-        except BaseException:
-            pool.close()
-            await pool.wait_closed()
-            raise
+    except BaseException:
+        close_at_once(pool)
+        raise
     return pool

@@ -54,6 +54,7 @@ from cogs.utils.mysql import (
     DatabaseError,
     Session,
     SessionPool,
+    close_at_once,
     create_pool,
     running_task,
 )
@@ -754,7 +755,7 @@ class WordCounterDatabase(
                 log.warning("A connection to the database was still being opened after %.1f s", POOL_CLOSE_SECONDS)
             else:
                 log.warning("Database connection was still in use after %.1f s; closing it", POOL_CLOSE_SECONDS)
-                pool.terminate()
+                close_at_once(pool)
 
     def _epoch_for(self, guild_id: int) -> tuple[int, int]:
         guild_epochs = getattr(self, "_guild_epochs", None)
