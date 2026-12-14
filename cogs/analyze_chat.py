@@ -368,9 +368,16 @@ class ChannelScope:
             return None
         return day_number(created_at, self.rules.settings.utc_offset)
 
-    def measure(self, content: str, files: int, stickers: int, channel_id: int, author: Author) -> MessageStats:
-        """What a past message counts for by the server's rules, as the live counter measures it. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
-        place = place_of(self.guild, channel_id, self.watched, self.ignored, self.thread_parents)
+    def measure(
+        self,
+        content: str,
+        files: int,
+        stickers: int,
+        channel: discord.abc.GuildChannel | discord.Thread | int,
+        author: Author,
+    ) -> MessageStats:
+        """What a past message counts for by the server's rules, as the live counter measures it. A thread the server's cache doesn't hold, such as an archived one, is given as the thread itself, or as its id once `thread_parents` has its parent: with neither it would count as an ordinary channel. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
+        place = place_of(self.guild, channel, self.watched, self.ignored, self.thread_parents)
         place = Place(place.channel_id, place.related, place.kind, True, True)
         return self.rules.measure(content, files, stickers, place, author) or NOTHING
 
@@ -1208,7 +1215,7 @@ class AnalyzeChat(commands.Cog):
                                 message.content,
                                 len(message.attachments),
                                 len(message.stickers),
-                                message.channel.id,
+                                channel,
                                 author_of(message.author, message.webhook_id is not None),
                             )
                             run.tally(author_id).add(

@@ -2,6 +2,8 @@
 
 `CrawlRun.flush` folds the unsaved counts into the totals before the write, so a write that fails would lose them or stop the run without `restore`, which puts them back (the monthly breakdown and swears included, added to what was counted since), so the next write saves exactly what a write that never failed would have. A checkpoint that can't reach the database restores and lets the crawl read on; the final write restores and tries again after a growing wait. A COMMIT that failed may have saved the checkpoint, so the database raises CommitOutcomeUnknown, which isn't an outage error: the run stops and resumes from the database, and nothing is written twice. An error before the COMMIT is raised as it is.
 
+It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists.
+
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_crawl_checkpoint_check.py
 """
@@ -17,11 +19,13 @@ from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 
+import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
 
 FAILS = []
@@ -322,11 +326,138 @@ async def final_write_retries():
     )
 
 
+def server_with_threads():
+    """A server as discord.py builds it: a text channel, a forum and a media channel in a category, none of their threads in the cache."""
+    state = mock.MagicMock(self_id=999)
+    places = [
+        {"id": 50, "type": 4, "name": "rooms", "position": 0},
+        {"id": 100, "type": 0, "name": "chat", "position": 1, "parent_id": 50},
+        {"id": 200, "type": 15, "name": "forum", "position": 2, "parent_id": 50, "available_tags": []},
+        {"id": 300, "type": 16, "name": "media", "position": 3, "parent_id": 50, "available_tags": []},
+    ]
+    data = {"id": 77, "name": "Server", "owner_id": 1, "channels": places, "roles": [], "members": [], "threads": []}
+    guild = discord.Guild(data=data, state=state)
+    threads = {}
+    for thread_id, parent_id in ((101, 100), (201, 200), (301, 300)):
+        threads[parent_id] = discord.Thread(
+            guild=guild,
+            state=state,
+            data={
+                "id": thread_id,
+                "parent_id": parent_id,
+                "owner_id": 1,
+                "name": "old",
+                "type": 11,
+                "message_count": 1,
+                "member_count": 1,
+                "thread_metadata": {
+                    "archived": True,
+                    "auto_archive_duration": 60,
+                    "archive_timestamp": "2026-11-03T00:00:00+00:00",
+                },
+            },
+        )
+    return guild, threads
+
+
+async def archived_threads():
+    """Archived threads aren't in the server's cache, so a crawl must count their messages by the thread it is reading: as a thread or a forum post, under its parent channel and category."""
+    guild, threads = server_with_threads()
+    check(
+        all(guild.get_channel_or_thread(thread.id) is None for thread in threads.values()),
+        "the archived threads aren't in the server's cache",
+    )
+
+    async def history(channel, **_options):
+        if isinstance(channel, discord.Thread):
+            yield SimpleNamespace(
+                id=channel.id * 1000,
+                content="hello gg bad",
+                author=SimpleNamespace(id=1, bot=False, roles=()),
+                channel=channel,
+                attachments=[],
+                stickers=[],
+                webhook_id=None,
+                created_at=NOV,
+                is_system=lambda: False,
+            )
+
+    async def archived(parent, *, private=False, **_options):
+        if not private:
+            yield threads[parent.id]
+
+    async def crawl(keywords=(), **settings):
+        """Crawls the server and returns the words counted under each channel and the keywords found there."""
+        cog = cog_with(None)
+        cog.crawl_slots = asyncio.Semaphore(2)
+        scope = A.ChannelScope(guild, {1}, set())
+        scope.rules = R.ServerRules(R.GuildRules(**settings), keywords)
+        run, progress = new_run(), A.Progress()
+        for channel in await cog._crawl_targets(guild, scope, progress):
+            await cog._crawl_channel(channel, run, [], scope, progress)
+        if progress.read != 3 or any(run.finished.get(thread.id) != "done" for thread in threads.values()):
+            check(False, f"the crawl reads the three archived threads ({progress.read}, {run.finished})")
+        tally = run.tally(1)
+        words = {channel_id: counts[0] for (channel_id, _, _), counts in tally.monthly.items()}
+        return words, {(channel_id, word) for channel_id, word, _, _ in tally.monthly_keywords}
+
+    async def active(_guild):
+        return []
+
+    with (
+        mock.patch.object(discord.Guild, "me", SimpleNamespace(id=999)),
+        mock.patch.object(discord.Guild, "active_threads", active),
+        mock.patch.object(discord.TextChannel, "archived_threads", archived),
+        mock.patch.object(discord.ForumChannel, "archived_threads", archived),
+        mock.patch.object(discord.TextChannel, "history", history),
+        mock.patch.object(discord.Thread, "history", history),
+        mock.patch.object(discord.TextChannel, "permissions_for", lambda *_: discord.Permissions.all()),
+        mock.patch.object(discord.ForumChannel, "permissions_for", lambda *_: discord.Permissions.all()),
+        mock.patch.object(discord.Thread, "permissions_for", lambda *_: discord.Permissions.all()),
+    ):
+        words, _ = await crawl()
+        check(words == {100: 3, 200: 3, 300: 3}, f"archived threads count under their parent channel ({words})")
+        words, _ = await crawl(count_threads=False)
+        check(words == {200: 3, 300: 3}, f"with threads off only the forum and media posts count ({words})")
+        words, _ = await crawl(count_forums=False)
+        check(words == {100: 3}, f"with forums off neither a forum's nor a media channel's posts count ({words})")
+        _, found = await crawl(
+            (
+                R.KeywordRule("gg", channel_mode="only", channels=frozenset({100})),
+                R.KeywordRule("bad", channel_mode="exclude", channels=frozenset({200})),
+            )
+        )
+        check(
+            found == {(100, "gg"), (100, "bad"), (300, "bad")},
+            f"a keyword's channel list reaches the archived threads of its channels ({sorted(found)})",
+        )
+        _, found = await crawl(
+            (
+                R.KeywordRule("gg", channel_mode="only", channels=frozenset({50})),
+                R.KeywordRule("bad", channel_mode="exclude", channels=frozenset({50})),
+            )
+        )
+        check(
+            found == {(100, "gg"), (200, "gg"), (300, "gg")},
+            f"and so does one that names their category ({sorted(found)})",
+        )
+
+    # A search gives only the thread's id, with its parent learned beside it.
+    scope = A.ChannelScope(guild, {1}, set())
+    scope.rules = R.ServerRules(R.GuildRules(count_threads=False, count_forums=False))
+    scope.learn_threads([{"id": str(thread.id), "parent_id": str(thread.parent_id)} for thread in threads.values()])
+    counted = [scope.measure("hello", 0, 0, thread.id, R.Author(1)) for thread in threads.values()]
+    check(
+        all(found == A.NOTHING for found in counted), f"a search's archived threads follow the same rules ({counted})"
+    )
+
+
 async def main():
     restore_unit()
     await checkpoints()
     await commit_outcome()
     await final_write_retries()
+    await archived_threads()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 
