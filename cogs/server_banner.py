@@ -267,6 +267,11 @@ class TitleModal(discord.ui.Modal, title="Banner title"):
         self.text.default = panel.settings.title
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        # The panel checks Manage Server when its button is pressed, and a modal can stay open long after that, so it is checked again when it is sent.
+        reason = manager_check_error(interaction)
+        if reason:
+            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
+            return
         await self.panel.save(interaction, replace(self.panel.settings, title=self.text.value or ""), "Title saved.")
 
 

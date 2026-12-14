@@ -1,4 +1,4 @@
-"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), what it collects (members who left, bots and voice time when it isn't counted are left out), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
+"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_server_banner_check.py
 """
 
@@ -228,6 +228,52 @@ async def update_checks():
     )
 
 
+async def title_modal_checks():
+    """The title modal can be sent long after the panel opened it, so it asks again whether the person may manage the server now."""
+
+    def person(manage=True, timed_out=False):
+        return types.SimpleNamespace(
+            id=5,
+            guild_permissions=types.SimpleNamespace(manage_guild=manage),
+            is_timed_out=lambda: timed_out,
+        )
+
+    answers = {}
+    for label, user, guild in (
+        ("a manager", person(), Guild()),
+        ("someone who lost Manage Server", person(manage=False), Guild()),
+        ("a manager in timeout", person(timed_out=True), Guild()),
+    ):
+        db = types.SimpleNamespace(save_banner_settings=mock.AsyncMock(side_effect=lambda _guild_id, s: s))
+        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+        cog._tried[77] = 1000.0
+        panel = SB.BannerPanel(cog, guild, 5, B.BannerSettings(enabled=True, title="Before"), None)
+        modal = SB.TitleModal(panel)
+        modal.text._value = "After"
+        interaction = mock.MagicMock(guild=guild, user=user, guild_id=77)
+        interaction.response = mock.AsyncMock()
+        interaction.response.is_done = mock.Mock(return_value=False)
+        interaction.edit_original_response = mock.AsyncMock()
+        interaction.created_at = discord.utils.utcnow()
+        await modal.on_submit(interaction)
+        told = interaction.response.send_message.await_args
+        answers[label] = (
+            db.save_banner_settings.await_count,
+            panel.settings.title,
+            77 in cog._tried,
+            told is not None and told.kwargs.get("ephemeral") is True,
+        )
+    check(
+        answers
+        == {
+            "a manager": (1, "After", False, False),
+            "someone who lost Manage Server": (0, "Before", True, True),
+            "a manager in timeout": (0, "Before", True, True),
+        },
+        f"the title modal saves only for someone who can manage the server when it is sent, and tells the others why ({answers})",
+    )
+
+
 async def collect_checks():
     rules = GuildRules(track_voice=False)
     db = types.SimpleNamespace(get_rules=mock.AsyncMock(return_value=types.SimpleNamespace(settings=rules)))
@@ -394,6 +440,7 @@ async def main():
     fingerprint_checks()
     render_checks()
     await update_checks()
+    await title_modal_checks()
     await collect_checks()
     await store_checks()
     gate_checks()
