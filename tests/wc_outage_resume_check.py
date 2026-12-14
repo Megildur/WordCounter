@@ -1,6 +1,6 @@
-"""Checks how /analyze_chat and the swear jar ride out an outage.
+"""Checks how /analyze_chat, the swear jar and the stats panel ride out an outage.
 
-/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state.
+/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails by itself and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state. An outage in the middle of the swear jar's daily pass or the stats panel's pass ends that pass, is counted once as an outage and leaves the loop running.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_resume_check.py
@@ -20,6 +20,7 @@ import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
+from cogs import stats_panel as P  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 
@@ -230,11 +231,168 @@ async def daily_pass():
     check(1 not in cog.states and 2 in cog.states, "a server the bot leaves loses its cached jar state")
 
 
+async def daily_pass_outage():
+    """The database goes away in the middle of the daily pass: run through the real upkeep, as the loop runs it."""
+    resilience._trackers.clear()
+    cog = jar()
+    now, asked, paid, pruned = [0.0], [], [], []
+    failing = [mysql_errors.OperationalError(2013, "Lost connection")]
+
+    class Db:
+        async def jar_due_guilds(self, today, week):
+            return [1, 2, 3]
+
+        async def jar_settings(self, guild_id):
+            asked.append(guild_id)
+            if failing and guild_id == 2:
+                raise failing[0]
+            return {"processed_day": 0, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+
+        async def jar_credit_day(self, guild_id, day, active, credit_for):
+            paid.append(guild_id)
+            return []
+
+        async def jar_prune_fines(self):
+            pruned.append(1)
+
+    cog.bot = SimpleNamespace(
+        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+    )
+    with (
+        mock.patch.object(J.log, "exception") as logged,
+        mock.patch.object(resilience.log, "warning") as outage,
+        mock.patch.object(resilience, "clock", lambda: now[0]),
+    ):
+        await J.SwearJar.upkeep.coro(cog)
+        down = resilience.tracker("database")
+        check(
+            asked == [1, 2] and not pruned and down.offline and down.failures == 1 and outage.call_count == 1,
+            f"a database that goes away ends the swear jar's daily pass, counted once as an outage (servers asked {asked}, {down.failures} failures, {outage.call_count} lines)",
+        )
+        check(
+            cog.last_daily == float("-inf") and not logged.called,
+            "and the pass isn't taken as done, nor logged as one server's own trouble",
+        )
+        failing.clear()
+        asked.clear()
+        paid.clear()
+        now[0] += 120
+        await J.SwearJar.upkeep.coro(cog)
+        check(
+            asked == [1, 2, 3] and set(paid) == {1, 2, 3} and pruned == [1] and not down.offline,
+            f"once it answers the next upkeep runs the whole pass and ends the outage ({asked}, offline {down.offline})",
+        )
+
+        cog.last_daily = float("-inf")
+        failing.append(TimeoutError())
+        asked.clear()
+        try:
+            await J.SwearJar.upkeep.coro(cog)
+            raised = None
+        except TimeoutError as error:
+            raised = error
+        check(
+            raised is not None and asked == [1, 2] and not logged.called,
+            f"a timeout ends the pass too and goes to discord.py, which runs the loop again ({raised!r}, {asked})",
+        )
+        failing.clear()
+        await J.SwearJar.upkeep.coro(cog)
+
+
+async def stats_panel_outage():
+    resilience._trackers.clear()
+    now, tried = [0.0], []
+    error = [mysql_errors.OperationalError(2013, "Lost connection")]
+
+    async def delete_stats_panel(guild_id):
+        tried.append(guild_id)
+        if error:
+            raise error[0]
+
+    cog = P.StatsPanel.__new__(P.StatsPanel)
+    cog.lock, cog._mutated = asyncio.Lock(), set()
+    cog._draw = mock.AsyncMock(return_value=(None, b""))
+    cog.bot = SimpleNamespace(
+        db=SimpleNamespace(
+            stats_panels=mock.AsyncMock(return_value=[(1, 10, 100), (2, 20, 200), (3, 30, 300)]),
+            delete_stats_panel=delete_stats_panel,
+        ),
+        get_guild=lambda guild_id: None,
+        is_ready=lambda: True,
+    )
+    down = resilience.tracker("database")
+    with (
+        mock.patch.object(P.log, "exception") as logged,
+        mock.patch.object(resilience.log, "warning") as outage,
+        mock.patch.object(resilience, "clock", lambda: now[0]),
+    ):
+        await P.StatsPanel.updates.coro(cog)
+        check(
+            tried == [1] and down.offline and down.failures == 1 and outage.call_count == 1 and not logged.called,
+            f"a database that goes away ends the stats panel's pass, counted once as an outage (panels {tried}, {down.failures} failures, {outage.call_count} lines)",
+        )
+        error[0] = mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
+        tried.clear()
+        now[0] += 300
+        await P.StatsPanel.updates.coro(cog)
+        check(
+            tried == [1, 2, 3] and logged.call_count == 3 and not down.offline,
+            f"one panel's own error is logged and the next ones are still updated ({tried}, {logged.call_count} logged)",
+        )
+
+    # A panel posted again whose new message can't be saved: the copy is taken down whatever the error, and an outage is passed on.
+    gone = discord.NotFound(SimpleNamespace(status=404, reason="x"), {"code": 10008, "message": "Unknown Message"})
+    message = SimpleNamespace(edit=mock.AsyncMock(side_effect=gone), delete=mock.AsyncMock())
+    channel = SimpleNamespace(get_partial_message=lambda message_id: message)
+    cog._send = mock.AsyncMock(return_value=SimpleNamespace(id=555))
+    cog.bot.get_guild = lambda guild_id: SimpleNamespace(id=guild_id, unavailable=False)
+    cog.bot.get_channel = lambda channel_id: channel
+    for code, expected in ((2013, "raised"), (1205, True)):
+        message.delete.reset_mock()
+        cog.bot.db.set_stats_panel_message = mock.AsyncMock(side_effect=mysql_errors.OperationalError(code, "x"))
+        with (
+            mock.patch.object(P, "panel_view", lambda *a: None),
+            mock.patch.object(P, "missing_in", lambda channel: []),
+            mock.patch.object(P.cards, "picture_file", lambda *a: None),
+            mock.patch.object(P.log, "warning") as logged,
+        ):
+            try:
+                outcome = await cog.refresh((1, 10, 100), None, b"")
+            except mysql_errors.OperationalError:
+                outcome = "raised"
+        check(
+            outcome == expected and message.delete.await_count == 1 and logged.called == (expected is True),
+            f"a reposted panel that can't be saved (error {code}) is taken down again ({outcome}, {message.delete.await_count} deleted)",
+        )
+
+    # The totals can't be read: the panel still updates with a dash, and the outage is counted instead of logged at every update.
+    resilience._trackers.clear()
+    cog.bot.guilds, cog.bot.latency = [], 0.05
+    for code, counted in ((2013, 1), (1205, 0)):
+        resilience._trackers.clear()
+        cog.bot.db.get_global_totals = mock.AsyncMock(side_effect=mysql_errors.OperationalError(code, "x"))
+        with (
+            mock.patch.object(P.people, "unique_users", lambda bot: (0, True)),
+            mock.patch.object(P, "command_reference", lambda bot: {"slash": []}),
+            mock.patch.object(P.log, "warning") as logged,
+            mock.patch.object(resilience.log, "warning"),
+        ):
+            figures = await cog.figures()
+        failures = resilience.tracker("database").failures
+        check(
+            figures.words is None and failures == counted and logged.called == (not counted),
+            f"totals that can't be read (error {code}) leave a dash, {'counted on the outage' if counted else 'logged'} ({failures} counted)",
+        )
+    resilience._trackers.clear()
+
+
 async def main():
     await startup_retries()
     await crawl_outages()
     await day_counts_bounded()
     await daily_pass()
+    await daily_pass_outage()
+    await stats_panel_outage()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

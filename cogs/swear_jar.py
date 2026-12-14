@@ -1401,7 +1401,7 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned at the end however the servers went.
+        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned at the end all the same. An outage concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again.
         """
         db = self.bot.db
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
@@ -1416,7 +1416,9 @@ class SwearJar(commands.Cog):
                 continue
             try:
                 await self._run_daily_for(guild, today, week)
-            except Exception:
+            except Exception as error:
+                if resilience.is_transient_error(error):
+                    raise
                 log.exception("Swear jar daily pass failed in guild %s", guild_id)
         if self._pruned_day != today:
             await db.jar_prune_fines()

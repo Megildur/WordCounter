@@ -130,8 +130,11 @@ class StatsPanel(commands.Cog):
         try:
             messages, words = await self.bot.db.get_global_totals()
         except (DatabaseError, OSError) as error:
-            # With the database down the panel still updates, with a dash where the totals go.
-            log.warning("Could not read the totals for the stats panel: %s", error)
+            # With the database down the panel still updates, with a dash where the totals go. The outage is counted with the others' failures instead of being logged at every update.
+            if resilience.is_transient_error(error):
+                resilience.tracker("database").record_failure(error, "reading the stats panel's totals")
+            else:
+                log.warning("Could not read the totals for the stats panel: %s", error)
             messages = words = None
         latency = self.bot.latency
         return Figures(
@@ -172,7 +175,7 @@ class StatsPanel(commands.Cog):
         return str(headers.get("Retry-After", "not sent"))
 
     async def refresh(self, panel: tuple[int, int, int], now: Figures, picture: bytes) -> bool:
-        """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again."""
+        """Show the current numbers on a panel, posting it again when its message is gone. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again. A database error is raised, after a reposted panel that couldn't be saved is taken down again."""
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
         if guild is None:
@@ -231,10 +234,12 @@ class StatsPanel(commands.Cog):
             return False
         try:
             await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
-        except Exception:
+        except Exception as error:
             # A copy nobody edits would stay in the channel with frozen numbers, and the next pass would post another.
-            log.warning("Could not save the reposted stats panel in channel %s", channel_id, exc_info=True)
             await self._delete_message(channel, message.id)
+            if resilience.is_transient_error(error):
+                raise
+            log.warning("Could not save the reposted stats panel in channel %s", channel_id, exc_info=True)
         return True
 
     @tasks.loop(minutes=UPDATE_MINUTES)
@@ -256,7 +261,10 @@ class StatsPanel(commands.Cog):
                         panel = current
                     if not await self.refresh(panel, now, picture):
                         break
-            except Exception:
+            except Exception as error:
+                # One panel's trouble doesn't keep the others from being updated. An outage concerns them all, so it ends the pass and `keep_running` counts it.
+                if resilience.is_transient_error(error):
+                    raise
                 log.exception("The stats panel in channel %s failed to update", panel[1])
 
     @updates.before_loop
