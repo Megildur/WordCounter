@@ -160,10 +160,13 @@ def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str
 
 
 def test_long_messages() -> None:
-    # A pattern that backtracks takes 64 times as long for 4 times the length, so a shorter message shows it before the long one would hang the check.
-    short, long = slow_messages(NITRO_LENGTH // 4), slow_messages(NITRO_LENGTH)
+    # A pattern that backtracks takes up to 64 times as long for 4 times the length, so a shorter message shows it before a long one would hang the check. One long word is also read at 16 times the longest message: only a pattern that goes over it once is still quick there.
+    short, long, longest = (slow_messages(length) for length in (NITRO_LENGTH // 4, NITRO_LENGTH, NITRO_LENGTH * 16))
     for name in long:
-        for matcher, text in (short[name], long[name]):
+        sizes = [short[name], long[name]]
+        if long[name][1].isascii() and long[name][1].isalnum():
+            sizes.append(longest[name])
+        for matcher, text in sizes:
             seconds = []
             for _ in range(3):
                 started = time.perf_counter()

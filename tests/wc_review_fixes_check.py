@@ -329,6 +329,10 @@ async def alert_bursts():
 
     plain = wc_sqlite_db.SqliteSession.execute
 
+    async def arrive(room):
+        await room.say()
+        await room.db.flush_activity()
+
     for flush_seconds in (5, 0):
         with patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", flush_seconds, create=True):
             for burst in (2, 5):
@@ -340,7 +344,7 @@ async def alert_bursts():
                     f"{burst} messages at once pass 100 once (flush {flush_seconds} s, {len(room.posted)} posted, kept {kept}, stored {stored})",
                 )
 
-            # One more message at each step of the read of the first one: before it, between its statements and after it.
+            # One more message at each step of the read of the first one (before it, between its statements and after it), written to the database as soon as it can be.
             wrong, steps = [], 0
             for step in range(40):
                 room = await AlertRoom.open()
@@ -349,11 +353,13 @@ async def alert_bursts():
 
                 async def slow(self, sql, args=(), room=room, seen=seen, late=late, step=step):
                     if seen[0] == step:
-                        late.append(asyncio.create_task(room.say()))
+                        late.append(asyncio.create_task(arrive(room)))
                     seen[0] += 1
                     await asyncio.sleep(0)
                     answer = await plain(self, sql, args)
-                    await asyncio.sleep(0)
+                    # The total's answer takes its time, so a write that doesn't wait for the read gets in before it is used.
+                    for _ in range(200 if "SUM(count)" in sql else 1):
+                        await asyncio.sleep(0)
                     return answer
 
                 with patch.object(wc_sqlite_db.SqliteSession, "execute", slow):
