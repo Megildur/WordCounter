@@ -1,6 +1,6 @@
 """What WordCounter does when a tracked keyword is said: reacts, posts when the server's total reaches a milestone, or replies each time with a cooldown, as each keyword's rule says (rules.KeywordRule).
 
-The counter calls `KeywordAlerts.heard` after counting a new message, and the work runs in a task of its own so counting never waits for Discord. A milestone needs the keyword's server total: it is read from the database the first time a keyword is heard and then kept in memory and added to (messages heard while it is read each add their own hits once, in turn), and read again after TOTAL_SECONDS, or as soon as the server's counts are deleted (a reset, a re-analysis, a wipe or a data deletion: `database.counts_version`). Nobody is pinged: replies use no mentions.
+The counter calls `KeywordAlerts.heard` after counting a new message, and the work runs in a task of its own so counting never waits for Discord. A milestone needs the keyword's server total: it is read from the database the first time a keyword is heard and then kept in memory and added to (messages heard while it is read each add their own hits once, in turn), and read again TOTAL_SECONDS after it was last read, or as soon as the server's counts are deleted (a reset, a re-analysis, a wipe or a data deletion: `database.counts_version`). An edit or a deleted message changes it only at that next read, so deleting a message and sending it again doesn't post the same milestone each time. Nobody is pinged: replies use no mentions.
 """
 
 from __future__ import annotations
@@ -97,11 +97,12 @@ class KeywordAlerts:
             if kept is None or time.monotonic() - kept[0] > TOTAL_SECONDS or kept[2] != version:
                 total = await self.bot.db.get_keyword_total(guild_id, rule.keyword)
                 # The total holds every message counted until now. The ones still waiting for their turn come after this one and add their own hits then, so they are left out here: a burst that arrives before or during the read passes a milestone once and isn't counted twice.
+                read_at = time.monotonic()
                 after = max(0, total - sum(self.waiting.get(key, {}).values()))
                 before = max(0, after - hits)
             else:
-                before, after = kept[1], kept[1] + hits
-            self.totals[key] = (time.monotonic(), after, version)
+                read_at, before, after = kept[0], kept[1], kept[1] + hits
+            self.totals[key] = (read_at, after, version)
             self.totals.move_to_end(key)
             while len(self.totals) > MAX_KEPT:
                 old_key, _ = self.totals.popitem(last=False)

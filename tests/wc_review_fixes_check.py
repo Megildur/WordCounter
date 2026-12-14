@@ -312,6 +312,8 @@ class AlertRoom:
     async def settled_tasks(self):
         while self.alerts.tasks:
             await asyncio.gather(*self.alerts.tasks)
+            # A finished task leaves the set in a callback of its own, which needs a turn of the loop.
+            await asyncio.sleep(0)
 
     async def settled(self):
         """Waits for every alert, then returns (the total kept, the total in the database)."""
@@ -386,6 +388,26 @@ async def alert_bursts():
         and [f"**{total}** times" in text for total, text in zip((101, 104, 105), room.posted)] == [True] * 3,
         f"replies to every message name each one's own total ({room.posted}, kept {kept}, stored {stored})",
     )
+
+    # A keyword that is said all the time still has its total read again, which is how a deleted message reaches it.
+    from cogs.utils import alerts as AL
+
+    room = await AlertRoom.open()
+    reads = AsyncMock(side_effect=room.db.get_keyword_total)
+    with patch.object(room.db, "get_keyword_total", reads):
+        for minutes in range(0, 25, 4):
+            with patch.object(AL.time, "monotonic", lambda minutes=minutes: 1000.0 + minutes * 60):
+                await room.say()
+                await room.settled_tasks()
+            if minutes == 0:
+                # The message that reached 100 is deleted, so the next one is number 100 in the database.
+                await room.db.queue_activity(GUILD_ID, 7, 5, 2026, 12, messages=-1, keywords={"bruh": -1})
+    kept, stored = await room.settled()
+    check(
+        reads.await_count == 3 and kept == stored == 105,
+        f"a keyword said every 4 minutes has its total read every {AL.TOTAL_SECONDS:.0f} s ({reads.await_count} reads in 24 minutes, kept {kept}, stored {stored})",
+    )
+    check(len(room.posted) == 1, f"and a deleted message doesn't post the milestone again ({len(room.posted)} posted)")
 
     async def broken(_emoji):
         raise OSError("connection lost")
