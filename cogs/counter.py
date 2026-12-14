@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import calendar
 import datetime
+from collections import OrderedDict
 from typing import Any
 import discord
 from discord import app_commands
@@ -38,6 +39,8 @@ from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
 MonthRecord = dict[str, Any]
+# The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
+MAX_COUNTED_AS = 1000
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
 OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
@@ -152,6 +155,8 @@ class Counter(commands.Cog):
         )
         self.bot.tree.add_command(self.user_stats_menu)
         self.alerts = KeywordAlerts(bot)
+        # Message id to what the message counted for when it was sent, for the ones edited while their server doesn't follow edits: their text no longer says it, and a delete or a later edit has to start from it.
+        self.counted_as: OrderedDict[int, MessageStats] = OrderedDict()
 
     async def cog_load(self) -> None:
         self.prune_daily.start()
@@ -333,7 +338,8 @@ class Counter(commands.Cog):
         if context is None:
             return
         rules, place = context
-        stats = self._still_under_rules(rules, message, self._stats(rules, place, message))
+        counted = self.counted_as.pop(message.id, None)
+        stats = self._still_under_rules(rules, message, counted or self._stats(rules, place, message))
         if (
             stats == NOTHING
             or not rules.settings.follow_deletes
@@ -351,7 +357,7 @@ class Counter(commands.Cog):
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
 
-    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits.
+    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`), so a delete takes out that and not the new text's counts.
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Embed unfurls and pin toggles fire MESSAGE_UPDATE with unchanged text, attachments, and stickers.
@@ -365,9 +371,16 @@ class Counter(commands.Cog):
         if context is None:
             return
         rules, place = context
-        old = self._still_under_rules(rules, before, self._stats(rules, place, before))
+        counted = self.counted_as.get(before.id) or self._stats(rules, place, before)
+        if not rules.settings.follow_edits:
+            self.counted_as[before.id] = counted
+            if len(self.counted_as) > MAX_COUNTED_AS:
+                self.counted_as.popitem(last=False)
+            return
+        self.counted_as.pop(before.id, None)
+        old = self._still_under_rules(rules, before, counted)
         new = self._still_under_rules(rules, before, self._stats(rules, place, after))
-        if old == new or not rules.settings.follow_edits or not await self._was_counted(before, place.channel_id):
+        if old == new or not await self._was_counted(before, place.channel_id):
             return
         await self._apply(
             before,

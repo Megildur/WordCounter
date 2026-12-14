@@ -731,6 +731,7 @@ async def edits_and_deletes():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    counter.counted_as = {}
     guild = SimpleNamespace(id=GUILD_ID)
     sent = [0]
 
@@ -801,6 +802,7 @@ async def prefix_edits():
         counter = CT.Counter.__new__(CT.Counter)
         counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
         counter.alerts = SimpleNamespace(heard=lambda *a: None)
+        counter.counted_as = {}
 
         def message(content, author=7, after=0):
             sent = when + timedelta(milliseconds=after)
@@ -874,6 +876,75 @@ async def prefix_edits():
                 if found.get(table) != expected.get(table)
             }
             check(not wrong, f"{what} ({label}, wrong (found, expected): {wrong})")
+
+
+async def unfollowed_edits():
+    """In a server that follows deletes but not edits, deleting an edited message takes out what it counted for when it was sent, never the counts of its new text."""
+    from datetime import datetime, timedelta
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+
+    when = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def left(*steps, followed_later=False):
+        """Another message of the member's is counted (2 words), then one message goes through the texts in `steps` and is deleted. Returns the member's (words, messages, "bruh"s)."""
+        db, conn = make_db()
+        await db.enable_whole_server(GUILD_ID)
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        await db.save_settings(GUILD_ID, {"ignore_prefixes": "!", "follow_edits": False})
+        bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), tree=SimpleNamespace(add_command=lambda _: None))
+        counter = CT.Counter(bot)
+
+        def message(content, after=0):
+            return SimpleNamespace(
+                id=discord.utils.time_snowflake(when + timedelta(milliseconds=after)),
+                created_at=when,
+                guild=SimpleNamespace(id=GUILD_ID),
+                channel=SimpleNamespace(id=5),
+                content=content,
+                attachments=[],
+                stickers=[],
+                webhook_id=None,
+                is_system=lambda: False,
+                author=SimpleNamespace(id=7, bot=False, roles=[]),
+            )
+
+        def total(table, column="count"):
+            return conn.execute(f"SELECT COALESCE(SUM({column}), 0) FROM {table}").fetchone()[0]
+
+        with (
+            patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)),
+            patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", 0, create=True),
+        ):
+            await counter.on_message(message("stays bruh", after=1))
+            await counter.on_message(message(steps[0]))
+            for index, (old, new) in enumerate(zip(steps, steps[1:])):
+                if followed_later and index == len(steps) - 2:
+                    await db.save_settings(GUILD_ID, {"follow_edits": True})
+                await counter.on_message_edit(message(old), message(new))
+            await counter.on_message_delete(message(steps[-1]))
+        return (total("server"), total("message_user", "messages"), total("keyword_user")), len(counter.counted_as)
+
+    for what, steps in (
+        ("an ignored command edited into a message", ("!hi bruh all", "hi bruh all")),
+        ("a message edited into an ignored command", ("hi bruh all", "!hi bruh all")),
+        ("a message edited twice", ("one", "one two bruh", "bruh bruh bruh bruh")),
+    ):
+        for later in (False, True):
+            found = await left(*steps, followed_later=later)
+            check(
+                found == ((2, 1, 1), 0),
+                f"{what}, then deleted, leaves the member's other message{', also when edits are followed by the last one' if later else ''} ({found})",
+            )
+
+    with patch.object(CT, "MAX_COUNTED_AS", 3), patch.object(CT.Counter, "_stats", lambda *_: "stats"):
+        rules = SimpleNamespace(settings=SimpleNamespace(follow_edits=False))
+        counter = CT.Counter(SimpleNamespace(tree=SimpleNamespace(add_command=lambda _: None)))
+        with patch.object(counter, "_context", AsyncMock(return_value=(rules, None))):
+            for number in range(5):
+                texts = (SimpleNamespace(id=number, content=text, attachments=[], stickers=[]) for text in "ab")
+                await counter.on_message_edit(*texts)
+        check(list(counter.counted_as) == [2, 3, 4], f"only the newest are kept ({list(counter.counted_as)})")
 
 
 async def manager_rechecks():
@@ -988,6 +1059,7 @@ async def daily_floor_after_time_zone_change():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    counter.counted_as = {}
     sent = [0]
     now = datetime.now(UTC)
     minutes = now.hour * 60 + now.minute
@@ -1078,6 +1150,7 @@ async def main():
     help_time_frames()
     await edits_and_deletes()
     await prefix_edits()
+    await unfollowed_edits()
     await manager_rechecks()
     await alert_cooldown()
     await daily_pruning()
