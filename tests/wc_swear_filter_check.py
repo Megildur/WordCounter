@@ -1,0 +1,215 @@
+"""Checks that the swear filter finds what its word list says and that no message can freeze the bot.
+
+Python's regex engine holds the interpreter while it matches, so a pattern that backtracks over a long message stops the gateway, every command and the website, also when the matching runs in another thread. The long messages here are built to make a pattern split one run of letters in every possible way, and each must be read in milliseconds.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_swear_filter_check.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import re
+import sys
+import time
+from itertools import groupby
+
+sys.path.insert(0, os.path.abspath("."))
+
+from cogs import analyze_chat, swear_jar  # noqa: E402
+from cogs.utils import swear_filter  # noqa: E402
+
+FAILS: list[str] = []
+# What one 4,000-character message may take. It really takes a few milliseconds, the rest is room for a busy machine.
+MESSAGE_SECONDS = 0.1
+NITRO_LENGTH = 4000
+
+
+def check(cond: bool, msg: str) -> None:
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def plain_pattern(entry: swear_filter.Entry) -> str:
+    """What an entry means, written the obvious way: too slow for a long message, right for a short one."""
+    core = ""
+    for char, run in groupby(entry.letters):
+        core += (r"\s" if char == " " else re.escape(char)) + f"{{{len(list(run))},}}"
+    main = {"exact": core + "(?:e?s)?", "prefix": core + "[a-z]*", "anywhere": f"[a-z]*{core}[a-z]*"}[entry.kind]
+    if " " not in entry.letters and len(entry.letters) >= 3:
+        main = f"(?:{main}|{'[ ._-]'.join(re.escape(char) for char in entry.letters)})"
+    return main
+
+
+def plain_matches(entries: list[swear_filter.Entry], normalized: str) -> dict[int, list[tuple[int, int]]]:
+    found = {}
+    for tier in {entry.tier for entry in entries if entry.kind != "spelling"}:
+        parts = "|".join(plain_pattern(e) for e in entries if e.tier == tier and e.kind != "spelling")
+        pattern = _compiled.setdefault(parts, re.compile(rf"(?<![a-z0-9])(?:{parts})(?![a-z0-9])"))
+        found[tier] = [match.span() for match in pattern.finditer(normalized)]
+    return found
+
+
+_compiled: dict[str, re.Pattern[str]] = {}
+
+
+def matches(matcher: swear_filter.SwearMatcher, normalized: str) -> dict[int, list[tuple[int, int]]]:
+    return {tier: [m.span() for m in pattern.finditer(normalized)] for tier, pattern in matcher.patterns.items()}
+
+
+def test_known_words() -> None:
+    matcher = swear_filter.matcher_for(())
+    cases = {
+        "fuck": 1,
+        "FUUUCCKKK!!": 1,
+        "motherfuckers": 1,
+        "unfuckable fuckfuck": 2,
+        "f.u.c.k and f u c k": 2,
+        "sh!t bullshit $hit": 3,
+        "f*ck sh*tty": 2,
+        "crap crappy crapppppy": 3,
+        "ass asses asssss": 3,
+        "spierdalaj kurwa wkurwiony": 3,
+        "sod off": 1,
+        "fuck2": 0,
+        "2fuck": 0,
+        "class assess passion scrap": 0,
+        "shiitake crappie Pissarro": 0,
+        "the quick brown fox": 0,
+        "https://example.com/fuck <@123> <:shit:123>": 0,
+    }
+    for text, hits in cases.items():
+        found = matcher.find(text)
+        check(len(found) == hits, f"{text!r} has {hits} swears ({found})")
+    for entry in swear_filter.DEFAULT_ENTRIES:
+        if entry.kind == "anywhere":
+            check(
+                re.fullmatch("[a-z]+", entry.letters) is not None,
+                f"the default entry {entry.key} is plain letters, which its pattern relies on",
+            )
+
+
+def test_same_matches_as_written_out() -> None:
+    """The patterns only have to be quick where the plain ones aren't: on short texts both must find the same."""
+    rnd = random.Random(20261213)
+    matcher = swear_filter.matcher_for(())
+    words = [entry.word for entry in matcher.entries]
+    texts = hits = 0
+    different: list[str] = []
+    for _ in range(6000):
+        parts = []
+        for _ in range(rnd.randint(1, 4)):
+            if rnd.random() < 0.7:
+                word = "".join(char * rnd.choice((1, 1, 1, 2, 3)) for char in rnd.choice(words))
+            else:
+                word = "".join(rnd.choice("fuckshitbearpw2_-.'ж") for _ in range(rnd.randint(1, 8)))
+            before = rnd.choice(("", "", "", "un", "f", "k", "2", "ж"))
+            word = before + word + rnd.choice(("", "", "", "s", "es", "ing", "kk", "2", "e2", "ж"))
+            parts.append(rnd.choice(" ._-").join(word) if rnd.random() < 0.1 else word)
+        normalized = swear_filter.normalize(rnd.choice((" ", " ", "", "-")).join(parts))
+        expected = plain_matches(list(matcher.entries), normalized)
+        texts += 1
+        hits += any(expected.values())
+        if matches(matcher, normalized) != expected:
+            different.append(normalized)
+    check(
+        not different and hits > 2000,
+        f"the default lists match what their entries say ({texts} texts, {hits} with swears, different: {different[:3]})",
+    )
+
+    # One word of a server's own at a time, with letters outside a-z, which the lookarounds don't count as part of a word.
+    hits = 0
+    different = []
+    for _ in range(1500):
+        word = "".join(rnd.choice("бжaфs2'-") for _ in range(rnd.randint(1, 5)))
+        word = rnd.choice("бжa") + word + rnd.choice(("", "*"))
+        entries = [swear_filter.parse_entry(word, 3)]
+        matcher = swear_filter.SwearMatcher(entries)
+        for _ in range(6):
+            text = "".join(rnd.choice("бжaфs2'- ") * rnd.choice((1, 1, 2)) for _ in range(rnd.randint(0, 5)))
+            text += "".join(char * rnd.choice((1, 1, 2)) for char in word.rstrip("*")) + rnd.choice(("", "2", "s", "ж"))
+            normalized = swear_filter.normalize(text)
+            expected = plain_matches(entries, normalized)
+            hits += any(expected.values())
+            # A word that begins and ends with the same such letter may be counted once where two stand against each other ("шишшиш").
+            if matches(matcher, normalized) != expected and word[0] not in word.rstrip("*")[1:]:
+                different.append(f"{word} in {normalized}")
+    check(
+        not different and hits > 2000, f"so do a server's own words ({hits} with a match, different: {different[:3]})"
+    )
+
+
+def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str]]:
+    """Messages whose one long word almost matches, so a pattern that backtracks tries every way to split it."""
+    half = length // 2
+    default = swear_filter.matcher_for(())
+    own = swear_filter.matcher_for(tuple((f"б{chr(0x432 + i)}{end}", 3, False) for i in range(28) for end in ("", "*")))
+    return {
+        "a word found anywhere (fff...uc...kkk2)": (default, "f" * (half - 2) + "uc" + "k" * (half - 1) + "2"),
+        "another one (kkk...ur...www2)": (default, "k" * (half - 2) + "ur" + "w" * (half - 1) + "2"),
+        "the same word over and over (fuckfuck...2)": (default, "fuck" * (length // 4 - 1) + "2"),
+        "one letter (ffff...)": (default, "f" * length),
+        "a word's beginning (crappp...2)": (default, "cra" + "p" * (length - 4) + "2"),
+        "censored words (a*a*a*...)": (default, "a*" * half),
+        "spaced letters (f f f ...)": (default, "f " * half),
+        "a server's own words in another alphabet": (own, "б" * length),
+    }
+
+
+def test_long_messages() -> None:
+    # A pattern that backtracks takes 64 times as long for 4 times the length, so a shorter message shows it before the long one would hang the check.
+    short, long = slow_messages(NITRO_LENGTH // 4), slow_messages(NITRO_LENGTH)
+    for name in long:
+        for matcher, text in (short[name], long[name]):
+            seconds = []
+            for _ in range(3):
+                started = time.perf_counter()
+                matcher.find(text)
+                seconds.append(time.perf_counter() - started)
+                if seconds[-1] > MESSAGE_SECONDS:
+                    break
+            quick = min(seconds) < MESSAGE_SECONDS
+            if not quick:
+                break
+        check(quick, f"{name}: {len(text)} characters read in {min(seconds) * 1000:.1f} ms")
+
+
+async def test_loop_keeps_running() -> None:
+    """The swear jar reads a long message in a thread and /analyze_chat reads it on the event loop: neither may hold the loop up."""
+    matcher, text = slow_messages(1400)["a word found anywhere (fff...uc...kkk2)"]
+    late = 0.0
+    running = True
+
+    async def tick() -> None:
+        nonlocal late
+        while running:
+            started = time.perf_counter()
+            await asyncio.sleep(0.005)
+            late = max(late, time.perf_counter() - started)
+
+    ticker = asyncio.create_task(tick())
+    await asyncio.sleep(0.02)
+    check(await swear_jar._find_swears(matcher, text) == [], "the swear jar finds no swear in the message")
+    run = object.__new__(analyze_chat.CrawlRun)
+    run.matcher, run.swears = matcher, {}
+    run.add_swears(1, 2, text)
+    await asyncio.sleep(0.02)
+    running = False
+    await ticker
+    check(late < MESSAGE_SECONDS, f"the event loop kept running meanwhile (late by at most {late * 1000:.0f} ms)")
+
+
+async def main() -> None:
+    test_known_words()
+    test_same_matches_as_written_out()
+    test_long_messages()
+    await test_loop_keeps_running()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    print(f"\n{'all passed' if not FAILS else f'{len(FAILS)} failed'}")
+    sys.exit(1 if FAILS else 0)
