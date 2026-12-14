@@ -621,6 +621,61 @@ async def thread_listings():
     )
 
 
+async def deleted_before_the_fallback():
+    """The owner deletes a member's data while a search that then gives up is still waiting: no run may be left saved for them, or a restart would resume it and count them again."""
+    for when in ("never", "searching", "saving"):
+        saved, started, cards = [], [], []
+
+        async def search(*_args, when=when):
+            if when == "searching":
+                cog.forget(1)
+            raise A.SearchUnavailable("search kept failing")
+
+        async def start(guild_id, *_args, when=when, saved=saved, started=started):
+            saved.append(guild_id)
+            started.append(guild_id)
+            if when == "saving":
+                cog.forget(1)
+
+        async def finish(guild_id, results, user_ids, saved=saved):
+            if results or list(user_ids):
+                check(False, "a run that is dropped writes nothing and marks nobody analyzed")
+            saved.remove(guild_id)
+
+        async def show(_status, view, cards=cards):
+            cards.append("\n".join(str(item.content) for item in view.walk_children() if hasattr(item, "content")))
+
+        async def is_user_analyzed(*_args):
+            return False
+
+        cog = cog_with(
+            SimpleNamespace(is_user_analyzed=is_user_analyzed, start_analysis_run=start, finish_analysis_run=finish)
+        )
+        cog.running_guilds, cog._tasks, cog._closed = set(), set(), False
+        cog._guild_blocked = lambda guild_id: False
+        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
+        cog._search_member, cog._run_crawl = search, mock.AsyncMock()
+        cog._live_status = lambda *_args: contextlib.nullcontext()
+        interaction = SimpleNamespace(guild=SimpleNamespace(id=77), message=None, created_at=NOV)
+        with mock.patch.object(A.StatusMessage, "show", show), mock.patch.object(A.log, "exception") as broke:
+            await cog.run_member(interaction, SimpleNamespace(id=1, mention="<@1>"))
+        if when == "never":
+            check(
+                saved == [77] and cog._run_crawl.await_count == 1 and not broke.called,
+                f"a search that gives up saves a run and reads channel history ({saved}, {cards})",
+            )
+        else:
+            check(
+                not saved
+                and started == ([] if when == "searching" else [77])
+                and not cog._run_crawl.await_count
+                and "data was deleted" in "".join(cards)
+                and not broke.called,
+                f"a member whose data is deleted while {when} leaves no saved run, and the card says why ({saved}, {cards})",
+            )
+
+
 async def main():
     restore_unit()
     await checkpoints()
@@ -629,6 +684,7 @@ async def main():
     await archived_threads()
     await threads_search_leaves_out()
     await thread_listings()
+    await deleted_before_the_fallback()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

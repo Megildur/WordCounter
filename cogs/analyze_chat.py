@@ -1693,11 +1693,15 @@ class AnalyzeChat(commands.Cog):
                         )
                     )
                     return
-                log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
-                # Saving a run first lets the history crawl checkpoint and resume like a server run.
-                await self.bot.db.start_analysis_run(guild.id, "member", coverage.scan_before, *status.ids, members)
-                await self._run_crawl(guild, status)
-                return
+                if target.id not in self.forgotten:
+                    log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
+                    # Saving a run first lets the history crawl checkpoint and resume like a server run.
+                    await self.bot.db.start_analysis_run(guild.id, "member", coverage.scan_before, *status.ids, members)
+                    if target.id not in self.forgotten:
+                        await self._run_crawl(guild, status)
+                        return
+                    # Their data was deleted while the run was being saved, so the run goes too: resumed after a restart, which knows nothing of the deletion, it would count them again.
+                    await self.bot.db.finish_analysis_run(guild.id, {}, ())
 
             if target.id in self.forgotten or self._guild_blocked(guild.id):
                 await status.show(
