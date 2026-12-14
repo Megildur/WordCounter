@@ -207,10 +207,35 @@ async def update_checks():
         cog._backoff.clear()
         await cog.update(refused, BannerRow(77, on))
         check(77 not in cog._backoff, "a banner that goes up again ends the backoff")
+    # Through `update` itself, so the time it notes for the refresh is there too: a refused banner is due when its wait is over, whatever its refresh time.
+    for minutes in (B.REFRESH_RANGE[0], 30, B.REFRESH_RANGE[1]):
+        row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=minutes))
+        for label, error, waits in (
+            ("a 5xx", http_error(502), (SB.FIRST_BACKOFF, 2 * SB.FIRST_BACKOFF, 4 * SB.FIRST_BACKOFF)),
+            ("a lost connection", ConnectionResetError("gone"), (SB.FIRST_BACKOFF, 2 * SB.FIRST_BACKOFF)),
+            ("a 429", http_error(429), (SB.RATE_LIMITED_WAIT,)),
+        ):
+            cog._tried.clear()
+            cog._backoff.clear()
+            refused.fail = error
+            now, due = 10_000.0, []
+            for wait in waits:
+                with mock.patch.object(SB.time, "time", lambda now=now: now):
+                    await cog.update(refused, row)
+                due.append((cog._due(row, now + wait - 1), cog._due(row, now + wait)))
+                now += wait
+            check(
+                due == [(False, True)] * len(waits),
+                f"after {label} a banner refreshed every {minutes} minutes is tried again when its wait is over ({due})",
+            )
+            refused.fail = None
+            with mock.patch.object(SB.time, "time", lambda now=now: now):
+                await cog.update(refused, row)
+            check(
+                not cog._due(row, now + minutes * 60 - 1) and cog._due(row, now + minutes * 60),
+                "and once it went up, at its refresh time",
+            )
     row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
-    cog._tried[77] = 0.0
-    cog._backoff[77] = (5000.0, 1)
-    check(not cog._due(row, 4000.0) and cog._due(row, 5000.0), "a banner waiting out a refusal isn't due")
     cog._backoff.clear()
     cog._tried[77] = 1000.0
     check(

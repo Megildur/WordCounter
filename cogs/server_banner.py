@@ -64,7 +64,7 @@ class ServerBanner(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._faces: OrderedDict[tuple[int, str], bytes | None] = OrderedDict()
-        # In memory only, by server: when the banner was last looked at, and a refusal's (wait until, refusals in a row).
+        # In memory only, by server: when the banner was last looked at (nothing after a refusal, which its own wait times), and a refusal's (wait until, refusals in a row).
         self._tried: dict[int, float] = {}
         self._backoff: dict[int, tuple[float, int]] = {}
         self._busy: set[int] = set()
@@ -159,6 +159,8 @@ class ServerBanner(commands.Cog):
         return await asyncio.to_thread(render, data, faces)
 
     def _wait(self, guild_id: int, now: float, seconds: float | None = None) -> None:
+        """Backs a server's banner off after a refusal, for `seconds` or a wait that doubles each time. It is tried again once that has passed, not at its refresh time, which can be a day away."""
+        self._tried.pop(guild_id, None)
         _, refusals = self._backoff.get(guild_id, (0.0, 0))
         wait = seconds if seconds is not None else min(MAX_BACKOFF, FIRST_BACKOFF * 2**refusals)
         self._backoff[guild_id] = (now + wait, refusals + 1)
@@ -202,7 +204,7 @@ class ServerBanner(commands.Cog):
         until, _ = self._backoff.get(row.guild_id, (0.0, 0))
         if now < until:
             return False
-        # A banner not looked at since the start, or since its settings changed, is due at once.
+        # A banner not looked at since the start, since its settings changed or since a refusal it has waited out is due at once.
         last = self._tried.get(row.guild_id)
         return last is None or now - last >= row.settings.refresh_minutes * 60
 
