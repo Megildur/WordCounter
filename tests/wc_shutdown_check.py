@@ -201,6 +201,7 @@ class VoiceDb:
 async def voice_ready_and_unload():
     db = VoiceDb()
     bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=[FakeGuild(n) for n in range(1001, 1051)])
+    bot.get_guild = lambda guild_id: next((g for g in bot.guilds if g.id == guild_id), None)
     cog = voice.VoiceTime(bot)
     await cog.on_ready()
     check(

@@ -81,6 +81,12 @@ class VoiceTime(commands.Cog):
         if guild.id in self.bot.blacklisted or guild.unavailable:
             return
         rooms = await self._rooms(guild)
+        current = self.bot.get_guild(guild.id)
+        if current is not guild or guild.unavailable:
+            # While the rules were read, WordCounter was removed from the server, an outage began or a new session replaced it. Its stretches were closed then, and this old view of who is in voice mustn't open them again.
+            if current is None:
+                self._offsets.pop(guild.id, None)
+            return
         if rooms is None:
             # The rules can't be read, so nobody new starts; the open stretches carry on only for members still in the same channel, so an outage never keeps crediting people who left.
             present = {

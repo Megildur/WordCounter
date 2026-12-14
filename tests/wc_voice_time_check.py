@@ -182,6 +182,7 @@ def fake_guild(channels, afk=None):
 async def cog_checks():
     db = FakeDb(rules())
     bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=[], get_cog=lambda name: None)
+    bot.get_guild = lambda guild_id: next((g for g in bot.guilds if g.id == guild_id), None)
     cog = V.VoiceTime(bot)
     ann, bob, robo = fake_member(100), fake_member(101), fake_member(9, bot=True)
     guild = fake_guild({10: [ann, bob, robo]})
@@ -324,6 +325,59 @@ async def cog_checks():
             set(cog.ledger.open_in(1)) == {100, 101},
             f"a server that comes back while its old time is saved keeps the stretches it started again ({cog.ledger.open_in(1)})",
         )
+
+        # A settle is still reading the server's rules when the server goes out of sight. It saw the members in voice before that, and must not start them again.
+        reading = db.get_guild_tracking_config
+
+        async def removed():
+            bot.guilds = []
+            await cog.on_guild_remove(guild)
+
+        async def outage():
+            guild.unavailable = True
+            await cog.on_guild_unavailable(guild)
+
+        async def new_session_without_it():
+            bot.guilds = []
+            await cog.on_ready()
+
+        async def new_session_with_it():
+            # The same server in a new object, where everyone has left voice meanwhile.
+            bot.guilds = [fake_guild({10: []})]
+            await cog.on_ready()
+
+        for what, event in (
+            ("removes WordCounter", removed),
+            ("goes into an outage", outage),
+            ("is missing from a new session", new_session_without_it),
+            ("is replaced by a new session", new_session_with_it),
+        ):
+            for rules_fail in (False, True):
+                await in_voice()
+                asked, go_on = asyncio.Event(), asyncio.Event()
+
+                async def slow_rules(guild_id, asked=asked, go_on=go_on, rules_fail=rules_fail):
+                    if not asked.is_set():
+                        asked.set()
+                        await go_on.wait()
+                        if rules_fail:
+                            raise RuntimeError("database down")
+                    return await reading(guild_id)
+
+                db.get_guild_tracking_config = slow_rules
+                settling = asyncio.create_task(cog.checkpoint.coro(cog))
+                await asyncio.wait_for(asked.wait(), 5)
+                await event()
+                go_on.set()
+                await settling
+                db.get_guild_tracking_config = reading
+                extra = await later()
+                check(
+                    len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120 and extra == 0,
+                    f"a server that {what} while a checkpoint reads its rules{' (and fails to)' if rules_fail else ''} stays closed ({len(cog.ledger)} open, {sum(q[4] for q in db.queued)} s saved)",
+                )
+                if not bot.guilds:
+                    check(1 not in cog._offsets, "and its time zone isn't kept")
 
 
 def plan_checks():
