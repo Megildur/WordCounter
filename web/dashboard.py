@@ -336,6 +336,11 @@ def valid_channel(guild: discord.Guild, value: Any, include_categories: bool) ->
     return channel.id if channel is not None and channel.type in allowed else None
 
 
+def channel_gone(guild: discord.Guild, value: Any, include_categories: bool) -> bool:
+    """Whether a page's address picks a channel that can't be used (deleted since the link was made, say). `valid_channel` answers None for it, the same as for no channel, so the page has to say why it shows every channel."""
+    return bool(value) and valid_channel(guild, value, include_categories) is None
+
+
 def _shape_member_stats(
     guild: discord.Guild,
     full_stats: tuple[int, int, int, int, list[tuple[str, int]]],
@@ -546,6 +551,7 @@ async def leaderboard(request: web.Request) -> web.Response:
         "metric": metric,
         "labels": LEADERBOARDS,
         "channel_id": channel_id,
+        "channel_gone": channel_gone(guild, request.query.get("channel"), include_categories=False),
         "channel_label": channel_label(guild, channel_id) if channel_id else None,
     }
 
@@ -736,6 +742,7 @@ async def member_page(request: web.Request) -> web.Response:
             lambda cid: page_url(f"/dashboard/{guild.id}/members/{member_id}", "reset-member", channel=cid),
             "Every channel",
         ),
+        channel_gone=channel_gone(guild, request.query.get("channel"), include_categories=False),
         **guild_context(guild, can_manage, "members"),
     )
 
@@ -815,6 +822,7 @@ async def settings(request: web.Request) -> web.Response:
             lambda cid: page_url(f"/dashboard/{guild.id}/settings", "reset-channel", reset_channel=cid),
             "Pick a channel",
         ),
+        channel_gone=channel_gone(guild, request.query.get("reset_channel"), include_categories=False),
         keywords=await bot.db.get_keywords(guild.id),
         running=running,
         busy=busy,

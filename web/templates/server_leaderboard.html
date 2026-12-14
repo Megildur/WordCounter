@@ -10,6 +10,7 @@
   </nav>
   {{ ui.dropdown("Channel", channel_menu) }}
 </div>
+{% if channel_gone %}{{ ui.gone_channel("This is the whole server's leaderboard instead.") }}{% endif %}
 
 <h2 class="subhead display">{{ labels[metric] }} in {{ channel_label or "the whole server" }}</h2>
 

@@ -38,6 +38,7 @@ from cogs.utils.rules import (
 from cogs.utils.server_settings import parse_keywords
 from web.core import post_form, redirect, render, wants_json
 from web.dashboard import (
+    channel_gone,
     channel_groups,
     channel_label,
     guild_context,
@@ -675,7 +676,12 @@ async def count_get(request: web.Request) -> web.Response:
     notice = None
     result = None
     member_id = None
-    if form["member"]:
+    if channel_gone(guild, query.get("channel"), include_categories=True):
+        notice = {
+            "type": "error",
+            "message": "That channel isn't in this server any more, so nothing was looked up. Pick another one.",
+        }
+    elif form["member"]:
         people, unknown = find_people(guild, form["member"])
         if unknown or len(people) != 1:
             notice = {

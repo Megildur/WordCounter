@@ -1,4 +1,4 @@
-r"""The website's counting-rule pages and the saving without reloads: the dashboard-only script policy, the script file, JSON answers for the dashboard's script (from new pages and from the existing actions alike), validation with each problem by its field, the same forms without the script, Manage Server checked on every page and save, the CSRF token, quick setups with their previews, the keyword rule builder, the count lookup and the settings JSON. The app, its middleware and the real database methods run, on SQLite.
+r"""The website's counting-rule pages and the saving without reloads: the dashboard-only script policy, the script file, JSON answers for the dashboard's script (from new pages and from the existing actions alike), validation with each problem by its field, the same forms without the script, Manage Server checked on every page and save, the CSRF token, quick setups with their previews, the keyword rule builder, the count lookup, the settings JSON and what a page says when the channel in its address is gone. The app, its middleware and the real database methods run, on SQLite.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_rules_pages_check.py
@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import types
+from html import unescape
 from unittest import mock
 
 import aiohttp
@@ -23,7 +24,8 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import web as wc_web  # noqa: E402
 from web import auth, core  # noqa: E402
-from wc_sqlite_db import make_db  # noqa: E402
+from cogs.utils import mysql, swear_store  # noqa: E402
+from wc_sqlite_db import make_db, translate  # noqa: E402
 
 FAILS = []
 GID = 1
@@ -105,7 +107,11 @@ def calm():
 
 
 async def main() -> None:
-    db, _ = make_db()
+    db, conn = make_db()
+    # The swear jar's tables too, which a member's page reads.
+    for statement in swear_store.JAR_SCHEMA:
+        plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(mysql.TABLE_OPTIONS, ""))
+        conn.execute(translate(plain))
     sessions = {}
     db.web_session_user = mock.AsyncMock(side_effect=lambda th: sessions.get(th))
     db.web_servers = lambda uid: []
@@ -630,6 +636,47 @@ async def main() -> None:
         )
         page = await (await client.get("/dashboard/1/count?member=ghost", headers=boss_h)).text()
         check("find that member" in page, "an unknown member is explained")
+
+        # A channel in the address that can't be used is named as gone, and never passes for "every channel" without a word.
+        gone_line = "isn't in this server any more"
+        reset_form = re.compile(r'<section id="reset-(?:member|channel)".*?</section>', re.DOTALL)
+        for picked, what in (("987654321", "deleted"), ("general", "malformed"), ("200", "category")):
+            for path, name in (("members/43?channel=", "Every channel"), ("settings?reset_channel=", "Pick a channel")):
+                page = await client.get(f"/dashboard/1/{path}{picked}", headers=boss_h)
+                form = unescape(reset_form.search(await page.text()).group(0))
+                check(
+                    page.status == 200 and gone_line in form and name in form and 'name="channel"' not in form,
+                    f"{path}: a {what} channel is said to be gone beside the form it was picked for, which is back at “{name}” ({page.status})",
+                )
+            page = await client.get(f"/dashboard/1/leaderboard?channel={picked}", headers=boss_h)
+            text = await page.text()
+            check(
+                page.status == 200 and gone_line in text and " in the whole server</h2>" in text,
+                f"the leaderboard of a {what} channel says it shows the whole server instead ({page.status})",
+            )
+        page = await (await client.get("/dashboard/1/members/43?channel=987654321", headers=boss_h)).text()
+        check("Pleb" in page and "Manage this member" in page, "the member's whole page is still there")
+        for picked in ("987654321", "general"):
+            page = await (await client.get(f"/dashboard/1/count?channel={picked}", headers=boss_h)).text()
+            check(
+                "nothing was looked up" in page and "count-result" not in page,
+                f"the count lookup in a channel that is gone ({picked}) says so and shows no whole-server number",
+            )
+        for path in (
+            "members/43",
+            "members/43?channel=",
+            "members/43?channel=101",
+            "settings",
+            "settings?reset_channel=101",
+            "leaderboard",
+            "leaderboard?channel=101",
+            "count?channel=",
+            "count?channel=101",
+            "count?channel=200",
+        ):
+            page = await client.get(f"/dashboard/1/{path}", headers=boss_h)
+            text = unescape(await page.text())
+            check(page.status == 200 and gone_line not in text, f"{path} calls no channel gone ({page.status})")
         check(
             (await client.get("/dashboard/1/count", headers=pleb_h)).status == 403,
             "the count lookup is for managers only",
