@@ -2,7 +2,7 @@
 
 `CrawlRun.flush` folds the unsaved counts into the totals before the write, so a write that fails would lose them or stop the run without `restore`, which puts them back (the monthly breakdown and swears included, added to what was counted since), so the next write saves exactly what a write that never failed would have. A checkpoint that can't reach the database restores and lets the crawl read on; the final write restores and tries again after a growing wait. A COMMIT that failed may have saved the checkpoint, so the database raises CommitOutcomeUnknown, which isn't an outage error: the run stops and resumes from the database, and nothing is written twice. An error before the COMMIT is raised as it is.
 
-It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists.
+It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists, and that a search never counts a thread Discord won't tell about as an ordinary channel: it is left out and listed, a look-up that fails for a moment is tried again, and one that keeps failing hands over to the channel history.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_crawl_checkpoint_check.py
@@ -452,12 +452,114 @@ async def archived_threads():
     )
 
 
+def http_error(status):
+    kind = {403: discord.Forbidden, 404: discord.NotFound}.get(status, discord.HTTPException)
+    return kind(SimpleNamespace(status=status, reason="x"), {"code": 0, "message": "x"})
+
+
+async def threads_search_leaves_out():
+    """Search hits in threads that neither the cache nor the search's own list holds: each is looked up, and one that stays unknown is never counted as an ordinary channel."""
+    guild, threads = server_with_threads()
+    sent = discord.utils.time_snowflake(NOV)
+
+    async def search(answers, ignored=(), learned=(), **settings):
+        """Runs one search page with a message in each thread of `answers` ({thread id: what each look-up gives, in order}); returns (the words counted under each channel, the progress, the look-ups made, the waits)."""
+        asked, waits = [], []
+        left = {thread_id: list(given) for thread_id, given in answers.items()}
+
+        async def fetch_channel(_guild, channel_id):
+            asked.append(channel_id)
+            given = left[channel_id].pop(0) if len(left[channel_id]) > 1 else left[channel_id][0]
+            if isinstance(given, Exception):
+                raise given
+            return given
+
+        async def no_wait(seconds):
+            waits.append(seconds)
+
+        hits = [
+            {
+                "id": str(sent + n),
+                "channel_id": str(thread_id),
+                "author": {"id": "1"},
+                "content": "hello there",
+                "type": 0,
+            }
+            for n, thread_id in enumerate([*answers, *answers])
+        ]
+        cog = cog_with(None)
+        cog._guild_blocked = lambda guild_id: False
+        cog._search = mock.AsyncMock(
+            return_value={"messages": [[hit] for hit in hits], "total_results": len(hits), "threads": list(learned)}
+        )
+        scope = A.ChannelScope(guild, {1}, set(ignored))
+        scope.rules = R.ServerRules(R.GuildRules(**settings))
+        tally, progress = A.Tally(), A.Progress()
+        with (
+            mock.patch.object(discord.Guild, "fetch_channel", fetch_channel),
+            mock.patch.object(A.asyncio, "sleep", no_wait),
+        ):
+            await cog._search_window(
+                guild, 1, 10**19, set(), tally, A.LiveCoverage([], {}, 10**19), scope, [], progress
+            )
+        return {key[0]: counts[0] for key, counts in tally.monthly.items()}, progress, asked, waits
+
+    found = {thread.id: [thread] for thread in threads.values()}
+    words, progress, asked, _ = await search(found)
+    check(
+        words == {100: 4, 200: 4, 300: 4} and sorted(asked) == [101, 201, 301] and not progress.unreadable,
+        f"threads that are looked up count under their parent, each asked for once ({words}, {asked})",
+    )
+    words, _, _, _ = await search(found, count_threads=False, count_forums=False)
+    check(words == {}, f"and follow the thread and forum settings ({words})")
+
+    for what, error in (
+        ("is deleted", http_error(404)),
+        ("is closed to the bot", http_error(403)),
+        ("is of a kind discord.py doesn't know", discord.InvalidData("Unknown channel type")),
+    ):
+        for settings in ({}, {"count_threads": False}, {"count_forums": False}):
+            words, progress, asked, waits = await search({101: [error], 201: [threads[200]]}, **settings)
+            check(
+                words == ({} if "count_forums" in settings else {200: 4})
+                and progress.unreadable == [101]
+                and asked == [101, 201]
+                and not waits,
+                f"a thread that {what} isn't counted and is listed, and the others still are ({settings}, {words}, {progress.unreadable}, {asked})",
+            )
+    words, progress, _, _ = await search({101: [http_error(404)]}, ignored={100})
+    check(words == {}, f"nor does it get past an ignored parent channel ({words})")
+
+    for error in (http_error(503), http_error(429), TimeoutError(), ConnectionResetError()):
+        words, progress, asked, waits = await search({101: [error, error, threads[100]]}, count_threads=False)
+        check(
+            words == {} and len(asked) == 3 and waits == [10.0, 20.0] and not progress.unreadable,
+            f"a look-up that fails for a moment ({type(error).__name__}) is tried again and the thread then follows its settings ({words}, {len(asked)} tries, waits {waits})",
+        )
+        try:
+            await search({101: [error]})
+            outcome = "counted"
+        except A.SearchUnavailable:
+            outcome = "history"
+        check(
+            outcome == "history",
+            f"one that keeps failing ({type(error).__name__}) hands over to the channel history, which loses nothing ({outcome})",
+        )
+
+    words, progress, asked, _ = await search({901: [None]}, learned=[{"id": "901", "parent_id": "999"}])
+    check(
+        words == {} and progress.unreadable == [901] and not asked,
+        f"a thread whose parent channel isn't known can't be told from a forum post, so it isn't counted ({words}, {progress.unreadable})",
+    )
+
+
 async def main():
     restore_unit()
     await checkpoints()
     await commit_outcome()
     await final_write_retries()
     await archived_threads()
+    await threads_search_leaves_out()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

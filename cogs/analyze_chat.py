@@ -115,7 +115,7 @@ RUN_COMMAND = {
 
 
 class SearchUnavailable(Exception):
-    """Message search can't be used for this server: it was rejected, kept failing, or its index isn't ready. `run_member` then reads channel history instead."""
+    """Message search can't be used for this server: it was rejected, kept failing, its index isn't ready, or Discord kept failing to say which channel a message it found is in. `run_member` then reads channel history instead."""
 
     pass
 
@@ -319,7 +319,7 @@ class LiveCoverage:
 
 @dataclass
 class Progress:
-    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary."""
+    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones it found messages in that Discord wouldn't tell about."""
 
     started: float = field(default_factory=time.monotonic)
     note: str = ""
@@ -357,6 +357,8 @@ class ChannelScope:
         self.skip_age_restricted = skip_age_restricted
         self.thread_parents: dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
         self._resolved: dict[int, int | None] = {}
+        # Channels a search found messages in that Discord wouldn't tell about, so no rule can be checked for them. Nothing in them is counted.
+        self.unknown: set[int] = set()
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
         # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
@@ -402,18 +404,39 @@ class ChannelScope:
             self.thread_parents,
         )
 
+    async def _look_up(self, channel_id: int) -> discord.abc.GuildChannel | discord.Thread | None:
+        """Asks Discord for a channel the cache doesn't hold. Returns None when it is gone, closed to the bot or of a kind discord.py doesn't know. An error that can pass is tried again as the search's own are, and one that doesn't pass raises SearchUnavailable: the member is analyzed only once, so leaving the messages out would lose them for good, while the channel history the run then reads needs no lookup."""
+        failures = 0
+        while True:
+            try:
+                return await self.guild.fetch_channel(channel_id)
+            except discord.InvalidData:
+                return None
+            except DISCORD_REST_ERRORS as error:
+                if isinstance(error, discord.HTTPException) and 400 <= error.status < 500 and error.status != 429:
+                    return None
+                failures += 1
+                if failures >= SEARCH_MAX_FAILURES:
+                    raise SearchUnavailable(f"channel {channel_id} couldn't be looked up: {error}") from error
+                await asyncio.sleep(min(60.0, 5.0 * 2**failures))
+
     async def resolve(self, channel_id: int) -> int | None:
-        """Returns the channel a search hit is credited to, or None when it isn't tracked. Answers are cached, since a search returns many hits from the same channel."""
+        """Returns the channel a search hit is credited to, or None when it isn't tracked or can't be known (it is in `unknown` then). Answers are cached, since a search returns many hits from the same channel. Raises SearchUnavailable when Discord keeps failing to say what the channel is."""
         if channel_id in self._resolved:
             return self._resolved[channel_id]
+        known = True
         # A hit can come from a thread the bot hasn't cached, such as an archived one, so look it up once to learn its parent.
         if channel_id not in self.thread_parents and self.guild.get_channel_or_thread(channel_id) is None:
-            try:
-                channel = await self.guild.fetch_channel(channel_id)
-            except DISCORD_REST_ERRORS:
-                channel = None
+            channel = await self._look_up(channel_id)
             if isinstance(channel, discord.Thread):
                 self.thread_parents[channel_id] = channel.parent_id
+            known = channel is not None
+        parent_id = self.thread_parents.get(channel_id)
+        if not known or (parent_id is not None and self.guild.get_channel(parent_id) is None):
+            # Counted by its bare id it would pass for an ordinary channel, past the thread and forum settings and past an ignored parent or category.
+            self.unknown.add(channel_id)
+            self._resolved[channel_id] = None
+            return None
         tracked, effective_id = check_channel_with_config(
             self.guild, channel_id, self.watched, self.ignored, self.thread_parents
         )
@@ -1073,14 +1096,17 @@ class AnalyzeChat(commands.Cog):
             new += 1
             if payload.get("type", 0) not in COUNTED_MESSAGE_TYPES:
                 continue
-            channel_id = await scope.resolve(int(payload["channel_id"]))
+            found_in = int(payload["channel_id"])
+            channel_id = await scope.resolve(found_in)
+            if found_in in scope.unknown and found_in not in progress.unreadable:
+                progress.unreadable.append(found_in)
             if channel_id is None or not coverage.counts(author_id, channel_id, message_id):
                 continue
             files = len(payload.get("attachments") or [])
             stickers = len(payload.get("sticker_items") or payload.get("stickers") or [])
             member = guild.get_member(author_id)
             author = author_of(member) if member is not None else Author(author_id)
-            stats = scope.measure(payload.get("content") or "", files, stickers, int(payload["channel_id"]), author)
+            stats = scope.measure(payload.get("content") or "", files, stickers, found_in, author)
             sent = discord.utils.snowflake_time(message_id)
             tally.add(channel_id, sent, stats, scope.day_of(sent))
         progress.found = len(seen)
