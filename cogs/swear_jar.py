@@ -13,7 +13,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -1039,6 +1039,8 @@ class SwearJar(commands.Cog):
         # When the daily pass last finished (time.monotonic()); -inf, so the first upkeep runs it.
         self.last_daily = float("-inf")
         self._pruned_day = 0
+        # Servers an earlier daily pass ended at (the keys, the latest at the end), which the next one takes last.
+        self._daily_last: dict[int, None] = {}
         # The Swear Jar message menu is added to the command tree here and removed again in cog_unload.
         self.fine_menu = app_commands.ContextMenu(
             name="Swear Jar",
@@ -1401,7 +1403,7 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned at the end all the same. An outage concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again.
+        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned all the same. An outage concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
         """
         db = self.bot.db
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
@@ -1410,6 +1412,16 @@ class SwearJar(commands.Cog):
         guild_ids = (
             await db.jar_due_guilds(today, week) if hasattr(db, "jar_due_guilds") else await db.jar_enabled_guilds()
         )
+        last = [guild_id for guild_id in self._daily_last if guild_id in guild_ids]
+        self._daily_last = dict.fromkeys(last)
+        await self._run_daily_each([guild_id for guild_id in guild_ids if guild_id not in last], today, week)
+        if self._pruned_day != today:
+            await db.jar_prune_fines()
+            self._pruned_day = today
+        await self._run_daily_each(last, today, week)
+
+    async def _run_daily_each(self, guild_ids: Iterable[int], today: int, week: int) -> None:
+        """`run_daily` for these servers, one after another. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
         for guild_id in guild_ids:
             guild = self.bot.get_guild(guild_id)
             if guild is None:
@@ -1418,11 +1430,12 @@ class SwearJar(commands.Cog):
                 await self._run_daily_for(guild, today, week)
             except Exception as error:
                 if resilience.is_transient_error(error):
+                    # At the end, also when it was there already, so the servers kept here don't hold each other up either.
+                    self._daily_last.pop(guild_id, None)
+                    self._daily_last[guild_id] = None
                     raise
                 log.exception("Swear jar daily pass failed in guild %s", guild_id)
-        if self._pruned_day != today:
-            await db.jar_prune_fines()
-            self._pruned_day = today
+            self._daily_last.pop(guild_id, None)
 
     async def _run_daily_for(self, guild: discord.Guild, today: int, week: int) -> None:
         """One server's part of `run_daily`: its finished days, then the Potty Mouth role."""

@@ -132,7 +132,7 @@ def jar():
     cog.day_counts = defaultdict(int)
     cog._forgotten, cog._forgotten_pairs = {}, {}
     cog.recent, cog.spam_until = defaultdict(list), {}
-    cog.last_daily, cog._pruned_day = float("-inf"), 0
+    cog.last_daily, cog._pruned_day, cog._daily_last = float("-inf"), 0, {}
     return cog
 
 
@@ -279,7 +279,7 @@ async def daily_pass_outage():
         now[0] += 120
         await J.SwearJar.upkeep.coro(cog)
         check(
-            asked == [1, 2, 3] and set(paid) == {1, 2, 3} and pruned == [1] and not down.offline,
+            asked == [1, 3, 2] and set(paid) == {1, 2, 3} and pruned == [1] and not down.offline,
             f"once it answers the next upkeep runs the whole pass and ends the outage ({asked}, offline {down.offline})",
         )
 
@@ -297,6 +297,56 @@ async def daily_pass_outage():
         )
         failing.clear()
         await J.SwearJar.upkeep.coro(cog)
+
+
+async def daily_pass_stuck_server():
+    """A server whose own statement always takes longer than the read limit raises 2013, the same as an outage: it must not keep the servers after it from being paid, nor the fines from being pruned."""
+    resilience._trackers.clear()
+    cog = jar()
+    paid, pruned, stuck = set(), [], {1, 2}
+
+    class Db:
+        async def jar_due_guilds(self, today, week):
+            return [guild_id for guild_id in (1, 2, 3, 4) if guild_id not in paid]
+
+        async def jar_settings(self, guild_id):
+            if guild_id in stuck:
+                raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
+            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+
+        async def jar_credit_day(self, guild_id, day, active, credit_for):
+            paid.add(guild_id)
+            return []
+
+        async def jar_prune_fines(self):
+            pruned.append(1)
+
+    cog.bot = SimpleNamespace(
+        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+    )
+
+    async def passes(count):
+        for _ in range(count):
+            try:
+                await cog.run_daily(100)
+            except mysql_errors.OperationalError:
+                pass
+
+    await passes(3)
+    check(
+        paid == {3, 4} and pruned == [1],
+        f"servers that look like an outage each time are taken last, after the others and the pruning ({paid}, {pruned})",
+    )
+    first = next(iter(cog._daily_last))
+    stuck.remove(3 - first)
+    await passes(2)
+    check(
+        paid == {3, 4, 3 - first} and list(cog._daily_last) == [first],
+        f"one that works again is paid even behind one that doesn't, and is no longer taken last ({paid}, {cog._daily_last})",
+    )
+    stuck.clear()
+    await passes(1)
+    check(paid == {1, 2, 3, 4} and not cog._daily_last, f"and in the end every server is paid ({paid})")
 
 
 async def stats_panel_outage():
@@ -392,6 +442,7 @@ async def main():
     await day_counts_bounded()
     await daily_pass()
     await daily_pass_outage()
+    await daily_pass_stuck_server()
     await stats_panel_outage()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
