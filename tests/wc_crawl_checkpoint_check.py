@@ -462,7 +462,7 @@ async def threads_search_leaves_out():
     guild, threads = server_with_threads()
     sent = discord.utils.time_snowflake(NOV)
 
-    async def search(answers, ignored=(), learned=(), coverage=None, **settings):
+    async def search(answers, ignored=(), learned=(), coverage=None, keywords=(), tally=None, **settings):
         """Runs one search page with a message in each thread of `answers` ({thread id: what each look-up gives, in order}); returns (the words counted under each channel, the progress, the look-ups made, the waits)."""
         asked, waits = [], []
         left = {thread_id: list(given) for thread_id, given in answers.items()}
@@ -493,8 +493,8 @@ async def threads_search_leaves_out():
             return_value={"messages": [[hit] for hit in hits], "total_results": len(hits), "threads": list(learned)}
         )
         scope = A.ChannelScope(guild, {1}, set(ignored))
-        scope.rules = R.ServerRules(R.GuildRules(**settings))
-        tally, progress = A.Tally(), A.Progress()
+        scope.rules = R.ServerRules(R.GuildRules(**settings), keywords)
+        tally, progress = tally or A.Tally(), A.Progress()
         with (
             mock.patch.object(discord.Guild, "fetch_channel", fetch_channel),
             mock.patch.object(A.asyncio, "sleep", no_wait),
@@ -550,6 +550,25 @@ async def threads_search_leaves_out():
         words == {} and progress.unreadable == [901] and not asked,
         f"a thread whose parent channel isn't known can't be told from a forum post, so it isn't counted ({words}, {progress.unreadable})",
     )
+
+    # A channel the cache doesn't hold yet, such as one made a moment ago, in a category the server ignores or a keyword leaves out.
+    new = discord.TextChannel(
+        state=guild._state, guild=guild, data={"id": 400, "type": 0, "name": "new", "position": 4, "parent_id": 50}
+    )
+    words, progress, asked, _ = await search({400: [new]})
+    check(
+        words == {400: 4} and asked == [400] and not progress.unreadable,
+        f"a channel that is looked up counts as itself ({words}, {asked})",
+    )
+    for what, ignored in (("category", 50), ("id", 400)):
+        words, progress, _, _ = await search({400: [new]}, ignored={ignored})
+        check(words == {} and not progress.unreadable, f"and isn't counted when its {what} is ignored ({words})")
+    for mode, expected in (("only", 2), ("exclude", 0)):
+        rule = R.KeywordRule("hello", channel_mode=mode, channels=frozenset({50}))
+        tally = A.Tally()
+        await search({400: [new]}, keywords=(rule,), tally=tally)
+        counted = sum(tally.keywords.values())
+        check(counted == expected, f"a keyword's list with its category ({mode}) reaches it ({counted})")
 
     gone = {101: [http_error(404)]}
     for what, coverage, listed in (

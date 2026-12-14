@@ -364,6 +364,8 @@ class ChannelScope:
         self._resolved: dict[int, int | None] = {}
         # Channels a search found messages in that Discord wouldn't tell about, so no rule can be checked for them. Nothing in them is counted.
         self.unknown: set[int] = set()
+        # Ordinary channels the cache doesn't hold, as Discord gave them: an id alone says nothing of a channel's category or kind.
+        self.fetched: dict[int, discord.abc.GuildChannel] = {}
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
         # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
@@ -384,6 +386,8 @@ class ChannelScope:
         author: Author,
     ) -> MessageStats:
         """What a past message counts for by the server's rules, as the live counter measures it. A thread the server's cache doesn't hold, such as an archived one, is given as the thread itself, or as its id once `thread_parents` has its parent: with neither it would count as an ordinary channel. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
+        if isinstance(channel, int):
+            channel = self.fetched.get(channel, channel)
         place = place_of(self.guild, channel, self.watched, self.ignored, self.thread_parents)
         place = Place(place.channel_id, place.related, place.kind, True, True)
         return self.rules.measure(content, files, stickers, place, author) or NOTHING
@@ -435,6 +439,8 @@ class ChannelScope:
             channel = await self._look_up(channel_id)
             if isinstance(channel, discord.Thread):
                 self.thread_parents[channel_id] = channel.parent_id
+            elif channel is not None:
+                self.fetched[channel_id] = channel
             known = channel is not None
         parent_id = self.thread_parents.get(channel_id)
         if not known or (parent_id is not None and self.guild.get_channel(parent_id) is None):
@@ -443,7 +449,7 @@ class ChannelScope:
             self._resolved[channel_id] = None
             return None
         tracked, effective_id = check_channel_with_config(
-            self.guild, channel_id, self.watched, self.ignored, self.thread_parents
+            self.guild, self.fetched.get(channel_id, channel_id), self.watched, self.ignored, self.thread_parents
         )
         self._resolved[channel_id] = effective_id if tracked else None
         return self._resolved[channel_id]
