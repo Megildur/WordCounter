@@ -832,7 +832,7 @@ async def settings_action(request: web.Request) -> web.Response:
     form, csrf_ok = await read_form(request)
     action = form.get("action")
     result = "expired_form"
-    # Same as member_action: no change without a valid CSRF token, and every outcome redirects with a `?msg=` code.
+    # No change without a valid CSRF token, and every outcome redirects with a `?msg=` code, so refreshing the page never repeats the action.
     if csrf_ok:
         result = "bad_action"
         watched, _ = await db.get_guild_tracking_config(guild.id)
