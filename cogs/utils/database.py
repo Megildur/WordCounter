@@ -680,9 +680,8 @@ class WordCounterDatabase(
             if self.pool is None:
                 pool = await create_pool()
                 if self._closed:
-                    # `close` ran while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does.
-                    pool.close()
-                    await pool.wait_closed()
+                    # `close` ran while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does, and at once, since nothing bounds a wait for a server that stopped answering.
+                    close_at_once(pool)
                     raise ConnectionError("database is closed")
                 self.pool = pool
             if self._keeper is None or self._keeper.done():

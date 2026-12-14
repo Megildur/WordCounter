@@ -327,7 +327,10 @@ def empty_pool(order):
         order.append("wait_closed")
 
     return types.SimpleNamespace(
-        close=lambda: order.append("pool.close"), wait_closed=wait_closed, terminate=lambda: order.append("terminate")
+        close=lambda: order.append("pool.close"),
+        wait_closed=wait_closed,
+        terminate=lambda: order.append("terminate"),
+        _free=[types.SimpleNamespace(close=lambda: order.append("connection.close"))],
     )
 
 
@@ -404,8 +407,8 @@ async def closing_races():
             isinstance(result, ConnectionError)
             and db.pool is None
             and db._keeper is None
-            and order == ["pool.close", "wait_closed"],
-            f"a pool that finishes opening {name} for the shutdown is closed and never used ({result!r}, {order})",
+            and order == ["terminate", "connection.close"],
+            f"a pool that finishes opening {name} for the shutdown is closed at once, its free connection too, and never used ({result!r}, {order})",
         )
         check(
             took < 0.5 and (closed_by_then == order) == (name == "in time"),
