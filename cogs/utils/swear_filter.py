@@ -119,8 +119,8 @@ def parse_entry(raw: str, tier: int) -> Entry:
 
 
 def _plain(char: str) -> bool:
-    """True for a-z and 0-9, the characters the lookarounds in SwearMatcher count as part of a word."""
-    return char.isascii() and char.isalnum()
+    """True for a-z and 0-9, the characters the lookarounds in SwearMatcher count as part of a word. A capital isn't one: `fold` lowers the text before it takes letters apart, so ℐ ends up as I."""
+    return "a" <= char <= "z" or "0" <= char <= "9"
 
 
 def _core(letters: str) -> str:
@@ -290,7 +290,9 @@ def build_entries(overrides: Iterable[Override], languages: Iterable[str] = ALL_
         for entry in DEFAULT_ENTRIES
         if entry.key not in removed and entry.language in allowed
     ]
-    entries.extend(parse_entry(key, tier) for key, tier in tiers.items() if key not in DEFAULT_LANGUAGE)
+    own = (parse_entry(key, tier) for key, tier in tiers.items() if key not in DEFAULT_LANGUAGE)
+    # A word saved before `custom_key` refused the ones that fold to nothing would match the gaps between words.
+    entries.extend(entry for entry in own if entry.letters.strip())
     return entries
 
 
@@ -307,8 +309,10 @@ def default_keys_for(word: str) -> list[str]:
 
 
 def custom_key(word: str) -> str | None:
-    """Returns a server's own word cleaned up as a list key, or None if it is empty, longer than WORD_LIMIT or has characters a word can't have."""
+    """Returns a server's own word cleaned up as a list key, or None if it is empty, longer than WORD_LIMIT, has characters a word can't have, or has only letters that fold to nothing (a lone accent, say), which leaves nothing to match."""
     cleaned = " ".join(word.strip().lower().split())
     if not cleaned or len(cleaned) > WORD_LIMIT or not CUSTOM_WORD.fullmatch(cleaned):
+        return None
+    if not parse_entry(cleaned, 0).letters.strip():
         return None
     return cleaned

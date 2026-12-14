@@ -22,8 +22,10 @@ from cogs import analyze_chat, swear_jar  # noqa: E402
 from cogs.utils import swear_filter  # noqa: E402
 
 FAILS: list[str] = []
-# What one 4,000-character message may take. It really takes a few milliseconds, the rest is room for a busy machine.
-MESSAGE_SECONDS = 0.1
+# What reading one message may take. It really takes milliseconds, the rest is room for a busy machine; a pattern that backtracks needs much longer at the lengths used here.
+MESSAGE_SECONDS = 0.25
+# How late the event loop may run while a message is read. One read by a pattern that backtracks holds it for seconds.
+LATE_SECONDS = 1.0
 NITRO_LENGTH = 4000
 
 
@@ -124,12 +126,12 @@ def test_same_matches_as_written_out() -> None:
     hits = 0
     different = []
     for _ in range(1500):
-        word = "".join(rnd.choice("бжaфs2'-") for _ in range(rnd.randint(1, 5)))
-        word = rnd.choice("бжa") + word + rnd.choice(("", "*"))
+        word = "".join(rnd.choice("бжaфs2'-ℐ") for _ in range(rnd.randint(0, 5)))
+        word = rnd.choice("бжaℐ") + word + rnd.choice(("", "*"))
         entries = [swear_filter.parse_entry(word, 3)]
         matcher = swear_filter.SwearMatcher(entries)
         for _ in range(6):
-            text = "".join(rnd.choice("бжaфs2'- ") * rnd.choice((1, 1, 2)) for _ in range(rnd.randint(0, 5)))
+            text = "".join(rnd.choice("бжaфs2'-ℐ ") * rnd.choice((1, 1, 2)) for _ in range(rnd.randint(0, 5)))
             text += "".join(char * rnd.choice((1, 1, 2)) for char in word.rstrip("*")) + rnd.choice(("", "2", "s", "ж"))
             normalized = swear_filter.normalize(text)
             expected = plain_matches(entries, normalized)
@@ -142,11 +144,27 @@ def test_same_matches_as_written_out() -> None:
     )
 
 
+def test_own_words() -> None:
+    matcher = swear_filter.matcher_for((("ℐ", 3, False),), ())
+    check(matcher.find("ℐℐ1") == [3], "a word whose letter folds to a capital is found in a run of it")
+    # These letters fold to nothing, so a word made of them would match the gaps between words.
+    for word in ("\u037a", "\ufe70", "\ufe70*"):
+        check(swear_filter.custom_key(word) is None, f"{word!a} can't be added, since nothing is left of it to match")
+        saved = swear_filter.matcher_for(((word, 3, False),), ())
+        check(saved.find("hey - you s es \U0001f600 f*ck") == [], f"and {word!a} saved before matches nothing")
+    check(swear_filter.custom_key("Жopa*") == "жopa*", "other words still can")
+
+
 def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str]]:
     """Messages whose one long word almost matches, so a pattern that backtracks tries every way to split it."""
     half = length // 2
     default = swear_filter.matcher_for(())
-    own = swear_filter.matcher_for(tuple((f"б{chr(0x432 + i)}{end}", 3, False) for i in range(28) for end in ("", "*")))
+    own, capital = (
+        swear_filter.matcher_for(
+            tuple((f"{first}{chr(0x432 + i)}{end}", 3, False) for i in range(14) for end in ("", "*")), ()
+        )
+        for first in "бℐ"
+    )
     return {
         "a word found anywhere (fff...uc...kkk2)": (default, "f" * (half - 2) + "uc" + "k" * (half - 1) + "2"),
         "another one (kkk...ur...www2)": (default, "k" * (half - 2) + "ur" + "w" * (half - 1) + "2"),
@@ -156,24 +174,24 @@ def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str
         "censored words (a*a*a*...)": (default, "a*" * half),
         "spaced letters (f f f ...)": (default, "f " * half),
         "a server's own words in another alphabet": (own, "б" * length),
+        "own words with a letter that folds to a capital": (capital, "ℐ" * length),
     }
 
 
 def test_long_messages() -> None:
-    # A pattern that backtracks takes up to 64 times as long for 4 times the length, so a shorter message shows it before a long one would hang the check. One long word is also read at 16 times the longest message: only a pattern that goes over it once is still quick there.
-    short, long, longest = (slow_messages(length) for length in (NITRO_LENGTH // 4, NITRO_LENGTH, NITRO_LENGTH * 16))
+    # A pattern that backtracks takes up to 64 times as long for 4 times the length, so a shorter message shows it before a long one would hang the check. One long word is also read at 16 times the longest message, or at 8 times for the own words, of which every one is tried at each letter: only a pattern that goes over it once is still quick there.
+    short, long, longer, longest = (slow_messages(NITRO_LENGTH * times // 4) for times in (1, 4, 32, 64))
     for name in long:
         sizes = [short[name], long[name]]
-        if long[name][1].isascii() and long[name][1].isalnum():
-            sizes.append(longest[name])
+        if long[name][1].isalnum():
+            sizes.append((longest if long[name][1].isascii() else longer)[name])
         for matcher, text in sizes:
+            # The best of five, so one that the machine held up doesn't count.
             seconds = []
-            for _ in range(3):
+            while len(seconds) < 5 and min(seconds, default=MESSAGE_SECONDS) >= MESSAGE_SECONDS:
                 started = time.perf_counter()
                 matcher.find(text)
                 seconds.append(time.perf_counter() - started)
-                if seconds[-1] > MESSAGE_SECONDS:
-                    break
             quick = min(seconds) < MESSAGE_SECONDS
             if not quick:
                 break
@@ -202,12 +220,13 @@ async def test_loop_keeps_running() -> None:
     await asyncio.sleep(0.02)
     running = False
     await ticker
-    check(late < MESSAGE_SECONDS, f"the event loop kept running meanwhile (late by at most {late * 1000:.0f} ms)")
+    check(late < LATE_SECONDS, f"the event loop kept running meanwhile (late by at most {late * 1000:.0f} ms)")
 
 
 async def main() -> None:
     test_known_words()
     test_same_matches_as_written_out()
+    test_own_words()
     test_long_messages()
     await test_loop_keeps_running()
 
