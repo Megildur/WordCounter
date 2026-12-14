@@ -106,7 +106,10 @@ async def counting_checks() -> None:
         "the hourly row doesn't hold the member's ID",
     )
     voice_only, _, _ = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 12, 0, 0, 0, 0, None, 20261213, 60, 23)
-    check(not [c for c in voice_only if c[0] == "hourly_counts"], "voice time and edits add no hourly count")
+    check(
+        not [c for c in voice_only if c[0] == "hourly_counts"],
+        "voice time and an edit of the words add no hourly count",
+    )
 
     db, conn = fresh()
     await say(db, 7, 5, n=3, hour=9)

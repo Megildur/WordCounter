@@ -348,7 +348,7 @@ class Counter(commands.Cog):
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
 
-    # Also only called for cached messages. An edit adds the difference between the old and new text, and never changes the message count. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits.
+    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits.
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Embed unfurls and pin toggles fire MESSAGE_UPDATE with unchanged text, attachments, and stickers.
@@ -371,6 +371,7 @@ class Counter(commands.Cog):
             rules,
             place.channel_id,
             words=new.words - old.words,
+            messages=new.messages - old.messages,
             attachments=new.attachments - old.attachments,
             emojis=new.emojis - old.emojis,
             keywords={

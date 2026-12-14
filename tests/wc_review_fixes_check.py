@@ -569,6 +569,99 @@ async def edits_and_deletes():
         check(words() == 8, "an edit of a message from after it still changes its counts")
 
 
+async def prefix_edits():
+    """An edit that adds or removes a command prefix the server ignores leaves every counter table as if the message had been sent that way: the message counts of the member, channel, month, day and hour change with its words."""
+    from datetime import datetime, timedelta
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+    from cogs.utils import database as D
+
+    when = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def tables_after(flush_seconds, *steps):
+        """Runs (event, text, text after an edit) steps on one message and returns every row left in the counter tables. Another member's message in the same hour stays counted throughout."""
+        db, conn = make_db()
+        await db.enable_whole_server(GUILD_ID)
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        await db.save_settings(GUILD_ID, {"ignore_prefixes": "!"})
+        counter = CT.Counter.__new__(CT.Counter)
+        counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+        counter.alerts = SimpleNamespace(heard=lambda *a: None)
+
+        def message(content, author=7, after=0):
+            sent = when + timedelta(milliseconds=after)
+            return SimpleNamespace(
+                id=discord.utils.time_snowflake(sent),
+                created_at=when,
+                guild=SimpleNamespace(id=GUILD_ID),
+                channel=SimpleNamespace(id=5),
+                content=content,
+                attachments=[],
+                stickers=[],
+                webhook_id=None,
+                is_system=lambda: False,
+                author=SimpleNamespace(id=author, bot=False, roles=[]),
+            )
+
+        with (
+            patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)),
+            patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", flush_seconds, create=True),
+        ):
+            await counter.on_message(message("someone else here", author=8, after=1))
+            for event, text, *edited in steps:
+                if event == "edit":
+                    await counter.on_message_edit(message(text), message(edited[0]))
+                else:
+                    await getattr(counter, event)(message(text))
+            await db.flush_activity()
+        kept = {}
+        # The swear jar's tables aren't made here, and the counter never writes them.
+        made = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for table in sorted(made & {*D.COUNT_TABLES, D.MONTHLY_TABLE}):
+            found = sorted(tuple(row) for row in conn.execute(f"SELECT * FROM `{table}`"))
+            if found:
+                kept[table] = found
+        if db._flusher is not None:
+            db._flusher.cancel()
+        return kept
+
+    plain, command = "hello bruh world", "!hello bruh world"
+    for flush_seconds, label in ((0, "written at once"), (5, "waiting in memory")):
+        counted = await tables_after(flush_seconds, ("on_message", plain))
+        nothing = await tables_after(flush_seconds)
+        check(
+            {"message_user", "message_channels", "hourly_counts", D.MONTHLY_TABLE} <= counted.keys()
+            and counted != nothing,
+            f"a counted message is in every message table ({label}, {sorted(counted)})",
+        )
+        for what, steps, expected in (
+            ("taking the prefix off counts the message", (("on_message", command), ("edit", command, plain)), counted),
+            ("adding the prefix takes the message out", (("on_message", plain), ("edit", plain, command)), nothing),
+            (
+                "deleting it after the prefix was taken off leaves the other member's counts",
+                (("on_message", command), ("edit", command, plain), ("on_message_delete", plain)),
+                nothing,
+            ),
+            (
+                "deleting it after the prefix was added leaves no message behind",
+                (("on_message", plain), ("edit", plain, command), ("on_message_delete", command)),
+                nothing,
+            ),
+            (
+                "an edit of the words alone leaves the message count",
+                (("on_message", "bruh"), ("edit", "bruh", plain)),
+                counted,
+            ),
+        ):
+            found = await tables_after(flush_seconds, *steps)
+            wrong = {
+                table: (found.get(table), expected.get(table))
+                for table in found.keys() | expected.keys()
+                if found.get(table) != expected.get(table)
+            }
+            check(not wrong, f"{what} ({label}, wrong (found, expected): {wrong})")
+
+
 async def manager_rechecks():
     """Track a Word and the settings modals refuse someone without Manage Server, even once opened."""
     from cogs.utils import settings_pages as P
@@ -768,6 +861,7 @@ async def main():
     await keyword_picker_pages()
     help_time_frames()
     await edits_and_deletes()
+    await prefix_edits()
     await manager_rechecks()
     await alert_cooldown()
     await daily_pruning()
