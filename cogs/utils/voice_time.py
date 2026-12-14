@@ -156,7 +156,7 @@ class Ledger:
         return credits
 
     def close_guild(self, guild_id: int, now: float) -> list[Credit]:
-        """Closes and credits every stretch in one server (WordCounter left it)."""
+        """Closes and credits every stretch in one server (WordCounter left it, or an outage hides it)."""
         return [
             credit
             for guild, user_id in list(self._open)

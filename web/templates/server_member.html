@@ -32,6 +32,7 @@
 <section id="reset-member" class="panel panel--danger" aria-labelledby="reset-member-title">
   <h3 id="reset-member-title">Reset counts</h3>
   <p>Deletes this member's words, messages, attachments, emojis, keywords, voice time and monthly history. Pick a channel to reset only that channel. It can't be undone.</p>
+  {% if channel_gone %}{{ ui.gone_channel("This form is set to every channel instead, so pick another one to reset only that. The stats above are for the whole server either way.") }}{% endif %}
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reset_member">
@@ -45,7 +46,7 @@
 
 <section class="panel panel--danger" aria-labelledby="reanalyze-member-title">
   <h3 id="reanalyze-member-title">Re-analyze from scratch</h3>
-  <p>Clears all of this member's counts but their voice time and lets <code>/analyze_chat single_user</code> run for them again, so their full history is rebuilt without counting anything twice.</p>
+  <p>Clears all of this member's counts but their voice time and lets <code>/analyze_chat single_user</code> run for them again, so their full history is rebuilt without counting anything twice. The busiest hours on the Analytics page lose the days they wrote in.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reanalyze_member">

@@ -1,6 +1,6 @@
 """The signed-in dashboard at /dashboard.
 
-Everyone sees their own stats in the servers they share with the bot, and the servers they manage that don't have the bot yet, each with a link to add it (from the server list Discord sends at login, which only decides what the page offers). People with Manage Server also get that server's leaderboard, members, per-member resets and settings, which do the same things as /settings in Discord. Pages are Jinja templates, and every change is an HTML form POST that redirects back with a `?msg=` code. The dashboard's script (web/static/js/dashboard.js) sends the same forms with fetch and asking for JSON, which `json_answer` in web/core.py makes of that redirect, so a save doesn't reload the page; without the script the forms work as they are. The counting-rule pages, keyword rules, quick setups and count lookup are in web/rules_pages.py.
+Everyone sees their own stats in the servers they share with the bot, and the servers they manage that don't have the bot yet, each with a link to add it (from the server list Discord sends at login, which only decides what the page offers). People with Manage Server also get that server's leaderboard, members, analytics, per-member resets and settings, which do the same things as /settings in Discord. Pages are Jinja templates, and every change is an HTML form POST that redirects back with a `?msg=` code. The dashboard's script (web/static/js/dashboard.js) sends the same forms with fetch and asking for JSON, which `json_answer` in web/core.py makes of that redirect, so a save doesn't reload the page; without the script the forms work as they are. The counting-rule pages, keyword rules, quick setups and count lookup are in web/rules_pages.py, and the analytics pages in web/analytics.py.
 """
 
 from __future__ import annotations
@@ -42,6 +42,11 @@ log = logging.getLogger(__name__)
 
 # The only page under /dashboard/{guild_id} that a member without Manage Server may open: their own stats. `dashboard_guard` closes every other page under a server to non-managers, so a page added later is for managers until it is listed here.
 MEMBER_PAGES = {"/dashboard/{guild_id}"}
+
+# WordCounter's own numbers (web/analytics.py), for the bot's owner alone. `dashboard_guard` answers anyone else as if the address didn't exist.
+OWNER_PAGE = "/dashboard/owner/analytics"
+# How long the owner check may wait when discord.py hasn't asked Discord who owns the application yet.
+OWNER_LOOKUP_SECONDS = 1.0
 
 PAGE_SIZE = 25
 KEYWORD_TOP = 10
@@ -169,6 +174,19 @@ async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Me
     return request["access"]
 
 
+async def is_bot_owner(request: web.Request) -> bool:
+    """Whether the signed-in person owns WordCounter's Discord application (or is on its team), by discord.py's `is_owner`. Nobody signed in, a banned account, and a lookup that fails or takes too long all count as no."""
+    user = current_user(request)
+    bot = request.app["bot"]
+    if user is None or int(user["id"]) in bot.blacklisted:
+        return False
+    try:
+        return bool(await asyncio.wait_for(bot.is_owner(discord.Object(int(user["id"]))), OWNER_LOOKUP_SECONDS))
+    except Exception:
+        log.debug("Owner lookup failed for a dashboard page", exc_info=True)
+        return False
+
+
 def manager_only(request: web.Request) -> web.Response:
     if request.get("timed_out"):
         return error_page(
@@ -196,11 +214,17 @@ def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
 async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
     """Runs before every handler under /dashboard, so none of them can forget the checks: the person is signed in and not banned, a mutating request sent from another site is refused, the person is in the server and (for every page but their own stats) may manage it, and a mutating request carries their CSRF token. One with a bad token is sent back to a safe GET page with the "form expired" message and changes nothing.
 
-    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added.
+    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. The one page with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist.
     """
     resource = request.match_info.route.resource
     pattern = resource.canonical if resource is not None else ""
     if pattern != "/dashboard" and not pattern.startswith("/dashboard/"):
+        return await handler(request)
+    if pattern == OWNER_PAGE:
+        # Checked before anything that answers differently from an address that doesn't exist (the login redirect, the ban page, the request limit, a 405), so none of them tells anyone the page is there.
+        if request.method not in ("GET", "HEAD") or not await is_bot_owner(request):
+            raise web.HTTPNotFound()
+        require_user(request)
         return await handler(request)
     user = require_user(request)
     if pattern != "/dashboard" and "guild_id" not in request.match_info:
@@ -310,6 +334,11 @@ def valid_channel(guild: discord.Guild, value: Any, include_categories: bool) ->
     channel = guild.get_channel(whole_number(value) or 0)
     allowed = LISTABLE_TYPES if include_categories else TRACKABLE_CHANNEL_TYPES
     return channel.id if channel is not None and channel.type in allowed else None
+
+
+def channel_gone(guild: discord.Guild, value: Any, include_categories: bool) -> bool:
+    """Whether a page's address picks a channel that can't be used (deleted since the link was made, say). `valid_channel` answers None for it, the same as for no channel, so the page has to say why it shows every channel."""
+    return bool(value) and valid_channel(guild, value, include_categories) is None
 
 
 def _shape_member_stats(
@@ -476,7 +505,13 @@ async def dashboard(request: web.Request) -> web.Response:
         if bot.get_guild(server["id"]) is None and server["id"] not in bot.blacklisted
     ]
     return render(
-        request, "dashboard.html", "dashboard", servers=servers, invitable=invitable, loaded=managed is not None
+        request,
+        "dashboard.html",
+        "dashboard",
+        servers=servers,
+        invitable=invitable,
+        loaded=managed is not None,
+        owner_page=OWNER_PAGE if await is_bot_owner(request) else None,
     )
 
 
@@ -516,6 +551,7 @@ async def leaderboard(request: web.Request) -> web.Response:
         "metric": metric,
         "labels": LEADERBOARDS,
         "channel_id": channel_id,
+        "channel_gone": channel_gone(guild, request.query.get("channel"), include_categories=False),
         "channel_label": channel_label(guild, channel_id) if channel_id else None,
     }
 
@@ -610,11 +646,13 @@ async def members(request: web.Request) -> web.Response:
         rows, page, pages = paginate(entries, request.query.get("page"))
         total = len(entries)
     else:
+        # Bots are listed only where the server counts them, and never WordCounter, whose messages are never counted.
+        count_bots = (await db.get_rules(guild.id)).settings.count_bots
         found = sorted(
             (
                 m
                 for m in guild.members
-                if not m.bot
+                if (not m.bot or (count_bots and m.id != bot.user.id))
                 and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
             ),
             key=lambda m: m.display_name.casefold(),
@@ -704,6 +742,7 @@ async def member_page(request: web.Request) -> web.Response:
             lambda cid: page_url(f"/dashboard/{guild.id}/members/{member_id}", "reset-member", channel=cid),
             "Every channel",
         ),
+        channel_gone=channel_gone(guild, request.query.get("channel"), include_categories=False),
         **guild_context(guild, can_manage, "members"),
     )
 
@@ -719,7 +758,7 @@ async def member_action(request: web.Request) -> web.Response:
     db = request.app["bot"].db
     form, csrf_ok = await read_form(request)
     action = form.get("action")
-    # Nothing changes unless the CSRF token matches. Every outcome ends in a redirect with a `?msg=` code, so refreshing the page never repeats the action.
+    # Nothing changes unless the CSRF token matches. Every action that ran ends in a redirect with a `?msg=` code, so refreshing the page never repeats it.
     if not csrf_ok:
         result = "expired_form"
     elif action not in ("reset_member", "reanalyze_member", "reset_jar"):
@@ -728,7 +767,16 @@ async def member_action(request: web.Request) -> web.Response:
         # Per-member swear jar reset waits only for a running analysis (matching /swearjar and Discord), while count resets also wait for an interrupted analysis.
         result = await confirmed_and_free(request, form, guild, running_only=(action == "reset_jar"))
         if result is None and action == "reset_member":
-            reset_channel = valid_channel(guild, form.get("channel"), include_categories=False)
+            # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, say) must not become None, which resets the member in the whole server.
+            picked = form.get("channel")
+            reset_channel = valid_channel(guild, picked, include_categories=False)
+            if picked and reset_channel is None:
+                return error_page(
+                    request,
+                    422,
+                    "That channel is gone",
+                    "The channel you picked isn't in this server any more, so nothing was reset. Open the member's page again and pick another one.",
+                )
             forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
             await db.reset_counts(guild.id, member_id, reset_channel)
             forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
@@ -774,6 +822,7 @@ async def settings(request: web.Request) -> web.Response:
             lambda cid: page_url(f"/dashboard/{guild.id}/settings", "reset-channel", reset_channel=cid),
             "Pick a channel",
         ),
+        channel_gone=channel_gone(guild, request.query.get("reset_channel"), include_categories=False),
         keywords=await bot.db.get_keywords(guild.id),
         running=running,
         busy=busy,
@@ -791,7 +840,7 @@ async def settings_action(request: web.Request) -> web.Response:
     form, csrf_ok = await read_form(request)
     action = form.get("action")
     result = "expired_form"
-    # Same as member_action: no change without a valid CSRF token, and every outcome redirects with a `?msg=` code.
+    # No change without a valid CSRF token, and every outcome redirects with a `?msg=` code, so refreshing the page never repeats the action.
     if csrf_ok:
         result = "bad_action"
         watched, _ = await db.get_guild_tracking_config(guild.id)

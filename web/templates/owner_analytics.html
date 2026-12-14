@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% import "_analytics.html" as an %}
+{% block title %}WordCounter's own numbers{% endblock %}
+{% block meta_description %}WordCounter's own numbers.{% endblock %}
+{% block robots %}<meta name="robots" content="noindex, nofollow">{% endblock %}
+
+{% block content %}
+<div class="page">
+  <div class="wrap wrap--mid">
+    <header class="page-head">
+      <p class="eyebrow"><a class="link" href="/dashboard">Dashboard</a> / Owner only</p>
+      <h1 class="page-title display">The last {{ days }} days</h1>
+      <p class="page-lede">Every server together, per UTC day, today included. No server or person is named. Read at {{ read_at }}.</p>
+    </header>
+    {{ an.period_links(periods) }}
+    {{ an.tiles(tiles, "Totals for the last " ~ days ~ " days") }}
+
+    <section class="an-section" aria-labelledby="ow-growth">
+      <h2 id="ow-growth" class="display">Servers joined and left</h2>
+      <p class="form-hint">A server banned from WordCounter isn't counted when it leaves after the ban.</p>
+      {{ an.columns(growth_chart, "Servers that added WordCounter (above the line) and that it left (below) each day", "No server added or removed WordCounter in these days.") }}
+    </section>
+
+    <section class="an-section" aria-labelledby="ow-counted">
+      <h2 id="ow-counted" class="display">Counted everywhere</h2>
+      <p class="form-hint">Servers that stopped sharing their numbers aren't in these.{% if all_time %} Since the beginning: {{ all_time[0]|num }} messages and {{ all_time[1]|num }} words.{% endif %}</p>
+      {% if not totals_read %}
+        {{ an.unread() }}
+      {% else %}
+        <h3>Messages</h3>
+        {{ an.columns(messages_chart, "Messages counted each day", "No messages were counted in these days.") }}
+        <h3>Words</h3>
+        {{ an.columns(words_chart, "Words counted each day", "No words were counted in these days.") }}
+        <h3>Voice time</h3>
+        {{ an.columns(voice_chart, "Voice time counted each day", "No voice time was counted in these days.") }}
+      {% endif %}
+    </section>
+
+    <section class="an-section" aria-labelledby="ow-commands">
+      <h2 id="ow-commands" class="display">Commands</h2>
+      {{ an.columns(commands_chart, "Commands used each day", "No commands were used in these days.") }}
+      {% if top_commands %}<h3>Most used</h3>{{ an.ranked(top_commands, "") }}{% endif %}
+    </section>
+
+    <section class="an-section" aria-labelledby="ow-adoption">
+      <h2 id="ow-adoption" class="display">What servers use</h2>
+      {% if adoption is none %}
+        {{ an.unread() }}
+      {% else %}
+        <p class="form-hint">Of the {{ servers|num }} {{ 'server' if servers == 1 else 'servers' }} WordCounter is in now.</p>
+        {{ an.ranked(adoption, "") }}
+      {% endif %}
+    </section>
+
+    <section class="an-section" aria-labelledby="ow-health">
+      <h2 id="ow-health" class="display">Health now</h2>
+      <ul class="an-facts">
+        <li>Discord: {% if health.discord %}connected{% if health.latency is not none %}, {{ health.latency|num }} ms{% endif %}{% else %}not ready yet{% endif %}{% if health.up %}. Up for {{ health.up }}{% endif %}.</li>
+        <li>{% if health.out %}In an outage: {{ health.out|join(", ") }}.{% else %}No outage going on.{% endif %}</li>
+        <li>{{ health.extensions|num }} extensions loaded, {{ health.running|num }} background loops running{% if health.stopped %}, not running: {{ health.stopped|join(", ") }}{% endif %}.</li>
+        <li>{{ health.waiting|num }} counts waiting in memory to be saved.</li>
+      </ul>
+    </section>
+
+    <section class="an-section" aria-labelledby="ow-web">
+      <h2 id="ow-web" class="display">The website's answers</h2>
+      {% if answers %}
+        <div class="table-wrap">
+          <table class="table an-table">
+            <caption class="sr-only">Answers by part of the site and kind of status</caption>
+            <thead><tr><th scope="col">Part</th>{% for kind in ("2xx", "3xx", "4xx", "5xx") %}<th scope="col" class="num">{{ kind }}</th>{% endfor %}</tr></thead>
+            <tbody>{% for row in answers %}<tr><th scope="row">{{ row.part }}</th>{% for count in row.counts %}<td class="num">{{ count }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+          </table>
+        </div>
+      {% else %}
+        <p class="form-hint">Nothing was counted in these days.</p>
+      {% endif %}
+    </section>
+
+    <section class="an-section" aria-labelledby="ow-tables">
+      <h2 id="ow-tables" class="display">Database</h2>
+      {% if tables is none %}
+        {{ an.unread() }}
+      {% else %}
+        <p class="form-hint">{{ tables.count|num }} tables with about {{ tables.rows }} rows, by the database's own estimate.</p>
+        <h3>Biggest tables</h3>
+        {{ an.ranked(tables.largest, "No table has rows.") }}
+      {% endif %}
+    </section>
+  </div>
+</div>
+{% endblock %}

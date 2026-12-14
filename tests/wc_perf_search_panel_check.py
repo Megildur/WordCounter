@@ -135,7 +135,8 @@ async def test_stats_panel_lock_and_prune() -> None:
         get_channel=mock.MagicMock(return_value=None),
     )
     cog = stats_panel.StatsPanel(bot)
-    cog.cog_unload()
+    # Stops the loop __init__ started, and waits for it, so only the passes below run.
+    await cog.cog_unload()
 
     # 1. updates releases lock during _draw() and between panels so on_guild_remove runs mid-pass,
     #    and _mutated causes the removed guild (2) to be skipped cleanly.

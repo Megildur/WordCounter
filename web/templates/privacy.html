@@ -13,7 +13,7 @@
 {{ ui.pixel_banner("legal.png") }}
       <p class="eyebrow">Legal</p>
       <h1 class="page-title display">Privacy Policy</h1>
-      <p class="legal__dates">Effective October 5, 2026 &middot; Last revised December 11, 2026</p>
+      <p class="legal__dates">Effective October 5, 2026 &middot; Last revised December 14, 2026</p>
     </header>
 
     <div class="legal">
@@ -59,7 +59,7 @@
               <li><strong>Direct messages.</strong> WordCounter doesn't read or count DMs.</li>
               <li><strong>Personal details.</strong> We don't ask for or store your real name, email address, home address, phone number or passwords through WordCounter or this website. If you choose to email our support address, the message and the address you wrote from are handled as described in section 03.</li>
               <li><strong>Your Discord password.</strong> Logging in on this website goes through Discord, so we never see your password.</li>
-              <li><strong>Browsing data.</strong> This website has no analytics, ads or tracking cookies, and doesn't log page visits. Only server errors are logged, with the page address and not who visited.</li>
+              <li><strong>Browsing data.</strong> This website has no ads, tracking cookies or outside analytics service, and doesn't log page visits. It only counts how many answers each part of the site gives each day and whether they worked (the usage totals in section 03), never who visited, from where, or which address they opened. Only server errors are logged, with the page address and not who visited.</li>
               <li><strong>Payment details.</strong> WordCounter is free and never handles card or bank details.</li>
             </ul>
           </section>
@@ -75,6 +75,14 @@
               <div>
                 <dt>Counts per member, per channel, per month and per day</dt>
                 <dd>The number of words, messages, attachments (files, stickers and links) and emojis, and how many times each tracked keyword was said. The counts per day are kept for 120 days, so lookups can answer for today or the last week, and then deleted; the monthly and all-time counts stay.</dd>
+              </div>
+              <div>
+                <dt>Messages per hour</dt>
+                <dd>How many messages were counted in each channel in each hour of the day, so a server's managers can see its busiest hours. These name the server and the channel, never who wrote. They are deleted after 90 days.</dd>
+              </div>
+              <div>
+                <dt>Usage totals</dt>
+                <dd>Daily numbers about how WordCounter is used: for each server, how often each command was used; and for WordCounter as a whole, how often each command was used, how many servers added or removed it, and how many answers each part of this website gave and whether they worked. They never say who used a command or opened a page, and hold no message text and no IP address. They are deleted after 90 days.</dd>
               </div>
               <div>
                 <dt>Server settings</dt>
@@ -171,11 +179,12 @@
             <h2><span class="num">06</span>Who can see your data</h2>
             <ul>
               <li><strong>Stats:</strong> anyone in a server can view that server's leaderboards, member stats and counts with WordCounter's commands. Stats from one server are never shown in another, except added into global totals that name no server or person: WordCounter's total words and messages (in its status and on this website) and, only when someone asks for it, a keyword's count across every server that shares its numbers, which is shown only once at least five such servers count that keyword. A server's staff can stop sharing its numbers in <code>/settings</code>. If staff turn on a keyword alert, WordCounter can post in a channel that a member said the keyword, without pinging them.</li>
+              <li><strong>Analytics:</strong> members with the Manage Server permission can open a page on this website with their server's daily messages, words, voice time, attachments and commands, its busiest hours, and its top channels and keywords. It shows totals only and names no member, and it leaves out what the server doesn't count now, as far as the stored totals can tell it apart (threads are stored under their channel, webhooks and bots that have left look like former members, and commands are counted for everyone). WordCounter's developer has a page of their own with every server added together (the usage totals, how many messages, words and voice hours were counted in servers that share their numbers, how many servers use each feature, and whether the bot and its database are working). It names no server and no person.</li>
               <li><strong>Server banner:</strong> if a server turns it on, the display names, avatars and numbers of its top members (three per leaderboard) are shown on the server's Discord banner, which anyone who can see the server can see. Staff with Manage Server can turn it off; the last banner stays until someone changes it. A member left out of counting by the server, or whose data we delete, leaves the banner at its next update. While the banner is off or paused there is no update, so the last picture keeps showing them until the server's staff change or remove the banner in Discord's server settings.</li>
               <li><strong>Server settings:</strong> members with the Manage Server permission can see and change the server's WordCounter settings with <code>/settings</code>.</li>
               <li><strong>Swear jar:</strong> anyone in a server with the swear jar on can see members' swear counts, wallets, debts and streaks with <code>/swearjar</code> and the Swears leaderboard. Fined messages get a 🫙 reaction, and the Potty Mouth and clean streak roles are visible like any other role.</li>
             </ul>
-            <p>On this website, you see your own stats in each server you share with WordCounter. Members of a server who have the Manage Server permission also see everyone's stats in that server and can change its WordCounter settings, the same things <code>/leaderboard</code> and <code>/settings</code> show in Discord.</p>
+            <p>On this website, you see your own stats in each server you share with WordCounter. Members of a server who have the Manage Server permission also see everyone's stats in that server and can change its WordCounter settings, the same things <code>/leaderboard</code> and <code>/settings</code> show in Discord, and they see the server's Analytics page.</p>
           </section>
 
           <section id="website">
@@ -216,6 +225,7 @@
             <ul>
               <li><strong>Server admins:</strong> reset a member's counts, a channel's counts, or the server's stats and settings, its swear jar or both in <code>/settings</code> &gt; Data &amp; Reset Tools, or on this website.</li>
               <li><strong>Re-analysis:</strong> <strong>Allow re-analysis</strong> clears one member's counts so their history can be rebuilt. Their voice time stays, since it can't be read again from messages; a reset of their counts deletes it.</li>
+              <li><strong>Messages per hour:</strong> these don't say whose messages they are, so when a member's counts are reset, re-analyzed or deleted, we delete every hour of the days and channels they wrote in. A server's usage totals are deleted when its stats and settings are reset and when we delete the server's data.</li>
               <li><strong>Swear jar:</strong> server admins can reset one member's swear jar or the whole jar in <code>/swearjar settings</code> or on this website.</li>
               <li><strong>Stats panel:</strong> <code>/owner stats_panel</code> with remove on deletes the panel's settings and its message. Deleting its channel, or WordCounter leaving the server, removes it too (a channel deleted while WordCounter was offline is noticed once it's back).</li>
               <li><strong>Website:</strong> log out at any time and your session cookie and its record are deleted. <strong>Log out everywhere</strong> on the dashboard does it for every browser you used.</li>

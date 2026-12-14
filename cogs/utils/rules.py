@@ -781,6 +781,11 @@ def day_number(moment: Any, utc_offset: int = 0) -> int:
     return local.year * 10000 + local.month * 100 + local.day
 
 
+def hour_number(moment: Any, utc_offset: int = 0) -> int:
+    """The hour (0 to 23) of a moment in a time zone `utc_offset` minutes from UTC, the `hour` of hourly_counts."""
+    return ((moment.hour * 60 + moment.minute + utc_offset) // 60) % 24
+
+
 def format_utc_offset(minutes: int) -> str:
     """A time zone `minutes` from UTC as people write it: "UTC", "UTC+1", "UTC-5" or "UTC+5:30"."""
     if not minutes:

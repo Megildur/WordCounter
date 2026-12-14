@@ -53,10 +53,10 @@ TURN_ON_NOTE = "Turning it on replaces the server's banner with WordCounter's; t
 
 
 def gate(guild: Any) -> str:
-    """Why WordCounter can't set this server's banner now (PAUSED_FEATURE or PAUSED_PERMISSION), or '' when it can."""
+    """Why WordCounter can't set this server's banner now (PAUSED_FEATURE or PAUSED_PERMISSION), or '' when it can. Without WordCounter's own member in the cache its permissions can't be read, which counts as not having them."""
     if "BANNER" not in guild.features:
         return PAUSED_FEATURE
-    if not guild.me.guild_permissions.manage_guild:
+    if guild.me is None or not guild.me.guild_permissions.manage_guild:
         return PAUSED_PERMISSION
     return ""
 

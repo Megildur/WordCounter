@@ -31,12 +31,22 @@
       <p class="eyebrow">Dashboard</p>
       <h1 class="page-title display">Your servers</h1>
       <p class="page-lede">
-        Servers you share with WordCounter. Open one to see your own counts. In servers where you have Manage Server, you also get the leaderboards, every member's stats, the settings and the swear jar. Servers you manage that don't have WordCounter yet are listed below, so you can add it.
+        Servers you share with WordCounter. Open one to see your own counts. In servers where you have Manage Server, you also get the leaderboards, every member's stats, the server's analytics, the settings and the swear jar. Servers you manage that don't have WordCounter yet are listed below, so you can add it.
       </p>
     </header>
 
+    {% if owner_page %}
+      <div class="callout" role="note">
+        <div>
+          <h2 class="display">WordCounter's own numbers</h2>
+          <p>Every server together: growth, commands, what servers use and how the bot is doing. Only you see this link and the page behind it.</p>
+        </div>
+        <div class="callout__actions"><a href="{{ owner_page }}" class="btn btn--ghost">Open analytics</a></div>
+      </div>
+    {% endif %}
+
     {% if servers %}
-      <section aria-labelledby="have-title">
+      <section {% if owner_page %}class="section-gap" {% endif %}aria-labelledby="have-title">
         <h2 id="have-title" class="subhead display">WordCounter is here</h2>
         <ul class="servers">
           {% for g in servers %}

@@ -313,6 +313,9 @@ class SessionPool:
             await self.owner.connect_pool()
         # Kept with the block, so the connection goes back to the pool it came from even if `owner.pool` was set to None by `close` while the block ran. asyncmy's `wait_closed` waits for every connection to be given back.
         pool = self.owner.pool
+        if pool is None:
+            # An outage error, which every caller handles, rather than an AttributeError on None.
+            raise ConnectionError("database is closed")
         connection = await pool.acquire()
         ping_took = 0.0
         try:
@@ -419,15 +422,32 @@ def _warn(text: str, *args: Any) -> None:
         pass
 
 
+# The connections the pool keeps open even when idle (Botzilla keeps 4), never more than MYSQL_POOL_MAX.
+POOL_MIN = 3
+
+
+def pool_min(pool_max: int) -> int:
+    """The pool's minsize: POOL_MIN, or MYSQL_POOL_MAX when that is smaller (asyncmy refuses a minsize above maxsize)."""
+    return max(1, min(POOL_MIN, pool_max))
+
+
+def close_at_once(pool: asyncmy.Pool) -> None:
+    """Closes the pool and every connection it holds here and now, without the goodbye `wait_closed` sends and waits on, for when the server may not be answering. asyncmy's `terminate` alone closes only the connections in use and leaves the free ones open."""
+    pool.terminate()
+    for connection in list(pool._free):
+        _close(connection)
+
+
 async def create_pool() -> asyncmy.Pool:
-    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be."""
+    """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be. A try that fails or is cancelled partway closes every connection it opened."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
         raise RuntimeError(
             "MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env."
         )
     # Built before the try, so a mode that isn't one of the four stops the start at once.
     tls = runtime.build_ssl_context(config.MYSQL_SSL_MODE, config.MYSQL_SSL_CA)
-    pool = await asyncmy.create_pool(
+    # Pool and not create_pool, which fills the pool itself and, when a connection fails or the start is cancelled partway, drops the ones it has opened without closing them.
+    pool = asyncmy.Pool(
         host=config.MYSQL_HOST,
         port=config.MYSQL_PORT,
         user=config.MYSQL_USER,
@@ -438,20 +458,21 @@ async def create_pool() -> asyncmy.Pool:
         autocommit=True,
         # FOUND_ROWS makes an UPDATE's rowcount count matched rows, so 0 means the row isn't there even when no value changed; MULTI_STATEMENTS lets several statements cost one round trip (sql_batch.py).
         client_flag=CLIENT.FOUND_ROWS | CLIENT.MULTI_STATEMENTS,
-        # One connection opens at start; more open as blocks run side by side, up to MYSQL_POOL_MAX.
-        minsize=1,
+        # POOL_MIN connections open at start (asyncmy opens them one after another, while main.py loads the extensions), so the cogs starting together and the first commands don't each wait for a new connection; more open as blocks run side by side, up to MYSQL_POOL_MAX. keep_warm pings the idle ones so the host doesn't drop them.
+        minsize=pool_min(config.MYSQL_POOL_MAX),
         maxsize=config.MYSQL_POOL_MAX,
         connect_timeout=DATABASE_CONNECT_SECONDS,
         read_timeout=DATABASE_READ_SECONDS,
         pool_recycle=RECYCLE_SECONDS,
         ssl=tls,
     )
-    if tls is not None:
-        try:
+    try:
+        async with pool.cond:
+            await pool.fill_free_pool(False)
+        if tls is not None:
             async with pool.acquire() as connection:
                 await runtime.require_tls(connection)
-        except BaseException:
-            pool.close()
-            await pool.wait_closed()
-            raise
+    except BaseException:
+        close_at_once(pool)
+        raise
     return pool

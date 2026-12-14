@@ -1,12 +1,13 @@
 """The live counter and /stats.
 
-Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats` and the daily tables). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back. The Message Stats menu, which measures one message, is in cogs/count.py.
+Counts each message's words, messages, attachments, emojis and keywords as it is sent, edited or deleted, by the server's counting rules (cogs/utils/rules.py: which metrics, where, whose messages, each keyword's own rule), and hands the change to `bot.db.queue_activity`, which writes it to MySQL with the next batch a moment later (the all-time count tables, `monthly_user_stats`, the daily tables and the hourly message counts). Keyword alerts (cogs/utils/alerts.py) start from here, and old daily counts are pruned every six hours. Also holds /stats user and its User Stats menu, which read the same tables back. The Message Stats menu, which measures one message, is in cogs/count.py.
 """
 
 from __future__ import annotations
 import asyncio
 import calendar
 import datetime
+from collections import OrderedDict
 from typing import Any
 import discord
 from discord import app_commands
@@ -28,15 +29,18 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.analyze_chat import LiveCoverage
-from cogs.utils import cards, resilience
+from cogs.utils import background, cards, resilience
+from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS
-from cogs.utils.rules import Place, ServerRules, day_number
+from cogs.utils.rules import Place, ServerRules, day_number, hour_number
 from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
 MonthRecord = dict[str, Any]
+# The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
+MAX_COUNTED_AS = 1000
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
 OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
@@ -151,13 +155,17 @@ class Counter(commands.Cog):
         )
         self.bot.tree.add_command(self.user_stats_menu)
         self.alerts = KeywordAlerts(bot)
+        # Message id to what the message counted for when it was sent, for the ones edited while their server doesn't follow edits: their text no longer says it, and a delete or a later edit has to start from it.
+        self.counted_as: OrderedDict[int, MessageStats] = OrderedDict()
 
     async def cog_load(self) -> None:
         self.prune_daily.start()
 
     async def cog_unload(self) -> None:
-        self.prune_daily.cancel()
         self.bot.tree.remove_command(self.user_stats_menu.name, type=self.user_stats_menu.type)
+        # The prune and the alerts still running end before the database closes, so none asks it for a connection afterwards.
+        await background.cancel_loop(self.prune_daily)
+        await self.alerts.close()
 
     async def _send_user_stats(
         self, interaction: discord.Interaction, user: discord.Member, private: bool | None = None
@@ -165,7 +173,10 @@ class Counter(commands.Cog):
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
-        if user.bot:
+        # WordCounter's own messages are never counted, and other bots' only where the server counts them.
+        if user.bot and (
+            user.id == self.bot.user.id or not (await self.bot.db.get_rules(interaction.guild_id)).settings.count_bots
+        ):
             await interaction.response.send_message(view=error_view("Bots don't have stats."), ephemeral=True)
             return
         # can_attach answers the interaction itself when it fails, so it has to run before the defer.
@@ -219,7 +230,7 @@ class Counter(commands.Cog):
         name="user",
         description="Show detailed statistics for a user",
         extras={
-            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
+            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. A bot has stats only in a server that counts bots (/settings > Who & where). Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the stats card"),
         },
     )
@@ -285,7 +296,7 @@ class Counter(commands.Cog):
         return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
 
     async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> None:
-        # The month (UTC) and the day (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
+        # The month (UTC) and the day and hour (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
         created = message.created_at
         await self.bot.db.queue_activity(
             message.guild.id,
@@ -294,6 +305,7 @@ class Counter(commands.Cog):
             created.year,
             created.month,
             day=day_number(created, rules.settings.utc_offset),
+            hour=hour_number(created, rules.settings.utc_offset),
             **changes,
         )
 
@@ -326,7 +338,8 @@ class Counter(commands.Cog):
         if context is None:
             return
         rules, place = context
-        stats = self._still_under_rules(rules, message, self._stats(rules, place, message))
+        counted = self.counted_as.pop(message.id, None)
+        stats = self._still_under_rules(rules, message, counted or self._stats(rules, place, message))
         if (
             stats == NOTHING
             or not rules.settings.follow_deletes
@@ -344,7 +357,7 @@ class Counter(commands.Cog):
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
 
-    # Also only called for cached messages. An edit adds the difference between the old and new text, and never changes the message count. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits.
+    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`), so a delete takes out that and not the new text's counts.
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Embed unfurls and pin toggles fire MESSAGE_UPDATE with unchanged text, attachments, and stickers.
@@ -358,15 +371,23 @@ class Counter(commands.Cog):
         if context is None:
             return
         rules, place = context
-        old = self._still_under_rules(rules, before, self._stats(rules, place, before))
+        counted = self.counted_as.get(before.id) or self._stats(rules, place, before)
+        if not rules.settings.follow_edits:
+            self.counted_as[before.id] = counted
+            if len(self.counted_as) > MAX_COUNTED_AS:
+                self.counted_as.popitem(last=False)
+            return
+        self.counted_as.pop(before.id, None)
+        old = self._still_under_rules(rules, before, counted)
         new = self._still_under_rules(rules, before, self._stats(rules, place, after))
-        if old == new or not rules.settings.follow_edits or not await self._was_counted(before, place.channel_id):
+        if old == new or not await self._was_counted(before, place.channel_id):
             return
         await self._apply(
             before,
             rules,
             place.channel_id,
             words=new.words - old.words,
+            messages=new.messages - old.messages,
             attachments=new.attachments - old.attachments,
             emojis=new.emojis - old.emojis,
             keywords={
@@ -377,9 +398,11 @@ class Counter(commands.Cog):
     @tasks.loop(hours=6)
     @resilience.keep_running
     async def prune_daily(self) -> None:
-        """Deletes daily counts older than DAILY_KEEP_DAYS (a day more, for servers ahead of UTC); months and all-time totals keep them."""
+        """Deletes daily counts older than DAILY_KEEP_DAYS and the analytics tables' rows older than ANALYTICS_KEEP_DAYS (each a day more, for servers behind UTC); months and all-time totals stay."""
+        now = discord.utils.utcnow()
+        await self.bot.db.prune_daily(day_number(now - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0))
         await self.bot.db.prune_daily(
-            day_number(discord.utils.utcnow() - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0)
+            day_number(now - datetime.timedelta(days=ANALYTICS_KEEP_DAYS + 1), 0), tables=ANALYTICS_TABLES
         )
 
     @prune_daily.before_loop

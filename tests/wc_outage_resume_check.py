@@ -1,6 +1,6 @@
-"""Checks how /analyze_chat and the swear jar ride out an outage.
+"""Checks how /analyze_chat, the swear jar and the stats panel ride out an outage.
 
-/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state.
+/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails by itself and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state. An outage in the middle of the swear jar's daily pass or the stats panel's pass ends that pass, is counted once as an outage and leaves the loop running. A server whose stats panel keeps failing is tried again after a wait that doubles up to an hour, without holding up the others. A dropped connection while a role is given or taken away skips that member only.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_resume_check.py
@@ -20,6 +20,7 @@ import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
+from cogs import stats_panel as P  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 
@@ -131,7 +132,7 @@ def jar():
     cog.day_counts = defaultdict(int)
     cog._forgotten, cog._forgotten_pairs = {}, {}
     cog.recent, cog.spam_until = defaultdict(list), {}
-    cog.last_daily, cog._pruned_day = float("-inf"), 0
+    cog.last_daily, cog._pruned_day, cog._daily_last = float("-inf"), 0, {}
     return cog
 
 
@@ -230,11 +231,416 @@ async def daily_pass():
     check(1 not in cog.states and 2 in cog.states, "a server the bot leaves loses its cached jar state")
 
 
+async def daily_pass_outage():
+    """The database goes away in the middle of the daily pass: run through the real upkeep, as the loop runs it."""
+    resilience._trackers.clear()
+    cog = jar()
+    now, asked, paid, pruned = [0.0], [], [], []
+    failing = [mysql_errors.OperationalError(2013, "Lost connection")]
+
+    class Db:
+        async def jar_due_guilds(self, today, week):
+            return [1, 2, 3]
+
+        async def jar_settings(self, guild_id):
+            asked.append(guild_id)
+            if failing and guild_id == 2:
+                raise failing[0]
+            return {"processed_day": 0, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+
+        async def jar_credit_day(self, guild_id, day, active, credit_for):
+            paid.append(guild_id)
+            return []
+
+        async def jar_prune_fines(self):
+            pruned.append(1)
+
+    cog.bot = SimpleNamespace(
+        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+    )
+    with (
+        mock.patch.object(J.log, "exception") as logged,
+        mock.patch.object(resilience.log, "warning") as outage,
+        mock.patch.object(resilience, "clock", lambda: now[0]),
+    ):
+        await J.SwearJar.upkeep.coro(cog)
+        down = resilience.tracker("database")
+        check(
+            asked == [1, 2] and not pruned and down.offline and down.failures == 1 and outage.call_count == 1,
+            f"a database that goes away ends the swear jar's daily pass, counted once as an outage (servers asked {asked}, {down.failures} failures, {outage.call_count} lines)",
+        )
+        check(
+            cog.last_daily == float("-inf") and not logged.called,
+            "and the pass isn't taken as done, nor logged as one server's own trouble",
+        )
+        failing.clear()
+        asked.clear()
+        paid.clear()
+        now[0] += 120
+        await J.SwearJar.upkeep.coro(cog)
+        check(
+            asked == [1, 3, 2] and set(paid) == {1, 2, 3} and pruned == [1] and not down.offline,
+            f"once it answers the next upkeep runs the whole pass and ends the outage ({asked}, offline {down.offline})",
+        )
+
+        cog.last_daily = float("-inf")
+        failing.append(TimeoutError())
+        asked.clear()
+        try:
+            await J.SwearJar.upkeep.coro(cog)
+            raised = None
+        except TimeoutError as error:
+            raised = error
+        check(
+            raised is not None and asked == [1, 2] and not logged.called,
+            f"a timeout ends the pass too and goes to discord.py, which runs the loop again ({raised!r}, {asked})",
+        )
+        failing.clear()
+        await J.SwearJar.upkeep.coro(cog)
+
+
+async def daily_pass_stuck_server():
+    """A server whose own statement always takes longer than the read limit raises 2013, the same as an outage: it must not keep the servers after it from being paid, nor the fines from being pruned."""
+    resilience._trackers.clear()
+    cog = jar()
+    paid, pruned, stuck = set(), [], {1, 2}
+
+    class Db:
+        async def jar_due_guilds(self, today, week):
+            return [guild_id for guild_id in (1, 2, 3, 4) if guild_id not in paid]
+
+        async def jar_settings(self, guild_id):
+            if guild_id in stuck:
+                raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
+            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+
+        async def jar_credit_day(self, guild_id, day, active, credit_for):
+            paid.add(guild_id)
+            return []
+
+        async def jar_prune_fines(self):
+            pruned.append(1)
+
+    cog.bot = SimpleNamespace(
+        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+    )
+
+    async def passes(count):
+        for _ in range(count):
+            try:
+                await cog.run_daily(100)
+            except mysql_errors.OperationalError:
+                pass
+
+    await passes(3)
+    check(
+        paid == {3, 4} and pruned == [1],
+        f"servers that look like an outage each time are taken last, after the others and the pruning ({paid}, {pruned})",
+    )
+    first = next(iter(cog._daily_last))
+    stuck.remove(3 - first)
+    await passes(2)
+    check(
+        paid == {3, 4, 3 - first} and list(cog._daily_last) == [first],
+        f"one that works again is paid even behind one that doesn't, and is no longer taken last ({paid}, {cog._daily_last})",
+    )
+    stuck.clear()
+    await passes(1)
+    check(paid == {1, 2, 3, 4} and not cog._daily_last, f"and in the end every server is paid ({paid})")
+
+
+async def roles_without_discord():
+    """A connection that drops while one member gets the clean streak role doesn't keep it from the others, who wouldn't be tried again: their day is already credited."""
+    cog, given, taken = jar(), [], []
+    role = SimpleNamespace(id=5)
+
+    def member(user_id, roles):
+        async def change(done, error):
+            if error is not None:
+                raise error
+            done.append(user_id)
+
+        error = aiohttp.ServerDisconnectedError() if user_id == 1 else TimeoutError() if user_id == 2 else None
+        return SimpleNamespace(
+            roles=roles,
+            add_roles=lambda *_args, **_kwargs: change(given, error),
+            remove_roles=lambda *_args, **_kwargs: change(taken, error),
+        )
+
+    guild = SimpleNamespace(id=1, get_role=lambda role_id: role)
+    with mock.patch.object(J, "role_problem", lambda *_args: None):
+        try:
+            await cog._set_role(
+                guild, 5, add=[member(n, []) for n in (1, 2, 3)], remove=[member(n, [role]) for n in (1, 2, 3)]
+            )
+        except (aiohttp.ClientError, TimeoutError) as error:
+            given.append(type(error).__name__)
+    check(
+        given == [3] and taken == [3], f"a dropped connection skips one member's role, not the rest ({given}, {taken})"
+    )
+
+
+async def stats_panel_outage():
+    resilience._trackers.clear()
+    now, tried = [0.0], []
+    error = [mysql_errors.OperationalError(2013, "Lost connection")]
+
+    async def delete_stats_panel(guild_id):
+        tried.append(guild_id)
+        if error:
+            raise error[0]
+
+    cog = P.StatsPanel.__new__(P.StatsPanel)
+    cog.lock, cog._mutated, cog._backoff = asyncio.Lock(), set(), {}
+    cog._draw = mock.AsyncMock(return_value=(None, b""))
+    cog.bot = SimpleNamespace(
+        db=SimpleNamespace(
+            stats_panels=mock.AsyncMock(return_value=[(1, 10, 100), (2, 20, 200), (3, 30, 300)]),
+            delete_stats_panel=delete_stats_panel,
+        ),
+        get_guild=lambda guild_id: None,
+        is_ready=lambda: True,
+    )
+    down = resilience.tracker("database")
+    with (
+        mock.patch.object(P.log, "exception") as logged,
+        mock.patch.object(resilience.log, "warning") as outage,
+        mock.patch.object(resilience, "clock", lambda: now[0]),
+    ):
+        await P.StatsPanel.updates.coro(cog)
+        check(
+            tried == [1] and down.offline and down.failures == 1 and outage.call_count == 1 and not logged.called,
+            f"a database that goes away ends the stats panel's pass, counted once as an outage (panels {tried}, {down.failures} failures, {outage.call_count} lines)",
+        )
+        error[0] = mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
+        tried.clear()
+        now[0] += P.FIRST_BACKOFF
+        await P.StatsPanel.updates.coro(cog)
+        check(
+            tried == [1, 2, 3] and logged.call_count == 3 and not down.offline,
+            f"one panel's own error is logged and the next ones are still updated ({tried}, {logged.call_count} logged)",
+        )
+
+    # A panel posted again whose new message can't be saved: the copy is taken down whatever the error, and an outage is passed on.
+    gone = discord.NotFound(SimpleNamespace(status=404, reason="x"), {"code": 10008, "message": "Unknown Message"})
+    message = SimpleNamespace(edit=mock.AsyncMock(side_effect=gone), delete=mock.AsyncMock())
+    channel = SimpleNamespace(get_partial_message=lambda message_id: message)
+    cog._send = mock.AsyncMock(return_value=SimpleNamespace(id=555))
+    cog.bot.get_guild = lambda guild_id: SimpleNamespace(id=guild_id, unavailable=False, me=object())
+    cog.bot.get_channel = lambda channel_id: channel
+    for code, expected in ((2013, "raised"), (1205, True)):
+        message.delete.reset_mock()
+        cog.bot.db.set_stats_panel_message = mock.AsyncMock(side_effect=mysql_errors.OperationalError(code, "x"))
+        with (
+            mock.patch.object(P, "panel_view", lambda *a: None),
+            mock.patch.object(P, "missing_in", lambda channel: []),
+            mock.patch.object(P.cards, "picture_file", lambda *a: None),
+            mock.patch.object(P.log, "warning") as logged,
+        ):
+            try:
+                outcome = await cog.refresh((1, 10, 100), None, b"")
+            except mysql_errors.OperationalError:
+                outcome = "raised"
+        check(
+            outcome == expected and message.delete.await_count == 1 and logged.called == (expected is True),
+            f"a reposted panel that can't be saved (error {code}) is taken down again ({outcome}, {message.delete.await_count} deleted)",
+        )
+
+    # The totals can't be read: the panel still updates with a dash, and the outage is counted instead of logged at every update.
+    resilience._trackers.clear()
+    cog.bot.guilds, cog.bot.latency = [], 0.05
+    for code, counted in ((2013, 1), (1205, 0)):
+        resilience._trackers.clear()
+        cog.bot.db.get_global_totals = mock.AsyncMock(side_effect=mysql_errors.OperationalError(code, "x"))
+        with (
+            mock.patch.object(P.people, "unique_users", lambda bot: (0, True)),
+            mock.patch.object(P, "command_reference", lambda bot: {"slash": []}),
+            mock.patch.object(P.log, "warning") as logged,
+            mock.patch.object(resilience.log, "warning"),
+        ):
+            figures = await cog.figures()
+        failures = resilience.tracker("database").failures
+        check(
+            figures.words is None and failures == counted and logged.called == (not counted),
+            f"totals that can't be read (error {code}) leave a dash, {'counted on the outage' if counted else 'logged'} ({failures} counted)",
+        )
+    resilience._trackers.clear()
+
+
+async def stats_panel_backoff():
+    """A server whose panel keeps failing is tried less and less often, by itself, and an update that works, a new panel or the panel's end clears its wait."""
+    resilience._trackers.clear()
+    now, edits, sent, failing = [0.0], [], [], {}
+    panels = [(1, 10, 100), (2, 20, 200)]
+    saving, missing = [], []
+
+    def refusal(status, kind=discord.HTTPException):
+        return kind(SimpleNamespace(status=status, reason="x", headers={}), "x")
+
+    class Channel:
+        def __init__(self, channel_id):
+            self.id, self.mention = channel_id, f"<#{channel_id}>"
+            self.guild = SimpleNamespace(id=channel_id // 10)
+
+        def get_partial_message(self, _message_id):
+            async def edit(**_options):
+                edits.append(self.guild.id)
+                if failing.get(self.guild.id):
+                    raise failing[self.guild.id]
+
+            return SimpleNamespace(edit=edit, delete=mock.AsyncMock())
+
+        async def send(self, **_options):
+            sent.append(self.guild.id)
+            if failing.get("send"):
+                raise failing["send"]
+            return SimpleNamespace(id=999)
+
+    async def set_message(*_args):
+        if saving:
+            raise saving[0]
+
+    guilds = {1: SimpleNamespace(id=1, unavailable=False, me=object())}
+    guilds[2] = SimpleNamespace(id=2, unavailable=False, me=object())
+    with mock.patch.object(P.tasks.Loop, "start"):
+        cog = P.StatsPanel(
+            SimpleNamespace(
+                db=SimpleNamespace(
+                    stats_panels=mock.AsyncMock(side_effect=lambda: list(panels)),
+                    stats_panel=mock.AsyncMock(return_value=None),
+                    set_stats_panel_message=set_message,
+                    save_stats_panel=mock.AsyncMock(),
+                    delete_stats_panel=mock.AsyncMock(),
+                ),
+                get_guild=guilds.get,
+                get_channel=Channel,
+                is_ready=lambda: True,
+            )
+        )
+    cog._draw = mock.AsyncMock(return_value=(None, b""))
+
+    async def passes(count):
+        """Runs `count` passes, UPDATE_MINUTES apart, and returns in which of them server 1 was tried."""
+        tried = []
+        for number in range(count):
+            before = edits.count(1)
+            await P.StatsPanel.updates.coro(cog)
+            if edits.count(1) > before:
+                tried.append(number)
+            now[0] += P.UPDATE_MINUTES * 60
+        return tried
+
+    def fresh():
+        for kept in (edits, sent, failing, saving, missing, cog._backoff):
+            kept.clear()
+        cog._draw.reset_mock()
+        resilience._trackers.clear()
+
+    with (
+        mock.patch.object(resilience, "clock", lambda: now[0]),
+        mock.patch.object(P, "panel_view", lambda *a: None),
+        mock.patch.object(P, "missing_in", lambda channel: tuple(missing)),
+        mock.patch.object(P.cards, "picture_file", lambda *a: None),
+        mock.patch.object(P.log, "warning"),
+        mock.patch.object(P.log, "exception"),
+        mock.patch.object(resilience.log, "warning"),
+    ):
+        failing[1] = refusal(403, discord.Forbidden)
+        tried = await passes(43)
+        check(
+            tried == [0, 2, 6, 14, 26, 38] and edits.count(2) == 43,
+            f"a refused panel is tried again after 10, 20, 40 and then 60 minutes, and the other server's at every pass ({tried}, {edits.count(2)})",
+        )
+        failing.clear()
+        now[0] += P.MAX_BACKOFF
+        healed = await passes(3)
+        failing[1] = refusal(500)
+        again = await passes(3)
+        check(
+            healed == [0, 1, 2] and again == [0, 2],
+            f"an update that works clears the wait, so the next failure starts at the first one again ({healed}, {again})",
+        )
+
+        fresh()
+        failing[1] = refusal(429)
+        tried = await passes(7)
+        check(
+            tried == [0, 6] and edits.count(2) == 5,
+            f"a 429 stops its pass and keeps the server waiting half an hour ({tried}, {edits.count(2)})",
+        )
+
+        fresh()
+        failing[1] = TimeoutError()
+        tried = await passes(3)
+        check(
+            tried == [0, 2] and edits == [1, 2, 1],
+            f"a panel that times out every time doesn't keep the ones after it from being updated ({tried}, {edits})",
+        )
+
+        gone = refusal(404, discord.NotFound)
+        for label, prepare, posts in (
+            ("the permission to post it again is missing", lambda: missing.append("Send Messages"), 0),
+            ("posting it again is refused", lambda: failing.update(send=refusal(403)), 2),
+            ("posting it again times out", lambda: failing.update(send=TimeoutError()), 2),
+            ("the new message can't be saved", lambda: saving.append(mysql_errors.OperationalError(1205, "x")), 2),
+            ("the database goes away meanwhile", lambda: saving.append(mysql_errors.OperationalError(2013, "x")), 2),
+        ):
+            fresh()
+            failing[1] = gone
+            prepare()
+            tried = await passes(3)
+            check(tried == [0, 2] and sent.count(1) == posts, f"a panel waits when {label} ({tried}, {sent})")
+
+        fresh()
+        failing.update({1: gone, "send": refusal(429)})
+        tried = await passes(7)
+        check(tried == [0, 6], f"a 429 while posting it again waits half an hour too ({tried})")
+
+        fresh()
+        failing[1] = gone
+        await passes(1)
+        check(not cog._backoff and sent == [1], f"a panel that was posted again doesn't wait ({cog._backoff}, {sent})")
+
+        fresh()
+        failing[1], guilds[1].me = gone, None
+        tried = await passes(2)
+        check(
+            tried == [0, 1] and not cog._backoff,
+            f"a gap in the member cache isn't counted as a failure ({tried}, {cog._backoff})",
+        )
+        guilds[1].me = object()
+
+        fresh()
+        failing[1] = failing[2] = refusal(403)
+        await passes(2)
+        check(
+            cog._draw.await_count == 1, f"a pass with every panel waiting draws nothing ({cog._draw.await_count} drawn)"
+        )
+
+        interaction = SimpleNamespace(followup=SimpleNamespace(send=mock.AsyncMock()))
+        await cog._post(interaction, (1, 10, 100), Channel(10))
+        check(list(cog._backoff) == [2], f"a panel posted anew starts without a wait ({list(cog._backoff)})")
+        await cog.on_guild_remove(guilds[2])
+        check(not cog._backoff, f"a server that is left takes its wait along ({cog._backoff})")
+        fresh()
+        failing[1] = refusal(403)
+        await passes(1)
+        panels.pop(0)
+        await passes(1)
+        check(not cog._backoff, f"so does a panel that is gone without an event ({cog._backoff})")
+    resilience._trackers.clear()
+
+
 async def main():
     await startup_retries()
     await crawl_outages()
     await day_counts_bounded()
     await daily_pass()
+    await daily_pass_outage()
+    await daily_pass_stuck_server()
+    await roles_without_discord()
+    await stats_panel_outage()
+    await stats_panel_backoff()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

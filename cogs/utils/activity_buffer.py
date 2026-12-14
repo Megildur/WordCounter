@@ -9,7 +9,7 @@ While the database is down the changes pile up, at most ACTIVITY_LIMIT of them (
 
 from __future__ import annotations
 from typing import Any
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 # (table, the values of the table's key columns, in the order the table lists them). A change is an int, or four ints for the monthly table's words, messages, attachments and emojis.
 Key = tuple[str, tuple[Any, ...]]
@@ -75,12 +75,28 @@ class ActivityBuffer:
             self.ops[key] = changes + self.ops.get(key, [])
             self.count += len(changes)
 
+    def waiting(self, table: str, wanted: Mapping[str, Any]) -> int:
+        """The sum of what is waiting for the rows of `table` whose key columns have the values in `wanted`."""
+        names = self.key_names[table]
+        return sum(
+            sum(changes)
+            for (name, values), changes in self.ops.items()
+            if name == table and all(values[names.index(column)] == value for column, value in wanted.items())
+        )
+
     def forget(self, target_id: int) -> int:
         """Drops every waiting change that has `target_id` in any of its `_id` key columns, the same rows `delete_by_id` removes from the database. Returns how many changes were dropped."""
+        return self.drop(
+            lambda table, values: any(
+                name.endswith("_id") and value == target_id for name, value in zip(self.key_names[table], values)
+            )
+        )
+
+    def drop(self, matches: Callable[[str, tuple[Any, ...]], bool]) -> int:
+        """Drops every waiting change whose table and key values `matches` picks, and returns how many that was."""
         dropped = 0
         for key in list(self.ops):
-            table, values = key
-            if any(name.endswith("_id") and value == target_id for name, value in zip(self.key_names[table], values)):
+            if matches(*key):
                 dropped += len(self.ops.pop(key))
         self.count -= dropped
         # Dropping rows lowers the watermark too, so later additions can compact again once they reach the limit.

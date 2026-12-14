@@ -182,7 +182,8 @@ async def main() -> int:
             )
             check("User02" in html2 and "250" in html2, "member_page renders target member bundled stats")
 
-            # 3. /members -> queries only the 25 visible IDs, never get_leaderboard
+            # 3. /members -> queries only the 25 visible IDs, never get_leaderboard (the server's rules are kept in memory)
+            await db.get_rules(77)
             lock.acquires = 0
             lock.sessions.clear()
             r3 = await client.get("/dashboard/77/members", cookies=cookies)

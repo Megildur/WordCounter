@@ -1,4 +1,4 @@
-"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), what it collects (members who left, bots and voice time when it isn't counted are left out), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
+"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_server_banner_check.py
 """
 
@@ -12,6 +12,7 @@ import types
 from unittest import mock
 
 import discord
+from asyncmy import errors as mysql_errors
 from PIL import Image
 
 sys.path.insert(0, os.getcwd())
@@ -207,10 +208,35 @@ async def update_checks():
         cog._backoff.clear()
         await cog.update(refused, BannerRow(77, on))
         check(77 not in cog._backoff, "a banner that goes up again ends the backoff")
+    # Through `update` itself, so the time it notes for the refresh is there too: a refused banner is due when its wait is over, whatever its refresh time.
+    for minutes in (B.REFRESH_RANGE[0], 30, B.REFRESH_RANGE[1]):
+        row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=minutes))
+        for label, error, waits in (
+            ("a 5xx", http_error(502), (SB.FIRST_BACKOFF, 2 * SB.FIRST_BACKOFF, 4 * SB.FIRST_BACKOFF)),
+            ("a lost connection", ConnectionResetError("gone"), (SB.FIRST_BACKOFF, 2 * SB.FIRST_BACKOFF)),
+            ("a 429", http_error(429), (SB.RATE_LIMITED_WAIT,)),
+        ):
+            cog._tried.clear()
+            cog._backoff.clear()
+            refused.fail = error
+            now, due = 10_000.0, []
+            for wait in waits:
+                with mock.patch.object(SB.time, "time", lambda now=now: now):
+                    await cog.update(refused, row)
+                due.append((cog._due(row, now + wait - 1), cog._due(row, now + wait)))
+                now += wait
+            check(
+                due == [(False, True)] * len(waits),
+                f"after {label} a banner refreshed every {minutes} minutes is tried again when its wait is over ({due})",
+            )
+            refused.fail = None
+            with mock.patch.object(SB.time, "time", lambda now=now: now):
+                await cog.update(refused, row)
+            check(
+                not cog._due(row, now + minutes * 60 - 1) and cog._due(row, now + minutes * 60),
+                "and once it went up, at its refresh time",
+            )
     row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
-    cog._tried[77] = 0.0
-    cog._backoff[77] = (5000.0, 1)
-    check(not cog._due(row, 4000.0) and cog._due(row, 5000.0), "a banner waiting out a refusal isn't due")
     cog._backoff.clear()
     cog._tried[77] = 1000.0
     check(
@@ -225,6 +251,150 @@ async def update_checks():
     check(
         (5, "k") not in cog._faces and cog._due(row, 1001.0),
         "forgetting a user drops their avatars and has every banner looked at again",
+    )
+
+
+async def updates_checks():
+    """One pass over every enabled banner, as the loop runs it."""
+    on = B.BannerSettings(enabled=True, refresh_minutes=1440)
+    guilds = {number: Guild() for number in (1, 2, 3)}
+    for number, guild in guilds.items():
+        guild.id = number
+    db = Db()
+    db.enabled_banners = mock.AsyncMock(return_value=[BannerRow(number, on) for number in guilds])
+    bot = types.SimpleNamespace(db=db, blacklisted=set(), get_guild=guilds.get)
+    cog = SB.ServerBanner(bot)
+    trouble = {}
+
+    async def fixed(guild, settings):
+        if guild.id in trouble:
+            raise trouble[guild.id]
+        return data(), B.Faces()
+
+    cog.collect = fixed
+    # The loop's body without `keep_running`, which would hide what it raises.
+    run_once = SB.ServerBanner.updates.coro.__wrapped__
+
+    def edits():
+        return [len(guild.edits) for guild in guilds.values()]
+
+    own, guilds[1].me = guilds[1].me, None
+    with mock.patch.object(SB.time, "time", lambda: 1000.0):
+        await run_once(cog)
+    check(
+        edits() == [0, 1, 1] and db.paused == [],
+        f"a server whose own member isn't in the cache is passed over, not paused, and the others are updated ({edits()}, {db.paused})",
+    )
+    guilds[1].me = own
+    with mock.patch.object(SB.time, "time", lambda: 1060.0):
+        await run_once(cog)
+    check(edits() == [1, 1, 1], f"and it is updated on the next pass once it is back ({edits()})")
+
+    cog._tried.clear()
+    trouble[1] = AttributeError("a bug over one server")
+    with mock.patch.object(SB.time, "time", lambda: 2000.0), mock.patch.object(SB.log, "exception") as logged:
+        await run_once(cog)
+        check(
+            edits() == [1, 2, 2] and logged.call_count == 1 and not cog._busy,
+            f"an error over one server is logged and the others are still updated ({edits()}, {logged.call_count} logged)",
+        )
+    with mock.patch.object(SB.time, "time", lambda: 2060.0), mock.patch.object(SB.log, "exception") as logged:
+        await run_once(cog)
+        check(logged.call_count == 0, "and it waits before it is tried again, so it isn't logged every minute")
+    trouble.clear()
+    with mock.patch.object(SB.time, "time", lambda: 2000.0 + SB.FIRST_BACKOFF):
+        await run_once(cog)
+    check(edits() == [2, 2, 2], f"then it is updated after FIRST_BACKOFF, not at its refresh time ({edits()})")
+
+    cog._tried.clear()
+    trouble[2] = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
+    raised = None
+    with mock.patch.object(SB.time, "time", lambda: 9000.0):
+        try:
+            await run_once(cog)
+        except Exception as error:
+            raised = error
+    check(
+        raised is trouble[2] and edits() == [3, 2, 2] and not cog._busy,
+        f"a database that went away ends the pass, so the loop counts the outage ({raised!r}, {edits()})",
+    )
+    trouble.clear()
+    with mock.patch.object(SB.time, "time", lambda: 9000.0 + SB.FIRST_BACKOFF):
+        await run_once(cog)
+    check(edits() == [3, 3, 3], f"and the banners it missed go up once it is back ({edits()})")
+
+
+async def unnoted_upload_checks():
+    """A banner that goes up but can't be noted in the database is sent again, with a wait that grows as after any other error."""
+    guild, db = Guild(), Db()
+    db.enabled_banners = mock.AsyncMock(
+        return_value=[BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=1440))]
+    )
+    db.note_banner_upload = mock.AsyncMock(side_effect=ValueError("refused"))
+    cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set(), get_guild=lambda _id: guild))
+
+    async def fixed(_guild, _settings):
+        return data(), B.Faces()
+
+    cog.collect = fixed
+    run_once = SB.ServerBanner.updates.coro.__wrapped__
+    sent = []
+    with mock.patch.object(SB.log, "exception"):
+        for minute in range(180):
+            before = len(guild.edits)
+            with mock.patch.object(SB.time, "time", lambda minute=minute: 1_000_000.0 + minute * 60):
+                await run_once(cog)
+            if len(guild.edits) > before:
+                sent.append(minute)
+    check(
+        sent == [0, 5, 15, 35, 75, 135],
+        f"a banner that can't be noted is sent again after a wait that doubles up to an hour (at minutes {sent})",
+    )
+
+
+async def title_modal_checks():
+    """The title modal can be sent long after the panel opened it, so it asks again whether the person may manage the server now."""
+
+    def person(manage=True, timed_out=False):
+        return types.SimpleNamespace(
+            id=5,
+            guild_permissions=types.SimpleNamespace(manage_guild=manage),
+            is_timed_out=lambda: timed_out,
+        )
+
+    answers = {}
+    for label, user, guild in (
+        ("a manager", person(), Guild()),
+        ("someone who lost Manage Server", person(manage=False), Guild()),
+        ("a manager in timeout", person(timed_out=True), Guild()),
+    ):
+        db = types.SimpleNamespace(save_banner_settings=mock.AsyncMock(side_effect=lambda _guild_id, s: s))
+        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+        cog._tried[77] = 1000.0
+        panel = SB.BannerPanel(cog, guild, 5, B.BannerSettings(enabled=True, title="Before"), None)
+        modal = SB.TitleModal(panel)
+        modal.text._value = "After"
+        interaction = mock.MagicMock(guild=guild, user=user, guild_id=77)
+        interaction.response = mock.AsyncMock()
+        interaction.response.is_done = mock.Mock(return_value=False)
+        interaction.edit_original_response = mock.AsyncMock()
+        interaction.created_at = discord.utils.utcnow()
+        await modal.on_submit(interaction)
+        told = interaction.response.send_message.await_args
+        answers[label] = (
+            db.save_banner_settings.await_count,
+            panel.settings.title,
+            77 in cog._tried,
+            told is not None and told.kwargs.get("ephemeral") is True,
+        )
+    check(
+        answers
+        == {
+            "a manager": (1, "After", False, False),
+            "someone who lost Manage Server": (0, "Before", True, True),
+            "a manager in timeout": (0, "Before", True, True),
+        },
+        f"the title modal saves only for someone who can manage the server when it is sent, and tells the others why ({answers})",
     )
 
 
@@ -327,6 +497,13 @@ def gate_checks():
         and B.gate(Guild()) == "",
         "the gate names what's missing",
     )
+    unknown = Guild()
+    unknown.me = None
+    check(
+        B.gate(unknown) == B.PAUSED_PERMISSION
+        and "Manage Server" in B.status_text(unknown, B.BannerSettings(enabled=True), None),
+        "without WordCounter's own member in the cache the gate stays closed instead of raising",
+    )
     off = B.status_text(Guild(features=()), B.BannerSettings(), None)
     check(off.startswith("Off.") and "Level 2 (7 boosts)" in off, "below Level 2 the status says what Discord needs")
     on = B.status_text(Guild(), B.BannerSettings(enabled=True), 1700000000.0)
@@ -360,15 +537,48 @@ def owner_delete_check():
     )
 
 
+async def save_form_checks():
+    from web import banner as web_banner
+
+    saved = []
+
+    async def save(guild_id, settings):
+        saved.append(settings.refresh_minutes)
+
+    bot = types.SimpleNamespace(db=types.SimpleNamespace(save_banner_settings=save), get_cog=lambda name: None)
+    request = types.SimpleNamespace(app={"bot": bot})
+    guild = types.SimpleNamespace(id=5)
+    answers = []
+    for value in ("60", "\u00b2", "\u0663\u0660", "9" * 5000, "-5", ""):
+
+        async def form(_request, value=value):
+            return {"refresh_minutes": value}, True
+
+        async def access(_request):
+            return guild, None, True
+
+        with mock.patch.object(web_banner, "member_access", access), mock.patch.object(web_banner, "read_form", form):
+            answers.append((await web_banner.banner_save(request)).status)
+    default = B.BannerSettings().refresh_minutes
+    check(
+        answers == [302] * 6 and saved == [60, default, default, default, default, default],
+        f"the banner form takes plain digits only: a superscript, Arabic digits, 5,000 digits, a minus or nothing save the default instead of a server error ({answers}, {saved})",
+    )
+
+
 async def main():
     settings_checks()
     fingerprint_checks()
     render_checks()
     await update_checks()
+    await updates_checks()
+    await unnoted_upload_checks()
+    await title_modal_checks()
     await collect_checks()
     await store_checks()
     gate_checks()
     owner_delete_check()
+    await save_form_checks()
 
 
 asyncio.run(main())

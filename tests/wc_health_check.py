@@ -1,4 +1,4 @@
-"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 when the bot is still starting, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; no pool yet answers 503 without opening one; exempt from the per-address limit and the alternate-host redirect by its exact path only, with the origin secret still checked; nothing but the three fields; and it isn't in the sitemap.
+"""GET /health through the real website app and its middleware: 200 only when the bot is ready and the database answers, 503 "draining" without asking the database while the bot shuts down, 503 when the bot is still starting, the database raises or the check runs out of time; concurrent requests share one query and an answer is kept CACHE_SECONDS; no-store, never compressed, the zero-JS CSP and the other security headers; no pool yet answers 503 without opening one; exempt from the per-address limit and the alternate-host redirect by its exact path only, with the origin secret still checked; nothing but the three fields; and it isn't in the sitemap.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_health_check.py
@@ -194,6 +194,21 @@ async def main():
         check(
             response.status == 200 and len(bot.db.queries) == 1,
             "once the kept answer is older than CACHE_SECONDS the next request asks again",
+        )
+
+        # Shutting down: 503 "draining" at once, without asking the database, and still never stored.
+        app[health.HEALTH]._checked_at = None
+        bot.db.queries.clear()
+        bot._shutting_down = True
+        response, body = await get(client)
+        bot._shutting_down = False
+        check(
+            response.status == 503
+            and body == {"status": "draining"}
+            and bot.db.queries == []
+            and response.headers.get("Cache-Control") == "no-store"
+            and "script-src 'none'" in response.headers.get("Content-Security-Policy", ""),
+            f"while shutting down: 503 draining, no query, no-store and the CSP ({response.status} {body}, {len(bot.db.queries)} queries)",
         )
 
         # No database pool yet: 503 without triggering ensure_connected/connect.

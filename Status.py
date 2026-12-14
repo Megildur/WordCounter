@@ -5,7 +5,7 @@ import logging
 import random
 import discord
 from discord.ext import commands, tasks
-from cogs.utils import resilience
+from cogs.utils import background, resilience
 from cogs.utils.mysql import DatabaseError
 
 log = logging.getLogger(__name__)
@@ -19,8 +19,8 @@ class Status(commands.Cog):
         self.last: str | None = None
         self.cycle.start()
 
-    def cog_unload(self) -> None:
-        self.cycle.cancel()
+    async def cog_unload(self) -> None:
+        await background.cancel_loop(self.cycle)
 
     def statuses(self, messages: int, words: int) -> list[str]:
         servers = len(self.bot.guilds)

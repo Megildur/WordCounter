@@ -118,13 +118,28 @@ def parse_entry(raw: str, tier: int) -> Entry:
     return Entry(key, word, kind, letters, tier)
 
 
+def _plain(char: str) -> bool:
+    """True for a-z and 0-9, the characters the lookarounds in SwearMatcher count as part of a word. A capital isn't one: `fold` lowers the text before it takes letters apart, so ℐ ends up as I."""
+    return "a" <= char <= "z" or "0" <= char <= "9"
+
+
 def _core(letters: str) -> str:
-    """The pattern for a word's letters, each one allowed to repeat ("fuuuck"). A run of the same letter, like the two o's in "poop", is one `o{2,}` and not `o+o+`: both match the same text, but `o+o+o+o+o+` can take forever on a long run of o's, which would freeze the bot, and a word a server's managers add can have any run in it."""
+    """The pattern for a word's letters, each one allowed to repeat ("fuuuck").
+
+    Matching holds the interpreter, so a pattern that tries a long message over and over freezes the bot and the website, even from another thread. Three things keep the time in step with the message's length:
+    - A run of the same letter, like the two o's in "poop", is one `o{2,}` and not `o+o+`.
+    - A run takes every repeat and gives none back (`++`), because what follows a shorter run is the same letter again, which can't go on the match. Only a last letter outside a-z and 0-9 may give some back: the lookarounds don't count it as part of a word, so a match may end in the middle of its run.
+    - A first letter outside a-z and 0-9 isn't tried again from the middle of its run, where the lookarounds would allow a start.
+    """
+    runs = [(char, len(list(run))) for char, run in groupby(letters)]
     parts = []
-    for char, run in groupby(letters):
-        size = len(list(run))
+    if letters and not _plain(letters[0]):
+        first = re.escape(letters[0])
+        parts.append(rf"(?<![^a-z0-9]{first})(?<!\A{first})")
+    for index, (char, size) in enumerate(runs):
         unit = r"\s" if char == " " else re.escape(char)
-        parts.append(f"{unit}+" if size == 1 else f"{unit}{{{size},}}")
+        keep = "+" if index < len(runs) - 1 or _plain(char) else ""
+        parts.append((f"{unit}+" if size == 1 else f"{unit}{{{size},}}") + keep)
     return "".join(parts)
 
 
@@ -135,9 +150,10 @@ def entry_pattern(entry: Entry) -> str:
     if entry.kind == "exact":
         main = core + "(?:e?s)?"
     elif entry.kind == "prefix":
-        main = core + "[a-z]*"
+        main = core + "[a-z]*+"
     else:
-        main = "[a-z]*" + core + "[a-z]*"
+        # The word is all letters (no default ~ entry has anything else), so a match is always a whole run of a-z. Checking first where that run ends, and trying the word only where its first letter starts, reads a long run once instead of once for every way to split it.
+        main = rf"(?=[a-z]++(?![a-z0-9]))[a-z]*?(?<!{entry.letters[0]}){core}[a-z]*+"
     # Single words of three or more letters also match when spaced out, like f u c k or f.u.c.k.
     if " " not in entry.letters and len(entry.letters) >= 3:
         main = f"(?:{main}|{SEPARATOR.join(re.escape(char) for char in entry.letters)})"
@@ -274,7 +290,9 @@ def build_entries(overrides: Iterable[Override], languages: Iterable[str] = ALL_
         for entry in DEFAULT_ENTRIES
         if entry.key not in removed and entry.language in allowed
     ]
-    entries.extend(parse_entry(key, tier) for key, tier in tiers.items() if key not in DEFAULT_LANGUAGE)
+    own = (parse_entry(key, tier) for key, tier in tiers.items() if key not in DEFAULT_LANGUAGE)
+    # A word saved before `custom_key` refused the ones that fold to nothing would match the gaps between words.
+    entries.extend(entry for entry in own if entry.letters.strip())
     return entries
 
 
@@ -291,8 +309,10 @@ def default_keys_for(word: str) -> list[str]:
 
 
 def custom_key(word: str) -> str | None:
-    """Returns a server's own word cleaned up as a list key, or None if it is empty, longer than WORD_LIMIT or has characters a word can't have."""
+    """Returns a server's own word cleaned up as a list key, or None if it is empty, longer than WORD_LIMIT, has characters a word can't have, or has only letters that fold to nothing (a lone accent, say), which leaves nothing to match."""
     cleaned = " ".join(word.strip().lower().split())
     if not cleaned or len(cleaned) > WORD_LIMIT or not CUSTOM_WORD.fullmatch(cleaned):
+        return None
+    if not parse_entry(cleaned, 0).letters.strip():
         return None
     return cleaned

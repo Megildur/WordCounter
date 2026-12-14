@@ -1,6 +1,6 @@
 """Every MySQL read and write WordCounter makes, as methods on `WordCounterDatabase` (`bot.db`).
 
-This file holds the schema, the counter upserts, tracking periods, resets and the analysis run tables that `/analyze_chat` checkpoints into. The swear jar and the owner data tools add their own methods through `SwearJarQueries` (swear_store.py) and `StoredDataQueries` (stored_data.py).
+This file holds the schema, the counter upserts, tracking periods, resets and the analysis run tables that `/analyze_chat` checkpoints into. The swear jar, the owner data tools and the analytics pages add their own methods through `SwearJarQueries` (swear_store.py), `StoredDataQueries` (stored_data.py) and `AnalyticsQueries` (analytics_store.py).
 
 The connection and `?` placeholder handling live in mysql.py.
 """
@@ -18,6 +18,8 @@ from functools import cache
 from typing import Any
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 import logging
+from asyncmy import errors as asyncmy_errors
+
 from cogs.utils import config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import (
@@ -37,6 +39,14 @@ from cogs.utils.rules import (
     with_settings,
 )
 from cogs.utils.activity_buffer import ActivityBuffer, Taken
+from cogs.utils.analytics_store import (
+    ANALYTICS_COUNT_TABLES,
+    ANALYTICS_SCHEMA,
+    AnalyticsQueries,
+    Event,
+    event_change,
+    member_hours_delete,
+)
 from cogs.utils.lookup import forget_global
 from cogs.utils.mysql import (
     BROKEN_CONNECTION,
@@ -44,6 +54,7 @@ from cogs.utils.mysql import (
     DatabaseError,
     Session,
     SessionPool,
+    close_at_once,
     create_pool,
     running_task,
 )
@@ -97,6 +108,7 @@ COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
     "voice_users": (("guild_id", "user_id"), "seconds"),
     "voice_monthly": (("guild_id", "user_id", "channel_id", "year", "month"), "seconds"),
     **SWEAR_COUNT_TABLES,
+    **ANALYTICS_COUNT_TABLES,
 }
 
 # Each metric's (per-channel table, per-user table). A message adds to both, and a channel reset subtracts from the per-user one because it has no channel column.
@@ -298,6 +310,7 @@ SCHEMA = tuple(
         year INT NOT NULL, month INT NOT NULL, seconds BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, year, month),
         INDEX idx_voice_monthly_month (guild_id, year, month))""",
+        *ANALYTICS_SCHEMA,
     )
 )
 
@@ -320,6 +333,7 @@ COUNT_DATA_TABLES = (
     "voice_channels",
     "voice_users",
     "voice_monthly",
+    "hourly_counts",
 )
 # Voice time's own tables. A re-analysis keeps them (and the voice rows of daily_counts), since an analysis reads messages and can't count calls again.
 VOICE_TABLES = ("voice_channels", "voice_users", "voice_monthly")
@@ -357,6 +371,7 @@ TRACKING_TABLES = (
     *RULE_TABLES,
     "update_notice_seen",
     "server_banners",
+    "analytics_daily_guild",
 )
 # The most (server, member) pairs kept in memory as having seen the update note; the rest are read from update_notice_seen.
 MAX_NOTICE_SEEN = 20_000
@@ -416,10 +431,11 @@ ACTIVITY_LIMIT = 50_000
 # While the database can't be reached, the waiting counts are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
 ACTIVITY_RETRY_SECONDS = 5.0
 ACTIVITY_RETRY_MAX_SECONDS = 60.0
-# The longest a cancelled flush waits for the commit it had already sent.
-# How long shutdown waits for an in-flight activity commit and for the database connection to close before forcing it closed.
-COMMIT_WAIT_SECONDS = 10.0
-POOL_CLOSE_SECONDS = 5.0
+# The longest a cancelled flush waits for the commit it had already sent (one round trip, about 90 ms), after which its connection is closed. Only a cancel reaches it: shutdown, or a write that ran out of its time.
+COMMIT_WAIT_SECONDS = 0.5
+# How long shutdown's last write of the waiting counts may take (plus COMMIT_WAIT_SECONDS for a commit it had sent), and how long a pool still being opened and the pool's connections get to close before they are forced. A last write is a round trip or two, but after an outage it can hold hours of counts; these bound a database that stopped answering, so the shutdown ends before the host kills the process (main.py has the whole budget).
+SHUTDOWN_FLUSH_SECONDS = 3.0
+POOL_CLOSE_SECONDS = 0.5
 # A change that couldn't be saved is logged at most this often.
 ACTIVITY_LOG_SECONDS = 60.0
 
@@ -484,6 +500,14 @@ ADDED_INDEXES = (
     ("jar_fines", "idx_jar_fines_member", "guild_id, user_id, fined_at"),
     ("monthly_user_keywords", "idx_monthly_kw_channel", "guild_id, channel_id"),
 )
+
+
+# What the start-up needs besides the schema, read in the same round trip as it (`create_tables`): whether the update note was turned on already (UPDATE_NOTICE_MARK), and every banned ID for bot.blacklisted. Both tables are in every database WordCounter has started on; a new one lacks them until `create_tables` makes them, and MySQL's error 1146 (no such table) then sends the start the long way, once.
+STARTUP_READS = (
+    ("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,)),
+    ("SELECT target_id FROM blacklist", ()),
+)
+NO_SUCH_TABLE = 1146
 
 
 def _schema_text(value: Any) -> str:
@@ -555,7 +579,9 @@ def _user_totals(outcomes: Sequence[sql_batch.Outcome]) -> tuple[int, int, int, 
     return words, messages, attachments, emojis, outcomes[4].rows
 
 
-class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries, BannerQueries):
+class WordCounterDatabase(
+    SwearJarQueries, StoredDataQueries, WebSessionQueries, StatsPanelQueries, BannerQueries, AnalyticsQueries
+):
     """The bot's database, available as `bot.db`.
 
     `self.db` is the open `Session` of the current task and exists only inside `async with self.db_session:`, which borrows a pool connection and commits when the block ends. Blocks of different tasks run side by side on their own connections. Public methods that read or write open their own block, so they can't be called from inside one: SessionPool refuses a second block in the same task.
@@ -577,8 +603,12 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self.db_session = SessionPool(self)
         # Opening the pool is done once even when several blocks ask for it at the same moment.
         self._connect_lock = asyncio.Lock()
-        # Set while main.py's start-up waits for the database, so a website request meanwhile fails at once (ensure_connected) instead of waiting with it.
+        # Set by main.py from before the website loads until the tables are ready and the blacklist is loaded, so a website request meanwhile fails at once (ensure_connected) instead of waiting, racing the set-up or being answered without the blacklist.
         self.waiting_at_start = False
+        # Set as `close` begins, so counts that still arrive join its last write or are reported lost, and start no flusher that would outlive it.
+        self._closing = False
+        # Set by `close` once its last write is done, so nothing still running at shutdown (a website request, a straggling task) opens a new pool after it.
+        self._closed = False
         # Writes to the counter tables, one at a time (see the class docstring). It is taken after a server's lock, never before.
         self._flush_lock = asyncio.Lock()
         # One lock per server, alive while it is held or waited for (never pruned by `locked()`, which is also false between a release and the next waiter running).
@@ -643,26 +673,39 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return lock
 
     async def connect_pool(self) -> None:
+        """Opens the pool and its keep-warm task, once. Raises ConnectionError after `close`, which every block opening (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown."""
         async with self._connect_lock:
+            if self._closed:
+                raise ConnectionError("database is closed")
             if self.pool is None:
-                self.pool = await create_pool()
+                pool = await create_pool()
+                if self._closed:
+                    # `close` ran while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does, and at once, since nothing bounds a wait for a server that stopped answering.
+                    close_at_once(pool)
+                    raise ConnectionError("database is closed")
+                self.pool = pool
             if self._keeper is None or self._keeper.done():
                 self._keeper = asyncio.get_running_loop().create_task(
                     keep_warm(self.pool, on_answer=self.db_session.mark_used)
                 )
 
-    async def connect(self) -> None:
+    async def connect(self) -> set[int]:
+        """Opens the pool and readies the database (`initialize_database`). Returns every banned user and server ID, which main.py loads into bot.blacklisted."""
         await self.connect_pool()
-        await self.initialize_database()
+        return await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. While the start-up is still waiting for the database (the website is up before it), it raises ConnectionError at once instead of waiting with it."""
+        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that), and once `close` has run, it raises ConnectionError at once instead of waiting or opening a new pool. The pool being open isn't enough during the start-up: it opens before the tables are checked, and stays open when that check fails and is tried again."""
+        if self._closed:
+            raise ConnectionError("database is closed")
+        if self.waiting_at_start:
+            raise ConnectionError("the database isn't ready yet")
         if self.pool is None:
-            if self.waiting_at_start:
-                raise ConnectionError("the database isn't connected yet")
             await self.connect()
 
     async def close(self) -> None:
+        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed and closes the pool. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
+        self._closing = True
         keeper, self._keeper = self._keeper, None
         if keeper is not None:
             keeper.cancel()
@@ -670,23 +713,48 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         flusher, self._flusher = self._flusher, None
         if flusher is not None:
             flusher.cancel()
-            # Waited for, because a flusher that is in the middle of a write would otherwise put its batch back in memory after the pool is gone.
+            # Waited for, because a flusher that is in the middle of a write would otherwise put its batch back in memory after the last write took what was waiting.
             await asyncio.gather(flusher, return_exceptions=True)
-        try:
-            # Before the pool closes, or the counts that were still waiting would be lost.
-            await self.flush_activity()
-        except Exception as error:
-            log.error(
-                "Counts that were still waiting couldn't be saved at shutdown and are lost: %s", _error_summary(error)
-            )
-        pool, self.pool = self.pool, None
-        if pool is not None:
-            pool.close()
+        if self.pool is None:
+            # A start that ended before the database answered. Writing would open a pool and set the database up in the middle of the shutdown, for the website's few answers during the wait.
+            if self._activity:
+                log.warning(
+                    "%s counts are lost: WordCounter stopped before its database connected", f"{self._activity.count:,}"
+                )
+        else:
             try:
-                await asyncio.wait_for(pool.wait_closed(), POOL_CLOSE_SECONDS)
-            except TimeoutError:
-                log.warning("Database connection was still in use after %.0f s; closing it", POOL_CLOSE_SECONDS)
-                pool.terminate()
+                # While the database is still open, or the counts that were still waiting would be lost. A write cut off by the time limit puts its counts back (or, mid-commit, waits for the commit), and they are reported lost below.
+                await asyncio.wait_for(self.flush_activity(), SHUTDOWN_FLUSH_SECONDS)
+            except Exception as error:
+                # Nothing waits when the write got through just as its time ran out, or when its commit's outcome isn't known, which has been logged.
+                if self._activity:
+                    log.error(
+                        "%s counts that were still waiting couldn't be saved at shutdown and are lost: %s",
+                        f"{self._activity.count:,}",
+                        _error_summary(error),
+                    )
+            else:
+                # Queued while the last write ran, by something that was still running.
+                if self._activity:
+                    log.error(
+                        "%s counts queued during the last write at shutdown are lost", f"{self._activity.count:,}"
+                    )
+        self._closed = True
+        pool = None
+        try:
+            async with asyncio.timeout(POOL_CLOSE_SECONDS):
+                # A connect still under way ends first and closes the pool it opened (`connect_pool`). It can take DATABASE_CONNECT_SECONDS, so it is waited for only within this bound.
+                async with self._connect_lock:
+                    pool, self.pool = self.pool, None
+                if pool is not None:
+                    pool.close()
+                    await pool.wait_closed()
+        except TimeoutError:
+            if pool is None:
+                log.warning("A connection to the database was still being opened after %.1f s", POOL_CLOSE_SECONDS)
+            else:
+                log.warning("Database connection was still in use after %.1f s; closing it", POOL_CLOSE_SECONDS)
+                close_at_once(pool)
 
     def _epoch_for(self, guild_id: int) -> tuple[int, int]:
         guild_epochs = getattr(self, "_guild_epochs", None)
@@ -727,21 +795,26 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     raise
         return added
 
-    async def create_tables(self) -> None:
+    async def create_tables(self) -> tuple[bool, set[int]] | None:
+        """Makes the tables, columns and indexes the database lacks. Returns what STARTUP_READS read in the same round trip, as (whether the update note was turned on already, every banned ID), or None when the database lacked their tables before this (a new one), so the caller reads them now that they exist."""
+        schema_reads = [
+            ("SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()", ()),
+            (
+                "SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
+                (),
+            ),
+        ]
         async with self.db_session:
-            # CREATE TABLE IF NOT EXISTS does nothing to a table that is there, but each statement is still a round trip, and 33 of them held the lock for 7 seconds at every start. One run_many round trip against information_schema.COLUMNS and STATISTICS lists existing tables, columns, and indexes, so existing tables need zero DDL statements and newly created tables already include ADDED_COLUMNS and ADDED_INDEXES.
-            columns_out, indexes_out = await self.db.run_many(
-                [
-                    (
-                        "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()",
-                        (),
-                    ),
-                    (
-                        "SELECT DISTINCT TABLE_NAME, INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()",
-                        (),
-                    ),
-                ]
-            )
+            # CREATE TABLE IF NOT EXISTS does nothing to a table that is there, but each statement is still a round trip, and 33 of them held the lock for 7 seconds at every start. One run_many round trip against information_schema.COLUMNS and STATISTICS lists existing tables, columns, and indexes, so existing tables need zero DDL statements and newly created tables already include ADDED_COLUMNS and ADDED_INDEXES. The start-up's other reads ride along.
+            try:
+                columns_out, indexes_out, mark_out, banned_out = await self.db.run_many([*schema_reads, *STARTUP_READS])
+                startup: tuple[bool, set[int]] | None = (bool(mark_out.rows), {int(row[0]) for row in banned_out.rows})
+            except asyncmy_errors.ProgrammingError as error:
+                # MySQL ran the schema reads and stopped at the missing table, leaving nothing unread on the connection (sql_batch.must_close_connection), and nothing was written, so the block goes on.
+                if not (error.args and error.args[0] == NO_SUCH_TABLE):
+                    raise
+                columns_out, indexes_out = await self.db.run_many(schema_reads)
+                startup = None
             col_rows = [
                 (_schema_text(table).lower(), _schema_text(column).lower()) for table, column in columns_out.rows
             ]
@@ -769,17 +842,26 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 if table_key in existing and (table_key, column.lower()) not in present:
                     await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
             await self._ensure_indexes(existing, present_indexes)
+        return startup
 
-    async def initialize_database(self) -> None:
-        """Creates the tables, adds the columns and indexes that older databases lack, and turns the update note on once for the servers that used WordCounter before it."""
-        await self.create_tables()
-        await self._mark_update_notice()
+    async def initialize_database(self) -> set[int]:
+        """Creates the tables, adds the columns and indexes that older databases lack, and turns the update note on once for the servers that used WordCounter before it. Returns every banned user and server ID. On a database that has its tables this is one round trip."""
+        startup = await self.create_tables()
+        if startup is None:
+            await self._mark_update_notice()
+            return await self.blacklisted_ids()
+        marked, banned = startup
+        if not marked:
+            await self._mark_update_notice(marked=False)
+        return banned
 
-    async def _mark_update_notice(self) -> None:
-        """Once per database (the `db_meta` row UPDATE_NOTICE_MARK), turns the update note on for every server that has tracked channels, keywords or word counts from before it. A server that starts using WordCounter later never sees it."""
+    async def _mark_update_notice(self, marked: bool | None = None) -> None:
+        """Once per database (the `db_meta` row UPDATE_NOTICE_MARK), turns the update note on for every server that has tracked channels, keywords or word counts from before it. A server that starts using WordCounter later never sees it. `marked` is whether the row is there, when the caller has read it already (False skips that read); None reads it."""
         async with self.db_session:
-            cursor = await self.db.execute("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,))
-            if await cursor.fetchone() is not None:
+            if marked is None:
+                cursor = await self.db.execute("SELECT value FROM db_meta WHERE name = ?", (UPDATE_NOTICE_MARK,))
+                marked = await cursor.fetchone() is not None
+            if marked:
                 return
             await self.db.execute(
                 "INSERT IGNORE INTO guild_settings (guild_id, name, value) SELECT guild_id, ?, '1' FROM "
@@ -1116,8 +1198,9 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         keywords: Mapping[str, int] | None,
         day: int | None = None,
         voice: int = 0,
+        hour: int | None = None,
     ) -> tuple[list[tuple[str, tuple[Any, ...], int]], tuple[int, ...], tuple[int, int, int, int]]:
-        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes. `voice` is seconds spent in a voice channel (cogs/voice.py), which go to the voice tables, voice_monthly and the daily counts. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
+        """Returns one message's effect as ([(counter table, its key values, change)], the monthly table's key, the monthly changes). Each value is a change, so a deleted message passes negatives and an edit passes the difference. `keywords` maps keyword to its change. Zero changes are left out. With `day` (YYYYMMDD in the server's time zone) the daily tables get the same changes, and with `hour` too (0 to 23, in the same time zone) the message count goes to hourly_counts, which names the channel and never the member. `voice` is seconds spent in a voice channel (cogs/voice.py), which go to the voice tables, voice_monthly and the daily counts. `/analyze_chat` doesn't come through here: `_write_results` saves its counts, the daily ones included."""
         ids: dict[str, Any] = {
             "guild_id": guild_id,
             "user_id": user_id,
@@ -1142,6 +1225,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 ]
                 if day is not None:
                     changes.append(("daily_counts", _key_values("daily_counts", {**ids, "metric": metric}), delta))
+        if messages and day is not None and hour is not None:
+            changes.append(("hourly_counts", _key_values("hourly_counts", {**ids, "hour": hour}), messages))
         for keyword, delta in (keywords or {}).items():
             if delta:
                 keyword_ids = {**ids, "keyword": keyword}
@@ -1187,12 +1272,19 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         keywords: Mapping[str, int] | None = None,
         day: int | None = None,
         voice: int = 0,
+        hour: int | None = None,
     ) -> None:
         """Applies one message's effect (or a stretch of voice time) to every counter table in a single transaction, now. `queue_activity` takes the same values and writes them a moment later together with other messages'."""
         changes, month_key, monthly = self._plan_activity(
-            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice
+            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
         )
-        if not changes and not any(monthly):
+        if any(monthly):
+            changes.append((MONTHLY_TABLE, month_key, monthly))
+        await self._apply_now(changes)
+
+    async def _apply_now(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
+        """Writes changes to the counter tables in one transaction, after whatever was waiting."""
+        if not changes:
             return
         await self.ensure_connected()
         async with self._flush_lock:
@@ -1200,8 +1292,6 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             async with self.db_session:
                 for table, key, delta in changes:
                     await self._apply_change(self.db, table, key, delta)
-                if any(monthly):
-                    await self._apply_change(self.db, MONTHLY_TABLE, month_key, monthly)
                 await self.db.commit()
 
     async def queue_activity(
@@ -1219,28 +1309,33 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         keywords: Mapping[str, int] | None = None,
         day: int | None = None,
         voice: int = 0,
+        hour: int | None = None,
+        hold: bool = False,
     ) -> None:
-        """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away as before."""
-        if config.ACTIVITY_FLUSH_SECONDS <= 0:
-            await self.apply_activity(
-                guild_id,
-                user_id,
-                channel_id,
-                year,
-                month,
-                words=words,
-                messages=messages,
-                attachments=attachments,
-                emojis=emojis,
-                keywords=keywords,
-                day=day,
-                voice=voice,
-            )
-            return
+        """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away, unless `hold` is set: the changes then wait all the same, and the caller calls `flush_activity`."""
         changes, month_key, monthly = self._plan_activity(
-            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice
+            guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
         )
-        if not changes and not any(monthly):
+        if any(monthly):
+            changes.append((MONTHLY_TABLE, month_key, monthly))
+        await self._queue(changes, hold)
+
+    async def count_events(self, events: Iterable[Event]) -> None:
+        """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count. With ACTIVITY_FLUSH_SECONDS at 0 they are written before this returns; either way they are the database layer's from here on, so a caller never sends them again after an error, which could count them twice."""
+        self._hold([event_change(event) for event in events])
+        if config.ACTIVITY_FLUSH_SECONDS <= 0:
+            await self.flush_activity()
+
+    async def _queue(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]], hold: bool = False) -> None:
+        """Puts changes to the counter tables with the waiting counts and makes sure they are written soon, or writes them now with ACTIVITY_FLUSH_SECONDS at 0 and no `hold`."""
+        if config.ACTIVITY_FLUSH_SECONDS <= 0 and not hold:
+            await self._apply_now(changes)
+            return
+        self._hold(changes)
+
+    def _hold(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
+        """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0), or drops them and says so when too many wait already."""
+        if not changes:
             return
         if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
             now = time.monotonic()
@@ -1253,9 +1348,10 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
             return
         for table, key, delta in changes:
             self._activity.add((table, key), delta)
-        if any(monthly):
-            self._activity.add((MONTHLY_TABLE, month_key), monthly)
-        if self._flusher is None or self._flusher.done():
+        # Once `close` has begun only its own last write saves them, and a flusher started now would only fail on the closed database.
+        if self._closing:
+            return
+        if config.ACTIVITY_FLUSH_SECONDS > 0 and (self._flusher is None or self._flusher.done()):
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
     async def _flush_regularly(self) -> None:
@@ -1352,7 +1448,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                     except Exception:
                         pass
                     log.error(
-                        "Waiting counts: the commit didn't finish in %.0f s and the connection was closed",
+                        "Waiting counts: the commit didn't finish in %.1f s and the connection was closed",
                         COMMIT_WAIT_SECONDS,
                     )
                     break
@@ -1444,8 +1540,16 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 await self._apply_change(session, table, key, change)
 
     def forget_activity(self, target_id: int) -> int:
-        """Drops the waiting counts of a user, a server or a channel, for `/owner delete_data` and `/owner blacklist`: what is only in memory can't be reached by the database delete. Returns how many were dropped."""
-        return self._activity.forget(target_id)
+        """Drops the waiting counts of a user, a server or a channel, for `/owner delete_data` and `/owner blacklist`: what is only in memory can't be reached by the database delete. A member's waiting messages are part of hourly counts that don't name them, so those days of their channels are dropped too, as `member_hours_delete` does in the database. Returns how many were dropped."""
+        cells = {
+            (guild_id, channel_id, day)
+            for table, key in self._activity.ops
+            if table == "daily_counts"
+            for guild_id, user_id, channel_id, day, metric in [key]
+            if user_id == target_id and metric == "messages"
+        }
+        hours = self._activity.drop(lambda table, key: table == "hourly_counts" and key[:3] in cells) if cells else 0
+        return hours + self._activity.forget(target_id)
 
     async def _write_results(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
         """Adds analysis results, a `UserActivity` per user, to the counter tables, the daily ones included when it has them. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""
@@ -2183,23 +2287,25 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         return updated
 
     async def get_keyword_total(self, guild_id: int, keyword: str) -> int:
-        """The server's all-time count of one keyword, with the waiting counts written first."""
-        await self.flush_activity()
+        """The server's all-time count of one keyword, with every message counted until it returns. Messages go on being counted while it reads, so it holds `_flush_lock`, under which nothing they add can be written, and adds what is waiting once it has read."""
         await self.ensure_connected()
-        async with self.db_session:
-            return int(
-                await self._fetch_value(
-                    "SELECT COALESCE(SUM(count), 0) FROM keyword_user WHERE guild_id = ? AND keyword = ?",
-                    (guild_id, keyword),
+        async with self._flush_lock:
+            await self._flush_held()
+            async with self.db_session:
+                total = int(
+                    await self._fetch_value(
+                        "SELECT COALESCE(SUM(count), 0) FROM keyword_user WHERE guild_id = ? AND keyword = ?",
+                        (guild_id, keyword),
+                    )
+                    or 0
                 )
-                or 0
-            )
+            return total + self._activity.waiting("keyword_user", {"guild_id": guild_id, "keyword": keyword})
 
-    async def prune_daily(self, before_day: int, batch: int = 5000) -> int:
-        """Deletes daily counts older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""
+    async def prune_daily(self, before_day: int, batch: int = 5000, tables: Sequence[str] = DAILY_TABLES) -> int:
+        """Deletes the rows of `tables` (the daily counts, or analytics_store.ANALYTICS_TABLES) older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""
         await self.ensure_connected()
         removed = 0
-        for table in DAILY_TABLES:
+        for table in tables:
             while True:
                 async with self._flush_lock:
                     async with self.db_session:
@@ -2260,7 +2366,7 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         self.note_counts_cleared(guild_id)
 
     async def allow_reanalysis(self, guild_id: int, user_id: int | None = None) -> None:
-        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again."""
+        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again. The hourly counts they were part of go with the rest, and no analysis fills those: they come from live messages only."""
         await self.ensure_connected()
         if user_id is None:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,)), _notice_reset(guild_id)]
@@ -2291,7 +2397,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         if channel_id is None:
             scope = "guild_id = ?" + (" AND user_id = ?" if user_id is not None else "")
             params = (guild_id,) + ((user_id,) if user_id is not None else ())
-            statements: list[tuple[str, Sequence[Any]]] = [
+            statements: list[tuple[str, Sequence[Any]]] = [member_hours_delete(user_id, guild_id)] if user_id else []
+            statements += [
                 (
                     f"DELETE FROM `{table}` WHERE {scope}"
                     + (" AND metric <> 'voice'" if keep_voice and table == "daily_counts" else ""),
@@ -2299,6 +2406,8 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
                 )
                 for table in COUNT_DATA_TABLES
                 if not (keep_voice and table in VOICE_TABLES)
+                # hourly_counts has no member to match, so one member's reset is the statement above.
+                and not (user_id and table == "hourly_counts")
             ]
             statements.append(reset_stmt)
             statements.extend(extra_statements)
@@ -2328,6 +2437,14 @@ class WordCounterDatabase(SwearJarQueries, StoredDataQueries, WebSessionQueries,
         await planned.execute(f"DELETE FROM keyword_channel WHERE {scope}", params)
         await self._subtract("keyword_user", kw_removed, target=planned)
 
+        # Before daily_counts below, which is where a member's days are found.
+        await planned.execute(
+            *(
+                member_hours_delete(user_id, guild_id, channel_id)
+                if user_id
+                else (f"DELETE FROM hourly_counts WHERE {scope}", params)
+            )
+        )
         for table in ("monthly_user_stats", "monthly_user_keywords", "voice_monthly", *DAILY_TABLES):
             await planned.execute(f"DELETE FROM `{table}` WHERE {scope}", params)
 

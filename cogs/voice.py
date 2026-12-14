@@ -1,6 +1,6 @@
 """Voice time: how long members spend in the server's voice and stage channels, counted in seconds beside the message counts.
 
-It counts only where the server turned **Voice time** on in /settings (`track_voice`, off by default) and only in channels the server counts, never the AFK channel, never bots, and never the roles and members the server doesn't count; the voice settings decide whether muted, deafened or lone members count (cogs/utils/voice_time.py has the rules and the open stretches). Every voice change in a server settles that server's channels; a stretch is queued with `bot.db.queue_activity(voice=...)` when it closes and every CHECKPOINT_SECONDS while it runs, so leaderboards stay close to live and a crash loses at most that much. After each new gateway session every server's channels are read again, since events may have been missed. While a server's rules can't be read nobody new starts counting, but a member who left or moved stops at the next settle; a server that becomes unavailable has its stretches closed at the next checkpoint, and they start again when it comes back. At shutdown every open stretch is queued before the database writes what is waiting and closes (main.py unloads the cogs first). The time WordCounter is offline isn't counted. Only how long someone was in which channel is kept, never audio or anything said.
+It counts only where the server turned **Voice time** on in /settings (`track_voice`, off by default) and only in channels the server counts, never the AFK channel, never bots, and never the roles and members the server doesn't count; the voice settings decide whether muted, deafened or lone members count (cogs/utils/voice_time.py has the rules and the open stretches). Every voice change in a server settles that server's channels; a stretch is queued with `bot.db.queue_activity(voice=...)` when it closes and every CHECKPOINT_SECONDS while it runs, so leaderboards stay close to live and a crash loses at most that much. After each new gateway session every server's channels are read again, since events may have been missed. While a server's rules can't be read nobody new starts counting, but a member who left or moved stops at the next settle; a server that becomes unavailable has its stretches closed at once, and they start again when it comes back; one WordCounter was removed from while it wasn't connected has its stretches closed as the new session begins. At shutdown every open stretch is queued before the database writes what is waiting and closes (main.py unloads the cogs first). The time WordCounter is offline isn't counted. Only how long someone was in which channel is kept, never audio or anything said.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from collections import defaultdict
 import discord
 from discord.ext import commands, tasks
 
-from cogs.utils import resilience
+from cogs.utils import background, config, resilience
 from cogs.utils.components import place_of
 from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, pieces
 
@@ -40,8 +40,9 @@ class VoiceTime(commands.Cog):
         self.checkpoint.start()
 
     async def cog_unload(self) -> None:
-        self.checkpoint.cancel()
-        await self._save(self.ledger.close_all(time.time()))
+        # The checkpoint cut off mid-run ends first, so the stretches it was settling are in the ledger when they are all closed and queued here.
+        await background.cancel_loop(self.checkpoint)
+        await background.hand_over(self._save(self.ledger.close_all(time.time())), "voice time")
 
     def forget(self, target_id: int) -> None:
         """Drops the open stretches of a user or a server without saving them, for a data deletion or a reset (called before the delete and again after it, like the swear jar's `forget`). A member still in a call starts a new stretch at the next settle, unless they are now banned or no longer counted."""
@@ -77,6 +78,12 @@ class VoiceTime(commands.Cog):
         if guild.id in self.bot.blacklisted or guild.unavailable:
             return
         rooms = await self._rooms(guild)
+        current = self.bot.get_guild(guild.id)
+        if current is not guild or guild.unavailable:
+            # While the rules were read, WordCounter was removed from the server, an outage began or a new session replaced it. Its stretches were closed then, and this old view of who is in voice mustn't open them again.
+            if current is None:
+                self._offsets.pop(guild.id, None)
+            return
         if rooms is None:
             # The rules can't be read, so nobody new starts; the open stretches carry on only for members still in the same channel, so an outage never keeps crediting people who left.
             present = {
@@ -92,6 +99,7 @@ class VoiceTime(commands.Cog):
         await self._save(self.ledger.settle_guild(guild.id, rooms, time.time()))
 
     async def _save(self, credits: list[Credit]) -> None:
+        """Puts the time of these stretches with the database's waiting counts. With ACTIVITY_FLUSH_SECONDS at 0 nothing writes those soon, so it then writes them itself, every member in one go: a stop or a reload that cuts the write off leaves the time waiting, for the next write or, at shutdown, the database's last one."""
         if not credits:
             return
         totals: dict[tuple[int, int, int, int, int, int], int] = defaultdict(int)
@@ -103,9 +111,16 @@ class VoiceTime(commands.Cog):
         for (guild_id, user_id, channel_id, year, month, day), seconds in totals.items():
             if seconds > 0:
                 try:
-                    await self.bot.db.queue_activity(guild_id, user_id, channel_id, year, month, day=day, voice=seconds)
+                    await self.bot.db.queue_activity(
+                        guild_id, user_id, channel_id, year, month, day=day, voice=seconds, hold=True
+                    )
                 except Exception as error:
                     log.error("Couldn't queue voice time: %s", error)
+        if config.ACTIVITY_FLUSH_SECONDS <= 0:
+            try:
+                await self.bot.db.flush_activity()
+            except Exception as error:
+                log.warning("Couldn't write voice time now, what still waits goes with the next write: %s", error)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -116,31 +131,42 @@ class VoiceTime(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         # A new gateway session: voice changes during the gap weren't sent, so every server is read again.
-        for guild in list(self.bot.guilds):
-            await self.settle(guild)
+        await self._settle_all()
 
     @commands.Cog.listener()
     async def on_guild_available(self, guild: discord.Guild) -> None:
         await self.settle(guild)
 
     @commands.Cog.listener()
+    async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        # An outage hides who leaves, so the stretches close now and start again from on_guild_available.
+        await self._save(self.ledger.close_guild(guild.id, time.time()))
+
+    @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self._save(self.ledger.close_guild(guild.id, time.time()))
         self._offsets.pop(guild.id, None)
+
+    async def _settle_all(self) -> None:
+        """Settles every server, and first closes the stretches of each one that can't be seen: those in an outage, and those WordCounter is no longer in. One that removed it while the gateway was down is only missing from the new session's servers, with no on_guild_remove, so nothing else would ever close its stretches. A server with nobody in voice and no open stretch has nothing to settle and costs no database read: at start-up that is almost every server."""
+        guilds = list(self.bot.guilds)
+        busy = self.ledger.guilds()
+        here = {guild.id for guild in guilds}
+        hidden = busy - {guild.id for guild in guilds if not guild.unavailable}
+        # All closed before the first await, so a server that comes back meanwhile keeps the stretches it starts again.
+        now = time.time()
+        await self._save([credit for guild_id in hidden for credit in self.ledger.close_guild(guild_id, now)])
+        for guild_id in hidden - here:
+            self._offsets.pop(guild_id, None)
+        for guild in guilds:
+            if guild.id in busy or any(channel.members for channel in (*guild.voice_channels, *guild.stage_channels)):
+                await self.settle(guild)
 
     @tasks.loop(seconds=CHECKPOINT_SECONDS)
     @resilience.keep_running
     async def checkpoint(self) -> None:
         # Settling first applies any change of settings, roles or tracked channels since the last event; then the time so far is saved.
-        busy = self.ledger.guilds()
-        for guild in list(self.bot.guilds):
-            if guild.unavailable:
-                # An outage hides who leaves, so the stretches close now and start again from on_guild_available.
-                if guild.id in busy:
-                    await self._save(self.ledger.close_guild(guild.id, time.time()))
-                continue
-            if guild.id in busy or any(channel.members for channel in (*guild.voice_channels, *guild.stage_channels)):
-                await self.settle(guild)
+        await self._settle_all()
         await self._save(self.ledger.checkpoint(time.time()))
 
     @checkpoint.before_loop

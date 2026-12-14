@@ -214,7 +214,7 @@ async def alert_totals():
 
     async def said(times):
         await db.apply_activity(GUILD_ID, 7, 5, 2026, 12, messages=1, keywords={"bruh": times})
-        return await alerts._total(GUILD_ID, rule, times)
+        return await alerts._total(GUILD_ID, rule, times, 1)
 
     check(await said(10) == (0, 10), "the first total is read from the database")
     check(await said(5) == (10, 15), "then kept and added to")
@@ -246,6 +246,7 @@ async def alert_totals():
     alert_rule = R.replace(rule, alert_mode="every", alert_cooldown=0)
     ok_thread = FakeThread(can_thread=True, can_text=False)
     msg = SimpleNamespace(
+        id=1,
         guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None),
         channel=ok_thread,
         author=SimpleNamespace(mention="<@7>"),
@@ -257,6 +258,7 @@ async def alert_totals():
     )
     no_thread = FakeThread(can_thread=False, can_text=True)
     msg_no = SimpleNamespace(
+        id=2,
         guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(), get_channel_or_thread=lambda cid: None),
         channel=no_thread,
         author=SimpleNamespace(mention="<@7>"),
@@ -265,6 +267,173 @@ async def alert_totals():
     check(
         not no_thread.send.called,
         "keyword alert skips a thread when send_messages_in_threads is denied even if send_messages is on",
+    )
+
+
+class AlertRoom:
+    """A server whose keyword "bruh" was said 99 times, with an alert at every 100th, and the messages sent to it counted and heard as the counter does."""
+
+    def __init__(self, db, conn, rule):
+        from cogs.utils.alerts import KeywordAlerts
+
+        self.db, self.conn = db, conn
+        self.rules = SimpleNamespace(keywords=(rule,))
+        self.alerts = KeywordAlerts(SimpleNamespace(db=db))
+        self.posted = []
+        self.ids = 0
+
+    @classmethod
+    async def open(cls, mode="milestone", reaction=""):
+        db, conn = make_db()
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        rule = R.replace(rule, alert_mode=mode, alert_step=100, alert_cooldown=0, alert_reaction=reaction)
+        await db.apply_activity(GUILD_ID, 8, 5, 2026, 12, messages=99, keywords={"bruh": 99})
+        return cls(db, conn, rule)
+
+    async def say(self, times=1, react=None):
+        self.ids += 1
+
+        async def send(view, **_):
+            self.posted.append(text_of(view.children[0]))
+
+        perms = SimpleNamespace(send_messages=True, add_reactions=True)
+        channel = SimpleNamespace(id=5, send=send, permissions_for=lambda _me: perms)
+        message = SimpleNamespace(
+            id=self.ids,
+            guild=SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=999)),
+            channel=channel,
+            author=SimpleNamespace(mention="<@7>"),
+            add_reaction=react or AsyncMock(),
+        )
+        await self.db.queue_activity(GUILD_ID, 7, 5, 2026, 12, messages=1, keywords={"bruh": times})
+        self.alerts.heard(message, self.rules, {"bruh": times})
+
+    async def settled_tasks(self):
+        while self.alerts.tasks:
+            await asyncio.gather(*self.alerts.tasks)
+            # A finished task leaves the set in a callback of its own, which needs a turn of the loop.
+            await asyncio.sleep(0)
+
+    async def settled(self):
+        """Waits for every alert, then returns (the total kept, the total in the database)."""
+        await self.settled_tasks()
+        await self.db.flush_activity()
+        if self.db._flusher is not None:
+            self.db._flusher.cancel()
+        stored = self.conn.execute("SELECT SUM(count) FROM keyword_user WHERE keyword = 'bruh'").fetchone()[0]
+        return self.alerts.totals[(GUILD_ID, "bruh")][1], stored
+
+
+async def alert_bursts():
+    """Messages that say a keyword together, before its total is in memory or while it is being read, pass a milestone exactly once and leave the kept total equal to the database's."""
+    from cogs.utils import config as CFG
+
+    plain = wc_sqlite_db.SqliteSession.execute
+
+    async def arrive(room):
+        await room.say()
+        await room.db.flush_activity()
+
+    for flush_seconds in (5, 0):
+        with patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", flush_seconds, create=True):
+            for burst in (2, 5):
+                room = await AlertRoom.open()
+                await asyncio.gather(*(room.say() for _ in range(burst)))
+                kept, stored = await room.settled()
+                check(
+                    len(room.posted) == 1 and "**100** times" in room.posted[0] and kept == stored == 99 + burst,
+                    f"{burst} messages at once pass 100 once (flush {flush_seconds} s, {len(room.posted)} posted, kept {kept}, stored {stored})",
+                )
+
+            # One more message at each step of the read of the first one (before it, between its statements and after it), written to the database as soon as it can be.
+            wrong, steps = [], 0
+            for step in range(40):
+                room = await AlertRoom.open()
+                seen = [0]
+                late = []
+
+                async def slow(self, sql, args=(), room=room, seen=seen, late=late, step=step):
+                    if seen[0] == step:
+                        late.append(asyncio.create_task(arrive(room)))
+                    seen[0] += 1
+                    await asyncio.sleep(0)
+                    answer = await plain(self, sql, args)
+                    # The total's answer takes its time, so a write that doesn't wait for the read gets in before it is used.
+                    for _ in range(200 if "SUM(count)" in sql else 1):
+                        await asyncio.sleep(0)
+                    return answer
+
+                with patch.object(wc_sqlite_db.SqliteSession, "execute", slow):
+                    await room.say()
+                    await room.settled_tasks()
+                if not late:
+                    break
+                steps += 1
+                await asyncio.gather(*late)
+                kept, stored = await room.settled()
+                if len(room.posted) != 1 or kept != 101 or stored != 101:
+                    wrong.append((step, len(room.posted), kept, stored))
+            check(
+                not wrong and steps > 3,
+                f"a message that arrives at any of the read's {steps} steps is counted once (flush {flush_seconds} s, wrong: {wrong})",
+            )
+
+    room = await AlertRoom.open(mode="every")
+    for times in (2, 3, 1):
+        await room.say(times)
+    kept, stored = await room.settled()
+    check(
+        kept == stored == 105
+        and [f"**{total}** times" in text for total, text in zip((101, 104, 105), room.posted)] == [True] * 3,
+        f"replies to every message name each one's own total ({room.posted}, kept {kept}, stored {stored})",
+    )
+
+    # A keyword that is said all the time still has its total read again, which is how a deleted message reaches it.
+    from cogs.utils import alerts as AL
+
+    room = await AlertRoom.open()
+    reads = AsyncMock(side_effect=room.db.get_keyword_total)
+    with patch.object(room.db, "get_keyword_total", reads):
+        for minutes in range(0, 25, 4):
+            with patch.object(AL.time, "monotonic", lambda minutes=minutes: 1000.0 + minutes * 60):
+                await room.say()
+                await room.settled_tasks()
+            if minutes == 0:
+                # The message that reached 100 is deleted, so the next one is number 100 in the database.
+                await room.db.queue_activity(GUILD_ID, 7, 5, 2026, 12, messages=-1, keywords={"bruh": -1})
+    kept, stored = await room.settled()
+    check(
+        reads.await_count == 3 and kept == stored == 105,
+        f"a keyword said every 4 minutes has its total read every {AL.TOTAL_SECONDS:.0f} s ({reads.await_count} reads in 24 minutes, kept {kept}, stored {stored})",
+    )
+    check(len(room.posted) == 1, f"and a deleted message doesn't post the milestone again ({len(room.posted)} posted)")
+
+    async def broken(_emoji):
+        raise OSError("connection lost")
+
+    room = await AlertRoom.open(reaction="👍")
+    await room.say()
+    await room.settled()
+    await room.say(react=broken)
+    await room.settled_tasks()
+    await room.say()
+    kept, stored = await room.settled()
+    check(
+        kept == stored == 102 and not room.alerts.waiting,
+        f"an alert that fails leaves the total right ({kept}, {stored})",
+    )
+
+    room = await AlertRoom.open()
+    down = AsyncMock(side_effect=OSError("database gone"))
+    with patch.object(room.db, "get_keyword_total", down):
+        await room.say()
+        await room.settled_tasks()
+    await room.say()
+    kept, stored = await room.settled()
+    check(
+        down.await_count == 1 and kept == stored == 101 and not room.alerts.waiting,
+        f"and so does a total that couldn't be read ({kept}, {stored})",
     )
 
 
@@ -331,6 +500,51 @@ async def own_messages():
         check(
             await counter._context(message(555)) is not None, "another bot's message still reaches the counting rules"
         )
+
+
+async def bot_stats():
+    """/stats user and User Stats show another bot's counts where the server counts bots, and say bots have no stats anywhere else and for WordCounter itself, which is never counted."""
+    from cogs import counter as CT
+
+    db, conn = make_db()
+    conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", (GUILD_ID,))
+    await db.apply_activity(GUILD_ID, 555, 5, 2026, 12, words=12, messages=3)
+    counter = CT.Counter.__new__(CT.Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    shown = []
+
+    class Pages:
+        def __init__(self, _guild, user, _author_id, overall, *_):
+            shown.append((user.id, overall[:2]))
+
+        async def start(self, *_args, **_kwargs):
+            pass
+
+    async def asked(user_id, is_bot=True):
+        shown.clear()
+        inter = interaction()
+        user = SimpleNamespace(id=user_id, bot=is_bot, display_name="Someone", mention=f"<@{user_id}>")
+        with (
+            patch.object(CT, "can_attach", AsyncMock(return_value=True)),
+            patch.object(CT.cards, "avatar", AsyncMock(return_value=None)),
+            patch.object(CT.cards, "stats_card", lambda *_: b""),
+            patch.object(CT.cards, "picture_file", lambda *_: None),
+            patch.object(CT, "UserStatsPaginator", Pages),
+        ):
+            await counter.user_stats(inter, user)
+        refused = inter.response.send_message.call_args
+        if refused is not None:
+            return refused.kwargs["ephemeral"] and text_of(refused.kwargs["view"].children[0])
+        return list(shown)
+
+    await db.save_settings(GUILD_ID, {"count_bots": False})
+    answer = await asked(555)
+    check("Bots don't have stats." in str(answer), f"a bot has no stats where bots aren't counted ({answer})")
+    await db.save_settings(GUILD_ID, {"count_bots": True})
+    answer = await asked(555)
+    check(answer == [(555, (12, 3))], f"a counted bot's stats show where the server counts bots ({answer})")
+    answer = await asked(999)
+    check("Bots don't have stats." in str(answer), f"WordCounter itself never has stats ({answer})")
 
 
 async def private_reasons():
@@ -517,6 +731,7 @@ async def edits_and_deletes():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    counter.counted_as = {}
     guild = SimpleNamespace(id=GUILD_ID)
     sent = [0]
 
@@ -569,6 +784,169 @@ async def edits_and_deletes():
         check(words() == 8, "an edit of a message from after it still changes its counts")
 
 
+async def prefix_edits():
+    """An edit that adds or removes a command prefix the server ignores leaves every counter table as if the message had been sent that way: the message counts of the member, channel, month, day and hour change with its words."""
+    from datetime import datetime, timedelta
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+    from cogs.utils import database as D
+
+    when = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def tables_after(flush_seconds, *steps):
+        """Runs (event, text, text after an edit) steps on one message and returns every row left in the counter tables. Another member's message in the same hour stays counted throughout."""
+        db, conn = make_db()
+        await db.enable_whole_server(GUILD_ID)
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        await db.save_settings(GUILD_ID, {"ignore_prefixes": "!"})
+        counter = CT.Counter.__new__(CT.Counter)
+        counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+        counter.alerts = SimpleNamespace(heard=lambda *a: None)
+        counter.counted_as = {}
+
+        def message(content, author=7, after=0):
+            sent = when + timedelta(milliseconds=after)
+            return SimpleNamespace(
+                id=discord.utils.time_snowflake(sent),
+                created_at=when,
+                guild=SimpleNamespace(id=GUILD_ID),
+                channel=SimpleNamespace(id=5),
+                content=content,
+                attachments=[],
+                stickers=[],
+                webhook_id=None,
+                is_system=lambda: False,
+                author=SimpleNamespace(id=author, bot=False, roles=[]),
+            )
+
+        with (
+            patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)),
+            patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", flush_seconds, create=True),
+        ):
+            await counter.on_message(message("someone else here", author=8, after=1))
+            for event, text, *edited in steps:
+                if event == "edit":
+                    await counter.on_message_edit(message(text), message(edited[0]))
+                else:
+                    await getattr(counter, event)(message(text))
+            await db.flush_activity()
+        kept = {}
+        # The swear jar's tables aren't made here, and the counter never writes them.
+        made = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for table in sorted(made & {*D.COUNT_TABLES, D.MONTHLY_TABLE}):
+            found = sorted(tuple(row) for row in conn.execute(f"SELECT * FROM `{table}`"))
+            if found:
+                kept[table] = found
+        if db._flusher is not None:
+            db._flusher.cancel()
+        return kept
+
+    plain, command = "hello bruh world", "!hello bruh world"
+    for flush_seconds, label in ((0, "written at once"), (5, "waiting in memory")):
+        counted = await tables_after(flush_seconds, ("on_message", plain))
+        nothing = await tables_after(flush_seconds)
+        check(
+            {"message_user", "message_channels", "hourly_counts", D.MONTHLY_TABLE} <= counted.keys()
+            and counted != nothing,
+            f"a counted message is in every message table ({label}, {sorted(counted)})",
+        )
+        for what, steps, expected in (
+            ("taking the prefix off counts the message", (("on_message", command), ("edit", command, plain)), counted),
+            ("adding the prefix takes the message out", (("on_message", plain), ("edit", plain, command)), nothing),
+            (
+                "deleting it after the prefix was taken off leaves the other member's counts",
+                (("on_message", command), ("edit", command, plain), ("on_message_delete", plain)),
+                nothing,
+            ),
+            (
+                "deleting it after the prefix was added leaves no message behind",
+                (("on_message", plain), ("edit", plain, command), ("on_message_delete", command)),
+                nothing,
+            ),
+            (
+                "an edit of the words alone leaves the message count",
+                (("on_message", "bruh"), ("edit", "bruh", plain)),
+                counted,
+            ),
+        ):
+            found = await tables_after(flush_seconds, *steps)
+            wrong = {
+                table: (found.get(table), expected.get(table))
+                for table in found.keys() | expected.keys()
+                if found.get(table) != expected.get(table)
+            }
+            check(not wrong, f"{what} ({label}, wrong (found, expected): {wrong})")
+
+
+async def unfollowed_edits():
+    """In a server that follows deletes but not edits, deleting an edited message takes out what it counted for when it was sent, never the counts of its new text."""
+    from datetime import datetime, timedelta
+    from cogs import counter as CT
+    from cogs.utils import config as CFG
+
+    when = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def left(*steps, followed_later=False):
+        """Another message of the member's is counted (2 words), then one message goes through the texts in `steps` and is deleted. Returns the member's (words, messages, "bruh"s)."""
+        db, conn = make_db()
+        await db.enable_whole_server(GUILD_ID)
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        await db.save_settings(GUILD_ID, {"ignore_prefixes": "!", "follow_edits": False})
+        bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), tree=SimpleNamespace(add_command=lambda _: None))
+        counter = CT.Counter(bot)
+
+        def message(content, after=0):
+            return SimpleNamespace(
+                id=discord.utils.time_snowflake(when + timedelta(milliseconds=after)),
+                created_at=when,
+                guild=SimpleNamespace(id=GUILD_ID),
+                channel=SimpleNamespace(id=5),
+                content=content,
+                attachments=[],
+                stickers=[],
+                webhook_id=None,
+                is_system=lambda: False,
+                author=SimpleNamespace(id=7, bot=False, roles=[]),
+            )
+
+        def total(table, column="count"):
+            return conn.execute(f"SELECT COALESCE(SUM({column}), 0) FROM {table}").fetchone()[0]
+
+        with (
+            patch.object(CT, "place_of", lambda *a, **k: R.Place(5, frozenset({5}), "text", True, True)),
+            patch.object(CFG, "ACTIVITY_FLUSH_SECONDS", 0, create=True),
+        ):
+            await counter.on_message(message("stays bruh", after=1))
+            await counter.on_message(message(steps[0]))
+            for index, (old, new) in enumerate(zip(steps, steps[1:])):
+                if followed_later and index == len(steps) - 2:
+                    await db.save_settings(GUILD_ID, {"follow_edits": True})
+                await counter.on_message_edit(message(old), message(new))
+            await counter.on_message_delete(message(steps[-1]))
+        return (total("server"), total("message_user", "messages"), total("keyword_user")), len(counter.counted_as)
+
+    for what, steps in (
+        ("an ignored command edited into a message", ("!hi bruh all", "hi bruh all")),
+        ("a message edited into an ignored command", ("hi bruh all", "!hi bruh all")),
+        ("a message edited twice", ("one", "one two bruh", "bruh bruh bruh bruh")),
+    ):
+        for later in (False, True):
+            found = await left(*steps, followed_later=later)
+            check(
+                found == ((2, 1, 1), 0),
+                f"{what}, then deleted, leaves the member's other message{', also when edits are followed by the last one' if later else ''} ({found})",
+            )
+
+    with patch.object(CT, "MAX_COUNTED_AS", 3), patch.object(CT.Counter, "_stats", lambda *_: "stats"):
+        rules = SimpleNamespace(settings=SimpleNamespace(follow_edits=False))
+        counter = CT.Counter(SimpleNamespace(tree=SimpleNamespace(add_command=lambda _: None)))
+        with patch.object(counter, "_context", AsyncMock(return_value=(rules, None))):
+            for number in range(5):
+                texts = (SimpleNamespace(id=number, content=text, attachments=[], stickers=[]) for text in "ab")
+                await counter.on_message_edit(*texts)
+        check(list(counter.counted_as) == [2, 3, 4], f"only the newest are kept ({list(counter.counted_as)})")
+
+
 async def manager_rechecks():
     """Track a Word and the settings modals refuse someone without Manage Server, even once opened."""
     from cogs.utils import settings_pages as P
@@ -618,7 +996,7 @@ async def alert_cooldown():
     )
     guild = SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=999), get_channel_or_thread=lambda cid: channel)
     message = SimpleNamespace(
-        guild=guild, channel=channel, author=SimpleNamespace(mention="<@7>"), add_reaction=AsyncMock()
+        id=1, guild=guild, channel=channel, author=SimpleNamespace(mention="<@7>"), add_reaction=AsyncMock()
     )
     for _ in range(3):
         await alerts._alert(message, rule, 1)
@@ -681,6 +1059,7 @@ async def daily_floor_after_time_zone_change():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
+    counter.counted_as = {}
     sent = [0]
     now = datetime.now(UTC)
     minutes = now.hour * 60 + now.minute
@@ -759,8 +1138,10 @@ async def main():
     await message_stats(db)
     await concurrent_saves()
     await alert_totals()
+    await alert_bursts()
     await keyword_adds()
     await own_messages()
+    await bot_stats()
     await private_reasons()
     dates()
     await web_rechecks()
@@ -768,6 +1149,8 @@ async def main():
     await keyword_picker_pages()
     help_time_frames()
     await edits_and_deletes()
+    await prefix_edits()
+    await unfollowed_edits()
     await manager_rechecks()
     await alert_cooldown()
     await daily_pruning()

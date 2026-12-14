@@ -1,6 +1,6 @@
 """Entry point: `python main.py` sets up logging, builds the bot and loads every extension.
 
-The website in `web/` is one of the extensions and serves from the same process; it loads first, so /health answers while the start waits. The database then connects in `setup_hook`, before the bot receives any events, and a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
+The website in `web/` is one of the extensions and serves from the same process; it loads first, so /health answers while the start waits. The database then connects while the other extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
 """
 
 import os
@@ -60,6 +60,18 @@ DNS_CACHE_SECONDS = 300.0
 COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
 # The extensions loaded before the cogs: the ones at the repo root, `web` (the website) and the timing log lines in cogs/utils.
 CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands", "web", "cogs.utils.timing")
+# Unloaded after every other extension, so it still counts the commands that finish while the others stop, and its last hand-over joins the waiting counts after theirs (the voice time closed at unload goes in there too), all written as the database closes. discord.py would unload in load order, which puts analytics first.
+UNLOAD_LAST = ("cogs.analytics",)
+# How long shutdown waits for Discord to answer the gateway's close.
+GATEWAY_CLOSE_SECONDS = 1.0
+# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS twice) beside the gateway (GATEWAY_CLOSE_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the swear jar's last day counts (swear_jar.UNLOAD_SAVE_SECONDS), the last voice time and website answers (background.HAND_OVER_SECONDS each), the commit that was on its way when the database stopped answering (database.COMMIT_WAIT_SECONDS), the last write with its commit (database.SHUTDOWN_FLUSH_SECONDS and COMMIT_WAIT_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
+SHUTDOWN_BUDGET_SECONDS = 10.0
+
+
+def unload_order(loaded: tuple[str, ...]) -> list[str]:
+    """The loaded extensions in the order shutdown unloads them: the order they loaded, then UNLOAD_LAST."""
+    last = [name for name in UNLOAD_LAST if name in loaded]
+    return [name for name in loaded if name not in last] + last
 
 
 class MyBot(commands.Bot):
@@ -132,24 +144,21 @@ class MyBot(commands.Bot):
         )
 
     async def _connect_database(self) -> None:
-        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait."""
+        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait. `db.waiting_at_start`, which setup_hook sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
         backoff = resilience.Backoff()
         outage = resilience.tracker("database")
-        self.db.waiting_at_start = True
-        try:
-            while True:
-                try:
-                    await self.db.connect()
-                    self.blacklisted.update(await self.db.blacklisted_ids())
-                    break
-                except Exception as error:
-                    if not resilience.is_transient_error(error):
-                        raise
-                    outage.record_failure(error, "start-up")
-                if await resilience.sleep_or_stop(backoff.next_delay(), self.stopping):
-                    raise asyncio.CancelledError
-        finally:
-            self.db.waiting_at_start = False
+        while True:
+            try:
+                # The banned IDs come back with the schema check, in the same round trip.
+                self.blacklisted.update(await self.db.connect())
+                break
+            except Exception as error:
+                if not resilience.is_transient_error(error):
+                    raise
+                outage.record_failure(error, "start-up")
+            if await resilience.sleep_or_stop(backoff.next_delay(), self.stopping):
+                raise asyncio.CancelledError
+        self.db.waiting_at_start = False
         outage.record_recovery()
 
     async def setup_hook(self) -> None:
@@ -170,12 +179,38 @@ class MyBot(commands.Bot):
 
         asyncio.get_running_loop().set_exception_handler(handle_async_exception)
 
+        # Set before the website can take a request, so none of them connects the database itself or reads it before its tables and the blacklist are ready (`ensure_connected`); `_connect_database` clears it.
+        self.db.waiting_at_start = True
         # The website first, so /health answers (503, "starting") during a start that waits for the database or Discord.
         web_took = await self._load("web")
+        # The database connects while the extensions load: none of them reads it while loading (a loop that does waits for ready, and tests/wc_shutdown_check.py checks the ones that don't), and Discord sends no event before setup_hook returns, which waits for both.
+        connecting = asyncio.create_task(self._timed_connect())
+        try:
+            loading = time.monotonic()
+            await self._load_extensions()
+            extensions_took = web_took + time.monotonic() - loading
+            database_took = await connecting
+        except BaseException:
+            # A failed load or a stop (SIGTERM) ends the connect as well, and waits for it so its pool isn't left half open.
+            connecting.cancel()
+            await asyncio.gather(connecting, return_exceptions=True)
+            raise
+        log.info(
+            "Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s, at the same time)",
+            time.monotonic() - LAUNCHED,
+            database_took,
+            extensions_took,
+        )
+
+    async def _timed_connect(self) -> float:
+        """Connects the database (`_connect_database`) and returns how long it took."""
         began = time.monotonic()
         await self._connect_database()
-        connected = time.monotonic()
-        log.info("Start-up: the database connected and its tables were checked in %.1f s", connected - began)
+        took = time.monotonic() - began
+        log.info("Start-up: the database connected and its tables were checked in %.1f s", took)
+        return took
+
+    async def _load_extensions(self) -> None:
         if not self._installed:
             # Each install wraps the interaction parser, so startup, installed last, runs first: nobody gets through before the bot is ready, then banned users are turned away, then a press on a menu nobody listens for any more is answered as expired.
             expired.install(self)
@@ -188,39 +223,54 @@ class MyBot(commands.Bot):
         self.tree.allowed_contexts = discord.app_commands.AppCommandContext(
             guild=True, dm_channel=False, private_channel=False
         )
-        loading = time.monotonic()
         for extension in CORE_EXTENSIONS:
             await self._load(extension)
         # Every .py file in cogs/ (next to this file, whatever the working directory) is loaded as a cog, so a new cog only needs a `setup` function. Folders such as utils/ are skipped because only names ending in .py are loaded. The folder is listed in a worker thread, as every disk read is.
         for filename in sorted(await asyncio.to_thread(os.listdir, COGS_DIR)):
             if filename.endswith(".py"):
                 await self._load(f"cogs.{filename[:-3]}")
-        log.info(
-            "Start-up: setup finished %.1f s after launch (the database %.1f s, the extensions %.1f s)",
-            time.monotonic() - LAUNCHED,
-            connected - began,
-            web_took + time.monotonic() - loading,
-        )
 
     async def close(self) -> None:
         if self._shutting_down:
             await super().close()
             return
+        # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
         self._shutting_down = True
         began = time.monotonic()
-        # Stop the website first so incoming requests don't race cog unloads, then unload cogs in super().close(), and finally close the HTTP session and database pool together.
+        # The website and the gateway stop first, side by side, so no request races the unloads and Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
         try:
-            runner = getattr(self, "web_runner", None)
-            if runner is not None:
-                self.web_runner = None
+            await asyncio.gather(self._close_website(), self._close_gateway())
+            for name in unload_order(tuple(self.extensions)):
                 try:
-                    await runner.cleanup()
+                    await self.unload_extension(name)
                 except Exception:
-                    log.exception("Error closing web server")
+                    # discord.py logs a cog_unload that raises by itself; its own close() drops anything else unload_extension raises without a word.
+                    log.exception("Error unloading %s while shutting down", name)
+            # Closes the HTTP session; the extensions are already gone, and a cog added without one is removed here.
             await super().close()
         finally:
             await asyncio.gather(close_session(), self.db.close())
             log.info("Shut down cleanly in %.1f s", time.monotonic() - began)
+
+    async def _close_website(self) -> None:
+        runner = getattr(self, "web_runner", None)
+        if runner is None:
+            return
+        self.web_runner = None
+        try:
+            await runner.cleanup()
+        except Exception:
+            log.exception("Error closing web server")
+
+    async def _close_gateway(self) -> None:
+        """Ends the gateway session with code 1000 before the extensions unload. Safe only because close() runs from runtime.run_bot's `async with bot` once connect() has returned: while connect() runs, discord.py answers a close it didn't start by resuming the session (Botzilla's MyBot._close_gateway is the same)."""
+        ws = self.ws
+        if ws is None or not ws.open:
+            return
+        try:
+            await asyncio.wait_for(ws.close(code=1000), GATEWAY_CLOSE_SECONDS)
+        except Exception:
+            log.warning("Could not close the gateway connection cleanly", exc_info=True)
 
 
 bot = MyBot()

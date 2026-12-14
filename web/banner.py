@@ -23,7 +23,7 @@ from cogs.utils.server_banner import (
     status_text,
 )
 from web.core import redirect, render
-from web.dashboard import guild_context, manager_only, member_access, read_form
+from web.dashboard import guild_context, manager_only, member_access, read_form, whole_number
 
 log = logging.getLogger(__name__)
 routes = web.RouteTableDef()
@@ -115,12 +115,13 @@ async def banner_save(request: web.Request) -> web.Response:
     form, csrf_ok = await read_form(request)
     if not csrf_ok:
         return redirect(f"/dashboard/{guild.id}/banner?msg=expired_form")
-    refresh = form.get("refresh_minutes", "")
+    # Plain ASCII digits only (whole_number): a superscript digit passes str.isdigit() and a very long number is refused by int(), and either was a server error. BannerSettings clamps what is left.
+    refresh = whole_number(form.get("refresh_minutes"))
     settings = BannerSettings(
         *(name in form for name, _, _ in TOGGLES),
         text_metric=form.get("text_metric", ""),
         timeframe=form.get("timeframe", ""),
-        refresh_minutes=int(refresh) if refresh.isdigit() else BannerSettings().refresh_minutes,
+        refresh_minutes=refresh if refresh is not None else BannerSettings().refresh_minutes,
         accent=form.get("accent", ""),
         title=form.get("title", ""),
     )

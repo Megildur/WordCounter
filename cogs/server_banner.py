@@ -1,6 +1,6 @@
 """The server banner: a 960 x 540 picture of the server's top members and totals that WordCounter keeps as the server's Discord banner, where the server turns it on with /banner or on the dashboard.
 
-Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both and, without them, marks the banner paused and sends nothing; it starts again by itself once both are back. Every UPDATE_SECONDS the loop looks at each enabled banner whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off: a 5xx or a network error waits longer each time, from FIRST_BACKOFF up to MAX_BACKOFF, a 429 waits RATE_LIMITED_WAIT, and a 403 pauses it like a lost permission. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar.
+Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both and, without them, marks the banner paused and sends nothing; it starts again by itself once both are back. Every UPDATE_SECONDS the loop looks at each enabled banner whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off: a 5xx or a network error waits longer each time, from FIRST_BACKOFF up to MAX_BACKOFF, a 429 waits RATE_LIMITED_WAIT, and a 403 pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.utils import cards, lookup, resilience
+from cogs.utils import background, cards, lookup, resilience
 from cogs.utils.components import (
     BRAND_COLOR,
     AuthorOnlyView,
@@ -64,7 +64,7 @@ class ServerBanner(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._faces: OrderedDict[tuple[int, str], bytes | None] = OrderedDict()
-        # In memory only, by server: when the banner was last looked at, and a refusal's (wait until, refusals in a row).
+        # In memory only, by server: when the banner was last looked at (nothing after a refusal or an error, which its own wait times), and that wait (until when, how many in a row).
         self._tried: dict[int, float] = {}
         self._backoff: dict[int, tuple[float, int]] = {}
         self._busy: set[int] = set()
@@ -73,7 +73,7 @@ class ServerBanner(commands.Cog):
         self.updates.start()
 
     async def cog_unload(self) -> None:
-        self.updates.cancel()
+        await background.cancel_loop(self.updates)
 
     def forget(self, target_id: int) -> None:
         """Drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
@@ -159,12 +159,17 @@ class ServerBanner(commands.Cog):
         return await asyncio.to_thread(render, data, faces)
 
     def _wait(self, guild_id: int, now: float, seconds: float | None = None) -> None:
+        """Backs a server's banner off after a refusal or an error, for `seconds` or a wait that doubles each time. It is tried again once that has passed, not at its refresh time, which can be a day away."""
+        self._tried.pop(guild_id, None)
         _, refusals = self._backoff.get(guild_id, (0.0, 0))
         wait = seconds if seconds is not None else min(MAX_BACKOFF, FIRST_BACKOFF * 2**refusals)
         self._backoff[guild_id] = (now + wait, refusals + 1)
 
     async def update(self, guild: discord.Guild, row: Any) -> None:
         """Brings one enabled banner up to date: pauses it when the server can't have one, and sends a new picture when what it shows changed."""
+        if guild.me is None:
+            # A gap in the member cache, such as while a reconnect fills it: nothing says the permission was lost, so nothing is noted and the next pass looks again.
+            return
         now = time.time()
         self._tried[guild.id] = now
         reason = gate(guild)
@@ -195,14 +200,15 @@ class ServerBanner(commands.Cog):
                 "Discord couldn't be reached for a server banner (%s); trying again later", type(error).__name__
             )
             return
-        self._backoff.pop(guild.id, None)
         await self.bot.db.note_banner_upload(guild.id, fingerprint, now)
+        # Only once it is noted: a banner that went up but couldn't be noted is sent again, and that has to wait longer each time too.
+        self._backoff.pop(guild.id, None)
 
     def _due(self, row: Any, now: float) -> bool:
         until, _ = self._backoff.get(row.guild_id, (0.0, 0))
         if now < until:
             return False
-        # A banner not looked at since the start, or since its settings changed, is due at once.
+        # A banner not looked at since the start, since its settings changed or since a refusal or an error it has waited out is due at once.
         last = self._tried.get(row.guild_id)
         return last is None or now - last >= row.settings.refresh_minutes * 60
 
@@ -219,6 +225,12 @@ class ServerBanner(commands.Cog):
             self._busy.add(row.guild_id)
             try:
                 await self.update(guild, row)
+            except Exception as error:
+                # One server's trouble waits by itself and doesn't keep the banners after it from being looked at. An outage concerns them all, so it ends the pass and `keep_running` counts it.
+                self._wait(row.guild_id, now)
+                if resilience.is_transient_error(error):
+                    raise
+                log.exception("The banner of server %s couldn't be updated; trying again later", row.guild_id)
             finally:
                 self._busy.discard(row.guild_id)
 
@@ -267,6 +279,11 @@ class TitleModal(discord.ui.Modal, title="Banner title"):
         self.text.default = panel.settings.title
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        # The panel checks Manage Server when its button is pressed, and a modal can stay open long after that, so it is checked again when it is sent.
+        reason = manager_check_error(interaction)
+        if reason:
+            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
+            return
         await self.panel.save(interaction, replace(self.panel.settings, title=self.text.value or ""), "Title saved.")
 
 

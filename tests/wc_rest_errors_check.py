@@ -92,6 +92,7 @@ async def gates():
 async def stats_panel():
     resilience._trackers.clear()
     cog = P.StatsPanel.__new__(P.StatsPanel)
+    cog._backoff = {}
 
     async def edit(**kwargs):
         raise aiohttp.ServerDisconnectedError()
@@ -149,9 +150,9 @@ def widened():
         "cogs/utils/blacklist.py": 1,
         "cogs/utils/expired.py": 1,
         "cogs/utils/startup.py": 1,
-        "cogs/swear_jar.py": 2,
+        "cogs/swear_jar.py": 4,
         "cogs/stats_panel.py": 1,
-        "cogs/analyze_chat.py": 5,
+        "cogs/analyze_chat.py": 4,
     }
     wrong = {}
     for name, count in expected.items():

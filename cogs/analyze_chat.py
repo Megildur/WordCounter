@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from typing import (
     Any,
 )
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 import aiohttp
 import discord
 from discord import app_commands
@@ -75,7 +75,8 @@ CRAWL_GIVE_UP_SECONDS = 15 * 60.0
 STARTUP_RETRY_SECONDS = 5.0
 STARTUP_RETRY_MAX_SECONDS = 300.0
 CHECKPOINT_INTERVAL = 60.0
-UNLOAD_WAIT = 5.0
+# How long unloading waits for the analyses it cancelled to stop; part of main.py's shutdown budget. A crawl stops at its next await, and what it counted since its last checkpoint is read again when the run resumes.
+UNLOAD_WAIT = 1.0
 # Seconds between edits of the progress message.
 PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15
@@ -114,7 +115,7 @@ RUN_COMMAND = {
 
 
 class SearchUnavailable(Exception):
-    """Message search can't be used for this server: it was rejected, kept failing, or its index isn't ready. `run_member` then reads channel history instead."""
+    """Message search can't be used for this server: it was rejected, kept failing, its index isn't ready, or Discord kept failing to say which channel a message it found is in. `run_member` then reads channel history instead."""
 
     pass
 
@@ -141,6 +142,20 @@ def mention_list(channel_ids: Iterable[int]) -> str:
     if len(ids) > LIST_LIMIT:
         text += f" and {len(ids) - LIST_LIMIT} more"
     return text
+
+
+def member_deleted_view(who: str) -> discord.ui.LayoutView:
+    """The card for a member's analysis whose member had their stored data deleted meanwhile, shown in place of the summary."""
+    return create_v2_view(
+        "Analysis stopped",
+        f"{who}'s data was deleted while their messages were being counted, so nothing is saved for them.",
+        color=NEUTRAL_COLOR,
+    )
+
+
+def can_pass(error: Exception) -> bool:
+    """Whether a failed call to Discord can work later: a network error, a 429 or an error of Discord's own, as opposed to a refusal."""
+    return not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
 
 
 def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
@@ -318,7 +333,7 @@ class LiveCoverage:
 
 @dataclass
 class Progress:
-    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary."""
+    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones Discord wouldn't tell about where it found messages that weren't counted live."""
 
     started: float = field(default_factory=time.monotonic)
     note: str = ""
@@ -356,6 +371,10 @@ class ChannelScope:
         self.skip_age_restricted = skip_age_restricted
         self.thread_parents: dict[int, int] = {thread.id: thread.parent_id for thread in guild.threads}
         self._resolved: dict[int, int | None] = {}
+        # Channels a search found messages in that Discord wouldn't tell about, so no rule can be checked for them. Nothing in them is counted.
+        self.unknown: set[int] = set()
+        # Ordinary channels the cache doesn't hold, as Discord gave them: an id alone says nothing of a channel's category or kind.
+        self.fetched: dict[int, discord.abc.GuildChannel] = {}
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
         # Messages from this moment on are recent enough for the daily tables (database.DAILY_KEEP_DAYS), as the live counter keeps them.
@@ -367,9 +386,18 @@ class ChannelScope:
             return None
         return day_number(created_at, self.rules.settings.utc_offset)
 
-    def measure(self, content: str, files: int, stickers: int, channel_id: int, author: Author) -> MessageStats:
-        """What a past message counts for by the server's rules, as the live counter measures it. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
-        place = place_of(self.guild, channel_id, self.watched, self.ignored, self.thread_parents)
+    def measure(
+        self,
+        content: str,
+        files: int,
+        stickers: int,
+        channel: discord.abc.GuildChannel | discord.Thread | int,
+        author: Author,
+    ) -> MessageStats:
+        """What a past message counts for by the server's rules, as the live counter measures it. A thread the server's cache doesn't hold, such as an archived one, is given as the thread itself, or as its id once `thread_parents` has its parent: with neither it would count as an ordinary channel. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live."""
+        if isinstance(channel, int):
+            channel = self.fetched.get(channel, channel)
+        place = place_of(self.guild, channel, self.watched, self.ignored, self.thread_parents)
         place = Place(place.channel_id, place.related, place.kind, True, True)
         return self.rules.measure(content, files, stickers, place, author) or NOTHING
 
@@ -394,20 +422,43 @@ class ChannelScope:
             self.thread_parents,
         )
 
+    async def _look_up(self, channel_id: int) -> discord.abc.GuildChannel | discord.Thread | None:
+        """Asks Discord for a channel the cache doesn't hold. Returns None when it is gone, closed to the bot or of a kind discord.py doesn't know. An error that can pass is tried again as the search's own are, and one that doesn't pass raises SearchUnavailable: the member is analyzed only once, so leaving the messages out would lose them for good, while the channel history the run then reads needs no lookup and waits out a longer outage."""
+        failures = 0
+        while True:
+            try:
+                return await self.guild.fetch_channel(channel_id)
+            except discord.InvalidData:
+                return None
+            except DISCORD_REST_ERRORS as error:
+                if not can_pass(error):
+                    return None
+                failures += 1
+                if failures >= SEARCH_MAX_FAILURES:
+                    raise SearchUnavailable(f"channel {channel_id} couldn't be looked up: {error}") from error
+                await asyncio.sleep(min(60.0, 5.0 * 2**failures))
+
     async def resolve(self, channel_id: int) -> int | None:
-        """Returns the channel a search hit is credited to, or None when it isn't tracked. Answers are cached, since a search returns many hits from the same channel."""
+        """Returns the channel a search hit is credited to, or None when it isn't tracked or can't be known (it is in `unknown` then). Answers are cached, since a search returns many hits from the same channel. Raises SearchUnavailable when Discord keeps failing to say what the channel is."""
         if channel_id in self._resolved:
             return self._resolved[channel_id]
+        known = True
         # A hit can come from a thread the bot hasn't cached, such as an archived one, so look it up once to learn its parent.
         if channel_id not in self.thread_parents and self.guild.get_channel_or_thread(channel_id) is None:
-            try:
-                channel = await self.guild.fetch_channel(channel_id)
-            except DISCORD_REST_ERRORS:
-                channel = None
+            channel = await self._look_up(channel_id)
             if isinstance(channel, discord.Thread):
                 self.thread_parents[channel_id] = channel.parent_id
+            elif channel is not None:
+                self.fetched[channel_id] = channel
+            known = channel is not None
+        parent_id = self.thread_parents.get(channel_id)
+        if not known or (parent_id is not None and self.guild.get_channel(parent_id) is None):
+            # Counted by its bare id it would pass for an ordinary channel, past the thread and forum settings and past an ignored parent or category.
+            self.unknown.add(channel_id)
+            self._resolved[channel_id] = None
+            return None
         tracked, effective_id = check_channel_with_config(
-            self.guild, channel_id, self.watched, self.ignored, self.thread_parents
+            self.guild, self.fetched.get(channel_id, channel_id), self.watched, self.ignored, self.thread_parents
         )
         self._resolved[channel_id] = effective_id if tracked else None
         return self._resolved[channel_id]
@@ -548,6 +599,10 @@ class CrawlRun:
 
     def live_totals(self) -> Tally:
         return combine([self.totals, *self.tallies.values()])
+
+    def kept_authors(self) -> set[int]:
+        """The members this run counts whose stored data wasn't deleted while it was going."""
+        return self.authors - self.forgotten
 
     def credited_count(self) -> int:
         return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.has_counts})
@@ -915,11 +970,17 @@ class AnalyzeChat(commands.Cog):
     async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
         """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
-        if not guild.chunked:
-            try:
-                await guild.chunk()
-            except (TimeoutError, discord.ClientException) as error:
-                log.warning("Could not load the member list for guild %s: %s", guild.id, error)
+        for _ in range(2):
+            if not guild.chunked:
+                try:
+                    await guild.chunk()
+                except (TimeoutError, discord.ClientException) as error:
+                    log.warning("Could not load the member list for guild %s: %s", guild.id, error)
+            current = self.bot.get_guild(guild.id)
+            if current is None or current is guild:
+                break
+            # A new gateway session replaced the server, and a list that was still coming stopped there. Members missing from it would be left out of the analysis without a word, so the new one is asked, once.
+            guild = current
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
         humans = [member for member in guild.members if not member.bot and member.id not in self.bot.blacklisted]
         pending = [member for member in humans if member.id not in analyzed]
@@ -1059,14 +1120,22 @@ class AnalyzeChat(commands.Cog):
             new += 1
             if payload.get("type", 0) not in COUNTED_MESSAGE_TYPES:
                 continue
-            channel_id = await scope.resolve(int(payload["channel_id"]))
+            found_in = int(payload["channel_id"])
+            channel_id = await scope.resolve(found_in)
+            # A message the live counter already counted isn't missing, so it doesn't list its thread.
+            if (
+                found_in in scope.unknown
+                and found_in not in progress.unreadable
+                and coverage.counts(author_id, found_in, message_id)
+            ):
+                progress.unreadable.append(found_in)
             if channel_id is None or not coverage.counts(author_id, channel_id, message_id):
                 continue
             files = len(payload.get("attachments") or [])
             stickers = len(payload.get("sticker_items") or payload.get("stickers") or [])
             member = guild.get_member(author_id)
             author = author_of(member) if member is not None else Author(author_id)
-            stats = scope.measure(payload.get("content") or "", files, stickers, int(payload["channel_id"]), author)
+            stats = scope.measure(payload.get("content") or "", files, stickers, found_in, author)
             sent = discord.utils.snowflake_time(message_id)
             tally.add(channel_id, sent, stats, scope.day_of(sent))
         progress.found = len(seen)
@@ -1112,7 +1181,7 @@ class AnalyzeChat(commands.Cog):
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
     ) -> list[HistoryChannel]:
-        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`."""
+        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
         me = guild.me
         if me is None:
             return []
@@ -1131,10 +1200,33 @@ class AnalyzeChat(commands.Cog):
 
         # The cache only has threads the bot has seen, so ask Discord for the active ones too. Archived threads are listed per channel below.
         threads: dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
-        try:
+        # One clock for all the listings, started again by each that works, so an outage is waited out once and not once per channel.
+        working_at = time.monotonic()
+
+        async def listed(read: Callable[[], Awaitable[None]], where: str) -> bool:
+            """Runs one listing, tried again as a channel's read is while the error can pass. Returns False when Discord kept failing; a listing it refuses is only logged."""
+            nonlocal working_at
+            wait = CRAWL_RETRY_SECONDS
+            while True:
+                try:
+                    await read()
+                except DISCORD_REST_ERRORS as error:
+                    log.warning("Could not list %s: %s", where, error)
+                    if not can_pass(error):
+                        return True
+                    if time.monotonic() - working_at >= CRAWL_GIVE_UP_SECONDS:
+                        return False
+                    await asyncio.sleep(wait)
+                    wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
+                else:
+                    working_at = time.monotonic()
+                    return True
+
+        async def active() -> None:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
-        except DISCORD_REST_ERRORS as error:
-            log.warning("Could not list active threads in guild %s: %s", guild.id, error)
+
+        if not await listed(active, f"active threads in guild {guild.id}"):
+            progress.failed.extend(parent.id for parent in parents)
 
         for parent in parents:
             listings: list[dict[str, bool]] = [{}]
@@ -1142,11 +1234,13 @@ class AnalyzeChat(commands.Cog):
                 # Private archived threads are only all listed with Manage Threads. Without it Discord lists the ones the bot has joined.
                 listings.append({"private": True, "joined": not parent.permissions_for(me).manage_threads})
             for options in listings:
-                try:
+
+                async def archived(parent=parent, options=options) -> None:
                     async for thread in parent.archived_threads(limit=None, **options):
                         threads[thread.id] = thread
-                except DISCORD_REST_ERRORS as error:
-                    log.warning("Could not list archived threads in channel %s: %s", parent.id, error)
+
+                if not await listed(archived, f"archived threads in channel {parent.id}"):
+                    progress.failed.append(parent.id)
 
         targets.extend(thread for thread in threads.values() if scope.check(thread)[0] and can_read(thread, me))
         return targets
@@ -1201,7 +1295,7 @@ class AnalyzeChat(commands.Cog):
                                 message.content,
                                 len(message.attachments),
                                 len(message.stickers),
-                                message.channel.id,
+                                channel,
                                 author_of(message.author, message.webhook_id is not None),
                             )
                             run.tally(author_id).add(
@@ -1220,10 +1314,11 @@ class AnalyzeChat(commands.Cog):
                             # Messages were read before this failure, so the clock and the wait start again.
                             failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
                         failing_since = now if failing_since is None else failing_since
-                        transient = (
-                            not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
-                        )
-                        if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if transient else attempt >= CRAWL_ATTEMPTS:
+                        if (
+                            (now - failing_since >= CRAWL_GIVE_UP_SECONDS)
+                            if can_pass(error)
+                            else attempt >= CRAWL_ATTEMPTS
+                        ):
                             log.warning(
                                 "Reading channel %s failed; giving up on it after %.0f s (%s)",
                                 channel.id,
@@ -1415,11 +1510,18 @@ class AnalyzeChat(commands.Cog):
             fields.append(
                 ("Read", f"{progress.read:,} messages across {progress.channels_total:,} channels and threads")
             )
-        if progress.unreadable:
+        if progress.unreadable and progress.used_history:
             fields.append(
                 (
                     "Couldn't read",
                     f"{mention_list(progress.unreadable)}\n-# The bot needs View Channel and Read Message History there, plus Connect for voice channels.",
+                )
+            )
+        elif progress.unreadable:
+            fields.append(
+                (
+                    "Not counted",
+                    f"{mention_list(progress.unreadable)}\n-# These were deleted or are closed to the bot, so the server's thread, forum and ignore settings can't be checked for them.",
                 )
             )
         if progress.failed:
@@ -1463,6 +1565,12 @@ class AnalyzeChat(commands.Cog):
                 scope, keywords = await self._load_scope(guild)
                 coverage = await self._coverage(guild.id, record["cutoff"])
             run = CrawlRun(guild.id, record, coverage, self.forgotten)
+            # A deletion takes the member out of the saved run too, so a run resumed after one has nobody left in it.
+            who = f"<@{next(iter(run.authors))}>" if run.authors else "This member"
+            if run.kind == "member" and not run.kept_authors():
+                await self.bot.db.finish_analysis_run(guild.id, {}, ())
+                await status.show(member_deleted_view(who))
+                return
             if run.counts_swears:
                 run.matcher = await self._load_jar_matcher(guild.id)
             # The clock starts where the run first began, so a resumed run shows its full running time.
@@ -1525,10 +1633,15 @@ class AnalyzeChat(commands.Cog):
                 progress.channels_total,
                 format_duration(progress.elapsed),
             )
+            if run.kind == "member" and not run.kept_authors():
+                # Their data was deleted during the read, and the final write left them out.
+                await status.show(member_deleted_view(who))
+                return
             swears = (run.swear_total, len(run.swear_members)) if run.counts_swears else None
+            credited = len(run.credited - self.forgotten)
             await status.show(
                 self._summary_view(
-                    guild, run.kind, run.authors, run.totals, len(run.credited), keywords, progress, swears
+                    guild, run.kind, run.kept_authors(), run.totals, credited, keywords, progress, swears
                 )
             )
         except AnalysisCancelled:
@@ -1598,11 +1711,7 @@ class AnalyzeChat(commands.Cog):
                     await self._search_member(guild, target.id, coverage, tally, scope, keywords, progress)
             except AnalysisCancelled:
                 if target.id in self.forgotten and not self._guild_blocked(guild.id):
-                    await status.show(
-                        error_view(
-                            f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."
-                        )
-                    )
+                    await status.show(member_deleted_view(target.mention))
                 else:
                     await status.show(
                         create_v2_view(
@@ -1622,18 +1731,18 @@ class AnalyzeChat(commands.Cog):
                         )
                     )
                     return
-                log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
-                # Saving a run first lets the history crawl checkpoint and resume like a server run.
-                await self.bot.db.start_analysis_run(guild.id, "member", coverage.scan_before, *status.ids, members)
-                await self._run_crawl(guild, status)
-                return
+                if target.id not in self.forgotten:
+                    log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
+                    # Saving a run first lets the history crawl checkpoint and resume like a server run.
+                    await self.bot.db.start_analysis_run(guild.id, "member", coverage.scan_before, *status.ids, members)
+                    if target.id not in self.forgotten:
+                        await self._run_crawl(guild, status)
+                        return
+                    # Their data was deleted while the run was being saved, so the run goes too: resumed after a restart, which knows nothing of the deletion, it would count them again.
+                    await self.bot.db.finish_analysis_run(guild.id, {}, ())
 
             if target.id in self.forgotten or self._guild_blocked(guild.id):
-                await status.show(
-                    error_view(
-                        f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."
-                    )
-                )
+                await status.show(member_deleted_view(target.mention))
                 return
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
@@ -1650,6 +1759,10 @@ class AnalyzeChat(commands.Cog):
                         color=NEUTRAL_COLOR,
                     )
                 )
+                return
+            if target.id in self.forgotten:
+                # Deleted while the write waited for the database, which left them out.
+                await status.show(member_deleted_view(target.mention))
                 return
             saved = True
             await status.show(
@@ -1785,7 +1898,7 @@ class AnalyzeChat(commands.Cog):
         name="single_user",
         description="Count one member's past messages",
         extras={
-            "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server, it reads channel history instead. Messages already counted live are skipped and gaps when tracking was off are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
+            "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server or Discord keeps failing to answer, it reads channel history instead. A thread that was deleted or is closed to the bot isn't counted and is listed at the end. Messages already counted live are skipped and gaps when tracking was off are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
             "user_perms": ("Manage Server"),
             "bot_perms": ("Read Message History in the channels it counts"),
         },

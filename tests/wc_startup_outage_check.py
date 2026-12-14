@@ -1,6 +1,6 @@
 """Checks how WordCounter starts while the host has no internet or the database is down (main.py).
 
-The website loads before the database, so /health answers 503 during the wait. The database and the blacklist are tried again with a growing, capped wait for as long as the server can't be reached, as one warning and one line when it's over; a refused login, a missing database, a TLS setting the server doesn't meet and a bug end the start at once; the stop event (SIGTERM or SIGINT) ends the wait at once. A website request during the wait fails at once instead of waiting with it. setup_hook is safe to run again after a retried login: loaded extensions are skipped and the interaction parser is wrapped once. A gateway session that starts or resumes ends a Discord or network outage.
+The website loads before the database, so /health answers 503 during the wait, and the database then connects while the other extensions load; a failed load or a stop ends the connect too and waits for it. The database and the blacklist are tried again with a growing, capped wait for as long as the server can't be reached, as one warning and one line when it's over; a refused login, a missing database, a TLS setting the server doesn't meet and a bug end the start at once; the stop event (SIGTERM or SIGINT) ends the wait at once. From before the website loads until the tables are ready and the banned IDs are loaded, a website request fails at once instead of waiting, setting the database up a second time or being answered without the blacklist. setup_hook is safe to run again after a retried login: loaded extensions are skipped and the interaction parser is wrapped once. A gateway session that starts or resumes ends a Discord or network outage.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_startup_outage_check.py
@@ -14,10 +14,13 @@ import time
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 from asyncmy import errors as mysql_errors  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs.utils import config, resilience  # noqa: E402
+from cogs.utils import database as database_module  # noqa: E402
 
 # main.py sets up logging when it is imported; the daily log file is swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
@@ -55,8 +58,7 @@ class FakeDb:
         if self.failures:
             raise self.failures.pop(0)
         self.pool = object()
-
-    async def blacklisted_ids(self):
+        # The real connect returns the banned IDs it read with the schema check.
         return {42}
 
     async def close(self):
@@ -66,6 +68,8 @@ class FakeDb:
 def bot_with(db):
     bot = main.MyBot()
     bot.db = db
+    # As setup_hook leaves it before the website loads.
+    db.waiting_at_start = True
     return bot
 
 
@@ -132,8 +136,8 @@ async def database_wait():
                 except Exception as caught:
                     raised = caught
             check(
-                raised is error and db.connects == 1 and not waits and db.waiting_at_start is False,
-                f"{what} ends the start at once",
+                raised is error and db.connects == 1 and not waits and db.waiting_at_start is True,
+                f"{what} ends the start at once, and the database still turns requests away",
             )
     finally:
         resilience.log.removeHandler(tracked)
@@ -153,7 +157,7 @@ async def database_wait():
     except TimeoutError:
         outcome = "still waiting"
     check(
-        outcome == "cancelled" and time.monotonic() - began < 1.0 and db.waiting_at_start is False,
+        outcome == "cancelled" and time.monotonic() - began < 1.0 and db.waiting_at_start is True,
         f"the stop event ends the wait at once and the start doesn't go on ({outcome}, {time.monotonic() - began:.2f} s)",
     )
 
@@ -173,6 +177,119 @@ async def website_during_wait():
     )
 
 
+async def request(db):
+    """What a website request gets from the real ensure_connected, which every public method calls first."""
+    try:
+        await db.ensure_connected()
+        return "let in"
+    except ConnectionError:
+        return "refused"
+
+
+async def set_up_before_requests():
+    """The pool opens before the tables are checked and the banned IDs read. No request may get in between, or it would set the database up a second time, read tables that aren't there yet, or be answered before anyone knows who is banned."""
+    resilience._trackers.clear()
+    bot = main.MyBot()
+    db = bot.db
+    loaded = bot._BotBase__extensions
+    seen = {}
+    pools, checks = [], []
+    in_schema, go_on = asyncio.Event(), asyncio.Event()
+
+    async def create_pool():
+        pools.append(object())
+        return pools[-1]
+
+    async def create_tables():
+        checks.append(1)
+        if len(checks) == 1:
+            # The server goes away between the pool opening and the tables being checked, so the pool stays open while the start waits to try again.
+            raise mysql_errors.OperationalError(2013, "Lost connection")
+        in_schema.set()
+        await go_on.wait()
+        return True, {42}
+
+    async def load_extension(name):
+        if name == "web":
+            # The website takes requests from here on, before the connect has begun.
+            seen["website up"] = (await request(db), len(pools))
+        loaded[name] = object()
+
+    async def wait_to_retry(delay, stop=None):
+        seen["between tries"] = (await request(db), db.pool is not None)
+        return False
+
+    async def keep_warm(pool, on_answer=None):
+        return None
+
+    with (
+        mock.patch.object(database_module, "create_pool", create_pool),
+        mock.patch.object(database_module, "keep_warm", keep_warm),
+        mock.patch.object(db, "create_tables", create_tables),
+        mock.patch.object(main.resilience, "sleep_or_stop", wait_to_retry),
+        mock.patch.object(bot, "load_extension", load_extension),
+        mock.patch.object(main.expired, "install", lambda b: None),
+        mock.patch.object(main.blacklist, "install", lambda b: None),
+        mock.patch.object(main.startup, "install", lambda b: None),
+    ):
+        starting = asyncio.ensure_future(bot.setup_hook())
+        await asyncio.wait_for(in_schema.wait(), 5)
+        answers = [await request(db) for _ in range(3)]
+        seen["checking the tables"] = (set(answers), db.pool is not None, bot.blacklisted)
+        go_on.set()
+        await asyncio.wait_for(starting, 5)
+        seen["started"] = (await request(db), bot.blacklisted)
+    check(
+        seen.get("website up") == ("refused", 0),
+        f"a request that comes before the connect has begun is refused and opens no pool ({seen.get('website up')})",
+    )
+    check(
+        seen.get("between tries") == ("refused", True),
+        f"so is one between two tries, with the pool already open ({seen.get('between tries')})",
+    )
+    check(
+        seen["checking the tables"][:2] == ({"refused"}, True),
+        f"and one while the tables are checked, before the blacklist is known ({seen['checking the tables'][:2]})",
+    )
+    check(
+        seen["started"] == ("let in", {42}) and len(pools) == 1 and len(checks) == 2,
+        f"requests are let in once the banned IDs are loaded, and only the start-up set the database up ({seen['started']}, {len(pools)} pool, {len(checks)} tries)",
+    )
+
+
+async def new_database():
+    """On a new database the banned IDs are read after the tables are made, while requests are still refused."""
+    resilience._trackers.clear()
+    db, conn = make_db()
+    conn.execute("INSERT INTO blacklist (target_id, kind, reason, added_by, added_at) VALUES (77, 'user', '', 1, 0)")
+    bot = bot_with(db)
+    waits = []
+
+    async def connect_pool():
+        return None
+
+    async def create_tables():
+        return None
+
+    async def no_wait(delay, stop=None):
+        waits.append(delay)
+        return len(waits) > 3
+
+    with (
+        mock.patch.object(db, "connect_pool", connect_pool),
+        mock.patch.object(db, "create_tables", create_tables),
+        mock.patch.object(main.resilience, "sleep_or_stop", no_wait),
+    ):
+        try:
+            await bot._connect_database()
+        except asyncio.CancelledError:
+            pass
+    check(
+        bot.blacklisted == {77} and not waits and db.waiting_at_start is False,
+        f"a new database starts at the first try, with its banned IDs ({bot.blacklisted}, {len(waits)} waits)",
+    )
+
+
 async def setup_order():
     order = []
     installs = []
@@ -184,6 +301,8 @@ async def setup_order():
         loaded[name] = object()
 
     async def connect():
+        order.append("database-start")
+        await asyncio.sleep(0.05)
         order.append("database")
 
     with (
@@ -197,7 +316,13 @@ async def setup_order():
         first = list(order)
         order.clear()
         await bot.setup_hook()
-    check(first[:2] == ["web", "database"], f"the website loads before the database connects ({first[:3]})")
+    cogs_loaded = [i for i, name in enumerate(first) if name.startswith("cogs.") and name != "cogs.utils.timing"]
+    check(
+        first[0] == "web"
+        and "database-start" in first
+        and first.index("database-start") < cogs_loaded[-1] < first.index("database"),
+        f"the website loads first, then the database connects while the cogs load, and setup_hook waits for it ({first[:2]}, connect at {first.index('database-start')}, last cog at {cogs_loaded[-1]}, connected at {first.index('database')})",
+    )
     check(
         first.count("web") == 1
         and set(main.CORE_EXTENSIONS) <= set(first)
@@ -205,13 +330,55 @@ async def setup_order():
         "then every core extension and cog loads once",
     )
     check(
-        order == ["database"] and installs == ["expired", "blacklist", "startup"],
+        order == ["database-start", "database"] and installs == ["expired", "blacklist", "startup"],
         f"setup_hook run again after a retried login loads nothing twice and wraps the parser once ({order}, {installs})",
     )
     root_filters = [type(f).__name__ for handler in logging.getLogger().handlers for f in handler.filters]
     check(
         root_filters.count("OutageLogFilter") == 1,
         f"the outage filter is on the root log handler once ({root_filters})",
+    )
+
+
+async def failed_load_stops_connect():
+    bot = main.MyBot()
+    loaded = bot._BotBase__extensions
+    state = {"cancelled": False, "ended": False}
+
+    async def load_extension(name):
+        # A cog, which loads after the folder is listed in a thread, so the connect is under way by then.
+        if name == "cogs.voice":
+            await asyncio.sleep(0)
+            raise RuntimeError("a broken extension")
+        loaded[name] = object()
+
+    async def connect():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            state["cancelled"] = True
+            raise
+        finally:
+            state["ended"] = True
+
+    with (
+        mock.patch.object(bot, "load_extension", load_extension),
+        mock.patch.object(bot, "_connect_database", connect),
+        mock.patch.object(main.expired, "install", lambda b: None),
+        mock.patch.object(main.blacklist, "install", lambda b: None),
+        mock.patch.object(main.startup, "install", lambda b: None),
+    ):
+        began = time.monotonic()
+        try:
+            await asyncio.wait_for(bot.setup_hook(), 5)
+            raised = None
+        except Exception as error:
+            raised = error
+    check(
+        isinstance(raised, RuntimeError)
+        and state == {"cancelled": True, "ended": True}
+        and time.monotonic() - began < 1,
+        f"an extension that fails to load ends the start, and the database connect is cancelled and waited for ({type(raised).__name__}, {state})",
     )
 
 
@@ -234,7 +401,10 @@ async def recovery_events():
 async def run():
     await database_wait()
     await website_during_wait()
+    await set_up_before_requests()
+    await new_database()
     await setup_order()
+    await failed_load_stops_connect()
     await recovery_events()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

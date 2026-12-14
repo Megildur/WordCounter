@@ -13,7 +13,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -74,7 +74,7 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import cards, resilience
+from cogs.utils import background, cards, resilience
 from cogs.utils.menus import SectionMenu
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, TRACKABLE_CHANNEL_TYPES, analysis_state, parse_keywords
 from cogs.utils.swear_filter import (
@@ -100,6 +100,8 @@ NOTICE_SECONDS = 5
 STATE_TTL = 300.0
 # How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database's flush lock leaves the ID out.
 FORGET_SECONDS = 60.0
+# How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a few round trips (it writes the waiting counts first, then its own), so a database that stopped answering reaches it, and so can a very slow one or a long queue of waiting counts after an outage. The day counts are then lost and the log says how many; the waiting counts go back for the database's last write.
+UNLOAD_SAVE_SECONDS = 1.5
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0
 # The most (server, member, day) message counts kept in memory while they can't be saved (the database is down). Past it the oldest day's counts are dropped first, with a warning, so a long outage can't take the bot's memory.
@@ -1037,6 +1039,8 @@ class SwearJar(commands.Cog):
         # When the daily pass last finished (time.monotonic()); -inf, so the first upkeep runs it.
         self.last_daily = float("-inf")
         self._pruned_day = 0
+        # Servers an earlier daily pass ended at (the keys, the latest at the end), which the next one takes last.
+        self._daily_last: dict[int, None] = {}
         # The Swear Jar message menu is added to the command tree here and removed again in cog_unload.
         self.fine_menu = app_commands.ContextMenu(
             name="Swear Jar",
@@ -1051,16 +1055,18 @@ class SwearJar(commands.Cog):
         self.upkeep.start()
 
     async def cog_unload(self) -> None:
-        loop_task = self.upkeep.get_task()
-        self.upkeep.cancel()
-        if loop_task is not None:
-            # Waited for: a flush that is cancelled in the middle of its write puts its counts back, and that has to happen before the last flush below takes them.
-            await asyncio.gather(loop_task, return_exceptions=True)
+        # Waited for: a flush that is cancelled in the middle of its write puts its counts back, and that has to happen before the last flush below takes them.
+        await background.cancel_loop(self.upkeep)
         self.bot.tree.remove_command(self.fine_menu.name, type=self.fine_menu.type)
         try:
-            await self._flush_days()
-        except Exception:
-            log.exception("Could not flush swear jar day counts on unload")
+            await asyncio.wait_for(self._flush_days(), UNLOAD_SAVE_SECONDS)
+        except Exception as error:
+            log.error(
+                "The swear jar's last day counts (%s) couldn't be saved on unload and may be lost: %s",
+                f"{len(self.day_counts):,}",
+                f"not done in {UNLOAD_SAVE_SECONDS:.1f} s" if isinstance(error, TimeoutError) else type(error).__name__,
+                exc_info=None if isinstance(error, TimeoutError) else error,
+            )
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
@@ -1306,11 +1312,11 @@ class SwearJar(commands.Cog):
             return
         for member in add:
             if role not in member.roles:
-                with contextlib.suppress(discord.HTTPException):
+                with contextlib.suppress(DISCORD_REST_ERRORS):
                     await member.add_roles(role, reason="Swear jar")
         for member in remove:
             if role in member.roles:
-                with contextlib.suppress(discord.HTTPException):
+                with contextlib.suppress(DISCORD_REST_ERRORS):
                     await member.remove_roles(role, reason="Swear jar")
 
     async def _announce_goal(self, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any]) -> None:
@@ -1397,7 +1403,7 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned at the end however the servers went.
+        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned all the same. An outage concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
         """
         db = self.bot.db
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
@@ -1406,17 +1412,30 @@ class SwearJar(commands.Cog):
         guild_ids = (
             await db.jar_due_guilds(today, week) if hasattr(db, "jar_due_guilds") else await db.jar_enabled_guilds()
         )
+        last = [guild_id for guild_id in self._daily_last if guild_id in guild_ids]
+        self._daily_last = dict.fromkeys(last)
+        await self._run_daily_each([guild_id for guild_id in guild_ids if guild_id not in last], today, week)
+        if self._pruned_day != today:
+            await db.jar_prune_fines()
+            self._pruned_day = today
+        await self._run_daily_each(last, today, week)
+
+    async def _run_daily_each(self, guild_ids: Iterable[int], today: int, week: int) -> None:
+        """`run_daily` for these servers, one after another. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
         for guild_id in guild_ids:
             guild = self.bot.get_guild(guild_id)
             if guild is None:
                 continue
             try:
                 await self._run_daily_for(guild, today, week)
-            except Exception:
+            except Exception as error:
+                if resilience.is_transient_error(error):
+                    # At the end, also when it was there already, so the servers kept here don't hold each other up either.
+                    self._daily_last.pop(guild_id, None)
+                    self._daily_last[guild_id] = None
+                    raise
                 log.exception("Swear jar daily pass failed in guild %s", guild_id)
-        if self._pruned_day != today:
-            await db.jar_prune_fines()
-            self._pruned_day = today
+            self._daily_last.pop(guild_id, None)
 
     async def _run_daily_for(self, guild: discord.Guild, today: int, week: int) -> None:
         """One server's part of `run_daily`: its finished days, then the Potty Mouth role."""

@@ -429,12 +429,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
             if self.selected_reset_user_id is not None:
                 question = (
                     f"**Re-analyze <@{self.selected_reset_user_id}> from scratch?**\n"
-                    "Their counts are cleared now (their voice time stays, since messages can't rebuild it). The next `/analyze_chat single_user` rebuilds their full history, so nothing is counted twice."
+                    "Their counts are cleared now (their voice time stays, since messages can't rebuild it), and the website's busiest hours lose the days they wrote in. The next `/analyze_chat single_user` rebuilds their full history, so nothing is counted twice."
                 )
             else:
                 question = (
                     "**Re-analyze everyone from scratch?**\n"
-                    "Every member's counts are cleared now (settings, keywords and voice time stay). The next `/analyze_chat whole_server` rebuilds the full history, so nothing is counted twice."
+                    "Every member's counts are cleared now (settings, keywords and voice time stay), and the website's busiest hours start again from new messages. The next `/analyze_chat whole_server` rebuilds the full history, so nothing is counted twice."
                 )
             self._confirmation(
                 container, question, "Clear and allow re-analysis", discord.ButtonStyle.danger, self._execute_reanalysis

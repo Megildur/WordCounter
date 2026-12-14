@@ -182,6 +182,7 @@ def fake_guild(channels, afk=None):
 async def cog_checks():
     db = FakeDb(rules())
     bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=[], get_cog=lambda name: None)
+    bot.get_guild = lambda guild_id: next((g for g in bot.guilds if g.id == guild_id), None)
     cog = V.VoiceTime(bot)
     ann, bob, robo = fake_member(100), fake_member(101), fake_member(9, bot=True)
     guild = fake_guild({10: [ann, bob, robo]})
@@ -258,8 +259,125 @@ async def cog_checks():
         await cog.checkpoint.coro(cog)
         check(
             len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 600,
-            "an unavailable server's stretches close at the next checkpoint, and nothing more is credited while it's away",
+            "a server found unavailable at a checkpoint has its stretches closed, and nothing more is credited while it's away",
         )
+
+        # The gateway was down and a new session began. Each way a server can be out of sight by then, with two people who were in voice before.
+        async def in_voice():
+            """Starts over with both members in voice in server 1, and returns a moment later."""
+            guild.unavailable = False
+            bot.guilds = [guild]
+            await cog.on_guild_available(guild)
+            db.queued.clear()
+            clock[0] += 60
+
+        async def later():
+            """What two more checkpoints, ten minutes apart, credit."""
+            before = sum(q[4] for q in db.queued)
+            for _ in range(2):
+                clock[0] += 600
+                await cog.checkpoint.coro(cog)
+            return sum(q[4] for q in db.queued) - before
+
+        for what, event in (("the new session", cog.on_ready), ("a checkpoint", lambda: cog.checkpoint.coro(cog))):
+            await in_voice()
+            bot.guilds = []
+            await event()
+            check(
+                len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120 and 1 not in cog._offsets,
+                f"{what} closes the stretches of a server WordCounter is no longer in and saves the time up to then ({len(cog.ledger)} open)",
+            )
+            extra = await later()
+            check(extra == 0, f"and nobody there is credited again ({extra} s more)")
+        await in_voice()
+        guild.unavailable = True
+        await cog.on_ready()
+        check(
+            len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120,
+            f"the new session closes the stretches of a server in an outage ({len(cog.ledger)} open)",
+        )
+        check(await later() == 0, "and nobody there is credited until it is back")
+        await in_voice()
+        check(set(cog.ledger.open_in(1)) == {100, 101}, "when it is back, both count again")
+        guild.unavailable = True
+        await cog.on_guild_unavailable(guild)
+        check(
+            len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120,
+            "a server that goes into an outage while connected has its stretches closed at once",
+        )
+        check(await later() == 0, "and nobody there is credited until it is back")
+
+        # While the closed time is being written, the server comes back and its members start again.
+        await in_voice()
+        bot.guilds = []
+        saving = cog._save
+
+        async def slow_save(credits):
+            if credits and not bot.guilds:
+                bot.guilds = [guild]
+                await cog.settle(guild)
+            await saving(credits)
+
+        cog._save = slow_save
+        await cog.on_ready()
+        cog._save = saving
+        check(
+            set(cog.ledger.open_in(1)) == {100, 101},
+            f"a server that comes back while its old time is saved keeps the stretches it started again ({cog.ledger.open_in(1)})",
+        )
+
+        # A settle is still reading the server's rules when the server goes out of sight. It saw the members in voice before that, and must not start them again.
+        reading = db.get_guild_tracking_config
+
+        async def removed():
+            bot.guilds = []
+            await cog.on_guild_remove(guild)
+
+        async def outage():
+            guild.unavailable = True
+            await cog.on_guild_unavailable(guild)
+
+        async def new_session_without_it():
+            bot.guilds = []
+            await cog.on_ready()
+
+        async def new_session_with_it():
+            # The same server in a new object, where everyone has left voice meanwhile.
+            bot.guilds = [fake_guild({10: []})]
+            await cog.on_ready()
+
+        for what, event in (
+            ("removes WordCounter", removed),
+            ("goes into an outage", outage),
+            ("is missing from a new session", new_session_without_it),
+            ("is replaced by a new session", new_session_with_it),
+        ):
+            for rules_fail in (False, True):
+                await in_voice()
+                asked, go_on = asyncio.Event(), asyncio.Event()
+
+                async def slow_rules(guild_id, asked=asked, go_on=go_on, rules_fail=rules_fail):
+                    if not asked.is_set():
+                        asked.set()
+                        await go_on.wait()
+                        if rules_fail:
+                            raise RuntimeError("database down")
+                    return await reading(guild_id)
+
+                db.get_guild_tracking_config = slow_rules
+                settling = asyncio.create_task(cog.checkpoint.coro(cog))
+                await asyncio.wait_for(asked.wait(), 5)
+                await event()
+                go_on.set()
+                await settling
+                db.get_guild_tracking_config = reading
+                extra = await later()
+                check(
+                    len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120 and extra == 0,
+                    f"a server that {what} while a checkpoint reads its rules{' (and fails to)' if rules_fail else ''} stays closed ({len(cog.ledger)} open, {sum(q[4] for q in db.queued)} s saved)",
+                )
+                if not bot.guilds:
+                    check(1 not in cog._offsets, "and its time zone isn't kept")
 
 
 def plan_checks():
