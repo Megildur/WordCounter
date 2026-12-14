@@ -200,8 +200,9 @@ class ServerBanner(commands.Cog):
                 "Discord couldn't be reached for a server banner (%s); trying again later", type(error).__name__
             )
             return
-        self._backoff.pop(guild.id, None)
         await self.bot.db.note_banner_upload(guild.id, fingerprint, now)
+        # Only once it is noted: a banner that went up but couldn't be noted is sent again, and that has to wait longer each time too.
+        self._backoff.pop(guild.id, None)
 
     def _due(self, row: Any, now: float) -> bool:
         until, _ = self._backoff.get(row.guild_id, (0.0, 0))

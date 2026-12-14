@@ -324,6 +324,34 @@ async def updates_checks():
     check(edits() == [3, 3, 3], f"and the banners it missed go up once it is back ({edits()})")
 
 
+async def unnoted_upload_checks():
+    """A banner that goes up but can't be noted in the database is sent again, with a wait that grows as after any other error."""
+    guild, db = Guild(), Db()
+    db.enabled_banners = mock.AsyncMock(
+        return_value=[BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=1440))]
+    )
+    db.note_banner_upload = mock.AsyncMock(side_effect=ValueError("refused"))
+    cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set(), get_guild=lambda _id: guild))
+
+    async def fixed(_guild, _settings):
+        return data(), B.Faces()
+
+    cog.collect = fixed
+    run_once = SB.ServerBanner.updates.coro.__wrapped__
+    sent = []
+    with mock.patch.object(SB.log, "exception"):
+        for minute in range(180):
+            before = len(guild.edits)
+            with mock.patch.object(SB.time, "time", lambda minute=minute: 1_000_000.0 + minute * 60):
+                await run_once(cog)
+            if len(guild.edits) > before:
+                sent.append(minute)
+    check(
+        sent == [0, 5, 15, 35, 75, 135],
+        f"a banner that can't be noted is sent again after a wait that doubles up to an hour (at minutes {sent})",
+    )
+
+
 async def title_modal_checks():
     """The title modal can be sent long after the panel opened it, so it asks again whether the person may manage the server now."""
 
@@ -544,6 +572,7 @@ async def main():
     render_checks()
     await update_checks()
     await updates_checks()
+    await unnoted_upload_checks()
     await title_modal_checks()
     await collect_checks()
     await store_checks()
