@@ -513,7 +513,7 @@ async def website_takes_twice():
 
     app = aiohttp_web.Application()
     app.router.add_get("/", stubborn)
-    runner = aiohttp_web.AppRunner(app, shutdown_timeout=0.2)
+    runner = aiohttp_web.AppRunner(app, shutdown_timeout=0.5)
     await runner.setup()
     site = aiohttp_web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
@@ -526,9 +526,10 @@ async def website_takes_twice():
         took = time.monotonic() - began
         let_go.set()
         await asyncio.gather(asking, return_exceptions=True)
+    # Between twice and three times the 0.5 s, with room for a busy machine's timers.
     check(
-        0.15 < took < 0.55,
-        f"a request that won't end holds the website's shutdown for at most its bound twice ({took:.2f} s)",
+        0.9 < took < 1.45,
+        f"a request that won't end holds the website's shutdown for its bound twice, and not a third time ({took:.2f} s)",
     )
 
 
