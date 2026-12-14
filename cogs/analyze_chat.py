@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from typing import (
     Any,
 )
-from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 import aiohttp
 import discord
 from discord import app_commands
@@ -142,6 +142,11 @@ def mention_list(channel_ids: Iterable[int]) -> str:
     if len(ids) > LIST_LIMIT:
         text += f" and {len(ids) - LIST_LIMIT} more"
     return text
+
+
+def can_pass(error: Exception) -> bool:
+    """Whether a failed call to Discord can work later: a network error, a 429 or an error of Discord's own, as opposed to a refusal."""
+    return not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
 
 
 def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
@@ -405,7 +410,7 @@ class ChannelScope:
         )
 
     async def _look_up(self, channel_id: int) -> discord.abc.GuildChannel | discord.Thread | None:
-        """Asks Discord for a channel the cache doesn't hold. Returns None when it is gone, closed to the bot or of a kind discord.py doesn't know. An error that can pass is tried again as the search's own are, and one that doesn't pass raises SearchUnavailable: the member is analyzed only once, so leaving the messages out would lose them for good, while the channel history the run then reads needs no lookup."""
+        """Asks Discord for a channel the cache doesn't hold. Returns None when it is gone, closed to the bot or of a kind discord.py doesn't know. An error that can pass is tried again as the search's own are, and one that doesn't pass raises SearchUnavailable: the member is analyzed only once, so leaving the messages out would lose them for good, while the channel history the run then reads needs no lookup and waits out a longer outage."""
         failures = 0
         while True:
             try:
@@ -413,7 +418,7 @@ class ChannelScope:
             except discord.InvalidData:
                 return None
             except DISCORD_REST_ERRORS as error:
-                if isinstance(error, discord.HTTPException) and 400 <= error.status < 500 and error.status != 429:
+                if not can_pass(error):
                     return None
                 failures += 1
                 if failures >= SEARCH_MAX_FAILURES:
@@ -1152,7 +1157,7 @@ class AnalyzeChat(commands.Cog):
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
     ) -> list[HistoryChannel]:
-        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`."""
+        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
         me = guild.me
         if me is None:
             return []
@@ -1171,10 +1176,33 @@ class AnalyzeChat(commands.Cog):
 
         # The cache only has threads the bot has seen, so ask Discord for the active ones too. Archived threads are listed per channel below.
         threads: dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
-        try:
+        # One clock for all the listings, started again by each that works, so an outage is waited out once and not once per channel.
+        working_at = time.monotonic()
+
+        async def listed(read: Callable[[], Awaitable[None]], where: str) -> bool:
+            """Runs one listing, tried again as a channel's read is while the error can pass. Returns False when Discord kept failing; a listing it refuses is only logged."""
+            nonlocal working_at
+            wait = CRAWL_RETRY_SECONDS
+            while True:
+                try:
+                    await read()
+                except DISCORD_REST_ERRORS as error:
+                    log.warning("Could not list %s: %s", where, error)
+                    if not can_pass(error):
+                        return True
+                    if time.monotonic() - working_at >= CRAWL_GIVE_UP_SECONDS:
+                        return False
+                    await asyncio.sleep(wait)
+                    wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
+                else:
+                    working_at = time.monotonic()
+                    return True
+
+        async def active() -> None:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
-        except DISCORD_REST_ERRORS as error:
-            log.warning("Could not list active threads in guild %s: %s", guild.id, error)
+
+        if not await listed(active, f"active threads in guild {guild.id}"):
+            progress.failed.extend(parent.id for parent in parents)
 
         for parent in parents:
             listings: list[dict[str, bool]] = [{}]
@@ -1182,11 +1210,13 @@ class AnalyzeChat(commands.Cog):
                 # Private archived threads are only all listed with Manage Threads. Without it Discord lists the ones the bot has joined.
                 listings.append({"private": True, "joined": not parent.permissions_for(me).manage_threads})
             for options in listings:
-                try:
+
+                async def archived(parent=parent, options=options) -> None:
                     async for thread in parent.archived_threads(limit=None, **options):
                         threads[thread.id] = thread
-                except DISCORD_REST_ERRORS as error:
-                    log.warning("Could not list archived threads in channel %s: %s", parent.id, error)
+
+                if not await listed(archived, f"archived threads in channel {parent.id}"):
+                    progress.failed.append(parent.id)
 
         targets.extend(thread for thread in threads.values() if scope.check(thread)[0] and can_read(thread, me))
         return targets
@@ -1260,10 +1290,11 @@ class AnalyzeChat(commands.Cog):
                             # Messages were read before this failure, so the clock and the wait start again.
                             failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
                         failing_since = now if failing_since is None else failing_since
-                        transient = (
-                            not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
-                        )
-                        if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if transient else attempt >= CRAWL_ATTEMPTS:
+                        if (
+                            (now - failing_since >= CRAWL_GIVE_UP_SECONDS)
+                            if can_pass(error)
+                            else attempt >= CRAWL_ATTEMPTS
+                        ):
                             log.warning(
                                 "Reading channel %s failed; giving up on it after %.0f s (%s)",
                                 channel.id,

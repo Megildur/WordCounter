@@ -543,13 +543,81 @@ async def threads_search_leaves_out():
             outcome = "history"
         check(
             outcome == "history",
-            f"one that keeps failing ({type(error).__name__}) hands over to the channel history, which loses nothing ({outcome})",
+            f"one that keeps failing ({type(error).__name__}) hands over to the channel history ({outcome})",
         )
 
     words, progress, asked, _ = await search({901: [None]}, learned=[{"id": "901", "parent_id": "999"}])
     check(
         words == {} and progress.unreadable == [901] and not asked,
         f"a thread whose parent channel isn't known can't be told from a forum post, so it isn't counted ({words}, {progress.unreadable})",
+    )
+
+
+async def thread_listings():
+    """A crawl knows an archived thread only from its channel's listing, so a listing that fails is tried again, and one that keeps failing names the channel in the summary."""
+    guild, threads = server_with_threads()
+
+    async def targets(errors, down=False):
+        """Lists what to read with `errors` ({channel id, or "active": what its listing raises, in order}); with `down` each error repeats for good. Returns (thread ids listed, the progress, seconds waited)."""
+        left = {key: list(given) for key, given in errors.items()}
+        clock = [0.0]
+
+        def fail(key):
+            given = left.get(key)
+            if given:
+                raise given[0] if down else given.pop(0)
+
+        async def active(_guild):
+            fail("active")
+            return []
+
+        async def archived(parent, *, private=False, **_options):
+            if not private:
+                yield threads[parent.id]
+            fail(parent.id)
+
+        async def no_wait(seconds):
+            clock[0] += seconds
+
+        scope, progress = A.ChannelScope(guild, {1}, set()), A.Progress()
+        with (
+            mock.patch.object(discord.Guild, "me", SimpleNamespace(id=999)),
+            mock.patch.object(discord.Guild, "active_threads", active),
+            mock.patch.object(discord.TextChannel, "archived_threads", archived),
+            mock.patch.object(discord.ForumChannel, "archived_threads", archived),
+            mock.patch.object(A, "can_read", lambda *_: True),
+            mock.patch.object(A, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+            mock.patch.object(A.asyncio, "sleep", no_wait),
+            mock.patch.object(discord.TextChannel, "permissions_for", lambda *_: discord.Permissions.all()),
+            mock.patch.object(A.log, "warning"),
+        ):
+            found = await cog_with(None)._crawl_targets(guild, scope, progress)
+        return sorted(c.id for c in found if isinstance(c, discord.Thread)), progress, clock[0]
+
+    found, progress, waited = await targets({"active": [http_error(503)], 200: [TimeoutError(), http_error(429)]})
+    check(
+        found == [101, 201, 301] and not progress.failed and waited == 20.0,
+        f"a listing of threads that fails for a moment is tried again ({found}, {progress.failed}, {waited:.0f} s)",
+    )
+    found, progress, waited = await targets({200: [http_error(403)]})
+    check(
+        not progress.failed and waited == 0.0,
+        f"one Discord refuses is not tried again ({progress.failed}, {waited:.0f} s)",
+    )
+    found, progress, waited = await targets({"active": [http_error(503)]}, down=True)
+    check(
+        progress.failed == [100, 200, 300] and found == [101, 201, 301],
+        f"without the server's list of active threads any channel may miss some, so all are named ({found}, {progress.failed})",
+    )
+    found, progress, waited = await targets({200: [http_error(503)]}, down=True)
+    check(
+        progress.failed == [200] and 101 in found and 301 in found and waited >= A.CRAWL_GIVE_UP_SECONDS,
+        f"one that keeps failing names its channel in the summary and the others are still listed ({found}, {progress.failed}, {waited:.0f} s)",
+    )
+    found, progress, waited = await targets({key: [http_error(503)] for key in ("active", 100, 200, 300)}, down=True)
+    check(
+        set(progress.failed) == {100, 200, 300} and waited < A.CRAWL_GIVE_UP_SECONDS + A.CRAWL_RETRY_MAX_SECONDS,
+        f"an outage is waited out once, not once per channel ({progress.failed}, {waited:.0f} s)",
     )
 
 
@@ -560,6 +628,7 @@ async def main():
     await final_write_retries()
     await archived_threads()
     await threads_search_leaves_out()
+    await thread_listings()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 
