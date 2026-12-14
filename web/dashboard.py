@@ -640,11 +640,13 @@ async def members(request: web.Request) -> web.Response:
         rows, page, pages = paginate(entries, request.query.get("page"))
         total = len(entries)
     else:
+        # Bots are listed only where the server counts them, and never WordCounter, whose messages are never counted.
+        count_bots = (await db.get_rules(guild.id)).settings.count_bots
         found = sorted(
             (
                 m
                 for m in guild.members
-                if not m.bot
+                if (not m.bot or (count_bots and m.id != bot.user.id))
                 and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
             ),
             key=lambda m: m.display_name.casefold(),

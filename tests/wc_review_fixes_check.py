@@ -474,6 +474,51 @@ async def own_messages():
         )
 
 
+async def bot_stats():
+    """/stats user and User Stats show another bot's counts where the server counts bots, and say bots have no stats anywhere else and for WordCounter itself, which is never counted."""
+    from cogs import counter as CT
+
+    db, conn = make_db()
+    conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", (GUILD_ID,))
+    await db.apply_activity(GUILD_ID, 555, 5, 2026, 12, words=12, messages=3)
+    counter = CT.Counter.__new__(CT.Counter)
+    counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
+    shown = []
+
+    class Pages:
+        def __init__(self, _guild, user, _author_id, overall, *_):
+            shown.append((user.id, overall[:2]))
+
+        async def start(self, *_args, **_kwargs):
+            pass
+
+    async def asked(user_id, is_bot=True):
+        shown.clear()
+        inter = interaction()
+        user = SimpleNamespace(id=user_id, bot=is_bot, display_name="Someone", mention=f"<@{user_id}>")
+        with (
+            patch.object(CT, "can_attach", AsyncMock(return_value=True)),
+            patch.object(CT.cards, "avatar", AsyncMock(return_value=None)),
+            patch.object(CT.cards, "stats_card", lambda *_: b""),
+            patch.object(CT.cards, "picture_file", lambda *_: None),
+            patch.object(CT, "UserStatsPaginator", Pages),
+        ):
+            await counter.user_stats(inter, user)
+        refused = inter.response.send_message.call_args
+        if refused is not None:
+            return refused.kwargs["ephemeral"] and text_of(refused.kwargs["view"].children[0])
+        return list(shown)
+
+    await db.save_settings(GUILD_ID, {"count_bots": False})
+    answer = await asked(555)
+    check("Bots don't have stats." in str(answer), f"a bot has no stats where bots aren't counted ({answer})")
+    await db.save_settings(GUILD_ID, {"count_bots": True})
+    answer = await asked(555)
+    check(answer == [(555, (12, 3))], f"a counted bot's stats show where the server counts bots ({answer})")
+    answer = await asked(999)
+    check("Bots don't have stats." in str(answer), f"WordCounter itself never has stats ({answer})")
+
+
 async def private_reasons():
     """Every lookup that answers privately because of command channels says why: none throws the reason away, and the shared helper sends it."""
     import re
@@ -996,6 +1041,7 @@ async def main():
     await alert_bursts()
     await keyword_adds()
     await own_messages()
+    await bot_stats()
     await private_reasons()
     dates()
     await web_rechecks()

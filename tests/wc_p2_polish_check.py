@@ -5,7 +5,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 import sys
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import discord
@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from aiohttp.test_utils import make_mocked_request  # noqa: E402
 from OwnerCommands import CORE_EXTENSIONS, OwnerCog  # noqa: E402
 from cogs.utils import cards, components, counting  # noqa: E402
+from cogs.utils.rules import GuildRules, ServerRules  # noqa: E402
 from web import dashboard  # noqa: E402
 
 
@@ -113,6 +114,7 @@ async def test_dashboard_former_members() -> None:
     )
     db.get_member_totals_for_ids = AsyncMock(return_value=({999111: 50}, {999111: 10}))
     db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}))
+    db.get_rules = AsyncMock(return_value=ServerRules())
     bot.db = db
     guild.members = []
     app = {"bot": bot}
@@ -153,8 +155,55 @@ async def test_dashboard_former_members() -> None:
     print("PASS test_dashboard_former_members")
 
 
+async def test_dashboard_lists_counted_bots() -> None:
+    """The Members page lists and finds other bots where the server counts them, and nowhere else; WordCounter, whose messages are never counted, is never on it."""
+
+    def member(uid: int, name: str, is_bot: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=uid,
+            name=name.lower(),
+            display_name=name,
+            bot=is_bot,
+            display_avatar=SimpleNamespace(with_size=lambda _: SimpleNamespace(url="https://cdn/a.png")),
+        )
+
+    people = {m.id: m for m in (member(1, "Ann", False), member(50, "Helper", True), member(999, "WordCounter", True))}
+    guild = SimpleNamespace(id=5, members=list(people.values()), get_member=people.get, chunked=True)
+    db = MagicMock()
+    db.get_member_totals_for_ids = AsyncMock(
+        side_effect=lambda _gid, ids: ({uid: 7 for uid in ids if uid == 50}, {uid: 3 for uid in ids if uid == 50})
+    )
+    bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), get_user=lambda _uid: None)
+    shown = {}
+
+    def fake_render(_req, _tmpl, _active, **ctx):
+        shown.update(ctx)
+        return aiohttp.web.Response(text="ok")
+
+    with (
+        patch.object(dashboard, "member_access", AsyncMock(return_value=(guild, None, True))),
+        patch.object(dashboard, "render", fake_render),
+        patch.object(dashboard, "guild_context", lambda *_: {}),
+    ):
+        for count_bots, query, expected in (
+            (False, "", [(1, 0, 0)]),
+            (False, "?q=50", []),
+            (False, "?q=helper", []),
+            (True, "", [(1, 0, 0), (50, 7, 3)]),
+            (True, "?q=50", [(50, 7, 3)]),
+            (True, "?q=helper", [(50, 7, 3)]),
+            (True, "?q=999", []),
+        ):
+            db.get_rules = AsyncMock(return_value=ServerRules(GuildRules(count_bots=count_bots)))
+            await dashboard.members(make_mocked_request("GET", f"/dashboard/5/members{query}", app={"bot": bot}))
+            found = [(row["id"], row["words"], row["messages"]) for row in shown["rows"]]
+            assert found == expected and shown["total"] == len(expected), (count_bots, query, found)
+    print("PASS test_dashboard_lists_counted_bots")
+
+
 if __name__ == "__main__":
     test_owner_extensions_and_sync_clear()
     test_counting_and_cards()
     asyncio.run(test_dashboard_former_members())
+    asyncio.run(test_dashboard_lists_counted_bots())
     print("ALL CHECKS PASSED")

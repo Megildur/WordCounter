@@ -168,7 +168,10 @@ class Counter(commands.Cog):
         if interaction.guild_id is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
-        if user.bot:
+        # WordCounter's own messages are never counted, and other bots' only where the server counts them.
+        if user.bot and (
+            user.id == self.bot.user.id or not (await self.bot.db.get_rules(interaction.guild_id)).settings.count_bots
+        ):
             await interaction.response.send_message(view=error_view("Bots don't have stats."), ephemeral=True)
             return
         # can_attach answers the interaction itself when it fails, so it has to run before the defer.
@@ -222,7 +225,7 @@ class Counter(commands.Cog):
         name="user",
         description="Show detailed statistics for a user",
         extras={
-            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
+            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. A bot has stats only in a server that counts bots (/settings > Who & where). Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the stats card"),
         },
     )
