@@ -1,6 +1,6 @@
 """Checks how /analyze_chat, the swear jar and the stats panel ride out an outage.
 
-/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails by itself and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state. An outage in the middle of the swear jar's daily pass or the stats panel's pass ends that pass, is counted once as an outage and leaves the loop running.
+/analyze_chat's start-up (tracking periods and resuming interrupted runs) is tried again while the database doesn't answer, instead of being given up for the life of the process. A channel whose history read keeps failing on a network error, a 429 or a Discord server error waits and tries again, and is marked failed only after CRAWL_GIVE_UP_SECONDS without a message read; any other refusal still gets CRAWL_ATTEMPTS tries. The swear jar keeps at most MAX_DAY_COUNTS unsaved day counts (oldest day dropped first, also when a failed flush puts its counts back), its daily pass skips a server that fails by itself and still pays the others and prunes, a pass that fails outright is tried again at the next upkeep, and a server the bot leaves loses its cached state. An outage in the middle of the swear jar's daily pass or the stats panel's pass ends that pass, is counted once as an outage and leaves the loop running. A dropped connection while a role is given or taken away skips that member only.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_resume_check.py
@@ -349,6 +349,37 @@ async def daily_pass_stuck_server():
     check(paid == {1, 2, 3, 4} and not cog._daily_last, f"and in the end every server is paid ({paid})")
 
 
+async def roles_without_discord():
+    """A connection that drops while one member gets the clean streak role doesn't keep it from the others, who wouldn't be tried again: their day is already credited."""
+    cog, given, taken = jar(), [], []
+    role = SimpleNamespace(id=5)
+
+    def member(user_id, roles):
+        async def change(done, error):
+            if error is not None:
+                raise error
+            done.append(user_id)
+
+        error = aiohttp.ServerDisconnectedError() if user_id == 1 else TimeoutError() if user_id == 2 else None
+        return SimpleNamespace(
+            roles=roles,
+            add_roles=lambda *_args, **_kwargs: change(given, error),
+            remove_roles=lambda *_args, **_kwargs: change(taken, error),
+        )
+
+    guild = SimpleNamespace(id=1, get_role=lambda role_id: role)
+    with mock.patch.object(J, "role_problem", lambda *_args: None):
+        try:
+            await cog._set_role(
+                guild, 5, add=[member(n, []) for n in (1, 2, 3)], remove=[member(n, [role]) for n in (1, 2, 3)]
+            )
+        except (aiohttp.ClientError, TimeoutError) as error:
+            given.append(type(error).__name__)
+    check(
+        given == [3] and taken == [3], f"a dropped connection skips one member's role, not the rest ({given}, {taken})"
+    )
+
+
 async def stats_panel_outage():
     resilience._trackers.clear()
     now, tried = [0.0], []
@@ -443,6 +474,7 @@ async def main():
     await daily_pass()
     await daily_pass_outage()
     await daily_pass_stuck_server()
+    await roles_without_discord()
     await stats_panel_outage()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

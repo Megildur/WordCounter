@@ -1312,11 +1312,11 @@ class SwearJar(commands.Cog):
             return
         for member in add:
             if role not in member.roles:
-                with contextlib.suppress(discord.HTTPException):
+                with contextlib.suppress(DISCORD_REST_ERRORS):
                     await member.add_roles(role, reason="Swear jar")
         for member in remove:
             if role in member.roles:
-                with contextlib.suppress(discord.HTTPException):
+                with contextlib.suppress(DISCORD_REST_ERRORS):
                     await member.remove_roles(role, reason="Swear jar")
 
     async def _announce_goal(self, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any]) -> None:
