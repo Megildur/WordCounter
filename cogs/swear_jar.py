@@ -100,7 +100,7 @@ NOTICE_SECONDS = 5
 STATE_TTL = 300.0
 # How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database's flush lock leaves the ID out.
 FORGET_SECONDS = 60.0
-# How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a few round trips (it writes the waiting counts first, then its own), so only a database that stopped answering reaches it.
+# How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a few round trips (it writes the waiting counts first, then its own), so a database that stopped answering reaches it, and so can a very slow one or a long queue of waiting counts after an outage. The day counts are then lost and the log says how many; the waiting counts go back for the database's last write.
 UNLOAD_SAVE_SECONDS = 1.5
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0

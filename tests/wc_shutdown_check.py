@@ -603,6 +603,61 @@ async def straight_away():
     )
 
 
+async def cut_off_checkpoint():
+    """ACTIVITY_FLUSH_SECONDS at 0 and a stop in the middle of a voice checkpoint's write: the checkpoint has already started every stretch again, so the time it took is only in that write, and the next one has to have it."""
+    db = D.WordCounterDatabase(types.SimpleNamespace())
+    db.pool = empty_pool([])
+    writing = asyncio.Event()
+    saved = {}
+
+    async def flush_held():
+        if not writing.is_set():
+            writing.set()
+            await asyncio.sleep(5)
+        for (table, key), delta in db._activity.take().items():
+            if table == "voice_users":
+                saved[key] = delta
+
+    db._flush_held = flush_held
+    bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=[], wait_until_ready=mock.AsyncMock())
+    cog = voice.VoiceTime(bot)
+    cog._settle_all = mock.AsyncMock()
+    cog.ledger.settle_guild(1, {10: set(range(100, 140))}, time.time() - 300)
+    with (
+        mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 0),
+        mock.patch.object(voice.log, "error") as errors,
+    ):
+        await cog.cog_load()
+        await asyncio.wait_for(writing.wait(), 5)
+        await cog.cog_unload()
+    check(
+        len(saved) == 40 and not db._activity and not errors.call_count,
+        f"ACTIVITY_FLUSH_SECONDS 0: a stop in the middle of a checkpoint keeps every member's voice time ({len(saved)} of 40 saved)",
+    )
+
+
+async def late_commit():
+    """An unload's last write whose commit gets through just after the time for it ran out isn't called a failure, and one that fails is."""
+
+    async def gets_through():
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            raise
+
+    async def fails():
+        raise ConnectionError("gone")
+
+    for save, warnings in ((gets_through, 0), (fails, 1)):
+        with mock.patch.object(background.log, "warning") as warned:
+            await background.hand_over(save(), "voice time", 0.02)
+        check(
+            warned.call_count == warnings,
+            f"a last write that {save.__name__.replace('_', ' ')} gives {warnings} warnings ({warned.call_count})",
+        )
+
+
 async def full_close():
     bot = main.MyBot()
     order = []
@@ -745,6 +800,8 @@ async def run():
     await hung_database(2.0)
     await hung_database(0)
     await straight_away()
+    await cut_off_checkpoint()
+    await late_commit()
     await full_close()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

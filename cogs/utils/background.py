@@ -18,7 +18,7 @@ log = logging.getLogger(__name__)
 
 # How long an unload waits for the tasks it cancelled to end. A cancelled task usually ends at once; one that doesn't (a step that ignores cancellation) is left behind and logged, so one stuck task can't hold up the whole shutdown, which has to end before the host kills the process.
 STOP_SECONDS = 1.0
-# How long an unload waits for the counts it put with the database's waiting ones to be written (`hand_over`). Short, because nothing is lost when it runs out: they stay with the waiting counts.
+# How long an unload waits for the counts it put with the database's waiting ones to be written (`hand_over`). Short, because a write cut off here puts its counts back with the waiting ones. Only a commit that has begun can't be taken back: it gets a moment more to end (database.COMMIT_WAIT_SECONDS), and one that doesn't is logged there and its counts dropped, since they may have been saved.
 HAND_OVER_SECONDS = 0.25
 
 
@@ -34,9 +34,12 @@ async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: f
 
 
 async def hand_over(save: Awaitable[Any], what: str, timeout: float = HAND_OVER_SECONDS) -> None:
-    """Waits up to `timeout` for an unload's last write of counts that are already with the database's waiting ones. One that fails or runs out of time is logged, not raised: what it didn't write stays with the waiting counts, for the next write or, at shutdown, the database's last one."""
+    """Waits up to `timeout` for an unload's last write of counts that are already with the database's waiting ones. One that fails or runs out of time is logged, not raised: what it didn't send stays with the waiting counts, for the next write or, at shutdown, the database's last one."""
     try:
         await asyncio.wait_for(save, timeout)
+    except TimeoutError:
+        # Not called a loss: a commit that had begun may still have got through, and everything else waits for the next write.
+        log.info("The last %s took longer than %.2f s to write as its module unloaded", what, timeout)
     except Exception as error:
         log.warning("The last %s couldn't be written as its module unloaded (%s)", what, type(error).__name__)
 
