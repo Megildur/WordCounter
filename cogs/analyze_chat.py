@@ -916,11 +916,17 @@ class AnalyzeChat(commands.Cog):
     async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
         """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
-        if not guild.chunked:
-            try:
-                await guild.chunk()
-            except (TimeoutError, discord.ClientException) as error:
-                log.warning("Could not load the member list for guild %s: %s", guild.id, error)
+        for _ in range(2):
+            if not guild.chunked:
+                try:
+                    await guild.chunk()
+                except (TimeoutError, discord.ClientException) as error:
+                    log.warning("Could not load the member list for guild %s: %s", guild.id, error)
+            current = self.bot.get_guild(guild.id)
+            if current is None or current is guild:
+                break
+            # A new gateway session replaced the server, and a list that was still coming stopped there. Members missing from it would be left out of the analysis without a word, so the new one is asked, once.
+            guild = current
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
         humans = [member for member in guild.members if not member.bot and member.id not in self.bot.blacklisted]
         pending = [member for member in humans if member.id not in analyzed]

@@ -213,10 +213,69 @@ async def test_analyze_chat_fixes() -> None:
     print("PASS test_analyze_chat_fixes")
 
 
+async def test_members_after_a_reconnect() -> None:
+    """A new gateway session replaces the server while its member list is coming, which ends the old list where it was: the analysis takes the new server's list, so nobody is left out."""
+    servers = {}
+    bot = SimpleNamespace(
+        blacklisted={4},
+        get_guild=servers.get,
+        db=SimpleNamespace(get_analyzed_users=AsyncMock(return_value={3})),
+    )
+    cog = AnalyzeChat.__new__(AnalyzeChat)
+    cog.bot = bot
+
+    def server(chunked: bool = False) -> SimpleNamespace:
+        made = SimpleNamespace(id=1, chunked=chunked, members=[])
+        made.chunk = AsyncMock(side_effect=lambda: fill(made, 5))
+        return made
+
+    def fill(made: SimpleNamespace, count: int) -> None:
+        made.members = [SimpleNamespace(id=n, bot=n == 5) for n in range(1, count + 1)]
+
+    async def pending(guild: SimpleNamespace) -> tuple[list[int], int]:
+        members, done = await cog._pending_members(guild)
+        return [member.id for member in members], done
+
+    whole = ([1, 2], 1)
+    usual = servers[1] = server()
+    assert await pending(usual) == whole and usual.chunk.await_count == 1
+
+    old, new = server(), server()
+
+    def reconnect() -> None:
+        fill(old, 1)
+        servers[1] = new
+
+    servers[1] = old
+    old.chunk = AsyncMock(side_effect=reconnect)
+    assert await pending(old) == whole, "the list a reconnect cut off was used"
+    assert new.chunk.await_count == 1
+
+    # Discord's own count can stay off, so a list that never looks whole is asked for once and used; one server after another that is replaced ends too.
+    servers[1] = server()
+    replaced = [servers[1]]
+
+    def again() -> None:
+        replaced.append(server())
+        replaced[-1].chunk = AsyncMock(side_effect=again)
+        servers[1] = replaced[-1]
+
+    servers[1].chunk = AsyncMock(side_effect=again)
+    await pending(servers[1])
+    assert len(replaced) == 3
+
+    # Removed from the server meanwhile: what came is all there is, and the run stops by itself.
+    gone = servers[1] = server()
+    gone.chunk = AsyncMock(side_effect=lambda: (fill(gone, 2), servers.clear()))
+    assert await pending(gone) == ([1, 2], 0)
+    print("PASS test_members_after_a_reconnect")
+
+
 async def main() -> None:
     await test_keywords_budget_and_web()
     await test_swear_jar_goal_and_perms()
     await test_analyze_chat_fixes()
+    await test_members_after_a_reconnect()
     print("ALL CHECKS PASSED")
 
 
