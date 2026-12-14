@@ -716,6 +716,125 @@ async def deleted_before_the_fallback():
             )
 
 
+def card_text(view):
+    return "\n".join(str(item.content) for item in view.walk_children() if hasattr(item, "content"))
+
+
+async def deleted_while_reading():
+    """The owner deletes a member's data while channel history is read, during the final write, or while the run was interrupted: nothing is saved for them, and the card says so instead of calling them analyzed."""
+
+    async def crawl_run(kind, members, when):
+        cards, marked, read = [], [], []
+
+        async def get_analysis_run(_guild_id):
+            if when == "starting":
+                cog.forget(1)
+            return {
+                "totals": None,
+                "kind": kind,
+                "members": set(members),
+                "cutoff": 10**18,
+                "channels": {},
+                "started_at": 0,
+                "messages_read": 0,
+            }
+
+        async def finish(_guild_id, results, user_ids, *_args, **_options):
+            if when == "writing":
+                cog.forget(1)
+            marked.append((sorted(results), sorted(user_ids)))
+            return True
+
+        async def crawl(_guild, run, _scope, _keywords, _progress):
+            read.append(run)
+            for user_id in members:
+                run.tally(user_id).add(10, NOV, stats(3))
+            if when == "reading":
+                cog.forget(1)
+
+        async def show(view):
+            cards.append(card_text(view))
+
+        cog = cog_with(SimpleNamespace(get_analysis_run=get_analysis_run, finish_analysis_run=finish))
+        cog.running_guilds, cog._tasks, cog._closed = {77}, set(), False
+        cog._guild_blocked = lambda guild_id: False
+        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
+        cog._live_status = lambda *_args: contextlib.nullcontext()
+        cog._crawl = crawl
+        guild = SimpleNamespace(id=77, get_member=lambda user_id: None)
+        with mock.patch.object(A.log, "exception") as broke:
+            await cog._run_crawl(guild, SimpleNamespace(show=show))
+        check(not broke.called and len(cards) == 1, f"a {kind} run ({when}) ends with one card and no error ({cards})")
+        return cards[0], marked, len(read)
+
+    card, marked, _ = await crawl_run("member", [1], "never")
+    check(
+        "<@1> is now marked as analyzed" in card and marked == [([1], [1])],
+        f"a member whose history was read is saved and called analyzed ({marked}, {card!r})",
+    )
+    for when in ("reading", "writing"):
+        card, marked, _ = await crawl_run("member", [1], when)
+        check(
+            "Analysis stopped" in card
+            and "<@1>'s data was deleted" in card
+            and "analyzed" not in card
+            and marked == [([], [])],
+            f"a member whose data is deleted while {when} isn't saved, and the card says why ({marked}, {card!r})",
+        )
+    for when, members, who in (("starting", [1], "<@1>"), ("interrupted", [], "This member")):
+        card, marked, read = await crawl_run("member", members, when)
+        check(
+            f"{who}'s data was deleted" in card and marked == [([], [])] and not read,
+            f"a run whose only member was deleted ({when}) is dropped without reading anything ({marked}, {read}, {card!r})",
+        )
+    card, marked, _ = await crawl_run("server", [1, 2, 3], "reading")
+    check(
+        "2 members are now marked as analyzed. 2 of them" in card and marked == [([2, 3], [2, 3])],
+        f"a whole-server summary doesn't count a member deleted during the read ({marked}, {card!r})",
+    )
+
+
+async def deleted_during_the_search_write():
+    """The same for a message search, whose write can wait for the database while the owner deletes the member's data."""
+    for when in ("never", "writing"):
+        cards, marked = [], []
+
+        async def search(_guild, _user_id, _coverage, tally, *_args):
+            tally.add(10, NOV, stats(3))
+
+        async def save(_guild_id, results, user_ids, should_skip=None, when=when, marked=marked):
+            if when == "writing":
+                cog.forget(1)
+            marked.append((sorted(results), sorted(user_ids)))
+            return True
+
+        async def show(_status, view, cards=cards):
+            cards.append(card_text(view))
+
+        cog = cog_with(
+            SimpleNamespace(is_user_analyzed=mock.AsyncMock(return_value=False), save_retroactive_results=save)
+        )
+        cog.running_guilds, cog._tasks, cog._closed = set(), set(), False
+        cog._guild_blocked = lambda guild_id: False
+        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
+        cog._search_member = search
+        cog._live_status = lambda *_args: contextlib.nullcontext()
+        guild = SimpleNamespace(id=77, get_member=lambda user_id: None)
+        interaction = SimpleNamespace(guild=guild, message=None, created_at=NOV)
+        with mock.patch.object(A.StatusMessage, "show", show), mock.patch.object(A.log, "exception") as broke:
+            await cog.run_member(interaction, SimpleNamespace(id=1, mention="<@1>"))
+        expected = "is now marked as analyzed" if when == "never" else "data was deleted"
+        check(
+            len(cards) == 1
+            and expected in cards[0]
+            and marked == ([([1], [1])] if when == "never" else [([], [])])
+            and not broke.called,
+            f"a search whose member is deleted ({when}) during its write says what happened ({marked}, {cards})",
+        )
+
+
 async def main():
     restore_unit()
     await checkpoints()
@@ -725,6 +844,8 @@ async def main():
     await threads_search_leaves_out()
     await thread_listings()
     await deleted_before_the_fallback()
+    await deleted_while_reading()
+    await deleted_during_the_search_write()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

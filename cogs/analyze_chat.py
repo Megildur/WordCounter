@@ -144,6 +144,15 @@ def mention_list(channel_ids: Iterable[int]) -> str:
     return text
 
 
+def member_deleted_view(who: str) -> discord.ui.LayoutView:
+    """The card for a member's analysis whose member had their stored data deleted meanwhile, shown in place of the summary."""
+    return create_v2_view(
+        "Analysis stopped",
+        f"{who}'s data was deleted while their messages were being counted, so nothing is saved for them.",
+        color=NEUTRAL_COLOR,
+    )
+
+
 def can_pass(error: Exception) -> bool:
     """Whether a failed call to Discord can work later: a network error, a 429 or an error of Discord's own, as opposed to a refusal."""
     return not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
@@ -590,6 +599,10 @@ class CrawlRun:
 
     def live_totals(self) -> Tally:
         return combine([self.totals, *self.tallies.values()])
+
+    def kept_authors(self) -> set[int]:
+        """The members this run counts whose stored data wasn't deleted while it was going."""
+        return self.authors - self.forgotten
 
     def credited_count(self) -> int:
         return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.has_counts})
@@ -1552,6 +1565,12 @@ class AnalyzeChat(commands.Cog):
                 scope, keywords = await self._load_scope(guild)
                 coverage = await self._coverage(guild.id, record["cutoff"])
             run = CrawlRun(guild.id, record, coverage, self.forgotten)
+            # A deletion takes the member out of the saved run too, so a run resumed after one has nobody left in it.
+            who = f"<@{next(iter(run.authors))}>" if run.authors else "This member"
+            if run.kind == "member" and not run.kept_authors():
+                await self.bot.db.finish_analysis_run(guild.id, {}, ())
+                await status.show(member_deleted_view(who))
+                return
             if run.counts_swears:
                 run.matcher = await self._load_jar_matcher(guild.id)
             # The clock starts where the run first began, so a resumed run shows its full running time.
@@ -1614,10 +1633,15 @@ class AnalyzeChat(commands.Cog):
                 progress.channels_total,
                 format_duration(progress.elapsed),
             )
+            if run.kind == "member" and not run.kept_authors():
+                # Their data was deleted during the read, and the final write left them out.
+                await status.show(member_deleted_view(who))
+                return
             swears = (run.swear_total, len(run.swear_members)) if run.counts_swears else None
+            credited = len(run.credited - self.forgotten)
             await status.show(
                 self._summary_view(
-                    guild, run.kind, run.authors, run.totals, len(run.credited), keywords, progress, swears
+                    guild, run.kind, run.kept_authors(), run.totals, credited, keywords, progress, swears
                 )
             )
         except AnalysisCancelled:
@@ -1687,11 +1711,7 @@ class AnalyzeChat(commands.Cog):
                     await self._search_member(guild, target.id, coverage, tally, scope, keywords, progress)
             except AnalysisCancelled:
                 if target.id in self.forgotten and not self._guild_blocked(guild.id):
-                    await status.show(
-                        error_view(
-                            f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."
-                        )
-                    )
+                    await status.show(member_deleted_view(target.mention))
                 else:
                     await status.show(
                         create_v2_view(
@@ -1722,11 +1742,7 @@ class AnalyzeChat(commands.Cog):
                     await self.bot.db.finish_analysis_run(guild.id, {}, ())
 
             if target.id in self.forgotten or self._guild_blocked(guild.id):
-                await status.show(
-                    error_view(
-                        f"{target.mention}'s data was deleted while their messages were being counted, so nothing was saved."
-                    )
-                )
+                await status.show(member_deleted_view(target.mention))
                 return
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
@@ -1743,6 +1759,10 @@ class AnalyzeChat(commands.Cog):
                         color=NEUTRAL_COLOR,
                     )
                 )
+                return
+            if target.id in self.forgotten:
+                # Deleted while the write waited for the database, which left them out.
+                await status.show(member_deleted_view(target.mention))
                 return
             saved = True
             await status.show(
