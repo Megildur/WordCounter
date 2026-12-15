@@ -8,7 +8,8 @@
 
 {% macro tiles(items, label) %}
 <dl class="an-tiles" aria-label="{{ label }}">
-  {% for name, value in items %}<div><dt>{{ name }}</dt><dd>{{ value }}</dd></div>{% endfor %}
+  {# A tile is (name, value) or (name, value, note); the note is a smaller line under the name. #}
+  {% for tile in items %}<div><dt>{{ tile[0] }}{% if tile|length > 2 %}<span class="an-tiles__note">{{ tile[2] }}</span>{% endif %}</dt><dd>{{ tile[1] }}</dd></div>{% endfor %}
 </dl>
 {% endmacro %}
 

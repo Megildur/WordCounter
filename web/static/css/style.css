@@ -1539,6 +1539,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .an-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2); margin: var(--s-5) 0; }
 .an-tiles > div { display: flex; flex-direction: column-reverse; justify-content: flex-end; min-width: 0; padding: var(--s-3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--base-2); }
 .an-tiles dt { font-size: 0.875rem; color: var(--text-2); }
+.an-tiles__note { display: block; font-size: 0.75rem; color: var(--text-3); }
 .an-tiles dd { margin: 0; font-size: var(--step-2); font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
 @media (min-width: 640px) { .an-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-3); } .an-tiles > div { padding: var(--s-4); } }
 .an-section { margin-top: var(--s-7); }

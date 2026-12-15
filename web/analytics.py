@@ -22,7 +22,7 @@ import discord
 from aiohttp import web
 from discord.ext import tasks
 
-from cogs.utils import resilience
+from cogs.utils import people, resilience
 from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
 from cogs.utils.components import author_of, place_of
 from cogs.utils.mysql import DatabaseError
@@ -492,9 +492,14 @@ async def owner_analytics(request: web.Request) -> web.Response:
     joins, leaves = values(GUILD_JOIN), values(GUILD_LEAVE)
     net = sum(joins) - sum(leaves)
     unread = "–"
+    reach = people.people_in(guilds)
     tiles = [
         ("Servers now", _count(len(guilds))),
-        ("Members in them", _count(sum(guild.member_count or 0 for guild in guilds))),
+        (
+            "People in them",
+            f"{'' if reach.exact else 'about '}{reach.unique:,}",
+            f"{reach.across_servers:,} across all servers, no bots",
+        ),
         ("Servers joined", _count(sum(joins))),
         ("Servers left", _count(sum(leaves))),
         ("Net growth", f"{net:+,}" if net else "0"),

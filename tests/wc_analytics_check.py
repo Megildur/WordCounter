@@ -1219,7 +1219,21 @@ async def owner_page_checks() -> None:
             "servers that don't share aren't added in",
         )
         check("<dt>Voice time</dt><dd>1h 00m</dd>" in text, "voice time")
-        check("<dt>Members in them</dt><dd>40</dd>" in text, "member reach")
+        # Eight members are cached, one of them a bot, and Discord counts 40: the 32 not loaded are counted as people.
+        check(
+            '<dt>People in them<span class="an-tiles__note">39 across all servers, no bots</span></dt><dd>about 39</dd>'
+            in text
+            and "Members in them" not in text,
+            "the reach counts people, not bots, as an estimate while members are missing",
+        )
+        world.guild.member_count = len(world.guild.members)
+        _, loaded, _ = await ask("GET", path, owner)
+        check(
+            '<dt>People in them<span class="an-tiles__note">7 across all servers, no bots</span></dt><dd>7</dd>'
+            in loaded,
+            "with every member loaded it is exact, the bot left out",
+        )
+        world.guild.member_count = 40
         check("/count" in section(text, "ow-commands") and "/old" not in text, "top commands in the time frame")
         _, text90, _ = await ask("GET", path + "?days=90", owner)
         check("/old" in text90, "90 days reaches further back")
