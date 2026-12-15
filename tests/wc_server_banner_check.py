@@ -1,4 +1,4 @@
-"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
+"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out, and the Members total counts people only), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_server_banner_check.py
 """
 
@@ -414,7 +414,8 @@ async def collect_checks():
     rules = GuildRules(track_voice=False, ignored_users=frozenset({6}), ignored_roles=frozenset({70}))
     db.get_rules.return_value = types.SimpleNamespace(settings=rules)
     bot.blacklisted.add(5)
-    guild = types.SimpleNamespace(id=77, member_count=40, members=[], get_member=present.get)
+    # Seven members, one of them a bot, and Discord's count agrees.
+    guild = types.SimpleNamespace(id=77, member_count=7, members=list(present.values()), get_member=present.get)
     asked = []
 
     async def fake_run(db_, query):
@@ -444,8 +445,8 @@ async def collect_checks():
             "no voice panel while the server doesn't count voice time",
         )
         check(
-            found.counters == (("Members", "40"), ("Messages", "12,345")),
-            "the totals: members and messages, no voice time",
+            found.counters == (("Members", "6"), ("Messages", "12,345")),
+            "the totals: members (bots left out) and messages, no voice time",
         )
         check(
             all(tf == "30d" for _, _, tf in asked) and set(faces.by_user) == {1, 2, 4},
