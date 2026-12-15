@@ -1242,6 +1242,13 @@ async def owner_page_checks() -> None:
             f"adoption counts each server once, and only servers WordCounter is in ({adoption})",
         )
         check(await db.analytics_adoption([]) == dict.fromkeys(adoption, 0), "adoption with no servers")
+        for reason in ("feature", "permission"):
+            world.run(f"UPDATE server_banners SET paused = '{reason}' WHERE guild_id = 1")
+            paused = await db.analytics_adoption([GID])
+            check(
+                paused == adoption | {"banner": 0}, f"a banner paused for '{reason}' isn't counted as used ({paused})"
+            )
+        world.run("UPDATE server_banners SET paused = '' WHERE guild_id = 1")
         world.run("INSERT INTO guild_settings VALUES (1, 'track_messages', '0')")
         _, text, _ = await ask("GET", path, owner)
         part = section(text, "ow-adoption")
