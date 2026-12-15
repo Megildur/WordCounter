@@ -6,6 +6,7 @@ import logging.handlers
 import queue
 import discord
 from discord.ext import commands
+from cogs.utils import people
 from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, safe_name
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
@@ -27,7 +28,7 @@ def guild_log_view(bot: commands.Bot, guild: discord.Guild, owner: str, joined: 
     return create_v2_view(
         "Joined server" if joined else "Left server",
         f"**{safe_name(guild.name)}**",
-        fields=[("Owner", safe_name(owner)), ("Members", f"{guild.member_count or 0:,}")],
+        fields=[("Owner", safe_name(owner)), ("Members", people.people_and_bots(people.guild_counts(guild)))],
         footer=f"Now in {len(bot.guilds):,} servers",
         thumbnail_url=guild.icon.url if guild.icon else None,
         color=SUCCESS_COLOR if joined else NEUTRAL_COLOR,

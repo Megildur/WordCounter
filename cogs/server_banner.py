@@ -15,7 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.utils import background, cards, lookup, resilience
+from cogs.utils import background, cards, lookup, people, resilience
 from cogs.utils.components import (
     BRAND_COLOR,
     AuthorOnlyView,
@@ -99,7 +99,7 @@ class ServerBanner(commands.Cog):
         return face
 
     async def collect(self, guild: discord.Guild, settings: BannerSettings) -> tuple[BannerData, Faces]:
-        """What the banner shows now, from the same lookups as /count, over the banner's time frame in the server's time zone. Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time only where the server counts it."""
+        """What the banner shows now, from the same lookups as /count, over the banner's time frame in the server's time zone. Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time only where the server counts it. The Members total counts people, bots left out."""
         rules = (await self.bot.db.get_rules(guild.id)).settings
         voice_on = rules.track_voice
 
@@ -142,7 +142,7 @@ class ServerBanner(commands.Cog):
             blocks.append(Block("Overall", top(result.rows, lookup.OVERALL)))
         counters: list[tuple[str, str]] = []
         if settings.show_counters:
-            counters.append(("Members", f"{guild.member_count or len(guild.members):,}"))
+            counters.append(("Members", f"{people.guild_counts(guild).humans:,}"))
             text_total = await lookup.run(self.bot.db, query(settings.text_metric, "total"))
             counters.append((TEXT_METRICS[settings.text_metric], f"{text_total.total:,}"))
             if voice_on:
