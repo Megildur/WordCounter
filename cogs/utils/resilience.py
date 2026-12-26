@@ -191,7 +191,10 @@ class Backoff:
         self.tries = 0
 
     def next_delay(self) -> float:
-        top = min(self.cap, self.base * self.factor ** min(self.tries, 64))
+        try:
+            top = min(self.cap, self.base * self.factor ** min(self.tries, 64))
+        except OverflowError:
+            top = self.cap
         self.tries += 1
         return top * (0.5 + 0.5 * self._rand())
 
@@ -240,14 +243,14 @@ class OutageTracker:
     @property
     def offline(self) -> bool:
         if self._offline and clock() - self.last_failure_at >= self.quiet_after:
-            self._end(f"no failure for {_took(self.quiet_after)}")
+            self._end(self.last_failure_at, f"no failure for {_took(self.quiet_after)}")
         return self._offline
 
     def record_failure(self, error: BaseException, where: str = "") -> bool:
         """Counts one failure. Returns True when it started the outage (the one failure that is logged)."""
         now = clock()
         if self._offline and now - self.last_failure_at >= self.quiet_after:
-            self._end(f"no failure for {_took(self.quiet_after)}")
+            self._end(self.last_failure_at, f"no failure for {_took(self.quiet_after)}")
         self.last_error = describe(error)
         self.last_failure_at = now
         if not self._offline:
@@ -274,17 +277,18 @@ class OutageTracker:
         return False
 
     def record_recovery(self) -> bool:
-        """Ends the outage, if there is one, with one log line. Returns whether there was one. Costs one check while online, so a success anywhere can call it."""
-        if not self._offline:
+        """Ends the outage, if there is one, with one log line. Returns whether there was one: False also for one that had gone quiet for `quiet_after` and so was over before this. Costs one check while online, so a success anywhere can call it."""
+        if not self.offline:
             return False
-        self._end("it answered again")
+        self._end(clock(), "it answered again")
         return True
 
-    def _end(self, how: str) -> None:
+    def _end(self, until: float, how: str) -> None:
+        """Logs the end of an outage that is known to have lasted until `until`: now for one that a success ended, its last failure for one that went quiet."""
         self._log.info(
             "Outage over: %s is back after %s, %s (%s counted)",
             self.label,
-            _took(clock() - self.started_at),
+            _took(until - self.started_at),
             how,
             _failures(self.failures),
         )

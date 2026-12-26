@@ -471,6 +471,13 @@ async def waits():
     huge = R.Backoff(2.0, 2.0, 60.0, rand=lambda: 1.0)
     huge.tries = 10_000
     check(huge.next_delay() == 60.0, "a very long outage keeps the wait at the cap without overflowing")
+    steep = R.Backoff(2.0, 1e6, 60.0, rand=lambda: 1.0)
+    steep.tries = 64
+    try:
+        wait = steep.next_delay()
+    except OverflowError as error:
+        wait = error
+    check(wait == 60.0, f"and so does one whose waits grow a million times each try ({wait!r})")
 
     stop = asyncio.Event()
     began = time.monotonic()
@@ -558,6 +565,20 @@ def tracker_lines():
         and len(collect.records) == 5
         and "no failure for 20 min" in collect.records[4].getMessage(),
         "an outage with no failure for QUIET_SECONDS ends by itself, with one line",
+    )
+    outage.record_failure(TimeoutError())
+    now.now += 300.0
+    outage.record_failure(TimeoutError())
+    now.now += 3 * 3600.0
+    collect.records.clear()
+    ended = outage.record_recovery()
+    lines = [record.getMessage() for record in collect.records]
+    check(
+        ended is False
+        and not outage.offline
+        and len(lines) == 1
+        and "is back after 5 min, no failure for 20 min" in lines[0],
+        f"an outage nobody looked at for hours ended when it went quiet: the next success doesn't say it lasted until now ({lines})",
     )
     check(
         R.tracker("database") is R.tracker("database") and R.tracker("database") is not R.tracker("discord"),
