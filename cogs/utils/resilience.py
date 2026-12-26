@@ -1,6 +1,6 @@
 """What WordCounter does when the host loses its internet or the database stops answering. Botzilla's Source/Utils/Resilience.py does the same jobs under the same names.
 
-- `is_transient_error` says whether waiting can fix an error (a lost connection, a timeout, a database that went away), as opposed to a bug or a wrong setting (`tls_setting_error` finds a database TLS handshake that can't succeed under the 2003 asyncmy wraps it in), and `dependency_of` names what couldn't be reached: "database" for MySQL and "network" for the rest. "discord" is the gateway and the login, which `start_with_retry` and the log filter name themselves.
+- `is_transient_error` says whether waiting can fix an error (a lost connection, a timeout, a database that went away), as opposed to a bug or a wrong setting (`tls_setting_error` finds a database TLS handshake that can't succeed under the 2003 asyncmy wraps it in), and `dependency_of` names what couldn't be reached: "database" for MySQL and for the bot's own `DatabaseUnavailable` (WordCounter only), and "network" for the rest. "discord" is the gateway and the login, which `start_with_retry` and the log filter name themselves.
 - `Backoff` is the wait between tries: doubling from `base` up to `cap`, each wait a random point in the top half, so tries from many places don't all land at once. `sleep_or_stop` waits it out unless the bot is stopping.
 - `OutageTracker`, one per dependency from `tracker(name)`, turns a run of failures into a few log lines: one warning when the outage starts, a summary every SUMMARY_SECONDS while failures go on, and one line when it is over.
 - `OutageLogFilter` sits on the root log handler and hands a transient error's traceback to its tracker instead of the log: a database error from anywhere, anything discord.py logs (its gateway reconnects, its loop retries and an event listener that raised), and a network error from anywhere while Discord is known to be unreachable. Every other error, and every bug, is logged as before.
@@ -88,6 +88,14 @@ GATEWAY_RECONNECT = "Attempting a reconnect in"
 clock: Callable[[], float] = time.monotonic
 
 
+class DatabaseUnavailable(ConnectionError):
+    """The bot's own database layer can't give a connection yet: it is still being opened and set up. Waiting fixes it, like a database that can't be reached."""
+
+
+class DatabaseClosed(DatabaseUnavailable):
+    """The database layer was closed because the bot is stopping. Nothing opens it again, so there is nothing to wait for."""
+
+
 def tls_setting_error(error: BaseException) -> bool:
     """Whether a TLS handshake that no wait can fix is anywhere in `error`'s chain: a certificate that doesn't check out (ssl.SSLCertVerificationError, for a wrong CA or a host name it wasn't issued for) or any other ssl.SSLError, such as a server that answers without TLS. ssl.SSLEOFError and ssl.SSLZeroReturnError are a connection cut in the middle of the handshake, which a later try can get past, so they don't count. Both `__cause__` and `__context__` are followed, each error once, so a chain that loops back on itself ends."""
     seen = set()
@@ -107,8 +115,8 @@ def tls_setting_error(error: BaseException) -> bool:
 
 
 def is_transient_error(error: BaseException) -> bool:
-    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a TLS handshake that can't succeed (a certificate that doesn't check out or a server without TLS; asyncmy reports the database's as 2003, can't connect), an address that can't be used, a mistake in SQL and every other bug are not."""
-    if not isinstance(error, Exception) or isinstance(error, FATAL_LOGIN_ERRORS):
+    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a database closed because the bot is stopping, a TLS handshake that can't succeed (a certificate that doesn't check out or a server without TLS; asyncmy reports the database's as 2003, can't connect), an address that can't be used, a mistake in SQL and every other bug are not."""
+    if not isinstance(error, Exception) or isinstance(error, (*FATAL_LOGIN_ERRORS, DatabaseClosed)):
         return False
     if isinstance(error, mysql_errors.InterfaceError):
         # asyncmy's "Not connected": the connection was closed under the statement.
@@ -161,8 +169,8 @@ def is_transient_error(error: BaseException) -> bool:
 
 
 def dependency_of(error: BaseException) -> str:
-    """Returns "database" for a MySQL error and "network" for anything else."""
-    return "database" if isinstance(error, mysql_errors.MySQLError) else "network"
+    """Returns "database" for a MySQL error or DatabaseUnavailable, and "network" for anything else."""
+    return "database" if isinstance(error, (mysql_errors.MySQLError, DatabaseUnavailable)) else "network"
 
 
 def describe(error: BaseException) -> str:
@@ -430,7 +438,8 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
                     return None
                 dependency = dependency_of(error)
                 state.failed.add(dependency)
-                if isinstance(error, RETRIED_BY_DISCORD_PY):
+                # DatabaseUnavailable is a ConnectionError too, but it belongs on the database's tracker and its wait.
+                if dependency != "database" and isinstance(error, RETRIED_BY_DISCORD_PY):
                     raise
                 tracker(dependency).record_failure(error, name)
                 state.resume_at = clock() + state.backoff.next_delay()

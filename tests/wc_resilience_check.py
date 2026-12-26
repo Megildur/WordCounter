@@ -157,6 +157,14 @@ def classification():
         and R.dependency_of(mysql_errors.InterfaceError(0, "x")) == "database",
         "a MySQL error belongs to the database",
     )
+    not_ready, over = R.DatabaseUnavailable("the database isn't ready yet"), R.DatabaseClosed("database is closed")
+    check(
+        [R.dependency_of(error) for error in (not_ready, over)] == ["database", "database"]
+        and R.is_transient_error(not_ready)
+        and not R.is_transient_error(over)
+        and isinstance(over, ConnectionError),
+        "so do a database that isn't ready yet, which is worth waiting for, and one closed as the bot stops, which isn't",
+    )
     check(
         R.dependency_of(aiohttp.ClientConnectionError()) == "network" and R.dependency_of(http_error(503)) == "network",
         "any other error belongs to the network",

@@ -684,16 +684,16 @@ class WordCounterDatabase(
         return lock
 
     async def connect_pool(self) -> None:
-        """Opens the pool and its keep-warm task, once. Raises ConnectionError after `close`, which every block opening (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown."""
+        """Opens the pool and its keep-warm task, once. Raises DatabaseClosed (a ConnectionError) after `close`, which every block opening (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown."""
         async with self._connect_lock:
             if self._closed:
-                raise ConnectionError("database is closed")
+                raise resilience.DatabaseClosed("database is closed")
             if self.pool is None:
                 pool = await create_pool()
                 if self._closed:
                     # `close` ran while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does, and at once, since nothing bounds a wait for a server that stopped answering.
                     close_at_once(pool)
-                    raise ConnectionError("database is closed")
+                    raise resilience.DatabaseClosed("database is closed")
                 self.pool = pool
             if self._keeper is None or self._keeper.done():
                 self._keeper = asyncio.get_running_loop().create_task(
@@ -706,11 +706,11 @@ class WordCounterDatabase(
         return await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that), and once `close` has run, it raises ConnectionError at once instead of waiting or opening a new pool. The pool being open isn't enough during the start-up: it opens before the tables are checked, and stays open when that check fails and is tried again."""
+        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that) it raises DatabaseUnavailable, and once `close` has run DatabaseClosed (both ConnectionErrors, from resilience.py), at once instead of waiting or opening a new pool. The pool being open isn't enough during the start-up: it opens before the tables are checked, and stays open when that check fails and is tried again."""
         if self._closed:
-            raise ConnectionError("database is closed")
+            raise resilience.DatabaseClosed("database is closed")
         if self.waiting_at_start:
-            raise ConnectionError("the database isn't ready yet")
+            raise resilience.DatabaseUnavailable("the database isn't ready yet")
         if self.pool is None:
             await self.connect()
 

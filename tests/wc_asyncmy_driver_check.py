@@ -420,14 +420,15 @@ async def cancelled_read():
             async with lock:
                 pass
             ping_err = None
-        except TimeoutError as error:
+        except Exception as error:
             ping_err = error
     check(
-        isinstance(ping_err, M.BROKEN_CONNECTION)
+        isinstance(ping_err, errors.OperationalError)
+        and ping_err.args[0] == 2013
         and not conn.connected
         and pool.freesize == 0
         and lock.session is None,
-        "SessionPool.__aenter__ cuts off a silent ping at PING_TIMEOUT_SECONDS, closes and drops the connection, and opens no block",
+        f"SessionPool.__aenter__ cuts off a silent ping at PING_TIMEOUT_SECONDS, closes and drops the connection, and opens no block; what it raises is a lost database connection ({ping_err!r})",
     )
 
 

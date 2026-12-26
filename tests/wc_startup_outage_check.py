@@ -17,6 +17,7 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 from asyncmy import errors as mysql_errors  # noqa: E402
+from discord.ext import tasks  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs.utils import config, resilience  # noqa: E402
@@ -175,6 +176,49 @@ async def website_during_wait():
         raised is not None and time.monotonic() - began < 0.5,
         "a website request while the start waits for the database fails at once",
     )
+    check(
+        resilience.is_transient_error(raised) and resilience.dependency_of(raised) == "database",
+        f"and what it gets is the database's outage, not the network's ({raised!r}, {resilience.dependency_of(raised)})",
+    )
+
+    # A loop whose run asked too early: discord.py would log its own retry of a ConnectionError, and the network would be called down.
+    class Cog:
+        @tasks.loop(minutes=1)
+        @resilience.keep_running
+        async def tick(self):
+            await db.ensure_connected()
+
+    resilience._trackers.clear()
+    result = (await asyncio.gather(Cog.tick.coro(Cog()), return_exceptions=True))[0]
+    check(
+        result is None and resilience.offline() == ["database"],
+        f"a loop that asks too early is counted on the database and tries at its next turn ({result!r}, {resilience.offline()})",
+    )
+    resilience._trackers.clear()
+
+
+async def closed_during_wait():
+    """The bot is closed while the start still opens the database: the start ends, instead of trying a closed database again and again."""
+    bot = main.MyBot()
+    bot.db.waiting_at_start = True
+    waits = []
+
+    async def no_wait(delay, stop=None):
+        waits.append(delay)
+        return len(waits) >= 3
+
+    await bot.db.close()
+    with mock.patch.object(main.resilience, "sleep_or_stop", no_wait):
+        try:
+            await asyncio.wait_for(bot._connect_database(), 2)
+            outcome = "returned"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+    check(
+        outcome == "cancelled" and not waits and bot.db.waiting_at_start is True and not resilience.offline(),
+        f"a database closed during the start ends the start at once, with no outage counted ({outcome}, {len(waits)} waits, {resilience.offline()})",
+    )
+    resilience._trackers.clear()
 
 
 async def request(db):
@@ -401,6 +445,7 @@ async def recovery_events():
 async def run():
     await database_wait()
     await website_during_wait()
+    await closed_during_wait()
     await set_up_before_requests()
     await new_database()
     await setup_order()

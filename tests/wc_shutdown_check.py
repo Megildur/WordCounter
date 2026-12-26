@@ -27,7 +27,7 @@ import aiohttp  # noqa: E402
 from aiohttp import web as aiohttp_web  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 
-from cogs.utils import background, config  # noqa: E402
+from cogs.utils import background, config, resilience  # noqa: E402
 
 # main.py sets up logging when it is imported; the daily log file is swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
@@ -292,12 +292,13 @@ async def database_closed():
         ):
             try:
                 await step()
-                refused.append((name, False))
-            except ConnectionError:
-                refused.append((name, True))
+                refused.append((name, "let in", None))
+            except ConnectionError as error:
+                verdict = "to wait out" if resilience.is_transient_error(error) else "over"
+                refused.append((name, verdict, resilience.dependency_of(error)))
         check(
-            all(ok for _, ok in refused) and opened == [],
-            f"after close nothing opens a new pool ({refused}, {len(opened)} opened)",
+            all(found == ["over", "database"] for _, *found in refused) and opened == [],
+            f"after close nothing opens a new pool, and the refusal isn't an outage to wait out ({refused}, {len(opened)} opened)",
         )
         db._hold([("server", (1, 2), 1)])
         check(db._flusher is None, "after close a straggling count starts no flusher")
@@ -415,7 +416,7 @@ async def closing_races():
             f"and the shutdown waits for it only within its bound ({took:.2f} s)",
         )
 
-    # A block that finds no pool raises what an outage raises, which its callers handle.
+    # A block that finds no pool raises a ConnectionError, which its callers handle.
     async def connect_pool():
         return None
 

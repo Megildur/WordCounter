@@ -314,8 +314,8 @@ class SessionPool:
         # Kept with the block, so the connection goes back to the pool it came from even if `owner.pool` was set to None by `close` while the block ran. asyncmy's `wait_closed` waits for every connection to be given back.
         pool = self.owner.pool
         if pool is None:
-            # An outage error, which every caller handles, rather than an AttributeError on None.
-            raise ConnectionError("database is closed")
+            # A ConnectionError, which every caller handles, rather than an AttributeError on None.
+            raise resilience.DatabaseClosed("database is closed")
         connection = await pool.acquire()
         ping_took = 0.0
         try:
@@ -323,7 +323,13 @@ class SessionPool:
             # Reopens this connection if the server closed it while it sat idle, or checks it after an error that said it broke. A connection used a moment ago isn't asked again, and the ping is bounded by PING_TIMEOUT_SECONDS so a silent half-open socket can't hold a block for the whole read_timeout (60 s).
             if self._needs_ping(connection, started):
                 self._broken.add(connection)
-                await asyncio.wait_for(connection.ping(reconnect=True), keep_warm.PING_TIMEOUT_SECONDS)
+                try:
+                    await asyncio.wait_for(connection.ping(reconnect=True), keep_warm.PING_TIMEOUT_SECONDS)
+                except TimeoutError as error:
+                    # As asyncmy reports a connection that stopped answering, so it is counted as the database's outage and not the network's.
+                    raise errors.OperationalError(
+                        2013, "Lost connection to MySQL server (a ping got no answer)"
+                    ) from error
                 ping_took = time.monotonic() - started
                 self._broken.discard(connection)
         except BaseException:

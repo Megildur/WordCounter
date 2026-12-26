@@ -144,7 +144,7 @@ class MyBot(commands.Bot):
         )
 
     async def _connect_database(self) -> None:
-        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start, and SIGTERM or SIGINT ends the wait. `db.waiting_at_start`, which setup_hook sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
+        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start; SIGTERM or SIGINT ends the wait, and so does the database being closed meanwhile. `db.waiting_at_start`, which setup_hook sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
         backoff = resilience.Backoff()
         outage = resilience.tracker("database")
         while True:
@@ -152,6 +152,9 @@ class MyBot(commands.Bot):
                 # The banned IDs come back with the schema check, in the same round trip.
                 self.blacklisted.update(await self.db.connect())
                 break
+            except resilience.DatabaseClosed:
+                # The bot was closed while this was still connecting: the start ends as it does for a stop during the wait.
+                raise asyncio.CancelledError from None
             except Exception as error:
                 if not resilience.is_transient_error(error):
                     raise
