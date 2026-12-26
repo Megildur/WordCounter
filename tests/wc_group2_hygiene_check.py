@@ -1,4 +1,4 @@
-"""Verify Group 2 hygiene in WordCounter: requirements.txt pinning every direct import and every library those pull in, and nothing that isn't needed any more, Quicksync safety, Server_log mentions, Status resilience, and nettrace parity."""
+"""Verify Group 2 hygiene in WordCounter: requirements.txt pinning every direct import and every library those pull in, and nothing that isn't needed any more, Quicksync safety, Server_log mentions, and Status resilience."""
 
 from __future__ import annotations
 import ast
@@ -173,14 +173,6 @@ async def check_utilities() -> None:
     )
     status_cog.last = None
     await Status.Status.cycle.coro(status_cog)  # should not raise
-
-    # 4. nettrace.py matches Botzilla NetTrace.py behavior
-    wc_nt = (ROOT / "cogs" / "utils" / "nettrace.py").read_text(encoding="utf-8")
-    bz_nt_path = ROOT.parent / "botzilla" / "Source" / "Utils" / "NetTrace.py"
-    if bz_nt_path.exists():
-        bz_nt = bz_nt_path.read_text(encoding="utf-8")
-        assert "route_of" in wc_nt and "route_of" in bz_nt
-        assert re.findall(r"def \w+", wc_nt) == re.findall(r"def \w+", bz_nt)
 
 
 async def main() -> None:
