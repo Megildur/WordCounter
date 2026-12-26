@@ -1,8 +1,9 @@
-"""Verify Group 2 hygiene in WordCounter: pinned direct imports, Quicksync safety, Server_log mentions, Status resilience, and nettrace parity."""
+"""Verify Group 2 hygiene in WordCounter: requirements.txt pinning every direct import and every library those pull in, and nothing that isn't needed any more, Quicksync safety, Server_log mentions, Status resilience, and nettrace parity."""
 
 from __future__ import annotations
 import ast
 import asyncio
+import importlib.metadata
 import pathlib
 import re
 import sys
@@ -28,12 +29,57 @@ IMPORT_TO_DIST = {
 }
 
 
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _installed(name: str) -> bool:
+    try:
+        importlib.metadata.distribution(name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
+def requirements_closure(lines) -> dict:
+    """What requires each package that requirements.txt installs: its pins (with the extras they ask for) and everything those require in turn, read from the installed metadata. A package only something else in the virtualenv requires (a local leftover a fresh install wouldn't have) isn't in it. Markers other than `extra` count as met, so the closure can only be too big, never miss a requirement."""
+    wanted = []
+    for line in lines:
+        found = re.match(r"\s*([A-Za-z0-9_.\-]+)\s*(?:\[([^\]]*)\])?", line)
+        if found:
+            wanted.append(
+                (_norm(found.group(1)), frozenset(e.strip() for e in (found.group(2) or "").split(",") if e.strip()))
+            )
+    required_by, seen = {}, set()
+    while wanted:
+        name, extras = wanted.pop()
+        if (name, extras) in seen:
+            continue
+        seen.add((name, extras))
+        try:
+            dist = importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            # A pin for another platform (uvloop on Windows) isn't installed and requires nothing here.
+            continue
+        for req in dist.requires or []:
+            extra = re.search(r"extra\s*==\s*['\"]([^'\"]+)['\"]", req)
+            if extra and extra.group(1) not in extras:
+                continue
+            found = re.match(r"\s*([A-Za-z0-9_.\-]+)\s*(?:\[([^\]]*)\])?", req)
+            dep = _norm(found.group(1))
+            required_by.setdefault(dep, set()).add(dist.metadata["Name"])
+            wanted.append((dep, frozenset(e.strip() for e in (found.group(2) or "").split(",") if e.strip())))
+    return required_by
+
+
 def check_requirements() -> None:
     reqs = {}
+    pins = []
     for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
+        pins.append(line)
         assert "==" in line, f"Unpinned requirement: {line}"
         name, ver = line.split("==", 1)
         reqs[name.split("[", 1)[0].strip().lower()] = ver.strip()
@@ -67,6 +113,19 @@ def check_requirements() -> None:
     assert reqs.get("discord.py") == "2.7.1"
     # discord.py hands every message from and to Discord to orjson when it is installed, and orjson 3.13.0 has known memory bugs with no fixed release.
     assert "orjson" not in reqs, "orjson is back in requirements.txt: see the comment there on why it is left out"
+
+    # Every library the pinned packages pull in is pinned too, or a fresh install takes whatever is newest while the host keeps the one it has. One that isn't installed is for another Python or another platform.
+    required_by = requirements_closure(pins)
+    pinned = {_norm(name) for name in reqs}
+    loose = {name: sorted(by) for name, by in required_by.items() if name not in pinned and _installed(name)}
+    assert not loose, f"pulled in but not pinned in requirements.txt: {loose}"
+    # A pin nothing needs any more is dropped, not kept. aiohttp picks up aiodns when it's installed, without an import here or a declared requirement.
+    used_unannounced = {"aiodns"}
+    imported = {_norm(IMPORT_TO_DIST.get(mod, mod)) for mod in direct}
+    for name in pinned:
+        assert name in imported or required_by.get(name) or name in used_unannounced, (
+            f"{name} is pinned, but nothing imports it and nothing requirements.txt installs requires it"
+        )
 
 
 async def check_utilities() -> None:
