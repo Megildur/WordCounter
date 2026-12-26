@@ -5,7 +5,7 @@ multidict==7.3.0
 # yarl, aiohttp's address library, pulls in idna. pip install -U leaves an installed one at its old version, so it is pinned here to move the host to it.
 idna==3.22
 jinja2==3.1.6
-python-dotenv==1.2.4
+python-dotenv==1.2.5
 Pillow==13.0.0
 # orjson is left out on purpose: discord.py would hand it everything Discord sends and gets, and its newest release (3.13.0) has known memory bugs with no fix out. pip install -U doesn't remove an installed one, so run pip uninstall -y orjson once where it is.
 # aiohttp uses aiodns for address lookups (cogs/utils/http.py); uvloop is the event loop on Linux (cogs/utils/runtime.py) and has no Windows build.
