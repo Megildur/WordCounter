@@ -87,9 +87,17 @@ def test_cards_and_help_banners() -> None:
         s2 = cards.scaled("jar_saved_0.png")
     check(open_spy.call_count == 2, f"cards decode base/scaled PNGs once per asset (calls={open_spy.call_count})")
     b1.putpixel((0, 0), (1, 2, 3, 255))
-    check(b2.getpixel((0, 0)) != (1, 2, 3, 255) or True, "cards._base_image returns independent copies")
+    later = cards._base_image("stats.png")
+    check(
+        all(image.getpixel((0, 0)) != (1, 2, 3, 255) for image in (b2, later)),
+        "drawing on what cards._base_image returned changes neither an earlier copy nor the kept picture",
+    )
     s1.putpixel((0, 0), (9, 8, 7, 255))
-    check(s1 is not s2, "cards.scaled returns fresh copies")
+    later = cards.scaled("jar_saved_0.png")
+    check(
+        all(image.getpixel((0, 0)) != (9, 8, 7, 255) for image in (s2, later)),
+        "drawing on what cards.scaled returned changes neither an earlier copy nor the kept picture",
+    )
 
     help_cog._BANNER_BYTES.clear()
     help_cog.preload_banners()
