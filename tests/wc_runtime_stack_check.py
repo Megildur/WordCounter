@@ -255,9 +255,9 @@ def runs():
             f"{signame} during a 30 s wait between logins ends the run at once and closes the bot ({took:.2f} s, {offline})",
         )
     check(
-        config._parse_pool_max("") == 8
-        and config._parse_pool_max("--5") == 8
-        and config._parse_pool_max("²") == 8
+        config._parse_pool_max("") == 4
+        and config._parse_pool_max("--5") == 4
+        and config._parse_pool_max("²") == 4
         and config._parse_pool_max("0") == 1
         and config._parse_pool_max("99") == 15
         and config._parse_pool_max("6") == 6,

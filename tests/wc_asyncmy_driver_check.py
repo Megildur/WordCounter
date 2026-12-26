@@ -174,8 +174,8 @@ async def pool_flags():
         f"up to MYSQL_POOL_MAX connections ({given.get('maxsize')}), POOL_MIN kept open ({given.get('minsize')}), autocommit on, the database by asyncmy's `database` name, utf8mb4",
     )
     check(
-        M.POOL_MIN == 3 and [M.pool_min(n) for n in (1, 2, 3, 8, 15)] == [1, 2, 3, 3, 3],
-        "the pool keeps 3 connections open, or MYSQL_POOL_MAX when that is below 3, so asyncmy never gets a minsize above its maxsize",
+        M.POOL_MIN == 2 and [M.pool_min(n) for n in (1, 2, 4, 15)] == [1, 2, 2, 2],
+        "the pool keeps 2 connections open, or 1 when MYSQL_POOL_MAX is 1, so asyncmy never gets a minsize above its maxsize",
     )
     check(
         given.get("read_timeout") == M.DATABASE_READ_SECONDS and M.DATABASE_READ_SECONDS > 50,
@@ -204,16 +204,16 @@ async def pool_flags():
 async def partial_pools():
     """asyncmy's own Pool opens its connections one by one; a try that ends before the last one closes those it opened."""
 
-    async def opening(at_third, tls=False):
-        """Opens the pool with a third connection that fails or hangs; returns (the pool or the error, the connections made)."""
-        made, third = [], asyncio.Event()
+    async def opening(at_second, tls=False):
+        """Opens the pool with a second connection that fails or hangs; returns (the pool or the error, the connections made)."""
+        made, second = [], asyncio.Event()
 
         async def connect(**kwargs):
             await asyncio.sleep(0)
-            if len(made) == 2 and at_third is not None:
-                third.set()
-                if isinstance(at_third, Exception):
-                    raise at_third
+            if len(made) == 1 and at_second is not None:
+                second.set()
+                if isinstance(at_second, Exception):
+                    raise at_second
                 await asyncio.Event().wait()
             made.append(W.make_connection(lambda sql: [("Ssl_cipher", "")], columns=("name", "value")))
             return made[-1]
@@ -227,19 +227,19 @@ async def partial_pools():
             mock.patch.object(M.config, "MYSQL_SSL_MODE", "required" if tls else "disabled"),
         ):
             task = asyncio.create_task(M.create_pool())
-            if at_third == "hangs":
-                await asyncio.wait_for(third.wait(), 2)
+            if at_second == "hangs":
+                await asyncio.wait_for(second.wait(), 2)
                 task.cancel()
             got = (await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2))[0]
         return got, made
 
     unreachable = errors.OperationalError(2003, "Can't connect to MySQL server")
-    for at_third, tls, expected, count, what in (
-        (unreachable, False, errors.OperationalError, 2, "the third connection fails"),
-        ("hangs", False, asyncio.CancelledError, 2, "the start is cancelled while the third connection opens"),
-        (None, True, RuntimeError, 3, "the connection isn't encrypted though MYSQL_SSL_MODE asks for it"),
+    for at_second, tls, expected, count, what in (
+        (unreachable, False, errors.OperationalError, 1, "the second connection fails"),
+        ("hangs", False, asyncio.CancelledError, 1, "the start is cancelled while the second connection opens"),
+        (None, True, RuntimeError, 2, "the connection isn't encrypted though MYSQL_SSL_MODE asks for it"),
     ):
-        got, made = await opening(at_third, tls)
+        got, made = await opening(at_second, tls)
         left = [conn for conn in made if conn.connected]
         check(
             isinstance(got, expected) and len(made) == count and not left,
@@ -251,6 +251,49 @@ async def partial_pools():
         and got.minsize == M.POOL_MIN == got.freesize == len(made)
         and all(conn.connected for conn in made),
         "a pool that opens whole keeps its first connections open and free",
+    )
+    for conn in made:
+        conn.close()
+
+
+async def host_limit():
+    """The host allows a database user 5 connections and refuses the next with error 1203. With MYSQL_POOL_MAX unset the pool stops at 4, and everything past that waits its turn."""
+    made, most = [], 0
+
+    async def connect(**kwargs):
+        nonlocal most
+        await asyncio.sleep(0.005)
+        if sum(conn.connected for conn in made) >= 5:
+            raise errors.OperationalError(1203, "User already has more than 'max_user_connections' active connections")
+        made.append(W.make_connection())
+        made[-1].wire.delay = 0.005
+        most = max(most, sum(conn.connected for conn in made))
+        return made[-1]
+
+    async def reads(sessions):
+        for _ in range(3):
+            async with sessions as session:
+                await session.execute("SELECT 1")
+
+    with (
+        mock.patch.object(W.asyncmy_pool, "connect", connect),
+        mock.patch.object(M.config, "MYSQL_HOST", "db.example"),
+        mock.patch.object(M.config, "MYSQL_USER", "u"),
+        mock.patch.object(M.config, "MYSQL_SSL_MODE", "disabled"),
+        mock.patch.object(M.config, "MYSQL_POOL_MAX", M.config._parse_pool_max("")),
+    ):
+        pool = await M.create_pool()
+        sessions = M.SessionPool(SimpleNamespace(pool=pool))
+        warm = asyncio.create_task(keep_warm.keep_warm(pool, every=0.002))
+        results = await asyncio.wait_for(
+            asyncio.gather(*(reads(sessions) for _ in range(50)), return_exceptions=True), 30
+        )
+        warm.cancel()
+        await asyncio.gather(warm, return_exceptions=True)
+    failed = [result for result in results if result is not None]
+    check(
+        not failed and most == 4 and not pool._used,
+        f"50 tasks wanting the database at once open 4 connections at most, and all of them get their turn ({most} open, {len(failed)} refused)",
     )
     for conn in made:
         conn.close()
@@ -491,6 +534,7 @@ async def main():
     await run_many_on_real_cursor()
     await pool_flags()
     await partial_pools()
+    await host_limit()
     await close_cut_off()
     await cancelled_read()
     await keep_warm_against_recycle()

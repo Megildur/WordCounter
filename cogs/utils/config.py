@@ -41,14 +41,14 @@ MYSQL_DB = _env("MYSQL_DB", "wordcounter")
 
 
 def _parse_pool_max(raw: str) -> int:
-    """Clamps MYSQL_POOL_MAX to 1..15, falling back to 8 when unset or not a plain integer."""
+    """Clamps MYSQL_POOL_MAX to 1..15, falling back to 4 when unset or not a plain integer. Botzilla's Runtime.parse_pool_max does the same."""
     try:
         return min(15, max(1, int(raw)))
     except ValueError:
-        return 8
+        return 4
 
 
-# The most MySQL connections open at once, so that many database blocks can run side by side: 8 if it isn't set, and never below 1 or above 15.
+# The most MySQL connections open at once, so that many database blocks can run side by side: 4 if it isn't set, and never below 1 or above 15. The default is one below the 5 connections the host allows a database user, which leaves one for a look at the database by hand; the host refuses a connection past its limit with error 1203.
 MYSQL_POOL_MAX = _parse_pool_max(_env("MYSQL_POOL_MAX"))
 # TLS for the MySQL connections: disabled (the default), required, verify_ca or verify_identity (runtime.build_ssl_context), with MYSQL_SSL_CA the CA file the last two check the server's certificate against (the system's CAs when it is empty).
 MYSQL_SSL_MODE = _env("MYSQL_SSL_MODE", "disabled").lower()

@@ -422,8 +422,8 @@ def _warn(text: str, *args: Any) -> None:
         pass
 
 
-# The connections the pool keeps open even when idle (Botzilla keeps 4), never more than MYSQL_POOL_MAX.
-POOL_MIN = 3
+# The connections the pool keeps open even when idle (Botzilla keeps as many), never more than MYSQL_POOL_MAX.
+POOL_MIN = 2
 
 
 def pool_min(pool_max: int) -> int:
