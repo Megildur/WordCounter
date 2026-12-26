@@ -1,8 +1,8 @@
-"""A stand-in for bot.db_pool that runs the modules' MySQL against in-memory SQLite.
+"""A stand-in for the bot's database pool that runs the modules' MySQL against in-memory SQLite.
 
-Modules that read MySQL every time need real query results in tests, so this
-translates the few MySQL-only bits they use (%s, AUTO_INCREMENT, INSERT IGNORE,
-ON DUPLICATE KEY UPDATE, named keys) and runs the rest as it is.
+Modules that read MySQL every time need real query results in tests, so this translates the few MySQL-only bits they use (%s, escapes in strings, AUTO_INCREMENT, INSERT IGNORE, ON DUPLICATE KEY UPDATE, IF(), named keys) and runs the rest as it is. Calls are taken as asyncmy's cursor takes them.
+
+Botzilla (tests/) and WordCounter (tests/helpers/) keep the same copy of this file, so a change goes to both.
 """
 
 import datetime
@@ -11,26 +11,64 @@ import sqlite3
 import weakref
 
 from asyncmy import errors
+from asyncmy.converters import escape_item
 from asyncmy.cursors import RE_INSERT_VALUES
 
 sqlite3.register_adapter(datetime.datetime, lambda d: d.isoformat(sep=" "))
 sqlite3.register_converter("DATETIME", lambda b: datetime.datetime.fromisoformat(b.decode()))
 
+# A string as MySQL reads it: a quote inside is \' or ''.
+STRING = r"'(?:[^'\\]|\\.|'')*'"
+STRING_OR_PLACEHOLDER = re.compile(rf"{STRING}|%s", re.DOTALL)
+QUOTED_OR_SEMICOLON = re.compile(rf'{STRING}|"(?:[^"\\]|\\.|"")*"|`[^`]*`|;', re.DOTALL)
+ESCAPES = {"0": "\0", "b": "\b", "n": "\n", "r": "\r", "t": "\t", "Z": "\x1a", "%": "\\%", "_": "\\_"}
 
-# Source/Utils/StoredData.py lists every BIGINT column from information_schema; SQLite keeps
-# each column's declared type, so the same list comes from its table info.
+
+# The stored data list asks information_schema for every BIGINT column; SQLite keeps each column's declared type, so the same list comes from its table info.
 BIGINT_COLUMNS = (
     "SELECT m.name, p.name FROM sqlite_master m JOIN pragma_table_info(m.name) p "
     "WHERE m.type = 'table' AND upper(p.type) LIKE 'BIGINT%' ORDER BY m.name, p.cid"
 )
 
 
+def sqlite_string(quoted: str) -> str:
+    """A quoted MySQL string as SQLite writes it, where a backslash is only a backslash and a quote is ''."""
+    text = re.sub(
+        r"''|\\(.)",
+        lambda m: "'" if m.group(1) is None else ESCAPES.get(m.group(1), m.group(1)),
+        quoted[1:-1],
+        flags=re.DOTALL,
+    )
+    return "'" + text.replace("'", "''") + "'"
+
+
+def filled(sql: str, args) -> str:
+    """The query as the driver's % leaves it, with a %s still standing for each value: with no arguments (None) the text goes as it is; with arguments, even none, %% is one %. A lone % or the wrong number of values raises as it does there."""
+    if args is None:
+        return sql
+    return sql % tuple("%s" for _ in args)
+
+
 def translate(sql: str) -> str:
+    """A query for MySQL as SQLite takes it, each %s a ? and the text inside strings left as it is."""
     if "information_schema.COLUMNS" in sql and "DATA_TYPE = 'bigint'" in sql:
         return BIGINT_COLUMNS
     if sql.startswith("SELECT TABLE_NAME FROM information_schema.TABLES"):
         return "SELECT name FROM sqlite_master WHERE type = 'table'"
-    sql = sql.replace("%s", "?")
+    # The owner's analytics page lists each table with MySQL's estimate of its rows; SQLite keeps no estimate, so every table reads 0.
+    if sql.startswith("SELECT TABLE_NAME, TABLE_ROWS FROM information_schema.TABLES"):
+        return "SELECT name, 0 FROM sqlite_master WHERE type = 'table' ORDER BY name"
+    # Each string is set aside while the rest is changed, so what a value says is never read as SQL.
+    strings = []
+
+    def aside(match):
+        if match.group(0) == "%s":
+            return "?"
+        strings.append(sqlite_string(match.group(0)))
+        return f"'\0{len(strings) - 1}\0'"
+
+    sql = STRING_OR_PLACEHOLDER.sub(aside, sql)
+    sql = sql.replace("_binary X'", "X'")
     sql = re.sub(r"\s+FOR UPDATE\b", "", sql, flags=re.IGNORECASE)
     sql = re.sub(r"\bINT AUTO_INCREMENT PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT", sql)
     sql = re.sub(r"\bBIGINT AUTO_INCREMENT PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT", sql)
@@ -42,6 +80,8 @@ def translate(sql: str) -> str:
     sql = sql.replace("ON DUPLICATE KEY UPDATE", "ON CONFLICT DO UPDATE SET")
     # MySQL's VALUES(col) in an upsert is SQLite's excluded.col.
     sql = re.sub(r"\bVALUES\((\w+)\)", r"excluded.\1", sql)
+    # MySQL's IF(condition, a, b) is SQLite's iif (SQLite before 3.48 has no IF). SQLite's upsert reads every column as stored whatever is assigned first, while MariaDB applies the assignments left to right, so that order is checked against the real server.
+    sql = re.sub(r"\bIF\(", "iif(", sql)
     # SQLite's standard build doesn't accept LIMIT directly on DELETE.
     sql = re.sub(
         r"^DELETE FROM (\w+) WHERE (.+) LIMIT (\?|\d+)$",
@@ -49,15 +89,15 @@ def translate(sql: str) -> str:
         sql,
         flags=re.IGNORECASE,
     )
-    return sql
+    return re.sub(r"'\0(\d+)\0'", lambda m: strings[int(m.group(1))], sql)
 
 
-# asyncmy escapes a tuple as a list of values and also takes a list, set or bytearray, but WordCounter passes only tuples so every call reads the same and none depends on how the driver treats the others; the fake refuses them so a call that passes one fails in the tests.
+# asyncmy escapes a tuple as a list of values and also takes a list, set or bytearray, but the bots pass only tuples so every call reads the same and none depends on how the driver treats the others; the fake refuses them so a call that passes one fails in the tests.
 REFUSED_VALUES = (list, set, frozenset, bytearray)
 
 
 def check_values(args):
-    """Raises a TypeError for a value WordCounter never passes (a list, set or bytearray)."""
+    """Raises a TypeError for a value the bots never pass (a list, set or bytearray)."""
     values = args.values() if isinstance(args, dict) else (args or ())
     for value in values:
         if isinstance(value, REFUSED_VALUES):
@@ -65,36 +105,19 @@ def check_values(args):
 
 
 def literal(value):
-    """A value written into SQL the way the driver's mogrify writes it, in a form SQLite reads."""
-    if isinstance(value, REFUSED_VALUES):
-        check_values((value,))
-    if isinstance(value, tuple):
-        return "(" + ",".join(literal(v) for v in value) + ")"
-    if value is None:
-        return "NULL"
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, (int, float)):
-        return repr(value)
-    if isinstance(value, bytes):
-        return "X'" + value.hex() + "'"
-    if isinstance(value, datetime.datetime):
-        value = value.isoformat(sep=" ")
-    return "'" + str(value).replace("'", "''") + "'"
+    """A value written into SQL by the driver's own escaping."""
+    check_values(value if isinstance(value, tuple) else (value,))
+    return escape_item(value, "utf8mb4")
 
 
 def split_statements(text):
-    """A multi-statement query cut at the semicolons outside quoted strings."""
-    parts, current, quoted = [], [], False
-    for ch in text:
-        if ch == "'":
-            quoted = not quoted
-        if ch == ";" and not quoted:
-            parts.append("".join(current).strip())
-            current = []
-        else:
-            current.append(ch)
-    parts.append("".join(current).strip())
+    """A multi-statement query cut at the semicolons outside quoted strings and names, as the server cuts it."""
+    parts, start = [], 0
+    for match in QUOTED_OR_SEMICOLON.finditer(text):
+        if match.group(0) == ";":
+            parts.append(text[start : match.start()].strip())
+            start = match.end()
+    parts.append(text[start:].strip())
     return [p for p in parts if p]
 
 
@@ -124,12 +147,11 @@ class FakeCursor:
         if args is None:
             return sql
         if isinstance(args, dict):
-            return re.sub(r"%\((\w+)\)s|%%", lambda m: "%" if m.group(0) == "%%" else literal(args[m.group(1)]), sql)
-        values = iter(args)
-        return re.sub(r"%s|%%", lambda m: "%" if m.group(0) == "%%" else literal(next(values)), sql)
+            return sql % {name: literal(value) for name, value in args.items()}
+        return sql % tuple(literal(value) for value in args)
 
     def _one(self, sql, args):
-        """Runs one statement and logs it; START TRANSACTION, COMMIT and ROLLBACK act on SQLite's own transaction."""
+        """Runs one statement and logs it as the caller wrote it; START TRANSACTION, COMMIT and ROLLBACK act on SQLite's own transaction."""
         self.pool.log.append((sql, tuple(args or ())))
         word = sql.strip().upper()
         if word in ("START TRANSACTION", "BEGIN"):
@@ -144,7 +166,7 @@ class FakeCursor:
             self.rowcount = 0
             return
         try:
-            self._cur.execute(translate(sql), tuple(args or ()))
+            self._cur.execute(translate(filled(sql, args)), tuple(args or ()))
         except sqlite3.IntegrityError as error:
             # What asyncmy raises for a duplicate key.
             raise errors.IntegrityError(1062, str(error)) from error
@@ -156,21 +178,21 @@ class FakeCursor:
         self.lastrowid = self._cur.lastrowid
         self.rowcount = self._cur.rowcount
 
-    async def execute(self, sql, args=()):
+    async def execute(self, sql, args=None):
         if self.pool.fail:
             raise RuntimeError("database down")
         # One call to execute is one round trip to the server, however many statements it holds.
         self.pool.trips += 1
         check_values(args)
         self._results, self._rows, self._description = [], None, None
-        parts = split_statements(sql) if not args and ";" in sql else [sql]
+        text = filled(sql, args)
+        parts = split_statements(text) if not args and ";" in text else [text]
         if len(parts) == 1:
-            assert sql.count("%s") == len(tuple(args or ())), (sql, args)
             self._one(sql, args)
             return
         # Like MySQL: each statement's result is kept for nextset, and a failing one stops the rest.
         for part in parts:
-            self._one(part, ())
+            self._one(part, None)
             description = (
                 self._cur.description
                 if part.strip().upper() not in ("START TRANSACTION", "BEGIN", "COMMIT", "ROLLBACK")
@@ -243,10 +265,16 @@ class FakeConn:
         self.pool.trips += 1
         self.pool.db.rollback()
 
+    def close(self):
+        # asyncmy's close() drops the socket, and the server rolls back what wasn't committed.
+        self.closed = True
+        self.pool.db.rollback()
+
 
 class FakePool:
     def __init__(self):
-        self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+        # The garbage collector may close the pool from any thread, so SQLite isn't held to the one that opened it.
+        self.db = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES, check_same_thread=False)
         # Closed with the pool (or at exit), so no test leaves a database open for Python to warn about.
         weakref.finalize(self, self.db.close)
         self.log = []

@@ -1,8 +1,10 @@
 """asyncmy's own Connection, Pool and cursors with only the wire faked, for offline tests of what depends on the driver.
 
-A `WireConnection` is a real `asyncmy.Connection` (so `type(conn) is Connection`, as the pool's fast paths check) whose `query`, `next_result`, `_execute_command` and `_read_ok_packet` are replaced on the instance: each query is split on ";\n" into statements, each statement gets a real `MySQLResult`, and the server status follows START TRANSACTION, BEGIN, COMMIT and ROLLBACK as the server would. Everything above that (Cursor.execute, executemany's folding, nextset, DictCursor, Pool.release, the recycle check) is asyncmy's code.
+A `WireConnection` is a real `asyncmy.Connection` (so `type(conn) is Connection`, as the pool's fast paths check) whose `query`, `next_result`, `_execute_command` and `_read_ok_packet` are replaced on the instance: each query is cut into statements at the semicolons outside its strings, each statement gets a real `MySQLResult`, and the server status follows START TRANSACTION, BEGIN, COMMIT and ROLLBACK as the server would. Everything above that (Cursor.execute, executemany's folding, nextset, DictCursor, Pool.release, the recycle check) is asyncmy's code.
 
 `answer(sql)` decides each statement's rows: return a list of tuples for a SELECT, an int for rows changed, or raise an asyncmy error. Not modelled: the packet reads (`_fill_buffer`), so read_timeout and a cancel mid-read are checked against the real server instead.
+
+Botzilla (tests/) and WordCounter (tests/helpers/) keep the same copy of this file, so a change goes to both.
 """
 
 import asyncio
@@ -13,6 +15,8 @@ from asyncmy import errors
 from asyncmy.connection import Connection, MySQLResult, _MySQLProtocol
 from asyncmy import pool as asyncmy_pool
 from asyncmy.pool import Pool
+
+from fake_mysql import split_statements
 
 IN_TRANS = 1
 AUTOCOMMIT = 2
@@ -113,7 +117,7 @@ def make_connection(
                 # What asyncmy's _fill_buffer does when no answer comes within read_timeout.
                 conn.close()
                 raise errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
-        statements = text.split(";\n")
+        statements = split_statements(text) or [text]
         pending.clear()
         first = result_for(statements[0])
         rest = statements[1:]
