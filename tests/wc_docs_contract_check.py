@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 import types
+from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 os.environ.setdefault("API_TOKEN", "test-bot-token")
@@ -16,7 +17,7 @@ os.environ["ALLOWED_GUILDS"] = os.environ.get("ALLOWED_GUILDS") or "111111111111
 
 import discord  # noqa: E402
 from discord import app_commands  # noqa: E402
-from discord.ext import commands  # noqa: E402
+from discord.ext import commands, tasks  # noqa: E402
 
 from web import pages  # noqa: E402
 
@@ -31,11 +32,13 @@ def check(cond, msg):
 
 
 async def load_bot() -> commands.Bot:
+    """A bot with every cog loaded and none of their loops started, because a loop waits for a login that never comes here and ends with an error."""
     bot = commands.Bot(command_prefix="!wc", intents=discord.Intents.none())
     bot.db = types.SimpleNamespace()
     names = ["OwnerCommands"] + sorted(f"cogs.{name[:-3]}" for name in os.listdir("cogs") if name.endswith(".py"))
-    for name in names:
-        await bot.load_extension(name)
+    with mock.patch.object(tasks.Loop, "start"):
+        for name in names:
+            await bot.load_extension(name)
     return bot
 
 
@@ -118,9 +121,8 @@ async def main():
         )
     finally:
         help_command.description = saved
-    for task in asyncio.all_tasks():
-        if task is not asyncio.current_task():
-            task.cancel()
+    left = [task.get_coro().__qualname__ for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+    check(not left, f"loading the cogs leaves no task running ({left})")
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0
 
