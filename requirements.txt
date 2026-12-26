@@ -7,8 +7,8 @@ idna==3.22
 jinja2==3.1.6
 python-dotenv==1.2.4
 Pillow==13.0.0
-# discord.py uses orjson for Discord's JSON when it is installed; aiohttp uses aiodns for address lookups (cogs/utils/http.py); uvloop is the event loop on Linux (cogs/utils/runtime.py) and has no Windows build.
-orjson==3.13.0
+# orjson is left out on purpose: discord.py would hand it everything Discord sends and gets, and its newest release (3.13.0) has known memory bugs with no fix out. pip install -U doesn't remove an installed one, so run pip uninstall -y orjson once where it is.
+# aiohttp uses aiodns for address lookups (cogs/utils/http.py); uvloop is the event loop on Linux (cogs/utils/runtime.py) and has no Windows build.
 aiodns==4.0.4
 uvloop==0.24.0; sys_platform != "win32"
 # Libraries aiodns pulls in. pip install -U leaves an installed one at its old version, so each is pinned here to move the host to it.

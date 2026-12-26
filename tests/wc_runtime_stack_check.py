@@ -1,4 +1,4 @@
-"""The faster runtime stack: discord.py finds orjson; make_connector looks addresses up through aiodns by default, through threads with DNS_RESOLVER=threaded or when aiodns can't start; loop_factory picks uvloop only off Windows, with UVLOOP not 0 and uvloop installed; run_bot hands that loop to asyncio.run, ends quietly on Ctrl+C and on the cancel SIGTERM makes, and never calls uvloop.install; build_ssl_context for every MYSQL_SSL_MODE; and a TLS pool whose connection isn't encrypted stops the start and is closed.
+"""The faster runtime stack: discord.py doesn't find orjson; make_connector looks addresses up through aiodns by default, through threads with DNS_RESOLVER=threaded or when aiodns can't start; loop_factory picks uvloop only off Windows, with UVLOOP not 0 and uvloop installed; run_bot hands that loop to asyncio.run, ends quietly on Ctrl+C and on the cancel SIGTERM makes, and never calls uvloop.install; build_ssl_context for every MYSQL_SSL_MODE; and a TLS pool whose connection isn't encrypted stops the start and is closed.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_runtime_stack_check.py
@@ -440,7 +440,10 @@ async def tls_pools():
 
 
 async def main():
-    check(discord.utils.HAS_ORJSON, "discord.py finds orjson")
+    check(
+        discord.utils.HAS_ORJSON is False,
+        "discord.py doesn't find orjson, so Discord's JSON goes through Python's own json (if this fails, run pip uninstall -y orjson: pip install -U leaves it behind)",
+    )
     await connectors()
     contexts()
     await tls_pools()

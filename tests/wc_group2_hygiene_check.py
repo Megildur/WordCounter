@@ -65,6 +65,8 @@ def check_requirements() -> None:
         dist = IMPORT_TO_DIST.get(mod, mod).lower()
         assert dist in reqs and reqs[dist], f"Direct import {mod!r} ({dist}) not pinned in requirements.txt"
     assert reqs.get("discord.py") == "2.7.1"
+    # discord.py hands every message from and to Discord to orjson when it is installed, and orjson 3.13.0 has known memory bugs with no fixed release.
+    assert "orjson" not in reqs, "orjson is back in requirements.txt: see the comment there on why it is left out"
 
 
 async def check_utilities() -> None:
