@@ -97,8 +97,11 @@ async def main():
     # A dead one and a silent one are closed before they go back, so the pool drops them; the live one stays.
     live, dead, silent = Connection("live"), Connection("dead", dead=True), Connection("silent", silent=True)
     pool = Pool([live, dead, silent])
+    began = time.monotonic()
     with mock.patch.object(K, "PING_TIMEOUT_SECONDS", 0.05):
         answered = await K.ping_idle(pool)
+    took = time.monotonic() - began
+    check(took < 5, f"the ping's time limit is PING_TIMEOUT_SECONDS as it is now ({took:.1f} s)")
     check(
         answered == 1 and dead.closed and silent.closed and not live.closed and list(pool.free) == [live],
         f"a dead or silent connection is closed and dropped ({answered}, {[c.name for c in pool.free]})",

@@ -25,9 +25,9 @@ def fresh(connection: Any) -> None:
         connection._last_usage = loop.time()
 
 
-async def ping(connection: Any, timeout: float = PING_TIMEOUT_SECONDS) -> None:
-    """Pings without reconnecting; raises when the connection doesn't answer within `timeout` seconds, and the caller then closes it. Botzilla's KeepWarm.ping is the same."""
-    await asyncio.wait_for(connection.ping(reconnect=False), timeout)
+async def ping(connection: Any, timeout: float | None = None) -> None:
+    """Pings without reconnecting; raises when the connection doesn't answer within `timeout` seconds (PING_TIMEOUT_SECONDS when none is given), and the caller then closes it. Botzilla's KeepWarm.ping is the same."""
+    await asyncio.wait_for(connection.ping(reconnect=False), PING_TIMEOUT_SECONDS if timeout is None else timeout)
 
 
 async def ping_idle(pool: Any, on_answer: Callable[[Any], None] | None = None) -> int:
