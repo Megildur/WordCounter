@@ -1,6 +1,6 @@
 """Checks what keeps WordCounter's background work going through an outage, quietly.
 
-Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that works ends a database outage. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. The activity buffer merges each row's neighbouring additions when it is full, which writes exactly the same counts (also with subtractions and the floor of zero, over random sequences), so new counts are kept instead of dropped; it drops only when the rows alone fill it, and doesn't walk the buffer again at every message then.
+Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that the server answered and that worked to its end ends a database outage; one that sent nothing or lost its connection doesn't. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. The activity buffer merges each row's neighbouring additions when it is full, which writes exactly the same counts (also with subtractions and the floor of zero, over random sequences), so new counts are kept instead of dropped; it drops only when the rows alone fill it, and doesn't walk the buffer again at every message then.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_loops_check.py
@@ -12,7 +12,9 @@ import logging
 import os
 import random
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
@@ -63,19 +65,6 @@ def every_loop_kept_running():
     check(
         total >= 3 and not missing, f"every tasks.loop ({total}) has keep_running right under it ({missing or 'all'})"
     )
-
-
-class Conn:
-    def __init__(self, answers=True):
-        self.answers = answers
-        self.closed = False
-
-    async def ping(self, reconnect=False):
-        if not self.answers:
-            raise mysql_errors.OperationalError(2013, "Lost connection")
-
-    def close(self):
-        self.closed = True
 
 
 def pool_of(*conns, minsize=0, can_open=True):
@@ -135,43 +124,66 @@ async def keep_warm_recovery():
 
 
 async def block_success_recovers():
-    class Owner:
-        pool = None
+    """A block ends a database outage only when the server answered it, and only then does its connection count as just used."""
 
-        async def connect_pool(self):
-            pass
+    def outage():
+        resilience._trackers.clear()
+        found = resilience.tracker("database")
+        found.record_failure(mysql_errors.OperationalError(2013, "Lost"), "test")
+        return found
 
-    owner = Owner()
+    def idle_for(seconds):
+        """A pool with one connection, last used this long ago."""
+        conn = make_connection()
+        sessions = M.SessionPool(SimpleNamespace(pool=pool_of(conn)[0]))
+        used = sessions._last_used[conn] = time.monotonic() - seconds
+        return conn, sessions, used
 
-    class Conn2(Conn):
-        connected = True
+    found = outage()
+    conn, sessions, used = idle_for(140)
+    async with sessions:
+        pass
+    check(
+        found.offline and not conn.wire.trips,
+        f"a block that sent nothing to the server doesn't end the outage ({conn.wire.trips})",
+    )
+    check(
+        sessions._last_used[conn] == used,
+        f"nor does it make a connection idle for 140 s look just used, so the next block still pings it in time ({sessions._last_used[conn] - used:.0f} s later)",
+    )
 
-        def cursor(self, *a, **k):
-            raise AssertionError("no statement in this block")
-
-        def get_transaction_status(self):
-            return False
-
-    class Pool2:
-        async def acquire(self):
-            return Conn2()
-
-        def release(self, connection):
-            pass
-
-    owner.pool = Pool2()
-    sessions = M.SessionPool(owner)
-    resilience._trackers.clear()
-    resilience.tracker("database").record_failure(mysql_errors.OperationalError(2013, "Lost"), "test")
     try:
-        async with sessions:
+        async with sessions as db:
+            await db.execute("SELECT 1")
             raise ValueError("a block that fails")
     except ValueError:
         pass
-    check(resilience.tracker("database").offline, "a block that fails doesn't end the outage")
+    check(found.offline, "a block that fails doesn't end it either")
+
+    async with sessions as db:
+        await db.execute("SELECT 1")
+        conn._proto.eof = True
+    check(
+        found.offline and not conn.connected,
+        "nor does one whose connection the server dropped before the block ended",
+    )
+
+    conn, sessions, used = idle_for(140)
+    async with sessions as db:
+        await db.execute("SELECT 1")
+    check(
+        not found.offline and sessions._last_used[conn] > used + 130,
+        "a block that read something and worked to its end does, and its connection counts as just used",
+    )
+
+    found = outage()
+    conn, sessions, used = idle_for(200)
     async with sessions:
         pass
-    check(not resilience.tracker("database").offline, "a block that works from start to end ends a database outage")
+    check(
+        not found.offline and conn.wire.trips == ["PING"] and sessions._last_used[conn] > used + 130,
+        f"so does one whose connection answered the ping it was borrowed with ({conn.wire.trips})",
+    )
 
 
 async def flusher_backoff():

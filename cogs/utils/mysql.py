@@ -343,17 +343,7 @@ class SessionPool:
         if block is None or block.token is None:
             return
         connection, session = block.connection, block.session
-        held = time.monotonic() - block.held_since
         try:
-            if held > LOCK_SLOW_SECONDS:
-                _warn(
-                    "A database block held its connection for %.1f s, beginning with: %s (waited %.2f s for a connection; ping %.2f s; %d round trips)",
-                    held,
-                    session.first_sql or "no statement",
-                    block.held_since - block.asked,
-                    block.ping_took,
-                    session.trips,
-                )
             if kind is not None and not issubclass(kind, Exception):
                 # A cancelled block can leave an in-flight read on the socket; discard the connection so the pool opens a clean one.
                 _close(connection)
@@ -361,21 +351,25 @@ class SessionPool:
                 # The next block to borrow it checks it before trusting it.
                 self._broken.add(connection)
             await session.close()
-            if sql_batch.connection_closed(connection):
+            closed = sql_batch.connection_closed(connection)
+            if closed:
                 _close(connection)
                 # A write block that ended cleanly on a dead socket never committed; raise instead of silently pretending it did.
                 if kind is None and connection.get_transaction_status():
                     raise errors.OperationalError(2013, "Lost connection to MySQL server before commit")
             # Only a block that opened a transaction has one to end; one that only read sends nothing here.
             elif connection.get_transaction_status():
+                session.trips += 1
                 if kind is None:
                     await connection.commit()
                 else:
                     await connection.rollback()
-            self._last_used[connection] = time.monotonic()
-            if kind is None:
-                # A block that worked from start to end proves the database answers, which ends an outage (one check while there is none).
-                resilience.tracker("database").record_recovery()
+            # A block that sent nothing, or whose connection is gone, says nothing about the server: its connection has been idle for as long as before, and an outage isn't over.
+            if not closed and (session.trips > 0 or block.ping_took > 0):
+                self._last_used[connection] = time.monotonic()
+                if kind is None:
+                    # A block that worked from start to end proves the database answers, which ends an outage (one check while there is none).
+                    resilience.tracker("database").record_recovery()
         except Exception:
             # A cursor close, commit or rollback that failed leaves the connection in an unknown state, so it is closed and the pool opens a fresh one. When the block already raised, closing rolls the transaction back on the server without masking the block's own error.
             _close(connection)
@@ -403,7 +397,18 @@ class SessionPool:
                     self._block.reset(block.token)
                 finally:
                     block.token = block.owner_token = None
+                    held = time.monotonic() - block.held_since
                     block.pool.release(connection)
+                    if held > LOCK_SLOW_SECONDS:
+                        # Last, so the commit or rollback is part of the time and of the round trips, and nothing waits for the log.
+                        _warn(
+                            "A database block held its connection for %.1f s, beginning with: %s (waited %.2f s for a connection; ping %.2f s; %d round trips)",
+                            held,
+                            session.first_sql or "no statement",
+                            block.held_since - block.asked,
+                            block.ping_took,
+                            session.trips,
+                        )
 
 
 def _close(connection: Any) -> None:

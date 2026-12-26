@@ -1,4 +1,4 @@
-"""The warning about a database block that held its connection too long says where the time went: waiting for a pool connection, the ping and the block's own round trips, names the block's first statement, and matches the line the Wispbyte log check counts.
+"""The warning about a database block that held its connection too long says where the time went: waiting for a pool connection, the ping and the block's own round trips (the commit or rollback that ends it among them), names the block's first statement, and matches the line the Wispbyte log check counts.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_lock_timing_check.py
@@ -47,6 +47,7 @@ class Cursor:
 class Connection:
     connected = True
     in_transaction = False
+    end_took = 0.0
 
     def get_transaction_status(self):
         return self.in_transaction
@@ -58,9 +59,11 @@ class Connection:
         return Cursor(self)
 
     async def commit(self):
+        await asyncio.sleep(self.end_took)
         self.in_transaction = False
 
     async def rollback(self):
+        await asyncio.sleep(self.end_took)
         self.in_transaction = False
 
 
@@ -120,6 +123,34 @@ async def main():
             f"a block right after another isn't pinged and its counts start at nothing ({line[-90:]})",
         )
         check(owner.pool.released == 2 and sessions.session is None, "both blocks gave their connection back")
+
+    # The commit or rollback that ends a block is part of the time it held its connection, and one of its round trips.
+    for fails in (False, True):
+        lines.clear()
+        owner = Owner()
+        owner.pool.connection.end_took = 0.2
+        sessions = M.SessionPool(owner)
+        sessions.mark_used(owner.pool.connection)
+        released_at_warning = []
+
+        def warning(text, *a):
+            lines.append(text % a)
+            released_at_warning.append(owner.pool.released)
+
+        with mock.patch.object(M, "LOCK_SLOW_SECONDS", 0.1), mock.patch.object(M.log, "warning", warning):
+            try:
+                async with sessions as db:
+                    await db.execute("UPDATE counters SET count = 1 WHERE guild_id = ?", (1,))
+                    if fails:
+                        raise ValueError("the block fails")
+            except ValueError:
+                pass
+        what = "rollback" if fails else "commit"
+        check(
+            len(lines) == 1 and "; 2 round trips)" in lines[0],
+            f"a block whose {what} was slow is logged, with the {what} among its round trips ({[line[-60:] for line in lines]})",
+        )
+        check(released_at_warning == [1], "and its connection is back in the pool before anything is logged")
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
 
 
