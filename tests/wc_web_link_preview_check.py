@@ -1,4 +1,4 @@
-r"""Checks WordCounter's Discord link previews: the component-embed JSON against Discord's documented rules, the discovery tag and the Open Graph and Twitter fallback on every public page, that the JSON is served without the database, and that the site stays free of JavaScript.
+r"""Checks WordCounter's Discord link previews: the component-embed JSON against Discord's documented rules, the discovery tag and the Open Graph and Twitter fallback on every public page, that the JSON is served without the database, and that the public pages load no JavaScript (only the dashboard has a script).
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_link_preview_check.py
