@@ -8,6 +8,7 @@ Run from the WordCounter repo root:
 
 import asyncio
 import errno
+import gc
 import logging
 import os
 import shutil
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 
 sys.path.insert(0, os.getcwd())
@@ -671,7 +673,7 @@ def log_filter():
 
 
 def loop_cog():
-    """A new class each time, because keep_running keeps its waiting state per decorated function."""
+    """A cog class whose loop raises the errors its cog is given, one a run, and works once they are used up."""
 
     class LoopCog:
         def __init__(self, errors):
@@ -794,6 +796,50 @@ async def loops():
         real.cancel()
         logging.getLogger("discord.ext.tasks").removeHandler(tasks_log)
     check(not tasks_log.records, f"discord.py's own loop log shows no traceback ({len(tasks_log.records)} lines)")
+
+
+async def separate_cogs():
+    """A loop written once and run by two cogs of one base class: each waits out, and ends, only the outage its own runs found."""
+    now = fresh()
+    LoopCog = loop_cog()
+
+    class Sister(LoopCog):
+        pass
+
+    down, fine = LoopCog([mysql_errors.OperationalError(2013, "Lost"), http_error(503)]), Sister([])
+    await LoopCog.tick.coro(down)
+    await LoopCog.tick.coro(fine)
+    check(fine.runs == 1, "a cog isn't held back by the wait of another cog that runs the same loop")
+    check(R.tracker("database").offline, "and its own run that works doesn't end the outage the other one found")
+    await LoopCog.tick.coro(down)
+    check(down.runs == 1, "which goes on waiting")
+    now.now += 2.1
+    await LoopCog.tick.coro(down)
+    both = sorted(R.offline())
+    now.now += 4.1
+    await LoopCog.tick.coro(down)
+    check(
+        both == ["database", "network"] and down.runs == 3 and R.offline() == [],
+        f"a run that works ends every outage the runs before it found, not only the last ({both}, then {R.offline()})",
+    )
+
+    logged = Collect()
+    logging.getLogger(__name__).addHandler(logged)
+    try:
+        await LoopCog.tick.coro(Sister([KeyError("bug")]))
+    finally:
+        logging.getLogger(__name__).removeHandler(logged)
+    check(
+        [r.getMessage().split(" failed")[0] for r in logged.records] == ["Sister.tick"],
+        f"a bug's line names the cog it happened in ({[r.getMessage() for r in logged.records]})",
+    )
+    stand_in = SimpleNamespace(errors=[], runs=0)
+    await LoopCog.tick.coro(stand_in)
+    check(stand_in.runs == 1, "an object that can't be a key of the waiting states runs all the same")
+    gone = weakref.ref(down)
+    del down
+    gc.collect()
+    check(gone() is None, "an unloaded cog isn't kept alive by its loop's waiting state")
 
 
 class FakeHttp:
@@ -1020,6 +1066,7 @@ async def main():
     tracker_lines()
     log_filter()
     await loops()
+    await separate_cogs()
     await starting()
     R.clock = time.monotonic
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")

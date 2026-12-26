@@ -17,6 +17,7 @@ import random
 import socket
 import ssl
 import time
+import weakref
 from typing import Any, TypeVar
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
 
@@ -361,7 +362,7 @@ class _LoopState:
     __slots__ = ("failed", "backoff", "resume_at")
 
     def __init__(self) -> None:
-        self.failed: str | None = None
+        self.failed: set[str] = set()
         self.backoff = Backoff()
         self.resume_at = 0.0
 
@@ -372,13 +373,30 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
     - A bug is logged with its traceback, and the loop runs again at its next turn.
     - A transient database error, or a 5xx from Discord, is counted on its tracker without a traceback, and the next runs are skipped for a wait that grows from 2 s to 60 s (Backoff), so a loop that runs often doesn't hammer a server that is down.
     - A lost connection or a timeout is left to discord.py, which runs the body again after its own growing wait (its log line goes through OutageLogFilter).
-    - The first run that works again ends the outage it reported.
+    - The first run that works again ends every outage the failed runs before it found.
+
+    The waiting is kept for each object the loop belongs to, because cogs that share a base class share its decorated loop too, and one cog's outage says nothing about another's. A loop that is a plain function, or whose object can't be weakly referenced, has one wait for all of its runs.
     """
-    state = _LoopState()
+    states: weakref.WeakKeyDictionary[Any, _LoopState] = weakref.WeakKeyDictionary()
+    shared = _LoopState()
     logger = logging.getLogger(body.__module__)
+
+    def state_of(args: tuple[Any, ...]) -> _LoopState:
+        if not args:
+            return shared
+        try:
+            state = states.get(args[0])
+            if state is None:
+                state = states[args[0]] = _LoopState()
+            return state
+        except TypeError:
+            return shared
 
     @functools.wraps(body)
     async def run(*args: Any, **kwargs: Any) -> Any:
+        state = state_of(args)
+        # The object's own class, so a line about a loop from a shared base class says whose it is.
+        name = f"{type(args[0]).__name__}.{body.__name__}" if args else body.__qualname__
         if state.resume_at and clock() < state.resume_at:
             return None
         try:
@@ -387,17 +405,19 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
             raise
         except Exception as error:
             if not is_transient_error(error):
-                logger.exception("%s failed and will run again at its next turn", body.__qualname__)
+                logger.exception("%s failed and will run again at its next turn", name)
                 return None
-            state.failed = dependency_of(error)
+            dependency = dependency_of(error)
+            state.failed.add(dependency)
             if isinstance(error, RETRIED_BY_DISCORD_PY):
                 raise
-            tracker(state.failed).record_failure(error, body.__qualname__)
+            tracker(dependency).record_failure(error, name)
             state.resume_at = clock() + state.backoff.next_delay()
             return None
-        if state.failed is not None:
-            tracker(state.failed).record_recovery()
-            state.failed = None
+        if state.failed:
+            for dependency in state.failed:
+                tracker(dependency).record_recovery()
+            state.failed.clear()
             state.backoff.reset()
             state.resume_at = 0.0
         return result
