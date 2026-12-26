@@ -314,6 +314,17 @@ SCHEMA = tuple(
     )
 )
 
+# Every table of the bot, in the order create_tables makes them.
+EVERY_TABLE = (
+    *SCHEMA,
+    *JAR_SCHEMA,
+    *BLACKLIST_SCHEMA,
+    *META_SCHEMA,
+    *WEB_SESSION_SCHEMA,
+    *STATS_PANEL_SCHEMA,
+    *BANNER_SCHEMA,
+)
+
 # Everything a counts reset clears: the counted activity, but none of the settings.
 COUNT_DATA_TABLES = (
     "server",
@@ -824,15 +835,7 @@ class WordCounterDatabase(
                 (_schema_text(table).lower(), _schema_text(index_name).lower())
                 for table, index_name in indexes_out.rows
             }
-            for statement in (
-                *SCHEMA,
-                *JAR_SCHEMA,
-                *BLACKLIST_SCHEMA,
-                *META_SCHEMA,
-                *WEB_SESSION_SCHEMA,
-                *STATS_PANEL_SCHEMA,
-                *BANNER_SCHEMA,
-            ):
+            for statement in EVERY_TABLE:
                 named = CREATED_TABLE.match(statement)
                 if named is None or named.group(1).lower() not in existing:
                     await self.db.execute(statement)

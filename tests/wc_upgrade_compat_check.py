@@ -20,7 +20,7 @@ import discord
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from fake_mysql import translate  # noqa: E402
-from wc_sqlite_db import Block  # noqa: E402
+from wc_sqlite_db import Block, sqlite_table  # noqa: E402
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
@@ -77,10 +77,6 @@ def check(cond, msg):
         FAILS.append(msg)
 
 
-def plain(statement):
-    return translate(re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, "")))
-
-
 def old_database():
     """A database as the last version left it: every table it had, the keyword table without its rule columns, and none of the new tables."""
     conn = sqlite3.connect(":memory:")
@@ -102,7 +98,7 @@ def old_database():
         if name == "keyword":
             conn.execute(OLD_KEYWORD)
         elif name not in new_tables:
-            conn.execute(plain(statement))
+            conn.execute(sqlite_table(statement))
     # Old data: two servers that counted, one with keywords, one that only tracked channels.
     conn.executemany(
         "INSERT INTO keyword (guild_id, keyword) VALUES (?, ?)",
@@ -132,9 +128,9 @@ def old_database():
     # What start-up does to it: the new tables, then the columns ADDED_COLUMNS lists for tables that were already there.
     for statement in D.SCHEMA:
         if D.CREATED_TABLE.match(statement).group(1) in new_tables:
-            conn.execute(plain(statement))
+            conn.execute(sqlite_table(statement))
     for statement in (*META_SCHEMA, *D.BANNER_SCHEMA):
-        conn.execute(plain(statement))
+        conn.execute(sqlite_table(statement))
     added = 0
     for table, column, definition in D.ADDED_COLUMNS:
         present = {row[1] for row in conn.execute(f"PRAGMA table_info(`{table}`)")}

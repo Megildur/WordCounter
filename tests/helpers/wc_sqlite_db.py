@@ -1,15 +1,15 @@
 """A WordCounterDatabase whose blocks run on in-memory SQLite, for checks that call the real database methods (settings, keyword rules, counting, lookups) without MySQL.
 
-The schema is WordCounter's own (`database.SCHEMA`, indexes dropped), translated by the fake MySQL helper. stored_data's read of information_schema.COLUMNS is answered from SQLite's own list of tables and columns, so the data commands' search and deletion run too. A block that wrote to a kept table makes the layer forget what it kept, as MySQL's session does: only the servers named by `kept_scope` when every such write set it, otherwise every server.
+The tables are WordCounter's own (`database.EVERY_TABLE`, plain indexes left out), translated by the fake MySQL helper. A block commits when it ends well and is rolled back when it fails or is cancelled, and one inside another of the same task raises RuntimeError, as with MySQL's session; blocks of different tasks take turns, because SQLite has one connection here. stored_data's read of information_schema.COLUMNS is answered from SQLite's own list of tables and columns, so the data commands' search and deletion run too. A block that wrote to a kept table makes the layer forget what it kept, as MySQL's session does: only the servers named by `kept_scope` when every such write set it, otherwise every server.
 """
 
+import asyncio
 import re
 import sqlite3
 
 from fake_mysql import translate
 from cogs.utils import database as D
 from cogs.utils import mysql as M
-from cogs.utils import stored_data as S
 
 
 class Cursor:
@@ -85,29 +85,47 @@ class SqliteSession:
 class Block:
     def __init__(self, owner, conn):
         self.owner, self.conn = owner, conn
+        self._turn = asyncio.Lock()
 
     async def __aenter__(self):
-        self.session = SqliteSession(self.conn)
-        self.owner.db = self.session
-        return self.session
+        if self.owner.db is not None:
+            raise RuntimeError("db_session is not re-entrant")
+        await self._turn.acquire()
+        # What a check wrote through the connection itself is saved already, so a block that fails takes back only its own writes.
+        self.conn.commit()
+        self.owner.db = session = SqliteSession(self.conn)
+        return session
 
-    async def __aexit__(self, *exc):
-        self.owner.db = None
-        if self.session.touches_kept:
-            if not self.session.kept_all and self.session.kept_guilds:
-                for guild_id in self.session.kept_guilds:
-                    self.owner.forget_kept(guild_id)
+    async def __aexit__(self, kind, error, trace):
+        session = self.owner.db
+        try:
+            if kind is None:
+                self.conn.commit()
             else:
-                self.owner.forget_kept()
+                self.conn.rollback()
+            if session.touches_kept:
+                if not session.kept_all and session.kept_guilds:
+                    for guild_id in session.kept_guilds:
+                        self.owner.forget_kept(guild_id)
+                else:
+                    self.owner.forget_kept()
+        finally:
+            self.owner.db = None
+            self._turn.release()
+
+
+def sqlite_table(statement):
+    """A CREATE TABLE of WordCounter's as SQLite takes it: a unique index becomes a UNIQUE rule, and the plain indexes, which SQLite can't take inside the statement and which change no result, are left out."""
+    plain = re.sub(r"\bUNIQUE (?:INDEX|KEY) \w+ \(", "UNIQUE (", statement.replace(D.TABLE_OPTIONS, ""))
+    return translate(re.sub(r",\s*(?:INDEX|KEY) \w+ \([^)]*\)", "", plain))
 
 
 def make_db():
-    """Returns (database, sqlite connection) with every table of the tracking side created, and the blacklist and db_meta tables the data commands read."""
+    """Returns (database, sqlite connection) with every table the bot makes at start."""
     conn = sqlite3.connect(":memory:")
     conn.create_function("GREATEST", -1, max)
-    for statement in (*D.SCHEMA, *S.BLACKLIST_SCHEMA, *S.META_SCHEMA, *D.BANNER_SCHEMA):
-        plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, ""))
-        conn.execute(translate(plain))
+    for statement in D.EVERY_TABLE:
+        conn.execute(sqlite_table(statement))
     db = D.WordCounterDatabase(None)
     db.pool = object()
     db.db_session = Block(db, conn)

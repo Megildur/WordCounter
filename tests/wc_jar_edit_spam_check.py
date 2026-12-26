@@ -6,7 +6,6 @@ Runs WordCounter's real jar_record_fine and JAR_SCHEMA on SQLite through Botzill
 
 import asyncio
 import os
-import re
 import sqlite3
 import sys
 
@@ -15,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 from fake_mysql import translate  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
+from wc_sqlite_db import sqlite_table  # noqa: E402
 from wc_standin import locks  # noqa: E402
 
 FAILS = []
@@ -61,9 +61,7 @@ class Store(S.SwearJarQueries):
         locks(self)
         self.db_session = asyncio.Lock()
         for statement in S.JAR_SCHEMA:
-            # Indexes only matter to MySQL, and SQLite has no inline INDEX clause.
-            plain = re.sub(r",\s*INDEX \w+ \([^)]*\)", "", statement.replace(S.TABLE_OPTIONS, ""))
-            self.db.conn.execute(translate(plain))
+            self.db.conn.execute(sqlite_table(statement))
 
     async def ensure_connected(self):
         pass

@@ -32,8 +32,6 @@ from cogs.utils import analytics_store as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
-from cogs.utils import swear_store  # noqa: E402
-from fake_mysql import translate  # noqa: E402
 from web import analytics as page_module  # noqa: E402
 from web import auth, core, dashboard  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
@@ -63,15 +61,6 @@ def rows(conn, table: str, where: str = "1 = 1", params=()) -> list[tuple]:
 
 def hours(conn, where: str = "1 = 1") -> dict[tuple, int]:
     return {tuple(row[:4]): row[4] for row in rows(conn, "hourly_counts", where)}
-
-
-def fresh():
-    """A database with the swear jar's tables too, since the owner's page counts servers that use the jar."""
-    db, conn = make_db()
-    for statement in swear_store.JAR_SCHEMA:
-        plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(D.TABLE_OPTIONS, ""))
-        conn.execute(translate(plain))
-    return db, conn
 
 
 async def say(db, user, channel, *, back=0, hour=12, guild=GID, n=1, words=0, **more):
@@ -111,7 +100,7 @@ async def counting_checks() -> None:
         "voice time and an edit of the words add no hourly count",
     )
 
-    db, conn = fresh()
+    db, conn = make_db()
     await say(db, 7, 5, n=3, hour=9)
     await say(db, 8, 5, n=-1, hour=9)
     await settle(db)
@@ -191,7 +180,7 @@ async def saving_checks() -> None:
     events = [(GID, TODAY, A.COMMAND, "/count", 2), (None, TODAY, A.COMMAND, "/count", 2)]
 
     async def waiting():
-        db, conn = fresh()
+        db, conn = make_db()
         await db.count_events(events)
         await say(db, 7, 5, n=4, hour=3)
         if db._flusher is not None:
@@ -271,7 +260,7 @@ async def saving_checks() -> None:
 
 async def seeded():
     """Member 7 wrote in channel 5 today and yesterday, member 8 in 5 today and in 6 two days ago."""
-    db, conn = fresh()
+    db, conn = make_db()
     await say(db, 7, 5, n=2, hour=9, words=4)
     await say(db, 7, 5, n=1, hour=10, back=1)
     await say(db, 8, 5, n=3, hour=11)
@@ -330,7 +319,7 @@ async def deletion_checks() -> None:
     check(deleted.removed.get("hourly_counts") == 4, f"each row is counted once ({deleted.removed})")
 
     # Counts still in memory.
-    db, conn = fresh()
+    db, conn = make_db()
     await say(db, 7, 5, n=2, hour=9)
     await say(db, 8, 5, n=2, hour=9)
     await say(db, 8, 6, n=2, hour=9)
@@ -339,7 +328,7 @@ async def deletion_checks() -> None:
     await settle(db)
     check(hours(conn) == {(GID, 6, TODAY, 9): 2}, "a deleted person's waiting hours are dropped, not saved afterwards")
 
-    db, conn = fresh()
+    db, conn = make_db()
     for back in (0, 89, 90, 91, 92, 119, 121, 122):
         await say(db, 7, 5, back=back, hour=9)
         await db.count_events([(None, day(back), A.WEB, "home page 2xx", 1), (GID, day(back), A.COMMAND, "/count", 1)])
@@ -359,7 +348,7 @@ async def deletion_checks() -> None:
 
 
 async def cog_checks() -> None:
-    db, conn = fresh()
+    db, conn = make_db()
     bot = types.SimpleNamespace(db=db, get_guild=lambda gid: object() if gid == GID else None)
     cog = cog_module.Analytics(bot)
     slash = types.SimpleNamespace(qualified_name="stats user")
@@ -550,7 +539,7 @@ class World:
     """One bot with one server, its database and a test client."""
 
     def __init__(self):
-        self.db, self.conn = fresh()
+        self.db, self.conn = make_db()
         self.guild = Guild()
         self.sessions = {}
         self.db.web_session_user = mock.AsyncMock(side_effect=lambda th: self.sessions.get(th))

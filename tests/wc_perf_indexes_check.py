@@ -75,15 +75,7 @@ class FakeLock:
 
 async def test_indexes() -> None:
     all_tables = []
-    for stmt in (
-        *D.SCHEMA,
-        *S.JAR_SCHEMA,
-        *D.BLACKLIST_SCHEMA,
-        *D.META_SCHEMA,
-        *D.WEB_SESSION_SCHEMA,
-        *D.STATS_PANEL_SCHEMA,
-        *D.BANNER_SCHEMA,
-    ):
+    for stmt in D.EVERY_TABLE:
         m = D.CREATED_TABLE.match(stmt)
         if m:
             all_tables.append(m.group(1))

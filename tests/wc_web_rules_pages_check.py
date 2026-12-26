@@ -24,8 +24,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import web as wc_web  # noqa: E402
 from web import auth, core  # noqa: E402
-from cogs.utils import mysql, swear_store  # noqa: E402
-from wc_sqlite_db import make_db, translate  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
 
 FAILS = []
 GID = 1
@@ -108,10 +107,6 @@ def calm():
 
 async def main() -> None:
     db, conn = make_db()
-    # The swear jar's tables too, which a member's page reads.
-    for statement in swear_store.JAR_SCHEMA:
-        plain = re.sub(r",\s*(UNIQUE )?(INDEX|KEY) \w+ \([^)]*\)", "", statement.replace(mysql.TABLE_OPTIONS, ""))
-        conn.execute(translate(plain))
     sessions = {}
     db.web_session_user = mock.AsyncMock(side_effect=lambda th: sessions.get(th))
     db.web_servers = lambda uid: []
