@@ -50,8 +50,8 @@ RETRIED_BY_DISCORD_PY = (
 DATABASE_GONE_CODES = frozenset(
     {1040, 1053, 1077, 1152, 1158, 1159, 1160, 1161, 1184, 1203, 1927, 2002, 2003, 2005, 2006, 2013, 2055, 4031}
 )
-# Close codes of a gateway connection that a new connection fixes: a normal close, going away, an abnormal end, a server error, a restart and try again later. The 4000s (a bad token, intents that aren't allowed, sharding) are never among them.
-GATEWAY_RETRY_CODES = frozenset({1000, 1001, 1006, 1011, 1012, 1013})
+# Close codes of a gateway connection that a new connection fixes: a normal close, going away, an abnormal end, a server error, a restart, try again later, and Discord's own for an error it can't name (4000), a session it can't resume (4007), events sent too fast (4008) and a session that timed out (4009). Its codes for a bad token (4004) and for sharding, a version or intents that aren't allowed (4010 to 4014) are never among them.
+GATEWAY_RETRY_CODES = frozenset({1000, 1001, 1006, 1011, 1012, 1013, 4000, 4007, 4008, 4009})
 # errno values of a network that is down or a host that can't be reached. Disk errors such as FileNotFoundError are OSErrors too, and stay bugs.
 NETWORK_ERRNOS = frozenset(
     getattr(errno, name)

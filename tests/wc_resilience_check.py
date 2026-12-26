@@ -99,6 +99,7 @@ def classification():
         "Discord 503": http_error(503),
         "Discord 429": http_error(429),
         "gateway close 1006": closed(1006),
+        **{f"gateway close {code} (a reconnect fixes it)": closed(code) for code in (4000, 4007, 4008, 4009)},
         "GatewayNotFound": discord.GatewayNotFound(),
     }
     if R.DNSError is not None:
@@ -117,7 +118,7 @@ def classification():
         "aiohttp 404": aiohttp.ClientResponseError(SimpleNamespace(real_url="x"), (), status=404),
         "aiohttp InvalidURL": aiohttp.InvalidURL("not a url"),
         "gateway close 4004 (bad token)": closed(4004),
-        "gateway close 4014 (intents)": closed(4014),
+        **{f"gateway close {code} (sharding, version or intents)": closed(code) for code in range(4010, 4015)},
         "FileNotFoundError": FileNotFoundError(errno.ENOENT, "missing"),
         "PermissionError": PermissionError(errno.EACCES, "denied"),
         "SSL certificate that doesn't check out": ssl.SSLCertVerificationError(1, "certificate verify failed"),
