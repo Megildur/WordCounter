@@ -458,7 +458,7 @@ async def create_pool() -> asyncmy.Pool:
         autocommit=True,
         # FOUND_ROWS makes an UPDATE's rowcount count matched rows, so 0 means the row isn't there even when no value changed; MULTI_STATEMENTS lets several statements cost one round trip (sql_batch.py).
         client_flag=CLIENT.FOUND_ROWS | CLIENT.MULTI_STATEMENTS,
-        # POOL_MIN connections open at start (asyncmy opens them one after another, while main.py loads the extensions), so the cogs starting together and the first commands don't each wait for a new connection; more open as blocks run side by side, up to MYSQL_POOL_MAX. keep_warm pings the idle ones so the host doesn't drop them.
+        # POOL_MIN connections open at start (asyncmy opens them one after another, while main.py loads the extensions), so the cogs starting together and the first commands don't each wait for a new connection; more open as blocks run side by side, up to MYSQL_POOL_MAX. keep_warm pings as many of the idle ones so the host doesn't drop them, and the others close after RECYCLE_SECONDS.
         minsize=pool_min(config.MYSQL_POOL_MAX),
         maxsize=config.MYSQL_POOL_MAX,
         connect_timeout=DATABASE_CONNECT_SECONDS,

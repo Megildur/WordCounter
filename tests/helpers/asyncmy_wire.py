@@ -57,12 +57,14 @@ class Wire:
     def __init__(self) -> None:
         self.trips: list[str] = []
         self.delay = 0.0
+        # What every ping and query on this connection raises, for one whose server has gone.
+        self.error: Exception | None = None
 
 
 def make_connection(
     answer: Callable[[str], Any] | None = None, columns=("v",), loop=None, read_timeout: float | None = None
 ) -> Connection:
-    """A connected asyncmy Connection, autocommit on, answering through `answer`; `conn.wire.trips` lists every round trip, and `conn.wire.delay` makes each answer that slow (past `read_timeout` it fails as asyncmy's does)."""
+    """A connected asyncmy Connection, autocommit on, answering through `answer`; `conn.wire.trips` lists every round trip, `conn.wire.delay` makes each answer that slow (past `read_timeout` it fails as asyncmy's does), and `conn.wire.error` is raised instead of an answer."""
     conn = Connection(host="127.0.0.1", user="test", password="", autocommit=True, read_timeout=read_timeout)
     conn._connected = True
     conn.server_status = AUTOCOMMIT
@@ -105,6 +107,8 @@ def make_connection(
         check_open()
         text = sql.decode() if isinstance(sql, (bytes, bytearray)) else sql
         wire.trips.append(text)
+        if wire.error is not None:
+            raise wire.error
         if wire.delay:
             limit = conn._read_timeout
             try:
@@ -156,6 +160,8 @@ def make_connection(
         if not conn._connected:
             raise errors.Error("Already closed")
         wire.trips.append("PING")
+        if wire.error is not None:
+            raise wire.error
         if wire.delay:
             try:
                 await asyncio.sleep(wire.delay)
@@ -187,9 +193,15 @@ def make_pool(
     recycle: int = 170,
     opener: Callable[[], Connection] | None = None,
     maxsize: int | None = None,
+    minsize: int = 0,
 ) -> Pool:
-    """A real asyncmy Pool holding `connections` as its free ones. When it needs a new one it calls `opener` (a test makes a fresh `make_connection()` there); with none, opening fails as an unreachable server does."""
-    pool = Pool(minsize=0, maxsize=maxsize or max(1, len(connections)), pool_recycle=recycle, wire_opener=opener)
+    """A real asyncmy Pool holding `connections` as its free ones. When it needs a new one it calls `opener` (a test makes a fresh `make_connection()` there); with none, opening fails as an unreachable server does. Below `minsize` it opens connections before it hands one out, as the bot's pool does."""
+    pool = Pool(
+        minsize=minsize,
+        maxsize=maxsize or max(1, minsize, len(connections)),
+        pool_recycle=recycle,
+        wire_opener=opener,
+    )
     for conn in connections:
         pool._free.append(conn)
     return pool

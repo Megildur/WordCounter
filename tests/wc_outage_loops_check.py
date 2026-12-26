@@ -16,9 +16,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 from asyncmy import errors as mysql_errors  # noqa: E402
 
+from asyncmy_wire import make_connection, make_pool  # noqa: E402
 from cogs.utils import activity_buffer as AB  # noqa: E402
 from cogs.utils import config, keep_warm, resilience  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
@@ -76,28 +78,15 @@ class Conn:
         self.closed = True
 
 
-class Pool:
-    def __init__(self, free, can_open=True):
-        self.free = list(free)
-        self.can_open = can_open
-        self.opened = 0
-        self._closing = False
+def pool_of(*conns, minsize=0, can_open=True):
+    """asyncmy's own pool with these idle connections, and the list of those it opens; one that can't open any is refused as a server that is down does."""
+    opened = []
 
-    @property
-    def freesize(self):
-        return len(self.free)
+    def opener():
+        opened.append(make_connection())
+        return opened[-1]
 
-    async def acquire(self):
-        if self.free:
-            return self.free.pop(0)
-        if not self.can_open:
-            raise mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
-        self.opened += 1
-        return Conn()
-
-    def release(self, connection):
-        if not connection.closed:
-            self.free.append(connection)
+    return make_pool(list(conns), minsize=minsize, maxsize=4, opener=opener if can_open else None), opened
 
 
 async def run_keeper(pool, turns=3):
@@ -111,15 +100,15 @@ async def keep_warm_recovery():
     resilience._trackers.clear()
     outage = resilience.tracker("database")
     outage.record_failure(mysql_errors.OperationalError(2003, "down"), "test")
-    await run_keeper(Pool([Conn()]))
+    await run_keeper(pool_of(make_connection(), minsize=1)[0])
     check(not outage.offline, "a ping that answers ends a database outage")
 
     outage.record_failure(mysql_errors.OperationalError(2003, "down"), "test")
-    pool = Pool([])
+    pool, opened = pool_of()
     await run_keeper(pool)
     check(
-        not outage.offline and pool.opened == 1,
-        f"with no idle connection, the keeper opens one to ask, and its answer ends the outage ({pool.opened} opened)",
+        not outage.offline and len(opened) == 1,
+        f"with no idle connection, the keeper opens one to ask, and its answer ends the outage ({len(opened)} opened)",
     )
 
     resilience._trackers.clear()
@@ -129,8 +118,9 @@ async def keep_warm_recovery():
     keep_warm.log.addHandler(logged)
     keep_warm.log.setLevel(logging.DEBUG)
     try:
-        pool = Pool([Conn(answers=False)], can_open=False)
-        await run_keeper(pool, turns=5)
+        dead = make_connection()
+        dead.wire.error = mysql_errors.OperationalError(2013, "Lost connection")
+        await run_keeper(pool_of(dead, minsize=1, can_open=False)[0], turns=5)
     finally:
         keep_warm.log.removeHandler(logged)
     check(
@@ -139,9 +129,9 @@ async def keep_warm_recovery():
     )
 
     resilience._trackers.clear()
-    pool = Pool([])
+    pool, opened = pool_of(make_connection(), minsize=1)
     await run_keeper(pool)
-    check(pool.opened == 0, "with no outage, the keeper never opens a connection just to ping it")
+    check(not opened, "with no outage, the keeper opens no connection beyond the pool's minimum")
 
 
 async def block_success_recovers():

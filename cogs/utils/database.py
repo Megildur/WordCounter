@@ -645,7 +645,7 @@ class WordCounterDatabase(
         self._activity = ActivityBuffer(ACTIVITY_KEY_NAMES)
         self._flusher: asyncio.Task | None = None
         self._activity_logged = float("-inf")
-        # Pings the connection while the bot is quiet, so the host never closes it (keep_warm.py).
+        # Keeps a few connections open while the bot is quiet (keep_warm.py).
         self._keeper: asyncio.Task | None = None
         # Website sessions found alive or missing a moment ago (see web_sessions.py).
         self._web_kept: OrderedDict[str, tuple[float, int | None]] = OrderedDict()
