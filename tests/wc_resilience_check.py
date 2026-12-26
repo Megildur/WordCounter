@@ -85,6 +85,10 @@ def classification():
         "asyncmy InterfaceError (not connected)": mysql_errors.InterfaceError(0, "Not connected"),
         "aiohttp ClientConnectorError": aiohttp.ClientConnectionError("down"),
         "aiohttp ServerDisconnectedError": aiohttp.ServerDisconnectedError(),
+        "aiohttp TLS handshake cut short": aiohttp.ClientConnectorSSLError(
+            aiohttp.client_reqrep.ConnectionKey("discord.com", 443, True, True, None, None, None),
+            ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+        ),
         "aiohttp 503": aiohttp.ClientResponseError(SimpleNamespace(real_url="x"), (), status=503),
         "ConnectionResetError": ConnectionResetError(errno.ECONNRESET, "reset"),
         "TimeoutError": TimeoutError(),
@@ -122,6 +126,12 @@ def classification():
             ssl.SSLCertVerificationError(1, "certificate verify failed"),
         ),
         "aiohttp server fingerprint mismatch": aiohttp.ServerFingerprintMismatch(b"a", b"b", "discord.com", 443),
+        "aiohttp server that answers without TLS": aiohttp.ClientConnectorSSLError(
+            aiohttp.client_reqrep.ConnectionKey("discord.com", 443, True, True, None, None, None),
+            ssl.SSLError(1, "wrong version number"),
+        ),
+        "aiohttp address that isn't http": aiohttp.NonHttpUrlClientError("ftp://example.com"),
+        "aiohttp redirect to an address that can't be used": aiohttp.RedirectClientError("bad redirect"),
         "ValueError": ValueError("bug"),
         "KeyError": KeyError("bug"),
         "RuntimeError": RuntimeError("bug"),

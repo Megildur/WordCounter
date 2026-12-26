@@ -103,7 +103,7 @@ def tls_setting_error(error: BaseException) -> bool:
 
 
 def is_transient_error(error: BaseException) -> bool:
-    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a database TLS handshake that can't succeed (a certificate that doesn't check out or a server without TLS, which asyncmy reports as 2003, can't connect), a mistake in SQL and every other bug are not."""
+    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a TLS handshake that can't succeed (a certificate that doesn't check out or a server without TLS; asyncmy reports the database's as 2003, can't connect), an address that can't be used, a mistake in SQL and every other bug are not."""
     if not isinstance(error, Exception) or isinstance(error, FATAL_LOGIN_ERRORS):
         return False
     if isinstance(error, mysql_errors.InterfaceError):
@@ -119,8 +119,20 @@ def is_transient_error(error: BaseException) -> bool:
         return error.status >= 500 or error.status == 429
     if isinstance(error, aiohttp.ClientResponseError):
         return error.status >= 500 or error.status == 429
-    if isinstance(error, (aiohttp.InvalidURL, aiohttp.ServerFingerprintMismatch, ssl.SSLCertVerificationError)):
-        # A bad URL, mismatched fingerprint or certificate that doesn't check out is a setting to fix, not a network that is down (ClientConnectorCertificateError is both ClientError and SSLCertVerificationError, so this check comes first).
+    if isinstance(
+        error,
+        (
+            aiohttp.InvalidURL,
+            aiohttp.NonHttpUrlClientError,
+            aiohttp.RedirectClientError,
+            aiohttp.ServerFingerprintMismatch,
+            ssl.SSLCertVerificationError,
+        ),
+    ):
+        # An address that can't be used, a mismatched fingerprint or a certificate that doesn't check out is a setting to fix, not a network that is down (each is a ClientError too, so this check comes first).
+        return False
+    if isinstance(error, aiohttp.ClientSSLError) and tls_setting_error(error.os_error):
+        # `os_error` is the ssl error under it. aiohttp's own ClientConnectorSSLError is an ssl.SSLError whatever that was, so asking about it would call a handshake cut short a wrong setting too.
         return False
     if isinstance(error, (discord.GatewayNotFound, aiohttp.ClientError)):
         return True
