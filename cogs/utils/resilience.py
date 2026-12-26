@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable, Coroutine, Iterable
 import aiohttp
 import discord
 from asyncmy import errors as mysql_errors
+from discord.ext import tasks
 
 try:
     from aiodns.error import DNSError
@@ -76,6 +77,8 @@ NETWORK_ERRNOS = frozenset(
 # How often an outage that goes on is summed up in the log, and how long without a failure ends one that nothing reported over (longer than discord.py's longest wait between gateway reconnects, about 17 minutes).
 SUMMARY_SECONDS = 300.0
 QUIET_SECONDS = 1200.0
+# A loop whose next turn is further away than this runs its failed turn again after the wait, instead of leaving it for that next turn (keep_running).
+SLOW_TURN_SECONDS = 600.0
 # How the log names each dependency.
 LABELS = {"database": "the database", "discord": "Discord", "network": "the network"}
 # discord.py's log line before each gateway reconnect.
@@ -367,11 +370,20 @@ class _LoopState:
         self.resume_at = 0.0
 
 
+def _turn_is_far(args: tuple[Any, ...], name: str) -> bool:
+    """Whether this run belongs to a `tasks.Loop` whose next turn is over SLOW_TURN_SECONDS away. discord.py keeps each cog's own copy of a loop on the cog, under the function's name. False for a run called by hand, and for a loop that was told to stop."""
+    loop = getattr(args[0], name, None) if args else None
+    if not isinstance(loop, tasks.Loop) or loop.get_task() is not asyncio.current_task():
+        return False
+    turn = loop.next_iteration
+    return turn is not None and (turn - discord.utils.utcnow()).total_seconds() > SLOW_TURN_SECONDS
+
+
 def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[..., Coroutine[Any, Any, Any]]:
     """Wraps the body of a `tasks.loop` so a failed run never ends the loop: discord.py ends one for good on any exception that isn't a connection error, a database error among them.
 
     - A bug is logged with its traceback, and the loop runs again at its next turn.
-    - A transient database error, or a 5xx from Discord, is counted on its tracker without a traceback, and the next runs are skipped for a wait that grows from 2 s to 60 s (Backoff), so a loop that runs often doesn't hammer a server that is down.
+    - A transient database error, or a 5xx from Discord, is counted on its tracker without a traceback, and nothing runs for a wait that grows from 2 s to 60 s (Backoff). Turns that come within it are skipped, so a loop that runs every few seconds doesn't hammer a server that is down; a loop whose turns are a minute or more apart just runs at its next one. When the next turn is over SLOW_TURN_SECONDS away, the body is run again after the wait instead, so a loop that runs every few hours doesn't lose its turn to one lost connection.
     - A lost connection or a timeout is left to discord.py, which runs the body again after its own growing wait (its log line goes through OutageLogFilter).
     - The first run that works again ends every outage the failed runs before it found.
 
@@ -397,23 +409,27 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
         state = state_of(args)
         # The object's own class, so a line about a loop from a shared base class says whose it is.
         name = f"{type(args[0]).__name__}.{body.__name__}" if args else body.__qualname__
-        if state.resume_at and clock() < state.resume_at:
-            return None
-        try:
-            result = await body(*args, **kwargs)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            if not is_transient_error(error):
-                logger.exception("%s failed and will run again at its next turn", name)
-                return None
-            dependency = dependency_of(error)
-            state.failed.add(dependency)
-            if isinstance(error, RETRIED_BY_DISCORD_PY):
+        while True:
+            wait = state.resume_at - clock()
+            if wait > 0:
+                if not _turn_is_far(args, body.__name__):
+                    return None
+                await asyncio.sleep(wait)
+            try:
+                result = await body(*args, **kwargs)
+                break
+            except asyncio.CancelledError:
                 raise
-            tracker(dependency).record_failure(error, name)
-            state.resume_at = clock() + state.backoff.next_delay()
-            return None
+            except Exception as error:
+                if not is_transient_error(error):
+                    logger.exception("%s failed and will run again at its next turn", name)
+                    return None
+                dependency = dependency_of(error)
+                state.failed.add(dependency)
+                if isinstance(error, RETRIED_BY_DISCORD_PY):
+                    raise
+                tracker(dependency).record_failure(error, name)
+                state.resume_at = clock() + state.backoff.next_delay()
         if state.failed:
             for dependency in state.failed:
                 tracker(dependency).record_recovery()

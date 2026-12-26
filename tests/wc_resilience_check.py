@@ -842,6 +842,63 @@ async def separate_cogs():
     check(gone() is None, "an unloaded cog isn't kept alive by its loop's waiting state")
 
 
+async def slow_loops():
+    """On real discord.py loops: one that runs every few hours tries again soon after a database error instead of losing its turn, while one that runs every minute goes by its turns."""
+    fresh()
+    R.clock = time.monotonic
+    real = R.Backoff
+
+    def cog_of(seconds, errors):
+        class Cog:
+            def __init__(self):
+                self.errors, self.runs = list(errors), 0
+
+            @tasks.loop(seconds=seconds)
+            @R.keep_running
+            async def tick(self):
+                self.runs += 1
+                if self.errors:
+                    raise self.errors.pop(0)
+
+        return Cog()
+
+    down = [mysql_errors.OperationalError(2013, "Lost")] * 3
+    slow, quick, stuck, bare = cog_of(6 * 3600, down), cog_of(60, down), cog_of(6 * 3600, down), cog_of(6 * 3600, down)
+    try:
+        R.Backoff = lambda: real(0.02, 2.0, 0.05)
+        slow.tick.start()
+        quick.tick.start()
+        until = time.monotonic() + 5
+        while (slow.runs < 4 or R.offline()) and time.monotonic() < until:
+            await asyncio.sleep(0.01)
+        failures = R.tracker("database").failures
+        ahead = (slow.tick.next_iteration - discord.utils.utcnow()).total_seconds() if slow.tick.is_running() else 0
+        check(
+            slow.runs == 4 and ahead > 5 * 3600 and failures == 0,
+            f"a loop that runs every 6 hours tries again after each wait until it works, then waits for its next turn ({slow.runs} runs, {ahead / 3600:.1f} h ahead)",
+        )
+        check(
+            quick.runs == 1 and quick.tick.is_running(),
+            f"one that runs every minute just waits for its next turn ({quick.runs} run)",
+        )
+        R.Backoff = lambda: real(3600.0, 2.0, 3600.0)
+        task = stuck.tick.start()
+        await asyncio.sleep(0.05)
+        stuck.tick.cancel()
+        began = time.monotonic()
+        await asyncio.wait({task}, timeout=2)
+        check(
+            stuck.runs == 1 and task.cancelled() and time.monotonic() - began < 1,
+            "cancelling the loop during such a wait ends it at once",
+        )
+        await asyncio.wait_for(type(bare).tick.coro(bare), 1)
+        check(bare.runs == 1, "a run called by hand, outside its loop, doesn't wait and try again")
+    finally:
+        R.Backoff = real
+        for cog in (slow, quick, stuck):
+            cog.tick.cancel()
+
+
 class FakeHttp:
     def __init__(self):
         self.closed = 0
@@ -1067,6 +1124,7 @@ async def main():
     log_filter()
     await loops()
     await separate_cogs()
+    await slow_loops()
     await starting()
     R.clock = time.monotonic
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
