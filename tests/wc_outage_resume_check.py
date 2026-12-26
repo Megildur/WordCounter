@@ -214,12 +214,14 @@ async def daily_pass():
 
     cog.run_daily, cog._flush_days = flaky_daily, nothing
     # Each upkeep is a minute after the last, as the loop runs them; keep_running's wait after a database error is shorter than that.
-    minutes = iter(range(0, 600, 60))
-    with mock.patch.object(J.log, "exception"), mock.patch.object(resilience, "clock", lambda: float(next(minutes))):
+    now = 1000.0
+    with mock.patch.object(J.log, "exception"), mock.patch.object(resilience, "clock", lambda: now):
         await J.SwearJar.upkeep.coro(cog)
         after_failure = cog.last_daily
+        now += 60
         await J.SwearJar.upkeep.coro(cog)
         after_success = cog.last_daily
+        now += 60
         await J.SwearJar.upkeep.coro(cog)
     check(
         after_failure == float("-inf") and after_success != float("-inf") and len(calls) == 2,
