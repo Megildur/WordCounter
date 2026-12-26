@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch stops the run of the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     runs-on: ubuntu-latest
@@ -49,9 +54,9 @@ jobs:
       - name: No local working files in the repository
         run: |
           unexpected=$(git ls-files | {
-            grep -E '(^|/)\.|^[^/]+\.[Mm][Dd]$' || true
+            grep -E '(^|/)\.|\.[Mm][Dd]$' || true
           } | {
-            grep -Ev '^(\.github/|\.gitignore$|\.gitattributes$|\.git-blame-ignore-revs$|README\.md$|LICENSE\.md$|CHANGELOG\.md$)' || true
+            grep -Ev '^(\.github/|\.gitignore$|\.gitattributes$|\.git-blame-ignore-revs$|LICENSE\.md$|CHANGELOG\.md$)|^([^.][^/]*/)*README\.md$' || true
           })
           if [ -n "$unexpected" ]; then
             echo "Unexpected tracked paths:"
