@@ -1,4 +1,4 @@
-"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out, and the Members total counts people only), and that the owner data delete tells the banner cog (read from the parsed code). Run from the WordCounter repo root:
+"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out, and the Members total counts people only), that the owner data delete tells the banner cog (read from the parsed code), and that the dashboard's banner page can be saved with its script on and then shows a fresh preview. Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_server_banner_check.py
 """
 
@@ -7,8 +7,10 @@ import asyncio
 import io
 import os
 import pathlib
+import re
 import sys
 import types
+from html.parser import HTMLParser
 from unittest import mock
 
 import discord
@@ -567,6 +569,76 @@ async def save_form_checks():
     )
 
 
+class SaveRows(HTMLParser):
+    """Whether each `.save-row` of a template sits in a form the dashboard's script tracks. Such a form gets the bar with Save changes in it, and its own button is hidden."""
+
+    def __init__(self):
+        super().__init__()
+        self.tracked = False
+        self.rows = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self.tracked = "data-track" in attrs
+        if "save-row" in (attrs.get("class") or "").split():
+            self.rows.append(self.tracked)
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.tracked = False
+
+
+async def page_checks():
+    from web import banner as web_banner
+
+    rows = {}
+    for path in sorted(pathlib.Path("web/templates").rglob("*.html")):
+        parser = SaveRows()
+        parser.feed(path.read_text(encoding="utf-8"))
+        if parser.rows:
+            rows[path.name] = parser.rows
+    check(
+        rows.get("server_banner.html") == [True],
+        "the banner's form is one the dashboard's script tracks, so changing it brings up Save changes",
+    )
+    check(all(all(found) for found in rows.values()), f"and so is every other form with a save row ({rows})")
+
+    css = re.sub(r"/\*.*?\*/", "", pathlib.Path("web/static/css/style.css").read_text(encoding="utf-8"), flags=re.S)
+    hiding = [
+        selector.strip()
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        if re.search(r"display:\s*none", body)
+        for selector in selectors.split(",")
+        if ".save-row" in selector
+    ]
+    check(
+        hiding and all("form[data-track]" in selector for selector in hiding),
+        f"with the script on, a save button is hidden only in a form it tracks ({hiding})",
+    )
+
+    guild = types.SimpleNamespace(id=1, features=["BANNER"], me=None)
+    row = BannerRow(1)
+    db = types.SimpleNamespace(banner=mock.AsyncMock(return_value=row))
+    bot = types.SimpleNamespace(db=db, get_cog=lambda _name: object())
+    shown = []
+
+    async def access(_request):
+        return guild, None, True
+
+    with (
+        mock.patch.object(web_banner, "member_access", access),
+        mock.patch.object(web_banner, "guild_context", lambda *_args: {}),
+        mock.patch.object(web_banner, "render", lambda *_args, **context: shown.append(context["version"])),
+    ):
+        for _ in range(2):
+            await web_banner.banner_page(types.SimpleNamespace(app={"bot": bot}))
+    check(
+        len(set(shown)) == 2,
+        f"a page redrawn in place after a save asks for the preview at a new address, so the browser doesn't keep the old picture ({shown})",
+    )
+
+
 async def main():
     settings_checks()
     fingerprint_checks()
@@ -580,6 +652,7 @@ async def main():
     gate_checks()
     owner_delete_check()
     await save_form_checks()
+    await page_checks()
 
 
 asyncio.run(main())

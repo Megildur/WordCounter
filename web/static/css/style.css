@@ -1510,7 +1510,8 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .savebar p { font-weight: 700; }
 .savebar .btn[aria-busy="true"] { cursor: progress; opacity: 0.75; }
 .has-savebar { padding-bottom: 5rem; }
-.js .save-row button[type="submit"] { display: none; }
+/* Only where the script tracks the form, because the bar never comes up for any other. */
+.js form[data-track] .save-row button[type="submit"] { display: none; }
 .toasts { position: fixed; top: calc(var(--header-h) + var(--s-3)); right: var(--s-4); z-index: 70; display: grid; gap: var(--s-2); width: min(24rem, calc(100vw - 2rem)); }
 .toast {
   display: flex;

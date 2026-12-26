@@ -1,10 +1,11 @@
 """The dashboard's server banner page (`/banner`) and its preview picture (`/banner.png`): the same settings as /banner in Discord, saved through the same `save_banner_settings`, and the same picture as its Preview (`ServerBanner.picture`).
 
-`dashboard_guard` has already checked that the person may manage the server and, for a POST, its CSRF token; each handler checks Manage Server again from `member_access`, as every dashboard page does. The form is sent the ordinary way (no `data-track`), so the page reloads with a fresh preview after a save.
+`dashboard_guard` has already checked that the person may manage the server and, for a POST, its CSRF token; each handler checks Manage Server again from `member_access`, as every dashboard page does. The dashboard's script saves the form and redraws the page in place, and without the script it is an ordinary form post. Either way the preview is asked for again at a new address, so it always shows what was saved.
 """
 
 from __future__ import annotations
 import logging
+import secrets
 from dataclasses import replace
 from typing import Any
 
@@ -101,7 +102,8 @@ async def banner_page(request: web.Request) -> web.Response:
         banner_status=status_text(guild, row.settings, row.uploaded_at, discord_time=False),
         level_two=LEVEL_TWO if "BANNER" not in guild.features else "",
         preview=bot.get_cog("ServerBanner") is not None,
-        version=row.fingerprint or "new",
+        # A page redrawn in place keeps showing a picture it already has at the same address, even a no-store one.
+        version=secrets.token_hex(4),
         **guild_context(guild, can_manage, "banner"),
     )
 
