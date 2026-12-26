@@ -46,9 +46,9 @@ RETRIED_BY_DISCORD_PY = (
     aiohttp.ClientError,
     TimeoutError,
 )
-# MySQL's codes for a server that can't be reached, is shutting down, has too many connections or dropped this one. A refused login (1044, 1045), an unknown database (1049), a host that isn't allowed (1130), a deadlock or a mistake in a statement isn't among them, so those are never retried as an outage.
+# MySQL's codes for a server that can't be reached, is shutting down, has too many connections (1040 for everyone's, 1203 for this user's) or dropped this one. A refused login (1044, 1045), an unknown database (1049), a host that isn't allowed (1130), a deadlock or a mistake in a statement isn't among them, so those are never retried as an outage.
 DATABASE_GONE_CODES = frozenset(
-    {1040, 1053, 1152, 1158, 1159, 1160, 1161, 1927, 2002, 2003, 2005, 2006, 2013, 2055, 4031}
+    {1040, 1053, 1077, 1152, 1158, 1159, 1160, 1161, 1184, 1203, 1927, 2002, 2003, 2005, 2006, 2013, 2055, 4031}
 )
 # Close codes of a gateway connection that a new connection fixes: a normal close, going away, an abnormal end, a server error, a restart and try again later. The 4000s (a bad token, intents that aren't allowed, sharding) are never among them.
 GATEWAY_RETRY_CODES = frozenset({1000, 1001, 1006, 1011, 1012, 1013})

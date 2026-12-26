@@ -217,6 +217,44 @@ async def flusher_backoff():
     check(not db._activity, "the counts it kept are written by the first write that works")
 
 
+async def flusher_without_a_connection():
+    """The host refuses the pool another connection (1203, the user has all it is allowed): the counts wait, and the refusal is counted on the outage like any other."""
+    resilience._trackers.clear()
+    db = D.WordCounterDatabase(bot=None)
+    db._activity.add(("counters", (1, 2, 3)), 5)
+    db._activity.add(("monthly_user_stats", (1, 2, 3, 2026, 11)), [10, 1, 0, 2])
+    refused = mysql_errors.OperationalError(1203, "User already has more than 'max_user_connections'")
+    db.pool = mock.Mock(acquire=mock.AsyncMock(side_effect=refused))
+    before, slept = (db._activity.count, dict(db._activity.ops)), []
+
+    async def connected():
+        return None
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 4:
+            raise asyncio.CancelledError
+
+    logged = Collect()
+    D.log.addHandler(logged)
+    try:
+        with (
+            mock.patch.object(db, "ensure_connected", connected),
+            mock.patch.object(D.asyncio, "sleep", sleep),
+        ):
+            await asyncio.gather(db._flush_regularly(), return_exceptions=True)
+    finally:
+        D.log.removeHandler(logged)
+    check(
+        db.pool.acquire.await_count == 3 and (db._activity.count, dict(db._activity.ops)) == before,
+        f"counts a write got no connection for, because the user has all the host allows (1203), are all kept ({db._activity.count} waiting)",
+    )
+    check(
+        not logged.records and resilience.tracker("database").failures == 3 and slept[1] < slept[3],
+        f"and those refusals are counted on the outage, with a longer wait each time ({len(logged.records)} lines, {slept})",
+    )
+
+
 def apply(changes, start):
     """Applies changes one by one the way the database does: a count never goes below zero."""
     value = start
@@ -330,6 +368,7 @@ async def main():
     await keep_warm_recovery()
     await block_success_recovers()
     await flusher_backoff()
+    await flusher_without_a_connection()
     compaction()
     await queue_keeps_counts_when_full()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
