@@ -28,6 +28,9 @@ def command_name(command: Any) -> str | None:
 
 
 class Analytics(commands.Cog):
+    # Its first run asks for the owner before a stranger can (cogs/utils/background.py).
+    loops_at_once = ("hand_over_regularly",)
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         # The website's answers not handed over yet: (UTC day, "<part of the site> <2xx to 5xx>") -> how many.

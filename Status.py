@@ -14,6 +14,9 @@ ROTATE_MINUTES = 5
 
 
 class Status(commands.Cog):
+    # The status shows as soon as the bot is ready (cogs/utils/background.py).
+    loops_at_once = ("cycle",)
+
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.last: str | None = None

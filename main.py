@@ -21,7 +21,7 @@ import sys
 from typing import Any
 import discord
 from discord.ext import commands
-from cogs.utils import blacklist, expired, nettrace, people, resilience, runtime, startup
+from cogs.utils import background, blacklist, expired, nettrace, people, resilience, runtime, startup
 from cogs.utils.config import API_TOKEN, daily_log_handler
 from cogs.utils.database import WordCounterDatabase
 from cogs.utils.http import close_session, make_connector
@@ -123,6 +123,11 @@ class MyBot(commands.Bot):
         if took >= SLOW_EXTENSION_SECONDS:
             log.info("Start-up: loading %s took %.1f s", extension, took)
         return took
+
+    async def add_cog(self, cog: commands.Cog, /, **options: Any) -> None:
+        # Before cog_load, which may start a loop.
+        background.spread_loops(cog)
+        await super().add_cog(cog, **options)
 
     def _reached_discord(self) -> None:
         # A gateway session that starts or resumes means Discord, and so the internet, answers again.
