@@ -1,4 +1,4 @@
-"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `wait_ended` and `cancel_loop`.
+"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `log_failure`, `wait_ended` and `cancel_loop`.
 
 `spread_loops(cog)`, which `MyBot.add_cog` calls for every cog, gives each of its `tasks.Loop`s its own moment to begin, up to LOOP_SPREAD_SECONDS after it is started. A cog whose loop has to run straight away names it: `loops_at_once = ("minute",)`.
 
@@ -87,14 +87,22 @@ def time_left(timeout: float) -> float:
     return max(0.0, min(timeout, deadline - asyncio.get_running_loop().time()))
 
 
+def log_failure(task: asyncio.Task, what: str) -> None:
+    """Logs what an ended task raised, unless somebody has read it by now (the task's own done callback, say). asyncio keeps `_log_traceback` true until then, and would report the error itself, without saying whose it was, when the task's memory is freed."""
+    if not task.cancelled() and getattr(task, "_log_traceback", True) and (error := task.exception()) is not None:
+        log.error("%s failed", what, exc_info=error)
+
+
 async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: float | None = None) -> None:
-    """Waits up to `timeout` (STOP_SECONDS when None) for tasks that were cancelled to end, without raising what they raised. The current task is skipped, so a task may stop itself."""
+    """Waits up to `timeout` (STOP_SECONDS when None) for tasks that were cancelled to end, and logs what they raised instead of raising it. The current task is skipped, so a task may stop itself."""
     current = asyncio.current_task()
     pending = {task for task in tasks if task is not None and task is not current and not task.done()}
     if not pending:
         return
     timeout = time_left(STOP_SECONDS if timeout is None else timeout)
-    _, still = await asyncio.wait(pending, timeout=timeout)
+    ended, still = await asyncio.wait(pending, timeout=timeout)
+    for task in ended:
+        log_failure(task, f"A {what} task")
     if still:
         log.warning("%d %s task(s) were still running %.1f s after being stopped", len(still), what, timeout)
 

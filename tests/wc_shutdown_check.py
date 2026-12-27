@@ -1,6 +1,6 @@
 """Checks how WordCounter stops (main.py's MyBot.close, the cogs' unloads and the database's close), without Discord or a database.
 
-- background.wait_ended and cancel_loop wait for what they cancelled, and give up after their bound on a task that ignores its cancel.
+- background.wait_ended and cancel_loop wait for what they cancelled, give up after their bound on a task that ignores its cancel, and log the error of one whose clean-up fails.
 - Counter's unload cancels and waits for its keyword alerts and its prune loop; VoiceTime's waits for its checkpoint before it closes every stretch; the other loops' unloads wait too.
 - After the database closes nothing opens a new pool or starts a new flusher; its last write runs while it is still open and is bounded; a commit cancelled twice still counts once.
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
@@ -17,6 +17,7 @@ Run from the WordCounter repo root:
 
 import asyncio
 import contextlib
+import gc
 import logging
 import os
 import sys
@@ -116,6 +117,52 @@ async def helpers():
     check(loop_cleaned == ["loop"] and not looping.is_running(), "cancel_loop waits for the run it cut off to end")
     await background.cancel_loop(looping)
     check(True, "cancel_loop on a loop that isn't running returns at once")
+
+
+async def failed_clean_up():
+    """A task whose clean-up fails as it is stopped says so in the log, once and by name, instead of leaving asyncio to find the unread error whenever its memory is freed."""
+
+    async def fails_to_clean_up():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("clean-up") from None
+
+    async def stopped():
+        task = asyncio.create_task(fails_to_clean_up())
+        await asyncio.sleep(0)
+        task.cancel()
+        await background.wait_ended([task], "probe")
+
+    async def ended():
+        # A plain cancel is no failure.
+        task = asyncio.create_task(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        task.cancel()
+        await background.wait_ended([task], "probe")
+
+    async def read_already():
+        # Its own done callback reads the error, so wait_ended leaves it alone.
+        task = asyncio.create_task(fails_to_clean_up())
+        task.add_done_callback(lambda done: done.exception())
+        await asyncio.sleep(0)
+        task.cancel()
+        await background.wait_ended([task], "probe")
+
+    unread = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _, context: unread.append(context["message"]))
+    try:
+        for case, expected in ((stopped, [("A probe task failed", "clean-up")]), (ended, []), (read_already, [])):
+            with mock.patch.object(background.log, "error") as logged:
+                await case()
+            gc.collect()
+            await asyncio.sleep(0)
+            told = [(call.args[0] % call.args[1:], str(call.kwargs["exc_info"])) for call in logged.call_args_list]
+            check(told == expected and not unread, f"{case.__name__}: wait_ended logs {expected} ({told}, {unread})")
+            unread.clear()
+    finally:
+        loop.set_exception_handler(None)
 
 
 def never_ready_bot():
@@ -1217,6 +1264,7 @@ async def before_ready():
 
 async def run():
     await helpers()
+    await failed_clean_up()
     await before_ready()
     await counter_unload()
     await voice_ready_and_unload()
