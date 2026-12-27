@@ -174,6 +174,17 @@ async def main():
         )
         bot.db.fail = False
 
+        # The start is still waiting for the database, with a pool already there: 503, and nothing is sent.
+        app[health.HEALTH]._checked_at = None
+        bot.db.waiting_at_start = True
+        bot.db.queries.clear()
+        response, body = await get(client)
+        check(
+            response.status == 503 and body["database"] == "error" and bot.db.queries == [],
+            f"the start is still waiting for the database: 503 without a query ({response.status} {body} {bot.db.queries})",
+        )
+        bot.db.waiting_at_start = False
+
         # The check runs out of time: 503 after DATABASE_SECONDS, not the whole wait.
         app[health.HEALTH]._checked_at = None
         bot.db.delay = 2.0

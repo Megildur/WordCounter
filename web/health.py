@@ -1,6 +1,6 @@
 """GET /health: a small readiness answer for an uptime monitor. Botzilla's Source/Web/health.py answers the same way.
 
-It says only whether the bot is connected to Discord and whether the database answers: `{"status": "ok" | "degraded", "discord": "ready" | "starting", "database": "ok" | "error"}`, 200 when both are fine and 503 otherwise, never stored by a cache. While the bot shuts down (main.py sets `_shutting_down` before it stops the website) it answers 503 `{"status": "draining"}` at once, without asking the database, so a monitor can tell a restart from a fault. It names no server, member, count or error. The database is asked with one `SELECT 1` of at most DATABASE_SECONDS, and the answer is kept for CACHE_SECONDS, with one check at a time, so monitors polling together never send more than one query a few seconds. It isn't in the sitemap, and site_middleware gives it the same security headers as every page (it is JSON, which is never compressed).
+It says only whether the bot is connected to Discord and whether the database answers: `{"status": "ok" | "degraded", "discord": "ready" | "starting", "database": "ok" | "error"}`, 200 when both are fine and 503 otherwise, never stored by a cache. While the bot shuts down (main.py sets `_shutting_down` before it stops the website) it answers 503 `{"status": "draining"}` at once, without asking the database, so a monitor can tell a restart from a fault. It names no server, member, count or error. The database is `error` without being asked until the start has its tables ready; after that it is asked with one `SELECT 1` of at most DATABASE_SECONDS, and the answer is kept for CACHE_SECONDS, with one check at a time, so monitors polling together never send more than one query a few seconds. It isn't in the sitemap, and site_middleware gives it the same security headers as every page (it is JSON, which is never compressed).
 """
 
 from __future__ import annotations
@@ -27,8 +27,9 @@ class HealthCheck:
 
     async def _probe(self, bot: Any) -> None:
         db = getattr(bot, "db", None)
-        if db is None or getattr(db, "pool", None) is None:
-            raise ConnectionError("no database pool yet")
+        # The pool is open before the start has its tables, and stays open while the start tries them again; until then nothing else can use the database.
+        if db is None or getattr(db, "pool", None) is None or getattr(db, "waiting_at_start", False):
+            raise ConnectionError("the database isn't ready yet")
         async with db.db_session:
             cursor = await db.db.execute("SELECT 1")
             await cursor.fetchone()
