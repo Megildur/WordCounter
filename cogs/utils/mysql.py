@@ -536,6 +536,19 @@ def close_at_once(pool: asyncmy.Pool) -> None:
     pool._free.clear()
 
 
+async def fill_at_once(pool: asyncmy.Pool, count: int) -> None:
+    """Opens a new pool's first `count` connections (its minsize) side by side, since each takes several round trips. asyncmy's own `fill_free_pool` opens them one after another, but counts the ones being opened, so `count` calls of it open one each. A failure or a cancellation stops the others before it is raised; the ones already open stay in the pool for `close_at_once`."""
+    async with pool.cond:
+        opening = [asyncio.create_task(pool.fill_free_pool(False)) for _ in range(count)]
+        try:
+            await asyncio.gather(*opening)
+        except BaseException:
+            for task in opening:
+                task.cancel()
+            await asyncio.gather(*opening, return_exceptions=True)
+            raise
+
+
 async def create_pool() -> asyncmy.Pool:
     """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be. A try that fails or is cancelled partway closes every connection it opened."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
@@ -556,7 +569,7 @@ async def create_pool() -> asyncmy.Pool:
         autocommit=True,
         # FOUND_ROWS makes an UPDATE's rowcount count matched rows, so 0 means the row isn't there even when no value changed; MULTI_STATEMENTS lets several statements cost one round trip (sql_batch.py).
         client_flag=CLIENT.FOUND_ROWS | CLIENT.MULTI_STATEMENTS,
-        # POOL_MIN connections open at start (asyncmy opens them one after another, while main.py loads the extensions), so the cogs starting together and the first commands don't each wait for a new connection; more open as blocks run side by side, up to MYSQL_POOL_MAX. keep_warm pings as many of the idle ones so the host doesn't drop them, and the others close after RECYCLE_SECONDS.
+        # POOL_MIN connections open at start (`fill_at_once`, while main.py loads the extensions), so the cogs starting together and the first commands don't each wait for a new connection; more open as blocks run side by side, up to MYSQL_POOL_MAX. keep_warm pings as many of the idle ones so the host doesn't drop them, and the others close after RECYCLE_SECONDS.
         minsize=pool_min(config.MYSQL_POOL_MAX),
         maxsize=config.MYSQL_POOL_MAX,
         connect_timeout=DATABASE_CONNECT_SECONDS,
@@ -565,8 +578,7 @@ async def create_pool() -> asyncmy.Pool:
         ssl=tls,
     )
     try:
-        async with pool.cond:
-            await pool.fill_free_pool(False)
+        await fill_at_once(pool, pool_min(config.MYSQL_POOL_MAX))
         if tls is not None:
             async with pool.acquire() as connection:
                 await runtime.require_tls(connection)

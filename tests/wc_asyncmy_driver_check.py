@@ -207,7 +207,7 @@ async def pool_flags():
 
 
 async def partial_pools():
-    """asyncmy's own Pool opens its connections one by one; a try that ends before the last one closes those it opened."""
+    """The pool's first connections open side by side, on asyncmy's own Pool; a try that ends before the last one closes those it opened."""
 
     async def opening(at_second, tls=False):
         """Opens the pool with a second connection that fails or hangs; returns (the pool or the error, the connections made)."""
@@ -259,6 +259,35 @@ async def partial_pools():
     )
     for conn in made:
         conn.close()
+
+    # Each connection takes several round trips to open, so the first ones open side by side: none ends its handshake before all have begun it.
+    begun, everyone = 0, asyncio.Event()
+
+    async def connect(**kwargs):
+        nonlocal begun
+        begun += 1
+        if begun == M.POOL_MIN:
+            everyone.set()
+        await everyone.wait()
+        return W.make_connection()
+
+    with (
+        mock.patch.object(W.asyncmy_pool, "connect", connect),
+        mock.patch.object(M.config, "MYSQL_HOST", "db.example"),
+        mock.patch.object(M.config, "MYSQL_USER", "u"),
+        mock.patch.object(M.config, "MYSQL_POOL_MAX", 4),
+        mock.patch.object(M.config, "MYSQL_SSL_MODE", "disabled"),
+    ):
+        try:
+            pool = await asyncio.wait_for(M.create_pool(), 1)
+        except TimeoutError:
+            pool = None
+    check(
+        pool is not None and pool.freesize == begun == M.POOL_MIN and not pool.cond.locked(),
+        f"the pool's first connections open at the same time, and no more than those ({begun} begun)",
+    )
+    if pool is not None:
+        M.close_at_once(pool)
 
 
 async def host_limit():
