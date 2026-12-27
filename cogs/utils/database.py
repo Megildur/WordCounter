@@ -770,10 +770,7 @@ class WordCounterDatabase(
         self._closing = True
         keeper, self._keeper = self._keeper, None
         flusher, self._flusher = self._flusher, None
-        for task in (keeper, flusher):
-            if task is not None:
-                task.cancel()
-        await background.wait_ended([keeper, flusher], "database")
+        await background.close_all([keeper, flusher], "database")
 
     async def close(self) -> None:
         """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed, drops the kept website server lists and closes the pool, also when it is cancelled partway. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""

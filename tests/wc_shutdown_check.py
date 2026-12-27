@@ -1,6 +1,6 @@
 """Checks how WordCounter stops (main.py's MyBot.close, the cogs' unloads and the database's close), without Discord or a database.
 
-- background.wait_ended and cancel_loop wait for what they cancelled, give up after their bound on a task that ignores its cancel, and log the error of one whose clean-up fails.
+- background.wait_ended, close_all and cancel_loop wait for what they cancelled, give up after their bound on a task that ignores its cancel, and log the error of one whose clean-up fails.
 - Counter's unload cancels and waits for its keyword alerts and its prune loop; VoiceTime's waits for its checkpoint before it closes every stretch; the other loops' unloads wait too.
 - After the database closes nothing opens a new pool or starts a new flusher; its last write runs while it is still open and is bounded; a commit cancelled twice still counts once.
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
@@ -75,6 +75,25 @@ async def helpers():
     await background.wait_ended([task, None], "test")
     check(
         task.done() and cleaned == ["tidy"], "wait_ended returns only once a cancelled task has finished its clean-up"
+    )
+
+    cleaned.clear()
+    several = [asyncio.create_task(tidy()) for _ in range(3)]
+    await asyncio.sleep(0)
+
+    async def closes_itself():
+        # One of the tasks may be the one that asks for the close, as a button press that reloads its own module does.
+        await background.close_all([*several, None, asyncio.current_task()], "test")
+        cleaned.append("closer")
+
+    closer = asyncio.create_task(closes_itself())
+    await asyncio.wait({closer}, timeout=5)
+    check(
+        all(task.cancelled() for task in several)
+        and cleaned == ["tidy"] * 3 + ["closer"]
+        and not closer.cancelled()
+        and closer.exception() is None,
+        f"close_all cancels every task but the one it runs in, and returns once their clean-up is done ({cleaned})",
     )
 
     stop = asyncio.Event()

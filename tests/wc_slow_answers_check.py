@@ -135,8 +135,11 @@ async def late_loop():
                 await asyncio.sleep(0.01)
         check("The event loop ran 0." in NOTES[0] and "late" in NOTES[0], f"a blocked event loop is logged ({NOTES})")
         await cog.cog_unload()
+        check(
+            watcher.cancelled() and cog._watcher is None,
+            f"unloading has waited for the watcher to stop, and lets go of it ({watcher.done()}, {cog._watcher})",
+        )
         await asyncio.wait([watcher], timeout=2)
-        check(watcher.cancelled(), "unloading stops the watcher")
     with mock.patch.multiple(timing, LOOP_INTERVAL=0.01, LOOP_LATE=30):
         NOTES.clear()
         await cog.cog_load()
@@ -162,12 +165,20 @@ async def late_interactions():
     check(
         "(application_command, count)" in line and "handler 20." in line, f"a late command is logged by name ({line})"
     )
+    line = await arrives(5, kinds.autocomplete, {"name": "count"})
+    check("(autocomplete, count)" in line, f"so are the suggestions for a command's option ({line})")
     line = await arrives(2.6, kinds.component, {"custom_id": "secret:123", "name": "not a command"})
     check("(component)" in line and "secret" not in line, f"a late press is logged without its ID ({line})")
     line = await arrives(2.6, kinds.modal_submit, None)
     check("(modal_submit)" in line, f"one without data is logged too ({line})")
     line = await arrives(0.5, kinds.application_command, {"name": "count"})
     check(line == "", f"one that arrives in time isn't ({line!r})")
+    line = await arrives(-0.5, kinds.application_command, {"name": "count"})
+    check(line == "", f"nor is one that seems half a second early ({line!r})")
+    line = await arrives(-3, kinds.application_command, {"name": "count"})
+    check("clock is 3." in line or "clock is 2.9" in line, f"a clock that runs behind Discord's is logged ({line!r})")
+    line = await arrives(-3, kinds.application_command, {"name": "count"})
+    check(line == "", f"once ({line!r})")
 
 
 async def main():

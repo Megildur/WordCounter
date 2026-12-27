@@ -54,10 +54,7 @@ class KeywordAlerts:
 
     async def close(self, timeout: float | None = None) -> None:
         """Cancels the alerts still running and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
-        tasks = list(self.tasks)
-        for task in tasks:
-            task.cancel()
-        await background.wait_ended(tasks, "keyword alert", timeout)
+        await background.close_all(self.tasks, "keyword alert", timeout)
 
     def forget(self, guild_id: int | None = None) -> None:
         """Drops kept totals (for one server, or all), so the next milestone reads the database again. A reset or a deletion needs no call: `_total` sees the server's counts_version change."""

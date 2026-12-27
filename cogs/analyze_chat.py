@@ -803,10 +803,7 @@ class AnalyzeChat(commands.Cog):
     async def cog_unload(self) -> None:
         # Cancels every analysis, whether this cog spawned it or a button press is running it, even one still loading members, and refuses new ones. Then it waits for them to stop. What a crawl counted since its last checkpoint is read again when the run resumes. Without the wait, a reloaded cog could resume the run while the old crawl is still saving, and count a message twice.
         self._closed = True
-        pending = [task for task in self._tasks if task is not asyncio.current_task()]
-        for task in pending:
-            task.cancel()
-        await background.wait_ended(pending, "analysis", UNLOAD_WAIT)
+        await background.close_all(self._tasks, "analysis", UNLOAD_WAIT)
 
     def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coroutine)

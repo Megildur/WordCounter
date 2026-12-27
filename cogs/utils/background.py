@@ -1,4 +1,4 @@
-"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `log_failure`, `wait_ended` and `cancel_loop`.
+"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `log_failure`, `wait_ended` and `cancel_loop`, and its `Background` has a `close_all` for the tasks it holds.
 
 `spread_loops(cog)`, which `MyBot.add_cog` calls for every cog, gives each of its `tasks.Loop`s its own moment to begin, up to LOOP_SPREAD_SECONDS after it is started. A cog whose loop has to run straight away names it: `loops_at_once = ("minute",)`.
 
@@ -105,6 +105,15 @@ async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: f
         log_failure(task, f"A {what} task")
     if still:
         log.warning("%d %s task(s) were still running %.1f s after being stopped", len(still), what, timeout)
+
+
+async def close_all(tasks: Iterable[asyncio.Task | None], what: str, timeout: float | None = None) -> None:
+    """Cancels tasks and waits for them to end, as `wait_ended` does. The current task is left alone, so the one that asks for the close carries on."""
+    current = asyncio.current_task()
+    stopping = [task for task in tasks if task is not None and task is not current]
+    for task in stopping:
+        task.cancel()
+    await wait_ended(stopping, what, timeout)
 
 
 async def save_within(save: Coroutine[Any, Any, None], what: str, timeout: float) -> None:
