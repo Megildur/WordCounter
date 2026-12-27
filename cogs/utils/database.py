@@ -49,7 +49,6 @@ from cogs.utils.analytics_store import (
 )
 from cogs.utils.lookup import forget_global
 from cogs.utils.mysql import (
-    BROKEN_CONNECTION,
     TABLE_OPTIONS,
     DatabaseError,
     Session,
@@ -530,6 +529,17 @@ def _is_duplicate_index(error: Exception) -> bool:
         return True
     args = getattr(error, "args", ())
     return bool(args and args[0] == 1061)
+
+
+# asyncmy's OperationalErrors that a row, or the statement written for it, gets every time it is sent: a column that isn't there, a value that is wrong, too long or out of range, and a CHECK that fails (MySQL's 3819, MariaDB's 4025).
+ROW_REFUSED_CODES = frozenset({1054, 1292, 1366, 1406, 1690, 3819, 4025})
+
+
+def _counts_wait(error: BaseException) -> bool:
+    """Whether waiting counts that failed with `error` before their commit go back to wait. True for a cancelled task, a lost connection, and a refusal that has nothing to do with the counts and may pass (a deadlock, a lock waited for too long, a full disk, a missing right). False when the same row would be refused every time, which would hold back every count behind it."""
+    if not isinstance(error, Exception) or sql_batch.connection_lost(error):
+        return True
+    return isinstance(error, sql_batch.errors.OperationalError) and error.args[0] not in ROW_REFUSED_CODES
 
 
 class _Planned:
@@ -1414,8 +1424,8 @@ class WordCounterDatabase(
             committing = True
             await self._commit_batch(session)
         except BaseException as error:
-            if not committing and (not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION)):
-                # A lost connection, or a task that was cancelled: nothing is wrong with the counts, so put them back before any rollback await that could itself be cancelled.
+            if not committing and _counts_wait(error):
+                # Nothing is wrong with the counts, so put them back before any rollback await that could itself be cancelled.
                 self._activity.restore(taken)
             if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
                 await self._rollback(session)
@@ -1427,7 +1437,7 @@ class WordCounterDatabase(
                         _error_summary(error),
                     )
                 raise
-            if not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
+            if _counts_wait(error):
                 raise
             # The database refused something in the batch (a value out of range, or a mistake in the code). Holding the whole batch back would make every database block fail until the bot restarts, so the rows are written one at a time and only the one that is refused is dropped.
             await self._write_activity_by_row(session, taken)
@@ -1486,7 +1496,7 @@ class WordCounterDatabase(
                 if committing:
                     # As in flush_into: the rows after this one wait, this one isn't written twice.
                     self._activity.restore(dict(rows[position + 1 :]))
-                elif not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
+                elif _counts_wait(error):
                     self._activity.restore(dict(rows[position:]))
                 if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
                     await self._rollback(session)
@@ -1498,7 +1508,7 @@ class WordCounterDatabase(
                             _error_summary(error),
                         )
                     raise
-                if not isinstance(error, Exception) or isinstance(error, BROKEN_CONNECTION):
+                if _counts_wait(error):
                     raise
                 # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
                 log.warning(

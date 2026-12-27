@@ -352,7 +352,7 @@ async def cancelled_read():
     except errors.OperationalError as error:
         raised = error
     check(
-        raised is not None and raised.args[0] == 2013 and isinstance(raised, M.BROKEN_CONNECTION),
+        raised is not None and raised.args[0] == 2013 and sql_batch.connection_lost(raised),
         "a write with no answer within read_timeout raises asyncmy's OperationalError 2013, a broken connection",
     )
     check(
@@ -376,7 +376,7 @@ async def cancelled_read():
     check(
         raised is not None
         and raised.args[0] == 2013
-        and isinstance(raised, M.BROKEN_CONNECTION)
+        and sql_batch.connection_lost(raised)
         and not conn.connected
         and pool.freesize == 0
         and lock.session is None
@@ -496,9 +496,126 @@ async def escaping_and_logger():
         "DatabaseError is asyncmy's MySQLError",
     )
     check(
-        issubclass(errors.OperationalError, M.BROKEN_CONNECTION) or errors.OperationalError in M.BROKEN_CONNECTION,
-        "asyncmy's OperationalError (2013 lost connection, read timeout) counts as a broken connection",
+        all(
+            sql_batch.connection_lost(error)
+            for error in (
+                errors.OperationalError(2013, "Lost connection"),
+                errors.OperationalError("no number"),
+                errors.InterfaceError(0, "Not connected"),
+                ConnectionResetError(),
+                TimeoutError(),
+                EOFError(),
+            )
+        )
+        and not any(
+            sql_batch.connection_lost(error)
+            for error in (
+                errors.OperationalError(1213, "Deadlock"),
+                errors.IntegrityError(1062, "Duplicate entry"),
+                ValueError(),
+            )
+        ),
+        "a lost connection is told from a refused statement by the error's number (2013, a read timeout, against 1213)",
     )
+
+
+def refusing(code, needle):
+    """An `answer` for make_connection under which the server refuses every statement that has `needle` in it with MySQL's error `code`."""
+
+    def answer(sql):
+        if needle in sql:
+            raise errors.OperationalError(code, "refused")
+        return 1
+
+    return answer
+
+
+async def refused_statements():
+    """MySQL refusing one statement is not a lost connection: the socket is in step, so it is rolled back and used again."""
+    for code in (1205, 1213, 1054, 1061, 1317, 1690, 3819):
+        conn = W.make_connection(refusing(code, "b = 2"))
+        lock, pool, _ = lock_for(conn)
+        raised = None
+        try:
+            async with lock as db:
+                await db.execute("UPDATE t SET a = 1")
+                await db.run_many([("UPDATE t SET b = 1", ()), ("UPDATE t SET b = 2", ()), ("UPDATE t SET b = 3", ())])
+        except errors.OperationalError as error:
+            raised = error
+        check(
+            raised is not None
+            and raised.args[0] == code
+            and conn.connected
+            and pool.freesize == 1
+            and conn.wire.trips[-1] == "ROLLBACK"
+            and conn not in lock._broken,
+            f"error {code} keeps the connection: the block is rolled back and the pool gets it back with no ping due ({conn.wire.trips[-1]!r}, connected={conn.connected})",
+        )
+    for code in (2006, 2013, 2014, 1053, 1927, 4031):
+        conn = W.make_connection(refusing(code, "SET b"))
+        lock, pool, _ = lock_for(conn)
+        raised = None
+        try:
+            async with lock as db:
+                await db.execute("UPDATE t SET a = 1")
+                await db.execute("UPDATE t SET b = 1")
+        except errors.OperationalError as error:
+            raised = error
+        check(
+            raised is not None and raised.args[0] == code and not conn.connected and pool.freesize == 0,
+            f"error {code} means the connection is gone or out of step, so it is closed and the pool drops it",
+        )
+
+    # Another process added the first missing index meanwhile: that is swallowed, the next one is still added, and the block ends normally.
+    table, index_name, _ = D.ADDED_INDEXES[0]
+    conn = W.make_connection(refusing(1061, f"`{index_name}`"))
+    lock, pool, owner = lock_for(conn)
+    layer = D.WordCounterDatabase(bot=None)
+    layer.pool, layer.db_session = pool, M.SessionPool(layer)
+    layer.db_session.mark_used(conn)
+    failed, added = None, set()
+    try:
+        async with layer.db_session:
+            added = await layer._ensure_indexes({row[0].lower() for row in D.ADDED_INDEXES}, set())
+    except errors.MySQLError as error:
+        failed = error
+    check(
+        failed is None and len(added) == len(D.ADDED_INDEXES) - 1 and conn.connected,
+        f"an index that exists already (1061) is passed over and the others of {table} and the rest are added ({failed!r}, {len(added)} added)",
+    )
+    check(
+        not any("START TRANSACTION" in trip or trip == "COMMIT" for trip in conn.wire.trips),
+        f"ALTER TABLE opens no transaction, which it would end by itself ({conn.wire.trips[:2]})",
+    )
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+    async with lock as db:
+        for statement in ("ALTER TABLE `channels` ADD x INT", "DROP TABLE ignore_old", "TRUNCATE TABLE jar"):
+            await db.execute(statement)
+        check(db.touches_kept, "a change to the definition of a kept table still makes the layer forget its rows")
+    check(len(conn.wire.trips) == 3, f"three table changes are three round trips ({conn.wire.trips})")
+
+
+async def refused_counts():
+    """What happens to waiting counts when the database refuses the batch: only a row refused for its own value is dropped."""
+    for code, kept, saved in ((1690, 0, 1), (1292, 0, 1), (1213, 2, 0), (1205, 2, 0), (1142, 2, 0), (2013, 2, 0)):
+        conn = W.make_connection(refusing(code, "777"))
+        layer = D.WordCounterDatabase(bot=None)
+        layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)
+        layer.db_session.mark_used(conn)
+        layer._activity.add(("server", (1, 2)), 777)
+        layer._activity.add(("server", (1, 3)), 4)
+        try:
+            async with layer.db_session as session:
+                await layer.flush_into(session)
+        except errors.OperationalError:
+            pass
+        left = len(dict(layer._activity.take().items()))
+        commits = conn.wire.trips.count("COMMIT")
+        check(
+            left == kept and commits == saved,
+            f"a batch refused with {code}: {kept} rows still waiting and {saved} saved ({left} waiting, {commits} commits)",
+        )
 
 
 def no_old_driver():
@@ -540,6 +657,8 @@ async def main():
     await cancelled_read()
     await keep_warm_against_recycle()
     await escaping_and_logger()
+    await refused_statements()
+    await refused_counts()
     no_old_driver()
     print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     sys.exit(1 if FAILS else 0)

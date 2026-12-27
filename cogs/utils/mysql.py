@@ -44,15 +44,14 @@ log = logging.getLogger(__name__)
 # The database layer keeps the rows of channels, ignore, keyword and the counting rules (guild_settings, count_ignored_roles, count_ignored_users, command_channels, keyword_scope, keyword_roles, keyword_users) in memory, because every message reads them. A statement that changes one of those tables is spotted here, whoever wrote it, and the layer is told to forget what it kept when the block ends, however it ends. The table's name has to follow INTO, UPDATE, FROM, JOIN or TABLE, so keyword_channel, a column called keyword and INSERT IGNORE don't count.
 _LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*\n|/\*.*?\*/)+", re.DOTALL)
 _WRITES = re.compile(r"^\s*(?:INSERT|REPLACE|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
+# The ones among them that MySQL commits by itself as they run, so a transaction around one protects nothing and would cost a COMMIT after it.
+_CHANGES_TABLES = re.compile(r"^\s*(?:TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
 # A read that takes row locks, which only hold inside a transaction.
 _LOCKING_READ = re.compile(r"\bFOR\s+UPDATE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b", re.IGNORECASE)
 _KEPT_TABLE = re.compile(
     r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)",
     re.IGNORECASE,
 )
-
-# What a statement raises when the connection to the server is gone or was cut, as opposed to a mistake in the statement.
-BROKEN_CONNECTION = (errors.OperationalError, errors.InterfaceError, ConnectionError, TimeoutError, EOFError)
 
 # asyncmy logs each note MySQL attaches to a statement (such as "table already exists" from CREATE TABLE IF NOT EXISTS) as a warning on its own logger; they are expected, so only its errors are shown.
 logging.getLogger("asyncmy").setLevel(logging.ERROR)
@@ -118,7 +117,7 @@ class Session:
         self._cursors: list[DriverCursor] = []
 
     def _note(self, sql: str) -> bool:
-        """Keeps what the warnings and the kept tables need, and says whether this statement has to run inside the block's transaction (a write or a locking read)."""
+        """Keeps what the warnings and the kept tables need, and says whether this statement has to run inside the block's transaction (a write to rows or a locking read, not a change to a table's definition)."""
         cleaned = _LEADING_COMMENTS.sub("", sql)
         if self.first_sql is None:
             self.first_sql = " ".join(cleaned.split())[:80]
@@ -129,7 +128,7 @@ class Session:
                 self._kept_guilds.add(self.kept_scope)
             else:
                 self._kept_all = True
-        return writes or bool(_LOCKING_READ.search(cleaned))
+        return (writes and not _CHANGES_TABLES.match(cleaned)) or bool(_LOCKING_READ.search(cleaned))
 
     def _beginning(self, needs_transaction: bool) -> bool:
         """Whether this round trip has to open the block's transaction first: it needs one and none is open yet."""
@@ -353,7 +352,7 @@ class SessionPool:
             if kind is not None and not issubclass(kind, Exception):
                 # A cancelled block can leave an in-flight read on the socket; discard the connection so the pool opens a clean one.
                 _close(connection)
-            elif kind is not None and issubclass(kind, BROKEN_CONNECTION):
+            elif kind is not None and sql_batch.connection_lost(error):
                 # The next block to borrow it checks it before trusting it.
                 self._broken.add(connection)
             await session.close()

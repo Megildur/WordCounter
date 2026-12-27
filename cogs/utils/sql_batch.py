@@ -15,14 +15,15 @@ from collections.abc import Sequence
 
 from asyncmy import errors
 
+from cogs.utils import resilience
+
 Statement = tuple[str, Sequence[Any]]
 
 # A quarter of the host's 16 MB max_allowed_packet, so a row's estimated size (its repr) can be far off and still fit.
 MAX_BYTES = 4_000_000
 
-# Errors that indicate the underlying MySQL socket/protocol state is no longer safe to reuse.
-_BROKEN_MYSQL = (errors.OperationalError, errors.InterfaceError, errors.InternalError)
-_COMMANDS_OUT_OF_SYNC = 2014
+# The numbers MySQL's own client library uses: the connection failed, was lost (2006, 2013) or is out of step (2014). The server's refusals of a statement are below and above them.
+_CLIENT_ERRORS = range(2000, 3000)
 
 
 def plain(value: Any) -> Any:
@@ -36,14 +37,25 @@ def _row(row: Sequence[Any]) -> tuple:
     return tuple(plain(value) for value in row)
 
 
+def connection_lost(error: BaseException) -> bool:
+    """Whether `error` says the connection is gone or out of step, as opposed to the server refusing one statement on a connection that still works.
+
+    asyncmy raises OperationalError for both: for a lost connection, and for every refusal it has no class of its own for (a deadlock, a lock waited for too long, an index that exists already, a number out of range), so only the error's number tells them apart.
+    """
+    if not isinstance(error, errors.MySQLError):
+        return isinstance(error, (ConnectionError, TimeoutError, EOFError))
+    if isinstance(error, (errors.InterfaceError, errors.InternalError)):
+        return True
+    code = error.args[0] if error.args and isinstance(error.args[0], int) else None
+    if code is None:
+        return isinstance(error, errors.OperationalError)
+    return code in _CLIENT_ERRORS or code in resilience.DATABASE_GONE_CODES
+
+
 def must_close_connection(cursor: Any, error: BaseException) -> bool:
-    """True when an interrupted multi-statement query may have left unread packets or broken protocol state on the socket."""
-    if not isinstance(error, Exception):
+    """True when `error` ended a query in a way that may have left unread packets or broken protocol state on the socket. After a plain refusal the connection is kept, and the block it ran in rolls back on it."""
+    if not isinstance(error, Exception) or connection_lost(error):
         return True
-    if isinstance(error, _BROKEN_MYSQL):
-        return True
-    if isinstance(error, errors.ProgrammingError):
-        return bool(error.args and error.args[0] == _COMMANDS_OUT_OF_SYNC)
     if isinstance(error, errors.MySQLError):
         # MySQL stops executing further statements in a multi-statement query after an ERR packet, so only close if unread results remain.
         return bool(getattr(getattr(cursor, "_result", None), "has_next", False))
