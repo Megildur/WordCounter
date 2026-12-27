@@ -2370,17 +2370,20 @@ class WordCounterDatabase(
         """Clears counts for the whole server, one member, one channel, or one member in one channel, and records a reset marker. Settings, the keyword list and the analyzed flags are kept."""
         await self.ensure_connected()
         # The counts that were waiting are written first, under the same flush lock as the clear, so none of them can land after it and bring cleared rows back.
-        async with self._guild_lock(guild_id), self._flush_lock:
-            await self._flush_held()
-            async with self.db_session:
-                await self._clear_counts(
-                    guild_id,
-                    user_id,
-                    channel_id,
-                    extra_statements=[_notice_reset(guild_id)] if user_id is None and channel_id is None else (),
-                )
-                await self.db.commit()
-        self.note_counts_cleared(guild_id)
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    await self._clear_counts(
+                        guild_id,
+                        user_id,
+                        channel_id,
+                        extra_statements=[_notice_reset(guild_id)] if user_id is None and channel_id is None else (),
+                    )
+                    await self.db.commit()
+        finally:
+            # Also when it failed: a commit whose answer was lost, or that was cut off, may have cleared them.
+            self.note_counts_cleared(guild_id)
 
     async def allow_reanalysis(self, guild_id: int, user_id: int | None = None) -> None:
         """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again. The hourly counts they were part of go with the rest, and no analysis fills those: they come from live messages only."""
@@ -2389,12 +2392,15 @@ class WordCounterDatabase(
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,)), _notice_reset(guild_id)]
         else:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))]
-        async with self._guild_lock(guild_id), self._flush_lock:
-            await self._flush_held()
-            async with self.db_session:
-                await self._clear_counts(guild_id, user_id, None, extra_statements=extra, keep_voice=True)
-                await self.db.commit()
-        self.note_counts_cleared(guild_id)
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    await self._clear_counts(guild_id, user_id, None, extra_statements=extra, keep_voice=True)
+                    await self.db.commit()
+        finally:
+            # As in reset_counts: a commit that failed may have cleared them.
+            self.note_counts_cleared(guild_id)
 
     async def _clear_counts(
         self,
@@ -2505,10 +2511,13 @@ class WordCounterDatabase(
                 )
             )
         statements.append((f"DELETE FROM analysis_runs WHERE guild_id = ?{kind}", [(guild_id,)]))
-        await self._write(statements, kept_guild=guild_id if counts else None, guild=guild_id, drain=True)
-        if counts:
-            self.note_counts_cleared(guild_id)
-            self.forget_update_notice_seen(guild_id)
+        try:
+            await self._write(statements, kept_guild=guild_id if counts else None, guild=guild_id, drain=True)
+        finally:
+            # As in reset_counts: a commit that failed may have deleted them.
+            if counts:
+                self.note_counts_cleared(guild_id)
+                self.forget_update_notice_seen(guild_id)
 
     async def is_user_analyzed(self, guild_id: int, user_id: int) -> bool:
         await self.ensure_connected()

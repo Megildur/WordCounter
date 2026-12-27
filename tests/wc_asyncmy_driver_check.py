@@ -1108,6 +1108,7 @@ async def main():
     await refused_statements()
     await refused_counts()
     await refused_commits()
+    await lost_resets()
     await cancelled_cleanup()
     await row_batches()
     await new_connections()
