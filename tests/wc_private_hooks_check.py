@@ -811,23 +811,44 @@ async def database_driver():
     )
 
 
-# discord.py's names that WordCounter also uses for things of its own, so only discord.py's owners of them are looked for: `self._state` in a module is that module's.
+# discord.py's names that WordCounter also uses for things of its own, so `self._state` is a module's own only where the module sets one itself.
 SHARED_NAMES = {"_connection", "_state"}
 # asyncmy's connection has a `_loop` too, and `database_driver` checks it.
 OTHER_OWNERS = {("cogs/utils/keep_warm.py", "_loop"), ("cogs/utils/mysql.py", "_loop")}
 
 
+# What reaches an attribute by its name in a string, whichever module it's called through.
+LOOKUPS = {"attrgetter", "methodcaller", "__getattribute__"} | {
+    form.format(verb) for verb in ("get", "set", "has", "del") for form in ("{}attr", "__{}attr__")
+}
+
+
 def names_in(tree):
-    """(name, line, whether it's asked of `self`) for each private attribute read, set, looked up by name or imported from discord."""
+    """(name, line, whether it's asked of `self`) for each attribute read, set, matched or looked up by name, also through `vars()` or `__dict__`, and each name imported from discord. A name that is put together while the code runs isn't seen."""
+
+    def is_attribute_map(node):
+        if isinstance(node, ast.Call):
+            return isinstance(node.func, ast.Name) and node.func.id == "vars"
+        return isinstance(node, ast.Attribute) and node.attr == "__dict__"
+
     for node in ast.walk(tree):
+        asked = []
         if isinstance(node, ast.Attribute):
             yield node.attr, node.lineno, isinstance(node.value, ast.Name) and node.value.id in ("self", "cls")
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) > 1:
-            if node.func.id in ("getattr", "setattr", "hasattr", "delattr") and isinstance(node.args[1], ast.Constant):
-                yield str(node.args[1].value), node.lineno, False
+        elif isinstance(node, ast.Call):
+            called = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if called in LOOKUPS or is_attribute_map(getattr(node.func, "value", None)):
+                asked = [part.value for part in node.args if isinstance(part, ast.Constant)]
+        elif isinstance(node, ast.Subscript) and is_attribute_map(node.value) and isinstance(node.slice, ast.Constant):
+            asked = [node.slice.value]
+        elif isinstance(node, ast.MatchClass):
+            asked = node.kwd_attrs
         elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "discord":
-            for name in node.names:
-                yield name.name, node.lineno, False
+            asked = [node.module, *(name.name for name in node.names)]
+        elif isinstance(node, ast.Import):
+            asked = [name.name for name in node.names if name.name.split(".")[0] == "discord"]
+        for name in itertools.chain.from_iterable(str(name).split(".") for name in asked):
+            yield name, node.lineno, False
 
 
 def is_private(name):
@@ -853,7 +874,7 @@ def private_uses(files, discord_names):
 
     def is_theirs(file, name, on_self):
         if name in SHARED_NAMES:
-            return on_self
+            return on_self and name in own[file]
         return name in own[file] or (on_self and name in anywhere) or (file, name) in OTHER_OWNERS
 
     return [
@@ -873,7 +894,8 @@ def private_names_stay_here():
     discord_names = {"_connection"}
     for path in pathlib.Path(discord.__file__).parent.rglob("*.py"):
         tree = parsed(path)
-        discord_names.update(filter(is_private, itertools.chain(defined_in(tree), (n for n, _, _ in names_in(tree)))))
+        used = (name for name, _, _ in names_in(tree))
+        discord_names.update(filter(is_private, itertools.chain([path.stem], defined_in(tree), used)))
     # discord.py uses some of Python's own too.
     discord_names -= set(dir(sys))
     planted = ast.parse(
@@ -890,6 +912,21 @@ def private_names_stay_here():
     check(
         found == ["_before_loop", "_connection", "_retrieve_guild_ids", "_state", "_target_id", "_window", "parsers"],
         f"the scan sees names that are read, set, looked up and imported ({found})",
+    )
+    roundabout = ast.parse(
+        "from discord._types import ClientT\n"
+        "vars(guild)['_channels'].clear()\n"
+        "guild.__dict__.get('_members')\n"
+        "operator.attrgetter('guild._roles')(member)\n"
+        "object.__setattr__(message, '_edited_timestamp', None)\n"
+        "match message:\n    case discord.Message(_thread=None):\n        self._connection.close()\n"
+    )
+    found = sorted(use.split(" ")[1] for use in private_uses({"x": roundabout, "y": planted}, discord_names))
+    for name in ("_types", "_channels", "_members", "_roles", "_edited_timestamp", "_thread"):
+        check(name in found, f"the scan sees `{name}` reached a roundabout way")
+    check(
+        found.count("_connection") == 2,
+        "a file that never sets a `self._connection` of its own is asking discord.py's, as a client's subclass would",
     )
     shims = pathlib.Path(discord_shims.__file__)
     root = shims.parents[2]
