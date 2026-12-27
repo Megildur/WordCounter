@@ -877,6 +877,23 @@ async def row_batches():
         one = await db.execute("DELETE FROM t WHERE id = 4")
     check(gone.rowcount == 3 and one.rowcount == 1, f"three deletes of one row each count 3 rows ({gone.rowcount})")
 
+    # Start-up opens a tracking period for every server that has none, however many there are, in one INSERT.
+    conn = W.make_connection(lambda sql: [(number,) for number in range(1, 301)] if sql.startswith("SELECT") else 300)
+    layer = D.WordCounterDatabase(bot=None)
+    layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)
+    layer.db_session.mark_used(conn)
+    await layer.ensure_tracking_periods({number: number * 10 for number in range(1, 251)})
+    inserts = [trip for trip in conn.wire.trips if "INSERT" in trip]
+    check(
+        len(conn.wire.trips) == 3
+        and len(inserts) == 1
+        and inserts[0].count("INSERT") == 1
+        and inserts[0].count(", NULL)") == 250
+        and "(250, 2500, NULL)" in inserts[0]
+        and conn.wire.trips[-1] == "COMMIT",
+        f"250 servers without a tracking period get theirs in one INSERT ({len(conn.wire.trips)} trips, {sum(trip.count('INSERT') for trip in inserts)} INSERTs)",
+    )
+
 
 async def new_connections():
     """A connection the pool has just opened answered its handshake a moment ago, so its first block sends no ping; one that waited too long since then, or that broke, still gets one."""

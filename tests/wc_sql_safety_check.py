@@ -42,7 +42,7 @@ class FakeCursor:
         if self.mode == "integrity":
             raise errors.IntegrityError(1062, "Duplicate entry")
         if self.mode == "out_of_sync":
-            raise errors.ProgrammingError(2014, "Commands out of sync")
+            raise errors.OperationalError(2014, "Command Out of Sync")
         if self.mode == "begin_error" and sql.startswith("START TRANSACTION"):
             self.connection.in_tx = True
 
