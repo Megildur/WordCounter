@@ -36,7 +36,8 @@ async def _profile_user(bot) -> discord.User | None:
     _cache["found"] = False
     try:
         user = await asyncio.wait_for(fetch_user(DEVELOPER_ID), FETCH_TIMEOUT)
-    except TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError:
+    # A RuntimeError is discord.py's closed HTTP session: the website already answers while a start waits between two tries of the login.
+    except TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, RuntimeError:
         user = None
     if user is not None:
         _cache["user"], _cache["found"] = user, True

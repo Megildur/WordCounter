@@ -70,6 +70,17 @@ async def main():
             f"a fetch that finds nobody or times out keeps the user found before and is tried again a minute later ({len(calls)} fetches)",
         )
 
+        clock[0] += D.FAILURE_TTL + 1
+        answers.append(RuntimeError("Session is closed"))
+        try:
+            between_logins = await D._profile_user(bot)
+        except RuntimeError as error:
+            between_logins = error
+        check(
+            between_logins is found,
+            f"a page viewed between two tries of the login, when discord.py's session is closed, keeps the user found before ({between_logins!r})",
+        )
+
     check(D.FAILURE_TTL == 60 and D.PROFILE_TTL == 3600, "the failure wait is a minute and the profile is kept an hour")
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
