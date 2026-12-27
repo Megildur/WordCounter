@@ -293,7 +293,7 @@ async def a_held_press():
 
 
 def presses_that_go_wrong():
-    """interaction-create-gate: a press is never lost, and never ends the gateway connection"""
+    """interaction-create-gate: a gate that fails never ends the gateway connection, and only the blacklist's stops the press"""
     client = discord.Client(intents=discord.Intents.none())
     parsers = client._connection.parsers
     seen, built = [], []
@@ -302,19 +302,41 @@ def presses_that_go_wrong():
     def broken(press):
         raise RuntimeError("a bug")
 
-    discord_shims.add_interaction_gate(client, "blacklist", broken)
-    with mock.patch.object(discord_shims, "log") as log:
-        try:
-            parsers["INTERACTION_CREATE"](press_payload("x"))
-            escaped = None
-        except Exception as error:
-            escaped = error
+    untouched = parsers["INTERACTION_CREATE"]
+    try:
+        discord_shims.add_interaction_gate(client, "a new one", broken)
+        refused = False
+    except ValueError:
+        refused = True
     check(
-        escaped is None and len(seen) == 1 and log.exception.call_count == 1,
-        f"a gate that raises is logged and the press goes on ({escaped!r}, {len(seen)})",
+        refused and parsers["INTERACTION_CREATE"] is untouched and not hasattr(client._connection, "interaction_gates"),
+        "a gate without a place in the order is refused, and discord.py keeps its own parser",
     )
-    discord_shims.remove_interaction_gate(client, "blacklist")
 
+    def press_past(name):
+        """What a press meets when the gate called `name` breaks: what escaped, how many got to discord.py and to the gate after, and how many lines were logged."""
+        seen.clear()
+        later = []
+        discord_shims.add_interaction_gate(client, name, broken)
+        discord_shims.add_interaction_gate(client, "expired", lambda press: later.append(press))
+        with mock.patch.object(discord_shims, "log") as log:
+            try:
+                parsers["INTERACTION_CREATE"](press_payload("x"))
+                escaped = None
+            except Exception as error:
+                escaped = error
+        discord_shims.remove_interaction_gate(client, name)
+        discord_shims.remove_interaction_gate(client, "expired")
+        return escaped, len(seen), len(later), log.exception.call_count
+
+    went_on, stopped = press_past("startup"), press_past("blacklist")
+    check(went_on == (None, 1, 1, 1), f"a gate that raises is logged and the press goes on without it ({went_on})")
+    check(
+        stopped == (None, 0, 0, 1),
+        f"a blacklist gate that raises is logged and lets nobody through, since who pressed isn't known ({stopped})",
+    )
+
+    seen.clear()
     log = mock.Mock()
     discord_shims.add_interaction_gate(
         client, "expired", lambda press: built.append(press.interaction(log, "Couldn't answer"))

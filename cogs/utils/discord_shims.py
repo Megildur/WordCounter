@@ -223,12 +223,18 @@ class _InteractionGates:
                 if gate(press):
                     return
             except Exception:
+                # Without the blacklist's answer the press could be a banned person's, so it ends here. The other gates only answer early or dead presses, and one that works is worth more than their answer.
+                if name == "blacklist":
+                    log.exception("The blacklist gate failed on an interaction, which is dropped")
+                    return
                 log.exception("The %s gate failed on an interaction, which goes on without it", name)
         self.original(press.data)
 
 
 def add_interaction_gate(bot: Any, name: str, gate: InteractionGate) -> None:
-    """Has `gate` look at every interaction before discord.py does; a gate that returns True took it, so nothing after it runs. `name` is one of INTERACTION_GATE_ORDER, which says when it runs; a name that is there already keeps the gate it has."""
+    """Has `gate` look at every interaction before discord.py does; a gate that returns True took it, so nothing after it runs. `name` is one of INTERACTION_GATE_ORDER, which says when it runs, and any other raises ValueError; a name that is there already keeps the gate it has."""
+    if name not in INTERACTION_GATE_ORDER:
+        raise ValueError(f"No place in INTERACTION_GATE_ORDER for a gate called {name!r}")
     state = bot._connection
     chain = getattr(state, "interaction_gates", None)
     if chain is None:
