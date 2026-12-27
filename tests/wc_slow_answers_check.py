@@ -19,6 +19,8 @@ import aiohttp  # noqa: E402
 import discord  # noqa: E402
 from aiohttp import web  # noqa: E402
 from aiohttp.test_utils import TestServer  # noqa: E402
+from multidict import CIMultiDict  # noqa: E402
+from yarl import URL  # noqa: E402
 
 from cogs.utils import nettrace, timing  # noqa: E402
 
@@ -54,12 +56,97 @@ def routes():
     )
     route = nettrace.route_of(f"https://discord.com/api/v10/guilds/{SHORT_ID}/members")
     check(route == "discord.com/api/v10/guilds/…/members", f"a short number is left out too ({route})")
+    for path, wanted in (
+        ("webhooks/5/short/messages/@original", "webhooks/…/…/messages/@original"),
+        ("webhooks/5/webhooks/messages/7", "webhooks/…/…/messages/…"),
+        ("interactions/5/short/callback", "interactions/…/…/callback"),
+        ("invites/prUsgFHvRS", "invites/…"),
+        ("guilds/templates/hgM48av5Q69A", "guilds/templates/…"),
+        ("attachments/5/6/cat.png", "attachments/…/…/…"),
+        ("guilds/5/invites", "guilds/…/invites"),
+        ("channels/5/webhooks", "channels/…/webhooks"),
+        ("channels/5/thread-members/@me", "channels/…/thread-members/@me"),
+        ("guilds/5/auto-moderation/rules", "guilds/…/auto-moderation/rules"),
+        ("guilds/5/threads/active-threads", "guilds/…/threads/active-threads"),
+        ("applications/5/role-connections/metadata", "applications/…/role-connections/metadata"),
+        ("some-long-unknown-part", "…"),
+    ):
+        route = nettrace.route_of(f"https://discord.com/api/v10/{path}")
+        check(route == f"discord.com/api/v10/{wanted}", f"{path} is logged as {wanted} ({route})")
+    check(nettrace.route_of("not-a-url") == "not-a-url", "an address without a host doesn't get the word None")
+
+
+class Resolver(aiohttp.abc.AbstractResolver):
+    """Looks a name up for `wait` seconds and then finds nothing."""
+
+    def __init__(self, wait):
+        self.wait = wait
+
+    async def resolve(self, host, port=0, family=0):
+        await asyncio.sleep(self.wait)
+        raise OSError("no such host")
+
+    async def close(self):
+        pass
+
+
+async def failures():
+    path = f"/api/v10/interactions/1551875701748277299/{TOKEN}/callback"
+
+    async def hangs(request):
+        await asyncio.sleep(0.4)
+        return web.Response(text="late")
+
+    async def failed(url, wait, total):
+        NOTES.clear()
+        async with aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(resolver=Resolver(wait)),
+            trace_configs=[nettrace.trace_config()],
+            timeout=aiohttp.ClientTimeout(total=total),
+        ) as session:
+            try:
+                async with session.post(url):
+                    pass
+            except aiohttp.ClientError, TimeoutError:
+                return list(NOTES)
+        return ["it didn't fail"]
+
+    app = web.Application()
+    app.router.add_post(path, hangs)
+    with mock.patch.multiple(nettrace, LOOKUP_SLOW=0.05, CONNECT_SLOW=0.05, REQUEST_SLOW=0.05):
+        async with TestServer(app) as server:
+            lines = await failed(server.make_url(path), 0, 0.15)
+        check(
+            len(lines) == 1
+            and "A POST request to 127.0.0.1/api/v10/interactions/…/…/callback failed after 0." in lines[0]
+            and "waiting for the answer (TimeoutError)" in lines[0],
+            f"a request that is never answered is logged, without its token ({lines})",
+        )
+        address = f"http://discord.example{path}"
+        lines = await failed(address, 5, 0.15)
+        check(
+            len(lines) == 1 and "discord.example/" in lines[0] and "looking up its address (TimeoutError)" in lines[0],
+            f"so is a lookup that never ends ({lines})",
+        )
+        lines = await failed(address, 0.15, 5)
+        check(
+            len(lines) == 1
+            and "looking up its address (ClientConnectorDNSError)" in lines[0]
+            and "no such host" not in lines[0]
+            and TOKEN not in lines[0],
+            f"and one that fails late, by the kind of error alone ({lines})",
+        )
+        lines = await failed(address, 0, 5)
+        check(lines == [], f"a request that fails at once isn't ({lines})")
 
 
 async def phases():
     trace = nettrace.trace_config()
     trace.freeze()
     context = trace.trace_config_ctx()
+    url = URL("https://cdn.discordapp.com/avatars/5/6.png")
+    headers = CIMultiDict()
+    await trace.on_request_start.send(None, context, aiohttp.TraceRequestStartParams("GET", url, headers))
 
     async def phase(start, end, start_params, end_params, took):
         NOTES.clear()
@@ -84,12 +171,18 @@ async def phases():
     )
     for name, parts, limit, words in (
         ("address lookup", lookup, nettrace.LOOKUP_SLOW, "Looking up the address of discord.com took"),
-        ("connection", connect, nettrace.CONNECT_SLOW, "Opening a connection to Discord took"),
+        ("connection", connect, nettrace.CONNECT_SLOW, "Opening a connection to cdn.discordapp.com took"),
     ):
         noted = await phase(*parts, limit + 0.5)
         check(len(noted) == 1 and words in noted[0], f"a slow {name} is logged ({noted})")
         noted = await phase(*parts, limit - 0.5)
         check(noted == [], f"a quick {name} isn't ({noted})")
+    failure = aiohttp.TraceRequestExceptionParams("GET", url, headers, TimeoutError())
+    noted = await phase(connect[0], trace.on_request_exception, connect[2], failure, nettrace.CONNECT_SLOW + 0.5)
+    check(
+        len(noted) == 1 and "opening a connection (TimeoutError)" in noted[0],
+        f"a connection that never opens is logged ({noted})",
+    )
 
 
 async def requests():
@@ -185,6 +278,7 @@ async def main():
     routes()
     await phases()
     await requests()
+    await failures()
     await late_loop()
     await late_interactions()
 
