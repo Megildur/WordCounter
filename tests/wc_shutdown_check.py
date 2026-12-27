@@ -780,7 +780,10 @@ async def session_fails():
         await asyncio.sleep(0.1)
         bot.db._activity.take()
 
+    asked = []
+
     async def fails(**kwargs):
+        asked.append(kwargs)
         raise OSError("no")
 
     bot.db._flush_held = flush_held
@@ -797,6 +800,7 @@ async def session_fails():
         waited and raised is None and logged.call_count == 1,
         f"an HTTP session that can't be closed is logged, and the last write is still waited for ({waited}, {raised!r}, {logged.call_count} logged)",
     )
+    check(asked == [{"for_good": True}], f"and the bot asks once for a close that lets no new session open ({asked})")
 
 
 async def stuck_commit():
