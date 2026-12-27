@@ -24,6 +24,7 @@ from cogs.utils.components import (
     make_button,
     manager_check_error,
 )
+from cogs.utils.mysql import LostCommit
 from cogs.utils.resilience import NETWORK_ERRORS
 from cogs.utils.server_banner import (
     ACCENTS,
@@ -374,6 +375,11 @@ class BannerPanel(AuthorOnlyView):
             self.settings = await self.cog.bot.db.save_banner_settings(self.guild.id, settings)
             self.cog.refresh_soon(self.guild.id)
             self.banner = done
+        except LostCommit as error:
+            log.warning("The answer to saving banner settings was lost: %s", error)
+            self.cog.refresh_soon(self.guild.id)
+            # Every press saves all the settings this panel holds, so one made from the old ones would undo a change that was saved.
+            self.banner = "The database didn't answer, so that may or may not have been saved. Use /banner again to see before you change anything else."
         except Exception as error:
             log.warning("Couldn't save banner settings: %s", error)
             self.banner = "That couldn't be saved. Try again in a moment."

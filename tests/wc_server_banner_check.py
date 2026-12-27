@@ -24,6 +24,7 @@ from cogs import server_banner as SB  # noqa: E402
 from cogs.utils import cards, lookup  # noqa: E402
 from cogs.utils import server_banner as B  # noqa: E402
 from cogs.utils.banner_store import BannerRow  # noqa: E402
+from cogs.utils.mysql import LostCommit  # noqa: E402
 from cogs.utils.rules import GuildRules  # noqa: E402
 
 FAILS = []
@@ -397,6 +398,25 @@ async def title_modal_checks():
             "a manager in timeout": (0, "Before", True, True),
         },
         f"the title modal saves only for someone who can manage the server when it is sent, and tells the others why ({answers})",
+    )
+
+    told = {}
+    for label, error in (("lost", LostCommit(2013, "lost")), ("refused", mysql_errors.OperationalError(1213, "x"))):
+        db = types.SimpleNamespace(save_banner_settings=mock.AsyncMock(side_effect=error))
+        panel = SB.BannerPanel(
+            SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set())), Guild(), 5, B.BannerSettings(), None
+        )
+        interaction = mock.MagicMock()
+        interaction.response = mock.AsyncMock()
+        interaction.response.is_done = mock.Mock(return_value=False)
+        interaction.edit_original_response = mock.AsyncMock()
+        interaction.created_at = discord.utils.utcnow()
+        with mock.patch.object(SB.log, "warning"):
+            await panel.save(interaction, B.BannerSettings(enabled=True), "The banner is on.")
+        told[label] = panel.banner
+    check(
+        "may or may not have been saved" in told["lost"] and "couldn't be saved" in told["refused"],
+        f"a save whose answer was lost isn't called failed, and a refused one is ({told})",
     )
 
 
