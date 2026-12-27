@@ -690,6 +690,13 @@ async def closes_overlap():
         async with limited_bot("zl_last", "zl_one") as (bot, events, _):
             bot.db.pool = empty_pool(order := [])
 
+            async def slow_drain(order=order):
+                # Long enough that whoever doesn't wait for the pool is seen to be early.
+                await asyncio.sleep(0.2)
+                order.append("wait_closed")
+
+            bot.db.pool.wait_closed = slow_drain
+
             async def discord_closes(self, events=events):
                 events.append("discord closed")
                 await real_close(self)
