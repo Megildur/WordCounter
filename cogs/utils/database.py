@@ -519,11 +519,12 @@ def _schema_text(value: Any) -> str:
     return value.decode() if isinstance(value, (bytes, bytearray)) else str(value)
 
 
-def _is_duplicate_index(error: Exception) -> bool:
-    if "duplicate key name" in str(error).lower():
-        return True
-    args = getattr(error, "args", ())
-    return bool(args and args[0] == 1061)
+# MySQL's refusals of a column (1060) and an index (1061) that is there already: another process, such as the one a restart is replacing, added it after this one read the schema.
+ALREADY_THERE_CODES = frozenset({1060, 1061})
+
+
+def _already_there(error: DatabaseError) -> bool:
+    return bool(error.args) and error.args[0] in ALREADY_THERE_CODES
 
 
 # asyncmy's OperationalErrors that a row, or the statement written for it, gets every time it is sent: a column that isn't there, a value that is wrong, too long or out of range, and a CHECK that fails (MySQL's 3819, MariaDB's 4025).
@@ -624,9 +625,13 @@ class WordCounterDatabase(
         self.db_session = SessionPool(self)
         # Opening the pool is done once even when several blocks ask for it at the same moment.
         self._connect_lock = asyncio.Lock()
+        # Set as the pool opens and cleared once the tables are there, so a caller that finds the pool open during the set-up, or after one that failed, waits for the tables or makes them (`ensure_connected`).
+        self._tables_due = False
+        # Setting the database up is done by one caller at a time. Taken before `_connect_lock`, which `close` waits for.
+        self._setup_lock = asyncio.Lock()
         # Set by main.py from before the website loads until the tables are ready and the blacklist is loaded, so a website request meanwhile fails at once (ensure_connected) instead of waiting, racing the set-up or being answered without the blacklist.
         self.waiting_at_start = False
-        # Set as `close` begins, so counts that still arrive join its last write or are reported lost, and start no flusher that would outlive it.
+        # Set as `close` begins, so counts that still arrive join its last write or are reported lost and start no flusher that would outlive it, and nothing opens a pool or a keep-warm task any more.
         self._closing = False
         # Set by `close` once its last write is done, so nothing still running at shutdown (a website request, a straggling task) opens a new pool after it.
         self._closed = False
@@ -695,39 +700,56 @@ class WordCounterDatabase(
         return lock
 
     async def connect_pool(self) -> None:
-        """Opens the pool and its keep-warm task, once. Raises DatabaseClosed (a ConnectionError) after `close`, which every block opening (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown."""
+        """Opens the pool and its keep-warm task, once. Raises DatabaseClosed (a ConnectionError) from the moment `close` begins, which every block that finds no pool (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown and no keep-warm task outlives it."""
         async with self._connect_lock:
-            if self._closed:
+            if self._closing or self._closed:
                 raise resilience.DatabaseClosed("database is closed")
             if self.pool is None:
                 pool = await create_pool()
-                if self._closed:
+                if self._closing or self._closed:
                     # `close` ran while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does, and at once, since nothing bounds a wait for a server that stopped answering.
                     close_at_once(pool)
                     raise resilience.DatabaseClosed("database is closed")
-                self.pool = pool
+                self.pool, self._tables_due = pool, True
             if self._keeper is None or self._keeper.done():
                 self._keeper = asyncio.get_running_loop().create_task(
                     keep_warm(self.pool, on_answer=self.db_session.mark_used)
                 )
 
     async def connect(self) -> set[int]:
-        """Opens the pool and readies the database (`initialize_database`). Returns every banned user and server ID, which main.py loads into bot.blacklisted."""
+        """Opens the pool and readies the database (`initialize_database`), after anyone else who is doing so. Returns every banned user and server ID, which main.py loads into bot.blacklisted."""
+        async with self._setup_lock:
+            return await self._set_up()
+
+    async def _set_up(self) -> set[int]:
+        """What `connect` does, for a caller that holds `_setup_lock`."""
         await self.connect_pool()
         return await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that) it raises DatabaseUnavailable, and once `close` has run DatabaseClosed (both ConnectionErrors, from resilience.py), at once instead of waiting or opening a new pool. The pool being open isn't enough during the start-up: it opens before the tables are checked, and stays open when that check fails and is tried again."""
+        """Opens the pool and creates the tables if that hasn't happened yet, or waits for whoever is doing it. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that) it raises DatabaseUnavailable, and once `close` has run DatabaseClosed (both ConnectionErrors, from resilience.py), at once instead of waiting or opening a new pool. The pool being open isn't enough: it opens before the tables are checked, and stays open when that check fails and is tried again."""
         if self._closed:
             raise resilience.DatabaseClosed("database is closed")
         if self.waiting_at_start:
             raise resilience.DatabaseUnavailable("the database isn't ready yet")
-        if self.pool is None:
-            await self.connect()
+        if self.pool is None or self._tables_due:
+            async with self._setup_lock:
+                if self.pool is None or self._tables_due:
+                    await self._set_up()
 
     async def close(self) -> None:
-        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed, drops the kept website server lists and closes the pool. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
+        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed, drops the kept website server lists and closes the pool, also when it is cancelled partway. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
         self._closing = True
+        try:
+            await self._write_last()
+        finally:
+            self._closed = True
+            # Their timers run for up to an hour and would hold the lists until then.
+            self.forget_web_servers()
+            await self._close_pool()
+
+    async def _write_last(self) -> None:
+        """Ends the keep-warm task and the flusher, then writes the waiting counts, for `close`. What can't be written is logged as lost."""
         keeper, self._keeper = self._keeper, None
         if keeper is not None:
             keeper.cancel()
@@ -761,9 +783,9 @@ class WordCounterDatabase(
                     log.error(
                         "%s counts queued during the last write at shutdown are lost", f"{self._activity.count:,}"
                     )
-        self._closed = True
-        # Their timers run for up to an hour and would hold the lists until then.
-        self.forget_web_servers()
+
+    async def _close_pool(self) -> None:
+        """Closes the pool within POOL_CLOSE_SECONDS, or at once when that isn't enough or the wait is cancelled."""
         pool = None
         try:
             async with asyncio.timeout(POOL_CLOSE_SECONDS):
@@ -779,6 +801,12 @@ class WordCounterDatabase(
             else:
                 log.warning("Database connection was still in use after %.1f s; closing it", POOL_CLOSE_SECONDS)
                 close_at_once(pool)
+        except BaseException:
+            if pool is None:
+                pool, self.pool = self.pool, None
+            if pool is not None:
+                close_at_once(pool)
+            raise
 
     def _epoch_for(self, guild_id: int) -> tuple[int, int]:
         guild_epochs = getattr(self, "_guild_epochs", None)
@@ -814,8 +842,8 @@ class WordCounterDatabase(
                 await self.db.execute(f"ALTER TABLE `{table}` ADD INDEX `{index_name}` ({columns_sql})")
                 added.add(index_key)
                 log.info("Added index %s.%s", table, index_name)
-            except Exception as error:
-                if not _is_duplicate_index(error):
+            except DatabaseError as error:
+                if not _already_there(error):
                     raise
         return added
 
@@ -856,13 +884,18 @@ class WordCounterDatabase(
             for table, column, definition in ADDED_COLUMNS:
                 table_key = table.lower()
                 if table_key in existing and (table_key, column.lower()) not in present:
-                    await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
+                    try:
+                        await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
+                    except DatabaseError as error:
+                        if not _already_there(error):
+                            raise
             await self._ensure_indexes(existing, present_indexes)
         return startup
 
     async def initialize_database(self) -> set[int]:
         """Creates the tables, adds the columns and indexes that older databases lack, and turns the update note on once for the servers that used WordCounter before it. Returns every banned user and server ID. On a database that has its tables this is one round trip."""
         startup = await self.create_tables()
+        self._tables_due = False
         if startup is None:
             await self._mark_update_notice()
             return await self.blacklisted_ids()

@@ -56,6 +56,10 @@ class FakeSession:
             idx_name = sql.split("ADD INDEX", 1)[1].strip().split()[0].strip("`").lower()
             if idx_name in self.duplicate_on:
                 raise errors.OperationalError(1061, f"Duplicate key name '{idx_name}'")
+        if "ADD COLUMN" in sql.upper():
+            col_name = sql.split("ADD COLUMN", 1)[1].strip().split()[0].strip("`").lower()
+            if col_name in self.duplicate_on:
+                raise errors.OperationalError(1060, f"Duplicate column name '{col_name}'")
         return types.SimpleNamespace(fetchall=lambda: [], fetchone=lambda: None, rowcount=0)
 
 
@@ -111,6 +115,21 @@ async def test_indexes() -> None:
     db.db_session = FakeLock(session3, db)
     await db.create_tables()
     check(True, "create_tables handles MySQL 1061 duplicate key name idempotently")
+
+    # A column another process added since the schema was read (1060) is skipped too, and the columns after it are still added.
+    lacking = [row for row in col_rows if row[0] != "keyword"] + [("keyword", "keyword")]
+    session_dup = FakeSession(lacking, idx_rows=[], duplicate_on={"match_mode"})
+    db.db_session = FakeLock(session_dup, db)
+    try:
+        await db.create_tables()
+        raced = None
+    except errors.OperationalError as error:
+        raced = error
+    added = " ".join(sql for kind, sql in session_dup.executed if kind == "execute" and "ADD COLUMN" in sql)
+    check(
+        raced is None and "`rules_at`" in added,
+        f"create_tables handles MySQL 1060 duplicate column name and goes on ({raced!r})",
+    )
 
     # 4. The mark and the banned IDs come back from the same round trip; nothing else is read.
     session4 = FakeSession(col_rows, idx_rows=idx_rows, mark_rows=[("1700000000",)], banned_rows=[(11,), (22,)])

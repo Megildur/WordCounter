@@ -1,4 +1,4 @@
-"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is between its count and its delete, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
+"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is between its count and its delete, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Callers that arrive while the database is being set up wait for its tables, and a close under way opens nothing and closes everything even when it is cancelled. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_pool_concurrency_check.py
@@ -364,8 +364,125 @@ async def failed_rollback_preserves_error():
         )
 
 
+async def outcome_of(awaitable):
+    """The error an awaitable ended with, or None."""
+    return (await asyncio.wait_for(asyncio.gather(awaitable, return_exceptions=True), 2))[0]
+
+
+async def connecting():
+    """Everyone who asks for the database while it is being set up waits for the tables, and the set-up runs once at a time."""
+    wire = Wire(2)
+    db = D.WordCounterDatabase(bot=None)
+    begun, ready = asyncio.Event(), asyncio.Event()
+    running, most, runs = 0, 0, 0
+
+    async def create_pool():
+        return wire.pool
+
+    async def create_tables():
+        nonlocal running, most, runs
+        running, runs = running + 1, runs + 1
+        most = max(most, running)
+        begun.set()
+        await ready.wait()
+        running -= 1
+        return True, {11}
+
+    with mock.patch.object(D, "create_pool", create_pool):
+        db.create_tables = create_tables
+        first = asyncio.create_task(db.ensure_connected())
+        await asyncio.wait_for(begun.wait(), 2)
+        second = asyncio.create_task(db.ensure_connected())
+        await asyncio.sleep(STEP)
+        check(
+            db.pool is not None and not second.done(),
+            "a caller that finds the pool open but the tables still being made waits for them",
+        )
+        ready.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 2)
+        check(runs == 1, f"and doesn't make them a second time ({runs})")
+        await asyncio.wait_for(db.ensure_connected(), 2)
+        check(runs == 1, f"nor does anyone who asks once they are there ({runs})")
+
+        ready.clear()
+        begun.clear()
+        both = [asyncio.create_task(db.connect()) for _ in range(2)]
+        await asyncio.wait_for(begun.wait(), 2)
+        await asyncio.sleep(STEP)
+        ready.set()
+        banned = await asyncio.wait_for(asyncio.gather(*both), 2)
+        check(
+            most == 1 and banned == [{11}, {11}],
+            f"two connects at the same moment set the database up one after the other ({most} at once, {banned})",
+        )
+
+        async def refused():
+            raise M.errors.OperationalError(1044, "Access denied")
+
+        db._keeper.cancel()
+        db = D.WordCounterDatabase(bot=None)
+        db.create_tables = refused
+        failed = await outcome_of(db.ensure_connected())
+        db.create_tables = create_tables
+        again = await outcome_of(db.ensure_connected())
+        check(
+            isinstance(failed, M.errors.OperationalError) and again is None and runs == 4,
+            f"a set-up that failed with the pool open is done again by the next caller ({failed!r}, {again!r}, {runs})",
+        )
+        db._keeper.cancel()
+
+
+async def connecting_while_closing():
+    """Nothing opens a pool or a keep-warm task once `close` has begun, and a close that is cancelled still closes everything."""
+    wire = Wire(2)
+    db = database(wire)
+    flushing, go_on = asyncio.Event(), asyncio.Event()
+
+    async def flush_held():
+        flushing.set()
+        await go_on.wait()
+
+    db._flush_held = flush_held
+    db._activity.add(("server", (1, 2)), 3)
+    with mock.patch.object(D.log, "error"), mock.patch.object(D.log, "warning"):
+        closing = asyncio.create_task(db.close())
+        await asyncio.wait_for(flushing.wait(), 2)
+        late = await outcome_of(db.connect_pool())
+        check(
+            isinstance(late, D.resilience.DatabaseClosed) and db._keeper is None,
+            f"a connect during the last write is refused and starts no keep-warm task ({late!r}, {db._keeper})",
+        )
+        closing.cancel()
+        ended = await outcome_of(closing)
+        check(
+            isinstance(ended, asyncio.CancelledError) and db._closed and db.pool is None,
+            f"a close cancelled during its last write still marks the database closed and lets go of the pool ({ended!r}, {db._closed}, {db.pool})",
+        )
+        check(
+            all(M.sql_batch.connection_closed(conn) for conn in wire.connections),
+            "and its connections are closed",
+        )
+
+    # The pool is closed under a caller that is about to borrow from it.
+    wire = Wire(1)
+    db = database(wire)
+    wire.pool.close()
+
+    async def block():
+        async with db.db_session:
+            pass
+
+    refused = await outcome_of(block())
+    check(
+        isinstance(refused, D.resilience.DatabaseClosed) and db.db_session.session is None,
+        f"a block on a pool that is closing raises DatabaseClosed, which every caller handles ({refused!r})",
+    )
+
+
 async def main():
     with mock.patch.object(keep_warm, "PING_TIMEOUT_SECONDS", 1.0):
+        await connecting()
+        await connecting_while_closing()
         await reads_side_by_side()
         await sessions_are_per_task()
         same_ok, other_ran = await fines_and_pay(mutate=False)

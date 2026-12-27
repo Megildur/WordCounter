@@ -387,7 +387,13 @@ class SessionPool:
         if pool is None:
             # A ConnectionError, which every caller handles, rather than an AttributeError on None.
             raise resilience.DatabaseClosed("database is closed")
-        connection = await pool.acquire()
+        try:
+            connection = await pool.acquire()
+        except RuntimeError as error:
+            # asyncmy's answer to anyone who asks a closing pool for a connection, also while waiting for a free one.
+            if not getattr(pool, "_closing", False):
+                raise
+            raise resilience.DatabaseClosed("database is closed") from error
         ping_took = 0.0
         try:
             started = time.monotonic()

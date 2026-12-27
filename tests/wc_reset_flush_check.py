@@ -170,11 +170,16 @@ def session_lock_check():
     )
     planned = inspect.getsource(D._Planned)
     check("await " not in planned, "planning the statements never suspends")
-    ensure = inspect.getsource(D.WordCounterDatabase.ensure_connected)
-    check(
-        ensure.count("await ") == 1 and "if self.pool is None:" in ensure,
-        "ensure_connected only waits when the pool isn't open yet",
-    )
+    db = D.WordCounterDatabase(bot=None)
+    db.pool = object()
+    waited = True
+    asking = db.ensure_connected()
+    try:
+        asking.send(None)
+    except StopIteration:
+        waited = False
+    asking.close()
+    check(not waited, "ensure_connected never suspends once the pool is open and the tables are there")
 
 
 async def cancel_restores_buffer():
