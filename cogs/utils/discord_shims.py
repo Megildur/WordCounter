@@ -1,6 +1,6 @@
 """The one place that touches discord.py's private parts, and that fills in what discord.py doesn't have yet.
 
-Each piece is a shim: a `# DPY-SHIM: <id>` comment above it names it, links what it waits for upstream and says when it can go. Everything else in WordCounter asks this module, so an upgrade of discord.py is checked by searching for `DPY-SHIM` and running `tests/wc_private_hooks_check.py`, which has a contract test per shim and fails on a private discord.py name used anywhere else. Botzilla's `Source/Utils/DiscordShims.py` has the same names.
+Each piece is a shim: a `# DPY-SHIM: <id>` comment above it names it, links what it waits for upstream and says when it can go. Everything else in WordCounter asks this module, so an upgrade of discord.py is checked by searching for `DPY-SHIM` and running `tests/wc_private_hooks_check.py`, which has a contract test per shim and fails on a private discord.py name used anywhere else. A shim that Botzilla needs too has the same id and names in its `Source/Utils/DiscordShims.py`.
 """
 
 from __future__ import annotations
