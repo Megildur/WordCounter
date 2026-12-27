@@ -745,6 +745,52 @@ async def lost_resets():
         )
 
 
+async def one_server_forgotten():
+    """A write to one server's settings or keywords makes the layer forget that server's kept rows and nobody else's, and a write with nothing in it doesn't borrow a connection."""
+
+    def answer(sql):
+        if sql.startswith("SELECT value FROM guild_settings"):
+            return [("1000",)]
+        return [] if sql.startswith("SELECT") else 1
+
+    def layer_on(conn):
+        layer = D.WordCounterDatabase(bot=None)
+        layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)
+        layer.db_session.mark_used(conn)
+        forgotten = []
+        layer.forget_kept = lambda guild_id=None: forgotten.append(guild_id)
+        return layer, forgotten
+
+    for name, write in (
+        ("reset_counts", lambda db: db.reset_counts(5)),
+        ("allow_reanalysis", lambda db: db.allow_reanalysis(5)),
+        ("finish_analysis_run", lambda db: db.finish_analysis_run(5, {}, [], reanalysis_since=time.time())),
+        ("reset_entire_server", lambda db: db.reset_entire_server(5)),
+        ("add_keywords", lambda db: db.add_keywords(5, ["hello"], "server")),
+        ("dismiss_update_notice", lambda db: db.dismiss_update_notice(5)),
+    ):
+        layer, forgotten = layer_on(W.make_connection(answer))
+        await write(layer)
+        check(forgotten and set(forgotten) == {5}, f"{name} forgets the kept rows of its own server only ({forgotten})")
+
+    for name, write in (
+        ("add_watched_channels", lambda db: db.add_watched_channels(5, [])),
+        ("remove_watched_channels", lambda db: db.remove_watched_channels(5, [])),
+        ("add_ignored_channels", lambda db: db.add_ignored_channels(5, [])),
+        ("remove_keywords", lambda db: db.remove_keywords(5, [])),
+    ):
+        conn = W.make_connection(answer)
+        layer, forgotten = layer_on(conn)
+        borrowed = []
+        acquire = layer.pool.acquire
+        layer.pool.acquire = lambda acquire=acquire, borrowed=borrowed: borrowed.append(1) or acquire()
+        await write(layer)
+        check(
+            not conn.wire.trips and not borrowed and not forgotten,
+            f"{name} with nothing to write leaves the database alone ({len(conn.wire.trips)} trips, {len(borrowed)} connections)",
+        )
+
+
 async def cancelled_cleanup():
     """What a refused statement raises when closing its cursor goes wrong too: a cancellation is never swallowed, and any other error never hides the refusal."""
     calls = {
@@ -1140,6 +1186,7 @@ async def main():
     await refused_counts()
     await refused_commits()
     await lost_resets()
+    await one_server_forgotten()
     await cancelled_cleanup()
     await row_batches()
     await new_connections()

@@ -1035,13 +1035,15 @@ class WordCounterDatabase(
         drain: bool = False,
         lock_held: bool = False,
     ) -> None:
-        """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction.
+        """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction. With no rows to write it returns at once, without a connection, unless `drain` asks for the waiting counts to be written.
 
         The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for statements that write or delete counter or jar day rows, so they are ordered against the counts. Pass `lock_held` when the caller already holds the server's `_guild_lock` (it isn't re-entrant) because it read what it writes under it.
         """
         planned = _Planned()
         for sql, rows in statements:
             await planned.executemany(sql, list(rows))
+        if not planned.statements and not drain:
+            return
         await self.ensure_connected()
         guild_id = next((value for value in (guild, sync_tracking_for, kept_guild) if value is not None), None)
         async with contextlib.AsyncExitStack() as held:
@@ -1052,7 +1054,7 @@ class WordCounterDatabase(
                 await held.enter_async_context(self._flush_lock)
                 await self._flush_held()
             async with self.db_session:
-                if kept_guild is not None and hasattr(self.db, "kept_scope"):
+                if kept_guild is not None:
                     self.db.kept_scope = kept_guild
                 if planned.statements:
                     await self.db.run_many(planned.statements)
@@ -1920,6 +1922,7 @@ class WordCounterDatabase(
         value = _schema_text(row[0]) if row is not None else ""
         if not value.isdigit() or value in ("0", "1") or int(value) > since * 1000:
             return False
+        self.db.kept_scope = guild_id
         await self.db.run_many(
             [
                 (
@@ -2122,8 +2125,7 @@ class WordCounterDatabase(
         self, guild_id: int, keywords: Sequence[str], channel_mode: str, added: list[str], skipped: list[str]
     ) -> None:
         """add_keywords' block: the caller holds the server's lock and has a block open."""
-        if hasattr(self.db, "kept_scope"):
-            self.db.kept_scope = guild_id
+        self.db.kept_scope = guild_id
         listed, counted = await self.db.run_many(
             [
                 ("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)),
@@ -2494,6 +2496,8 @@ class WordCounterDatabase(
         keep_voice: bool = False,
     ) -> None:
         """Deletes counts for the given scope and writes the reset marker. With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
+        # The extra statements may note the reset in the server's settings, and only this server's kept rows are out of date then.
+        self.db.kept_scope = guild_id
         reset_stmt = (
             """INSERT INTO count_resets (guild_id, user_id, channel_id, reset_at) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE reset_at = VALUES(reset_at)""",
