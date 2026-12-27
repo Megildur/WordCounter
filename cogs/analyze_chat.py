@@ -39,6 +39,7 @@ from cogs.utils.components import (
     create_v2_container,
     create_v2_view,
     error_view,
+    is_hidden,
     keyword_summary,
     make_button,
     manager_check_error,
@@ -167,7 +168,9 @@ def can_pass(error: Exception) -> bool:
 
 
 def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
-    """Returns whether the bot can read the channel's history: View Channel and Read Message History, plus Connect for voice and stage channels."""
+    """Returns whether the bot can read the channel's history: View Channel and Read Message History, plus Connect for voice and stage channels. A channel Discord hides from it, or a thread in one, is refused before the permissions are asked, because the ones the cache holds for it are made up."""
+    if is_hidden(channel):
+        return False
     try:
         perms = channel.permissions_for(me)
     except discord.ClientException:
@@ -341,7 +344,7 @@ class LiveCoverage:
 
 @dataclass
 class Progress:
-    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones Discord wouldn't tell about where it found messages that weren't counted live."""
+    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones Discord wouldn't tell about where it found messages that weren't counted live. `hidden` holds the ones a crawl left out because Discord hides them from the bot, which the summary only counts, because everyone in the channel it is posted in can read it."""
 
     started: float = field(default_factory=time.monotonic)
     note: str = ""
@@ -354,6 +357,7 @@ class Progress:
     active: set[int] = field(default_factory=set)
     unreadable: list[int] = field(default_factory=list)
     failed: list[int] = field(default_factory=list)
+    hidden: set[int] = field(default_factory=set)
     used_history: bool = False
 
     @property
@@ -1185,14 +1189,18 @@ class AnalyzeChat(commands.Cog):
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
     ) -> list[HistoryChannel]:
-        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
+        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`, or to `progress.hidden` when Discord hides them from the bot and no manager put the channel itself on a list, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
         me = guild.me
         if me is None:
             return []
         targets: list[HistoryChannel] = []
         parents: list[discord.TextChannel | discord.ForumChannel] = []
+        listed_ids = scope.watched | set(scope.jar_rules or ())
         for channel in guild.channels:
             if not isinstance(channel, TRACKABLE_TYPES) or not scope.check(channel)[0]:
+                continue
+            if is_hidden(channel) and channel.id not in listed_ids:
+                progress.hidden.add(channel.id)
                 continue
             if not can_read(channel, me):
                 progress.unreadable.append(channel.id)
@@ -1410,6 +1418,8 @@ class AnalyzeChat(commands.Cog):
         # Unreadable channels are recorded as finished, so a resumed run skips them.
         for channel_id in progress.unreadable:
             run.finished.setdefault(channel_id, "unreadable")
+        # A channel the run was done with before Discord hid it wasn't left out. The others are looked for again after a restart, so nothing is saved for them.
+        progress.hidden -= run.finished.keys()
         # Channels finished before a restart are skipped. The ones still being read continue from their saved cursor.
         remaining = [channel for channel in targets if channel.id not in run.finished]
         progress.channels_total = len(targets)
@@ -1528,6 +1538,9 @@ class AnalyzeChat(commands.Cog):
                     f"{mention_list(progress.unreadable)}\n-# These were deleted or are closed to the bot, so the server's thread, forum and ignore settings can't be checked for them.",
                 )
             )
+        if progress.hidden:
+            count = len(progress.hidden)
+            fields.append(("Skipped", f"{count:,} channel{'' if count == 1 else 's'} WordCounter can't view"))
         if progress.failed:
             fields.append(
                 (
@@ -1926,7 +1939,7 @@ class AnalyzeChat(commands.Cog):
         name="whole_server",
         description="Count every member's past messages",
         extras={
-            "details": "Reads every tracked channel, voice chat and thread, active and archived, once, and credits each past message to its author, for every member who hasn't been analyzed yet. Messages already counted live are skipped, so nothing is counted twice. Progress is saved every minute, so if WordCounter restarts mid-run it picks up where it stopped on its own. Channels it can't read are listed at the end so you know what was left out. One analysis runs in a server at a time.",
+            "details": "Reads every tracked channel, voice chat and thread, active and archived, once, and credits each past message to its author, for every member who hasn't been analyzed yet. Messages already counted live are skipped, so nothing is counted twice. Progress is saved every minute, so if WordCounter restarts mid-run it picks up where it stopped on its own. Channels it can't read are listed at the end so you know what was left out, and private ones it can't view are only counted. One analysis runs in a server at a time.",
             "user_perms": ("Manage Server"),
             "bot_perms": ("Read Message History in the channels it counts"),
         },

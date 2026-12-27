@@ -2,7 +2,7 @@
 
 `CrawlRun.flush` folds the unsaved counts into the totals before the write, so a write that fails would lose them or stop the run without `restore`, which puts them back (the monthly breakdown and swears included, added to what was counted since), so the next write saves exactly what a write that never failed would have. A checkpoint that can't reach the database restores and lets the crawl read on; the final write restores and tries again after a growing wait. A COMMIT that failed may have saved the checkpoint, so the database raises CommitOutcomeUnknown, which isn't an outage error: the run stops and resumes from the database, and nothing is written twice. An error before the COMMIT is raised as it is.
 
-It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists, and that a search never counts a thread Discord won't tell about as an ordinary channel: it is left out and listed, a look-up that fails for a moment is tried again, and one that keeps failing hands over to the channel history.
+It also checks that a crawl counts an archived thread, which the server's cache doesn't hold, by the thread settings and the keywords' channel lists, and that a search never counts a thread Discord won't tell about as an ordinary channel: it is left out and listed, a look-up that fails for a moment is tried again, and one that keeps failing hands over to the channel history. The summary counts the channels Discord hides from the bot and doesn't name them.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_crawl_checkpoint_check.py
@@ -18,13 +18,15 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
+from hidden_channels import GUILD, channel_payload, server  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
-from cogs.utils import resilience  # noqa: E402
+from cogs.utils import discord_shims, resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
 
@@ -32,6 +34,8 @@ FAILS = []
 DOWN = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
 NOV = datetime(2026, 11, 3, tzinfo=UTC)
 OCT = datetime(2026, 10, 3, tzinfo=UTC)
+HIDDEN_KINDS = {511: "text", 512: "voice", 513: "stage", 514: "forum"}
+NO_HISTORY = {"id": str(GUILD), "type": 0, "allow": "0", "deny": str(1 << 16)}
 
 
 def check(cond, msg):
@@ -661,6 +665,81 @@ async def thread_listings():
     )
 
 
+async def channels_wordcounter_cannot_see():
+    """A crawl of the whole server says how many channels Discord hides from the bot, and never which. One a manager added to the tracked list or the jar's rules is still named, and so is one that only lacks Read Message History."""
+    discord_shims.install_channel_obfuscation_shim()
+
+    async def nothing(*_args, **_options):
+        return
+        yield
+
+    async def no_threads(_guild):
+        return []
+
+    def world(permissions):
+        return server(
+            [
+                channel_payload("text", 500),
+                channel_payload("text", 501, permission_overwrites=[NO_HISTORY]),
+                *(channel_payload(kind, cid, hidden=True) for cid, kind in HIDDEN_KINDS.items()),
+            ],
+            permissions,
+        )[2]
+
+    async def crawl(permissions, watched, jar_rules=None, channels=None):
+        """Lists what to read, as `_crawl` does for a run that already has `channels` finished. Returns (ids read, the progress, the ids saved as finished, the summary's text)."""
+        guild, read = world(permissions), []
+        cog, run, progress = cog_with(None), new_run(), A.Progress()
+        run.finished.update(channels or {})
+        progress.unreadable = [cid for cid, outcome in run.finished.items() if outcome == "unreadable"]
+
+        async def read_channel(channel, *_args):
+            read.append(channel.id)
+
+        cog._crawl_channel = read_channel
+        with (
+            mock.patch.object(discord.Guild, "active_threads", no_threads),
+            mock.patch.object(discord.TextChannel, "archived_threads", nothing),
+            mock.patch.object(discord.ForumChannel, "archived_threads", nothing),
+        ):
+            await cog._crawl(guild, run, A.ChannelScope(guild, watched, set(), jar_rules), [], progress)
+        text = str(cog._summary_view(guild, "members", {1}, A.Tally(), 0, [], progress).to_components())
+        return read, progress, run.finished, text
+
+    hidden = set(HIDDEN_KINDS)
+    # As an administrator the cache gives the bot every permission everywhere, the hidden channels included.
+    for who, permissions in (("an administrator", 8), ("without Administrator", 1 << 10 | 1 << 16 | 1 << 20)):
+        read, progress, finished, text = await crawl(permissions, {1})
+        named = [cid for cid in hidden if f"<#{cid}>" in text]
+        check(not hidden & set(read), f"a hidden channel isn't read, {who} ({read})")
+        check(
+            not named and not hidden & set(progress.unreadable) and "4 channels WordCounter can't view" in text,
+            f"the summary counts the hidden channels and names none, {who} ({named}, {progress.unreadable})",
+        )
+        check(
+            ("<#501>" in text) == (permissions != 8),
+            f"a channel that only lacks Read Message History is named, {who} ({progress.unreadable})",
+        )
+    limited = 1 << 10 | 1 << 16 | 1 << 20
+    _, progress, _, text = await crawl(limited, {500, 511})
+    check(
+        progress.unreadable == [511] and "<#511>" in text and "can't view" not in text,
+        f"a hidden channel on the tracked list is named, and the others aren't part of the run ({progress.unreadable})",
+    )
+    _, progress, _, text = await crawl(limited, {1}, {512: "include"})
+    check(
+        "<#512>" in text and "<#511>" not in text and "3 channels WordCounter can't view" in text,
+        f"and so is one the jar's rules name ({progress.unreadable})",
+    )
+    _, _, _, text = await crawl(limited, {1}, None, {511: "done", 512: "unreadable"})
+    check(
+        "2 channels WordCounter can't view" in text and "<#511>" not in text and "<#512>" in text,
+        "a resumed run counts them again, without the ones it had finished before they were hidden",
+    )
+    _, _, _, text = await crawl(limited, {1}, None, {511: "done", 512: "done", 513: "done"})
+    check("1 channel WordCounter can't view" in text, "one is counted as one")
+
+
 async def deleted_before_the_fallback():
     """The owner deletes a member's data while a search that then gives up is still waiting: no run may be left saved for them, or a restart would resume it and count them again."""
     for when in ("never", "searching", "saving"):
@@ -843,6 +922,7 @@ async def main():
     await archived_threads()
     await threads_search_leaves_out()
     await thread_listings()
+    await channels_wordcounter_cannot_see()
     await deleted_before_the_fallback()
     await deleted_while_reading()
     await deleted_during_the_search_write()
