@@ -637,9 +637,9 @@ class WordCounterDatabase(
         # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
         self._guild_epochs: OrderedDict[int, int] = OrderedDict()
-        # How many times counts were deleted (a reset, a re-analysis, a server wipe, a data deletion), for every server and per server, so what keeps a running total (keyword alerts) knows to read it again (`counts_version`).
+        # How many times counts were deleted (a reset, a re-analysis, a server wipe, a data deletion), for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0), so what keeps a running total (keyword alerts) knows to read it again (`counts_version`).
         self._counts_cleared_all = 0
-        self._counts_cleared: dict[int, int] = {}
+        self._counts_cleared: OrderedDict[int, int] = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: dict[tuple[str, int], tuple[tuple[int, int], asyncio.Future[Any]]] = {}
         # The totals every status line and home page view asks for, which sum whole tables, and the lock that makes callers share one read.
@@ -673,11 +673,12 @@ class WordCounterDatabase(
         """Records that one server's counts, or anyone's (None), were just deleted."""
         if guild_id is None:
             self._counts_cleared_all += 1
-        else:
-            self._counts_cleared[guild_id] = self._counts_cleared.get(guild_id, 0) + 1
+        elif _keep_bounded(self._counts_cleared, guild_id, self._counts_cleared.get(guild_id, 0) + 1):
+            # A dropped server's count reads as 0 again, which a total kept before its first deletion would match; moving the shared count on makes every kept total be read again instead.
+            self._counts_cleared_all += 1
 
     def counts_version(self, guild_id: int) -> tuple[int, int]:
-        """Changes whenever the server's counts are deleted; a total kept beside an older version is out of date."""
+        """Changes whenever the server's counts are deleted, and now and then when another server's are; a total kept beside an older version is read again."""
         return (self._counts_cleared_all, self._counts_cleared.get(guild_id, 0))
 
     def _guild_lock(self, guild_id: int) -> asyncio.Lock:
@@ -719,7 +720,7 @@ class WordCounterDatabase(
             await self.connect()
 
     async def close(self) -> None:
-        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed and closes the pool. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
+        """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed, drops the kept website server lists and closes the pool. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
         self._closing = True
         keeper, self._keeper = self._keeper, None
         if keeper is not None:
@@ -755,6 +756,8 @@ class WordCounterDatabase(
                         "%s counts queued during the last write at shutdown are lost", f"{self._activity.count:,}"
                     )
         self._closed = True
+        # Their timers run for up to an hour and would hold the lists until then.
+        self.forget_web_servers()
         pool = None
         try:
             async with asyncio.timeout(POOL_CLOSE_SECONDS):

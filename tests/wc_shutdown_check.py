@@ -278,8 +278,14 @@ async def database_closed():
 
     db._flush_held = flush_held
     db._activity.add(("server", (1, 2)), 3)
+    db.remember_web_servers(9, [{"id": "1"}])
+    timer = db._web_servers[9][2]
     with mock.patch.object(D, "create_pool", create_pool), mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 2.0):
         await db.close()
+        check(
+            timer is not None and timer.cancelled() and not db._web_servers,
+            f"closing drops the kept server lists and the timers that would have dropped them ({len(db._web_servers)} left)",
+        )
         check(
             order == [("flush", False, 1), "pool.close"] and db._closed and db.pool is None,
             f"the last write runs while the database is still open, then it is marked closed and the pool closes ({order})",

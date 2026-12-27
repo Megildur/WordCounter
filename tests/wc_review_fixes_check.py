@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
+from cogs.utils import database as D  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from datetime import UTC
 
@@ -231,6 +232,16 @@ async def alert_totals():
     other = db.counts_version(2)
     db.note_counts_cleared()
     check(db.counts_version(2) != other, "a data deletion (every server) changes every server's version")
+    with patch.object(D, "MAX_KEPT_GUILDS", 3):
+        before_reset = db.counts_version(50)
+        db.note_counts_cleared(50)
+        for guild_id in range(51, 60):
+            db.note_counts_cleared(guild_id)
+        kept = len(db._counts_cleared)
+        check(
+            kept <= 3 and db.counts_version(50) != before_reset,
+            f"the servers whose counts were deleted are remembered up to a limit, and one dropped from the list still reads as changed ({kept} kept)",
+        )
 
     # Posting a keyword alert inside a thread checks send_messages_in_threads rather than send_messages.
     class FakeThread(discord.Thread):
