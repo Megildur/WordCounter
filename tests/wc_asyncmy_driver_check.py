@@ -11,6 +11,7 @@ import decimal
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -707,6 +708,55 @@ async def row_batches():
     check(gone.rowcount == 3 and one.rowcount == 1, f"three deletes of one row each count 3 rows ({gone.rowcount})")
 
 
+async def new_connections():
+    """A connection the pool has just opened answered its handshake a moment ago, so its first block sends no ping; one that waited too long since then, or that broke, still gets one."""
+    loop = asyncio.get_running_loop()
+
+    async def first_block(conn, *, broken=False):
+        lock = M.SessionPool(SimpleNamespace(pool=W.make_pool([conn]), db=None))
+        if broken:
+            lock._broken.add(conn)
+        async with lock as db:
+            await db.execute("SELECT 1")
+        async with lock as db:
+            await db.execute("SELECT 2")
+        return conn.wire.trips
+
+    trips = await first_block(W.make_connection(loop=loop))
+    check(trips == ["SELECT 1", "SELECT 2"], f"a connection just opened isn't pinged before its first block ({trips})")
+
+    old = W.make_connection(loop=loop)
+    old._last_usage = loop.time() - (M.PING_IDLE_SECONDS + 5)
+    trips = await first_block(old)
+    check(
+        trips == ["PING", "SELECT 1", "SELECT 2"],
+        f"one opened longer ago than PING_IDLE_SECONDS is pinged once before its first block ({trips})",
+    )
+
+    trips = await first_block(W.make_connection(loop=loop), broken=True)
+    check(trips == ["PING", "SELECT 1", "SELECT 2"], f"a broken one is pinged however new it is ({trips})")
+
+    opened = []
+
+    def opener():
+        opened.append(W.make_connection(loop=loop))
+        return opened[-1]
+
+    lock = M.SessionPool(SimpleNamespace(pool=W.make_pool([], opener=opener, maxsize=2), db=None))
+    async with lock as db:
+        await db.execute("SELECT 1")
+    check(
+        len(opened) == 1 and opened[0].wire.trips == ["SELECT 1"],
+        f"nor is one the pool opens for a burst, long after the start ({[conn.wire.trips for conn in opened]})",
+    )
+
+    # A stand-in that doesn't say when it was opened is asked, as before.
+    check(
+        M.SessionPool(SimpleNamespace(pool=None))._needs_ping(type("Plain", (), {})(), time.monotonic()),
+        "a connection that can't say when it was opened is pinged",
+    )
+
+
 def no_old_driver():
     root = Path(os.getcwd())
     found = []
@@ -750,6 +800,7 @@ async def main():
     await refused_counts()
     await cancelled_cleanup()
     await row_batches()
+    await new_connections()
     no_old_driver()
     print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     sys.exit(1 if FAILS else 0)

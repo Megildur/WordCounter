@@ -197,7 +197,11 @@ async def main():
     owner = type("Owner", (), {"pool": None})()
     sessions = M.SessionPool(owner)
     fresh = W.make_connection()
-    check(sessions._needs_ping(fresh, time.monotonic()), "a connection never seen is pinged before its first block")
+    fresh._last_usage -= M.PING_IDLE_SECONDS + 5
+    check(
+        sessions._needs_ping(fresh, time.monotonic()),
+        "a connection opened long ago that no block has had yet is pinged before its first one",
+    )
     sessions.mark_used(fresh)
     check(not sessions._needs_ping(fresh, time.monotonic()), "one keep_warm just pinged isn't pinged again")
     sessions._broken.add(fresh)

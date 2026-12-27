@@ -34,7 +34,7 @@ RECYCLE_SECONDS = 170
 DATABASE_CONNECT_SECONDS = 10
 # How long a statement's answer may take before asyncmy gives up, closes the connection and raises OperationalError 2013 (which the next block on that connection recovers from with a ping). Without it a socket that died without closing holds its block until TCP gives up, which can be many minutes. It is longer than the host's innodb_lock_wait_timeout (50 s), so a statement waiting on a row lock gets MySQL's own error first; a statement that really needs longer (an ALTER TABLE of a very big table) would be cut off, so such a change is run by hand.
 DATABASE_READ_SECONDS = 60
-# A connection is checked with a ping (one round trip to the server) when a block borrows it only if it has sat unused for this long, or after an error that means it broke. The host's MySQL keeps an idle connection for 180 seconds, so one used less than this long ago is still open.
+# A connection is checked with a ping (one round trip to the server) when a block borrows it only if it has sat unused for this long (since it was opened, for one no block has had yet), or after an error that means it broke. The host's MySQL keeps an idle connection for 180 seconds, so one used less than this long ago is still open.
 PING_IDLE_SECONDS = 150.0
 # A database block that held its connection longer than this is logged, with what it began with and how many round trips it made, because a pool connection held that long is one fewer for everything else.
 LOCK_SLOW_SECONDS = 1.0
@@ -309,7 +309,14 @@ class SessionPool:
         return block.session if block is not None and block.task is running_task() else None
 
     def _needs_ping(self, connection: Any, now: float) -> bool:
-        return connection in self._broken or now - self._last_used.get(connection, float("-inf")) > PING_IDLE_SECONDS
+        if connection in self._broken:
+            return True
+        used = self._last_used.get(connection)
+        if used is None:
+            # No block has had it yet. asyncmy notes when it opened a connection (`_last_usage`, on the event loop's clock), and the handshake was its answer.
+            opened, loop = getattr(connection, "_last_usage", None), getattr(connection, "_loop", None)
+            return opened is None or loop is None or loop.time() - opened > PING_IDLE_SECONDS
+        return now - used > PING_IDLE_SECONDS
 
     async def __aenter__(self) -> Session:
         task = running_task()
