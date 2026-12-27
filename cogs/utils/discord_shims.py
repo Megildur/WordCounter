@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 import discord
 
 log = logging.getLogger(__name__)
@@ -421,3 +422,40 @@ async def fetch_channel_role_permissions(
     )
     key = ("cr", guild_id, channel_id, role_id, implicit)
     return await _fetch_perms_cached(key, bot, route, None if implicit else {"implicit": "false"}, ttl=ttl)
+
+
+# DPY-SHIM: cdn-avif-animated
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: `discord.Asset` can give an AVIF address and one with `animated=true`.
+# discord.py refuses AVIF, both in `Asset.replace` and in a picture it uploads, so these addresses are for browsers and never for a file handed back to it.
+_CDN = "https://cdn.discordapp.com/"
+_CDN_FORMATS = frozenset({"avif", "webp", "png", "jpg", "jpeg", "gif"})
+# Default avatars and stickers have one format each, and a sent file's address is signed as it is.
+_CDN_FIXED = ("embed/avatars/", "stickers/", "attachments/", "ephemeral-attachments/")
+
+
+def cdn_asset_url(
+    asset_or_url: discord.Asset | str | None, *, fmt: str = "avif", size: int | None = None, animated: bool = False
+) -> str | None:
+    """The picture's address on Discord's CDN in another format, or the address as it is when Discord has no other. `size` is a power of two from 16 to 4096, and the address keeps its own without one. `animated` keeps a moving picture moving as AVIF or WebP; a GIF always moves, and a still picture has none, so it becomes a PNG."""
+    if fmt not in _CDN_FORMATS:
+        raise ValueError(f"Discord's CDN has no {fmt} pictures")
+    if size is not None and not (16 <= size <= 4096 and size.bit_count() == 1):
+        raise ValueError(f"a size is a power of two from 16 to 4096, not {size}")
+    if asset_or_url is None:
+        return None
+    url = str(asset_or_url)
+    address, _, query = url.partition("?")
+    path = address.removeprefix(_CDN)
+    stem, _, ending = address.rpartition(".")
+    if path == address or path.startswith(_CDN_FIXED) or ending.lower() not in _CDN_FORMATS:
+        return url
+    options = dict(parse_qsl(query))
+    moves = options.pop("animated", "") == "true" or ending.lower() == "gif" or stem.rpartition("/")[2].startswith("a_")
+    if fmt == "gif" and not moves:
+        fmt = "png"
+    if size is not None:
+        options["size"] = str(size)
+    if animated and moves and fmt in ("avif", "webp"):
+        options["animated"] = "true"
+    return f"{stem}.{fmt}" + (f"?{urlencode(options)}" if options else "")

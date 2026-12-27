@@ -710,6 +710,63 @@ async def permission_lookups():
     )
 
 
+def cdn_addresses():
+    """cdn-avif-animated"""
+    address = discord_shims.cdn_asset_url
+    cdn = "https://cdn.discordapp.com"
+    still = discord.Asset._from_avatar(None, 7, "abc")
+    moving = discord.Asset._from_avatar(None, 7, "a_abc")
+    emoji = f"{cdn}/emojis/9"
+    expected = [
+        (address(still), f"{cdn}/avatars/7/abc.avif?size=1024", "a picture is asked for as AVIF, in the size it had"),
+        (address(still, size=256), f"{cdn}/avatars/7/abc.avif?size=256", "or in the size asked for"),
+        (address(still, fmt="webp", animated=True), f"{cdn}/avatars/7/abc.webp?size=1024", "a still one never moves"),
+        (address(moving), f"{cdn}/avatars/7/a_abc.avif?size=1024", "a moving one stands still unless asked"),
+        (address(moving, animated=True), f"{cdn}/avatars/7/a_abc.avif?size=1024&animated=true", "and moves when asked"),
+        (address(moving, fmt="gif"), f"{cdn}/avatars/7/a_abc.gif?size=1024", "a moving one can be a GIF"),
+        (address(still, fmt="gif"), f"{cdn}/avatars/7/abc.png?size=1024", "a still one has no GIF, so it is a PNG"),
+        (address(moving, fmt="png", animated=True), f"{cdn}/avatars/7/a_abc.png?size=1024", "a PNG never moves"),
+        (address(f"{emoji}.png"), f"{emoji}.avif", "an address works like an asset"),
+        (address(f"{emoji}.gif", animated=True), f"{emoji}.avif?animated=true", "a moving emoji is told by its GIF"),
+        (
+            address(f"{emoji}.webp?animated=true&size=64", animated=True),
+            f"{emoji}.avif?size=64&animated=true",
+            "or by its address saying so",
+        ),
+        (address(f"{emoji}.webp?animated=true"), f"{emoji}.avif", "and stands still unless asked"),
+        (address(f"{emoji}.gif?animated=true"), f"{emoji}.avif", "a GIF that says so too"),
+    ]
+    for got, wanted, message in expected:
+        check(got == wanted, f"{message} ({got})")
+    left_alone = [
+        str(discord.Asset._from_default_avatar(None, 3)),
+        f"{cdn}/stickers/5.png",
+        f"{cdn}/attachments/1/2/cat.png?ex=1&is=2&hm=3",
+        f"{cdn}/ephemeral-attachments/1/2/cat.png?ex=1&is=2&hm=3",
+        f"{cdn}/soundboard-sounds/8",
+        "https://media.discordapp.net/avatars/7/abc.png",
+        "https://cdn.discordapp.com.example.com/avatars/7/abc.png",
+        "https://example.com/abc.png",
+        "",
+    ]
+    changed = [url for url in left_alone if address(url, size=64, animated=True) != url]
+    check(not changed, f"what Discord has in one format only, has signed or doesn't host is left as it is ({changed})")
+    check(address(discord.Asset._from_default_avatar(None, 3)) == left_alone[0], "a default avatar stays a PNG")
+    check(address(None) is None, "no picture is no address")
+    refused = []
+    for options in ({"size": 100}, {"size": 8}, {"size": 8192}, {"size": 0}, {"fmt": "bmp"}):
+        try:
+            address(still, **options)
+        except ValueError:
+            refused.append(options)
+    check(len(refused) == 5, f"a size or format Discord doesn't have is refused ({refused})")
+    try:
+        still.with_format("avif")
+        check(False, "discord.py still knows no AVIF, so the shim is needed")
+    except ValueError:
+        check(True, "discord.py still knows no AVIF, so the shim is needed")
+
+
 async def database_driver():
     """asyncmy: what the pool, the connections and the cursors keep to themselves, which keep_warm, mysql and sql_batch read"""
     pool = Pool(minsize=0, maxsize=1)
@@ -854,6 +911,7 @@ def main():
     loops()
     cooldown_windows()
     asyncio.run(permission_lookups())
+    cdn_addresses()
     asyncio.run(database_driver())
     private_names_stay_here()
     every_shim_is_labelled()
