@@ -858,22 +858,28 @@ class WordCounterDatabase(
         self._keywords_kept.pop(guild_id, None)
         getattr(self, "_rules_kept", {}).pop(guild_id, None)
 
-    async def _ensure_indexes(self, existing: set[str], present_indexes: set[tuple[str, str]]) -> set[str]:
-        """Adds only missing indexes on pre-existing tables, matching Botzilla's Schema.ensure_indexes idempotency."""
-        added: set[str] = set()
-        for table, index_name, columns_sql in ADDED_INDEXES:
-            table_key = table.lower()
-            index_key = index_name.lower()
-            if table_key not in existing or (table_key, index_key) in present_indexes:
-                continue
-            try:
-                await self.db.execute(f"ALTER TABLE `{table}` ADD INDEX `{index_name}` ({columns_sql})")
-                added.add(index_key)
-                log.info("Added index %s.%s", table, index_name)
-            except DatabaseError as error:
-                if not _already_there(error):
-                    raise
-        return added
+    async def _change_tables(self, creates: Sequence[str], additions: Sequence[tuple[str, str]]) -> None:
+        """Runs the CREATE TABLE statements and then the additions, given as (table, its ADD COLUMN or ADD INDEX clause), in one round trip with one ALTER TABLE per table. Call it inside a block."""
+        clauses: dict[str, list[str]] = {}
+        for table, clause in additions:
+            clauses.setdefault(table, []).append(clause)
+        statements = [*creates, *(f"ALTER TABLE `{table}` {', '.join(adds)}" for table, adds in clauses.items())]
+        if not statements:
+            return
+        try:
+            await self.db.run_many([(statement, ()) for statement in statements])
+        except DatabaseError as error:
+            if not _already_there(error):
+                raise
+            # MySQL refuses the whole ALTER TABLE when one of its clauses is there already, and runs nothing after it, so each clause is tried by itself, the ones that got through included.
+            for table, clause in additions:
+                try:
+                    await self.db.execute(f"ALTER TABLE `{table}` {clause}")
+                except DatabaseError as refused:
+                    if not _already_there(refused):
+                        raise
+        for table, adds in clauses.items():
+            log.info("Changed the table %s: %s", table, ", ".join(adds))
 
     async def create_tables(self) -> tuple[bool, set[int]] | None:
         """Makes the tables, columns and indexes the database lacks. Returns what STARTUP_READS read in the same round trip, as (whether the update note was turned on already, every banned ID), or None when the database lacked their tables before this (a new one), so the caller reads them now that they exist."""
@@ -885,7 +891,7 @@ class WordCounterDatabase(
             ),
         ]
         async with self.db_session:
-            # CREATE TABLE IF NOT EXISTS does nothing to a table that is there, but each statement is still a round trip, and 33 of them held the lock for 7 seconds at every start. One run_many round trip against information_schema.COLUMNS and STATISTICS lists existing tables, columns, and indexes, so existing tables need zero DDL statements and newly created tables already include ADDED_COLUMNS and ADDED_INDEXES. The start-up's other reads ride along.
+            # What is there is read first, so a database that lacks nothing is sent no change at all. The start-up's other reads ride along.
             try:
                 columns_out, indexes_out, mark_out, banned_out = await self.db.run_many([*schema_reads, *STARTUP_READS])
                 startup: tuple[bool, set[int]] | None = (bool(mark_out.rows), {int(row[0]) for row in banned_out.rows})
@@ -904,20 +910,23 @@ class WordCounterDatabase(
                 (_schema_text(table).lower(), _schema_text(index_name).lower())
                 for table, index_name in indexes_out.rows
             }
-            for statement in EVERY_TABLE:
-                named = CREATED_TABLE.match(statement)
-                if named is None or named.group(1).lower() not in existing:
-                    await self.db.execute(statement)
-            # MySQL has no ADD COLUMN IF NOT EXISTS; newly created tables already include these columns, so only pre-existing tables missing one need ALTER TABLE.
-            for table, column, definition in ADDED_COLUMNS:
-                table_key = table.lower()
-                if table_key in existing and (table_key, column.lower()) not in present:
-                    try:
-                        await self.db.execute(f"ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}")
-                    except DatabaseError as error:
-                        if not _already_there(error):
-                            raise
-            await self._ensure_indexes(existing, present_indexes)
+            creates = [
+                statement
+                for statement in EVERY_TABLE
+                if (named := CREATED_TABLE.match(statement)) is None or named.group(1).lower() not in existing
+            ]
+            # A table made just now has all of these already, so only one that was there before can lack any. The columns go first, since an index may be on one of them.
+            additions = [
+                (table, f"ADD COLUMN `{column}` {definition}")
+                for table, column, definition in ADDED_COLUMNS
+                if table.lower() in existing and (table.lower(), column.lower()) not in present
+            ]
+            additions += [
+                (table, f"ADD INDEX `{index_name}` ({columns_sql})")
+                for table, index_name, columns_sql in ADDED_INDEXES
+                if table.lower() in existing and (table.lower(), index_name.lower()) not in present_indexes
+            ]
+            await self._change_tables(creates, additions)
         return startup
 
     async def initialize_database(self) -> set[int]:
@@ -940,13 +949,18 @@ class WordCounterDatabase(
                 marked = await cursor.fetchone() is not None
             if marked:
                 return
-            await self.db.execute(
-                "INSERT IGNORE INTO guild_settings (guild_id, name, value) SELECT guild_id, ?, '1' FROM "
-                "(SELECT guild_id FROM channels UNION SELECT guild_id FROM keyword UNION SELECT guild_id FROM server) AS earlier",
-                (UPDATE_NOTICE,),
-            )
-            await self.db.execute(
-                "INSERT IGNORE INTO db_meta (name, value) VALUES (?, ?)", (UPDATE_NOTICE_MARK, str(int(time.time())))
+            await self.db.run_many(
+                [
+                    (
+                        "INSERT IGNORE INTO guild_settings (guild_id, name, value) SELECT guild_id, ?, '1' FROM "
+                        "(SELECT guild_id FROM channels UNION SELECT guild_id FROM keyword UNION SELECT guild_id FROM server) AS earlier",
+                        (UPDATE_NOTICE,),
+                    ),
+                    (
+                        "INSERT IGNORE INTO db_meta (name, value) VALUES (?, ?)",
+                        (UPDATE_NOTICE_MARK, str(int(time.time()))),
+                    ),
+                ]
             )
             await self.db.commit()
 

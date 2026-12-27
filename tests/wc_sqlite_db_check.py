@@ -32,12 +32,8 @@ class Recorder:
         self.made = []
 
     async def run_many(self, statements):
+        self.made += [named.group(1) for sql, _ in statements if (named := D.CREATED_TABLE.match(sql))]
         return [SimpleNamespace(rows=[]) for _ in statements]
-
-    async def execute(self, sql, params=()):
-        named = D.CREATED_TABLE.match(sql)
-        if named:
-            self.made.append(named.group(1))
 
 
 async def tables_made_at_start():

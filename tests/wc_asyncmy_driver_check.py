@@ -629,22 +629,24 @@ async def refused_statements():
             f"error {code} means the connection is gone or out of step, so it is closed and the pool drops it",
         )
 
-    # Another process added the first missing index meanwhile: that is swallowed, the next one is still added, and the block ends normally.
-    table, index_name, _ = D.ADDED_INDEXES[0]
+    # Another process added the first missing index meanwhile: it is passed over, the others are still added, and the block ends normally.
+    index_name = D.ADDED_INDEXES[0][1]
+    additions = [(table, f"ADD INDEX `{name}` ({columns})") for table, name, columns in D.ADDED_INDEXES]
     conn = W.make_connection(refusing(1061, f"`{index_name}`"))
     lock, pool, owner = lock_for(conn)
     layer = D.WordCounterDatabase(bot=None)
     layer.pool, layer.db_session = pool, M.SessionPool(layer)
     layer.db_session.mark_used(conn)
-    failed, added = None, set()
+    failed = None
     try:
         async with layer.db_session:
-            added = await layer._ensure_indexes({row[0].lower() for row in D.ADDED_INDEXES}, set())
+            await layer._change_tables([], additions)
     except errors.MySQLError as error:
         failed = error
+    alone = [trip for trip in conn.wire.trips if trip.count("ADD INDEX") == 1]
     check(
-        failed is None and len(added) == len(D.ADDED_INDEXES) - 1 and conn.connected,
-        f"an index that exists already (1061) is passed over and the others of {table} and the rest are added ({failed!r}, {len(added)} added)",
+        failed is None and len(alone) == len(D.ADDED_INDEXES) and conn.connected,
+        f"an index that exists already (1061) refuses the batch, so each is then added alone and that one passed over ({failed!r}, {len(alone)} sent alone)",
     )
     check(
         not any("START TRANSACTION" in trip or trip == "COMMIT" for trip in conn.wire.trips),
