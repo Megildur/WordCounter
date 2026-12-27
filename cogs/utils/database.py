@@ -55,6 +55,7 @@ from cogs.utils.mysql import (
     SessionPool,
     close_at_once,
     create_pool,
+    roll_back,
     running_task,
 )
 from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
@@ -782,7 +783,7 @@ class WordCounterDatabase(
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: int | None = None) -> None:
-        """Drops what is kept in memory of the tracking settings, keywords and counting rules, for one server or all of them. `SessionPool` calls it when a block that wrote to those tables ends, however it ends and whichever method wrote. A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
+        """Drops what is kept in memory of the tracking settings, keywords and counting rules, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
@@ -1478,11 +1479,8 @@ class WordCounterDatabase(
 
     @staticmethod
     async def _rollback(session) -> None:
-        """Rolls back the batch. A rollback that fails (asyncmy raises on an error or out-of-sync reply without closing the socket) leaves the half-written batch possibly still open, so the connection is closed: the server then discards it, and the row-by-row retry fails on the closed connection and keeps the counts waiting instead of committing the rest of the batch along with its first row."""
-        try:
-            await session.connection.rollback()
-        except Exception:
-            sql_batch.close_connection(session)
+        """Rolls back the batch. After a rollback that failed or got no answer the half-written batch may still be open, so `roll_back` closes the connection: the server then discards it, and the row-by-row retry fails on the closed connection and keeps the counts waiting instead of committing the rest of the batch along with its first row."""
+        await roll_back(session.connection)
 
     async def _write_activity_by_row(self, session, taken: Taken) -> None:
         rows = list(taken.items())

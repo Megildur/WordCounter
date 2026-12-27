@@ -757,6 +757,148 @@ async def new_connections():
     )
 
 
+def failing_ok(conn, word, error):
+    """Makes `conn` raise `error` instead of reading the answer to `word` (COMMIT or ROLLBACK), or never answer it when `error` is None."""
+    read = conn._read_ok_packet
+
+    async def read_ok_packet():
+        if conn.wire_command.strip().upper() != word:
+            return await read()
+        if error is None:
+            await asyncio.Event().wait()
+        raise error
+
+    conn._read_ok_packet = read_ok_packet
+
+
+async def ended(lock, block):
+    """What an `async with lock` around `block(db)` raises, or None."""
+    try:
+        async with lock as db:
+            await db.execute("UPDATE t SET a = ?", (1,))
+            await block(db)
+    except BaseException as error:
+        return error
+    return None
+
+
+async def bounded_rollbacks():
+    """A ROLLBACK that fails or gets no answer closes its connection within ROLLBACK_SECONDS and never takes the place of what the block raised."""
+    for error in (ValueError("block failed"), errors.IntegrityError(1062, "Duplicate entry")):
+        for trouble in (None, errors.OperationalError(2014, "Command Out of Sync"), errors.InterfaceError(0, "gone")):
+            conn = W.make_connection()
+            failing_ok(conn, "ROLLBACK", trouble)
+            lock, pool, _ = lock_for(conn)
+
+            async def fail(db, error=error):
+                raise error
+
+            with mock.patch.object(M, "ROLLBACK_SECONDS", 0.05, create=True):
+                try:
+                    raised = await asyncio.wait_for(ended(lock, fail), 1)
+                except TimeoutError:
+                    raised = "nothing within a second"
+            check(
+                raised is error and not conn.connected and pool.freesize == 0 and lock.session is None,
+                f"a ROLLBACK that {'gets no answer' if trouble is None else 'raises ' + type(trouble).__name__} closes the connection and {type(error).__name__} still comes out ({raised!r})",
+            )
+    check(
+        getattr(M, "ROLLBACK_SECONDS", 60) <= 5,
+        f"a ROLLBACK may take 5 seconds, not the 60 a statement may ({getattr(M, 'ROLLBACK_SECONDS', None)})",
+    )
+
+    # On a connection that is closed already nothing is sent, so nothing can hide a lost connection or a cancellation.
+    for error in (errors.OperationalError(2013, "Lost connection"), asyncio.CancelledError()):
+        conn = W.make_connection()
+        lock, pool, _ = lock_for(conn)
+
+        async def drop(db, error=error, conn=conn):
+            conn.close()
+            raise error
+
+        raised = await ended(lock, drop)
+        check(
+            raised is error and "ROLLBACK" not in conn.wire.trips and pool.freesize == 0,
+            f"{type(error).__name__} from a block whose socket closed comes out as it was raised ({raised!r})",
+        )
+
+    # A cancellation while the ROLLBACK runs is the one thing that does come out instead.
+    conn = W.make_connection()
+    failing_ok(conn, "ROLLBACK", None)
+    lock, pool, _ = lock_for(conn)
+
+    async def fail(db):
+        raise ValueError("block failed")
+
+    task = asyncio.ensure_future(ended(lock, fail))
+    while "ROLLBACK" not in conn.wire.trips:
+        await asyncio.sleep(0)
+    task.cancel()
+    raised = await task
+    check(
+        isinstance(raised, asyncio.CancelledError) and not conn.connected and pool.freesize == 0,
+        f"a cancellation during the ROLLBACK is raised and the connection closed ({raised!r})",
+    )
+
+    # The rollback of a batch of waiting counts has the same limit.
+    conn = W.make_connection()
+    failing_ok(conn, "ROLLBACK", None)
+    session = M.Session(conn)
+    await session.execute("UPDATE t SET a = ?", (1,))
+    with mock.patch.object(M, "ROLLBACK_SECONDS", 0.05, create=True):
+        try:
+            await asyncio.wait_for(D.WordCounterDatabase._rollback(session), 1)
+            took = "in time"
+        except TimeoutError:
+            took = "a second"
+    check(took == "in time" and not conn.connected, f"a batch's ROLLBACK that gets no answer is given up ({took})")
+
+
+async def explicit_commits():
+    """`await self.db.commit()` inside a block: one that failed closes its connection, so nothing is committed on it again, and one that worked makes the layer forget the rows it kept at once."""
+    for trouble in (errors.OperationalError(2014, "Command Out of Sync"), asyncio.CancelledError()):
+        conn = W.make_connection()
+        failing_ok(conn, "COMMIT", trouble)
+        lock, pool, _ = lock_for(conn)
+        seen = []
+
+        async def swallow(db, conn=conn, seen=seen):
+            try:
+                await db.commit()
+            except BaseException:
+                seen.append(conn.connected)
+
+        await ended(lock, swallow)
+        check(
+            seen == [False] and conn.wire.trips.count("COMMIT") == 1 and pool.freesize == 0,
+            f"a commit that raised {type(trouble).__name__} closes the connection there and then, and the block's end doesn't commit again (connected={seen}, {conn.wire.trips})",
+        )
+
+    conn = W.make_connection(lambda sql: 1)
+    lock, pool, owner = lock_for(conn)
+    forgotten = []
+    owner.forget_kept = lambda guild_id=None: forgotten.append(guild_id)
+    async with lock as db:
+        db.kept_scope = 5
+        await db.execute("DELETE FROM keyword WHERE guild_id = ?", (5,))
+        early = list(forgotten)
+        await db.commit()
+        after_commit = list(forgotten)
+        await db.execute("SELECT 1")
+    check(
+        early == [] and after_commit == [5] and forgotten == [5],
+        f"the rows kept in memory are forgotten right after the commit, once ({early}, {after_commit}, {forgotten})",
+    )
+    forgotten.clear()
+    async with lock as db:
+        db.kept_scope = 5
+        await db.execute("DELETE FROM keyword WHERE guild_id = ?", (5,))
+        await db.commit()
+        db.kept_scope = None
+        await db.execute("DELETE FROM keyword WHERE word = ?", ("a",))
+    check(forgotten == [5, None], f"a write after the commit is forgotten at the block's end ({forgotten})")
+
+
 def no_old_driver():
     root = Path(os.getcwd())
     found = []
@@ -801,6 +943,8 @@ async def main():
     await cancelled_cleanup()
     await row_batches()
     await new_connections()
+    await bounded_rollbacks()
+    await explicit_commits()
     no_old_driver()
     print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     sys.exit(1 if FAILS else 0)

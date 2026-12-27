@@ -36,12 +36,14 @@ DATABASE_CONNECT_SECONDS = 10
 DATABASE_READ_SECONDS = 60
 # A connection is checked with a ping (one round trip to the server) when a block borrows it only if it has sat unused for this long (since it was opened, for one no block has had yet), or after an error that means it broke. The host's MySQL keeps an idle connection for 180 seconds, so one used less than this long ago is still open.
 PING_IDLE_SECONDS = 150.0
+# How long a ROLLBACK's answer may take before the connection is closed instead, which makes the server roll back as well. A socket that died without closing would otherwise hold the block, and the server's lock and flush lock around it, for the whole read_timeout. Botzilla's LazyBegin has the same limit.
+ROLLBACK_SECONDS = 5.0
 # A database block that held its connection longer than this is logged, with what it began with and how many round trips it made, because a pool connection held that long is one fewer for everything else.
 LOCK_SLOW_SECONDS = 1.0
 
 log = logging.getLogger(__name__)
 
-# The database layer keeps the rows of channels, ignore, keyword and the counting rules (guild_settings, count_ignored_roles, count_ignored_users, command_channels, keyword_scope, keyword_roles, keyword_users) in memory, because every message reads them. A statement that changes one of those tables is spotted here, whoever wrote it, and the layer is told to forget what it kept when the block ends, however it ends. The table's name has to follow INTO, UPDATE, FROM, JOIN or TABLE, so keyword_channel, a column called keyword and INSERT IGNORE don't count.
+# The database layer keeps the rows of channels, ignore, keyword and the counting rules (guild_settings, count_ignored_roles, count_ignored_users, command_channels, keyword_scope, keyword_roles, keyword_users) in memory, because every message reads them. A statement that changes one of those tables is spotted here, whoever wrote it, and the layer is told to forget what it kept when the block commits and when it ends, however it ends. The table's name has to follow INTO, UPDATE, FROM, JOIN or TABLE, so keyword_channel, a column called keyword and INSERT IGNORE don't count.
 _LEADING_COMMENTS = re.compile(r"^(?:\s|--[^\n]*\n|/\*.*?\*/)+", re.DOTALL)
 _WRITES = re.compile(r"^\s*(?:INSERT|REPLACE|UPDATE|DELETE|TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
 # The ones among them that MySQL commits by itself as they run, so a transaction around one protects nothing and would cost a COMMIT after it.
@@ -103,8 +105,10 @@ class Cursor:
 
 
 class Session:
-    def __init__(self, connection: asyncmy.Connection) -> None:
+    def __init__(self, connection: asyncmy.Connection, owner: Any = None) -> None:
         self.connection = connection
+        # The database layer, told to forget the rows it keeps in memory once this block changed them.
+        self._owner = owner
         # The start of the first statement of the block, so a lock held for too long can say what held it. Never the values.
         self.first_sql: str | None = None
         # True once the block has written to a table whose rows the database layer keeps in memory.
@@ -245,10 +249,31 @@ class Session:
                 raise
 
     async def commit(self) -> None:
-        """Commits the block's transaction; with none open (nothing written yet) there is nothing to send."""
+        """Commits the block's transaction; with none open (nothing written yet) there is nothing to send. A commit that fails closes the connection, so the block's end can't commit again on a socket that may be out of step."""
         if self.connection.get_transaction_status():
             self.trips += 1
-            await self.connection.commit()
+            try:
+                await self.connection.commit()
+            except BaseException:
+                self._close_connection()
+                raise
+        # At once, so a block that goes on after its commit doesn't leave the old rows in memory until it ends.
+        self.forget_kept()
+
+    def forget_kept(self) -> None:
+        """Makes the database layer forget the rows it keeps in memory of the kept tables written since the last call: the servers named by `kept_scope`, or every server when a write named none."""
+        if not self.touches_kept:
+            return
+        guilds, everything = self._kept_guilds, self._kept_all or not self._kept_guilds
+        self.touches_kept, self._kept_guilds, self._kept_all = False, set(), False
+        forget = getattr(self._owner, "forget_kept", None)
+        if forget is None:
+            return
+        if everything:
+            forget()
+        else:
+            for guild_id in guilds:
+                forget(guild_id)
 
 
 class _Block:
@@ -352,7 +377,7 @@ class SessionPool:
             _close(connection)
             pool.release(connection)
             raise
-        block = _Block(task, Session(connection), connection, pool, asked, started, ping_took)
+        block = _Block(task, Session(connection, self.owner), connection, pool, asked, started, ping_took)
         block.token = self._block.set(block)
         owner_var = getattr(self.owner, "session_var", None)
         if owner_var is not None:
@@ -384,7 +409,8 @@ class SessionPool:
                 if kind is None:
                     await connection.commit()
                 else:
-                    await connection.rollback()
+                    await roll_back(connection)
+                    closed = sql_batch.connection_closed(connection)
             # A block that sent nothing, or whose connection is gone, says nothing about the server: its connection has been idle for as long as before, and an outage isn't over.
             if not closed and (session.trips > 0 or block.ping_took > 0):
                 self._last_used[connection] = time.monotonic()
@@ -392,7 +418,7 @@ class SessionPool:
                     # A block that worked from start to end proves the database answers, which ends an outage (one check while there is none).
                     resilience.tracker("database").record_recovery()
         except Exception:
-            # A cursor close, commit or rollback that failed leaves the connection in an unknown state, so it is closed and the pool opens a fresh one. When the block already raised, closing rolls the transaction back on the server without masking the block's own error.
+            # A cursor close or commit that failed leaves the connection in an unknown state, so it is closed and the pool opens a fresh one. When the block already raised, closing rolls the transaction back on the server without masking the block's own error.
             _close(connection)
             if kind is None:
                 raise
@@ -402,15 +428,8 @@ class SessionPool:
             raise
         finally:
             try:
-                # Right after the commit or rollback, so nobody reads the old rows from memory any longer than that took. A block that wrote to a kept table makes the layer forget however it ended, because a commit inside the block may already have saved part of it.
-                if session.touches_kept:
-                    forget = getattr(self.owner, "forget_kept", None)
-                    if forget is not None:
-                        if not session._kept_all and session._kept_guilds:
-                            for guild_id in session._kept_guilds:
-                                forget(guild_id)
-                        else:
-                            forget()
+                # Right after the commit or rollback, so nobody reads the old rows from memory any longer than that took. A block that wrote to a kept table makes the layer forget however it ended, because a commit that failed may still have saved it.
+                session.forget_kept()
             finally:
                 try:
                     if block.owner_token is not None:
@@ -438,6 +457,17 @@ def _close(connection: Any) -> None:
         close = getattr(connection, "close", None)
         if callable(close):
             close()
+
+
+async def roll_back(connection: Any) -> None:
+    """Rolls back the open transaction, waiting ROLLBACK_SECONDS at most. A ROLLBACK that fails or gets no answer closes the connection, and the server then rolls back by itself. Only a cancellation comes out, so what made the caller roll back is never hidden."""
+    try:
+        await asyncio.wait_for(connection.rollback(), ROLLBACK_SECONDS)
+    except Exception:
+        _close(connection)
+    except BaseException:
+        _close(connection)
+        raise
 
 
 def _warn(text: str, *args: Any) -> None:
