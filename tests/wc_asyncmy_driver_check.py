@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import asyncmy  # noqa: E402
 from asyncmy import errors  # noqa: E402
 from asyncmy.constants import CLIENT  # noqa: E402
+from asyncmy.cursors import Cursor as DriverCursor  # noqa: E402
 
 import asyncmy_wire as W  # noqa: E402
 from cogs.utils import database as D, keep_warm, mysql as M, sql_batch  # noqa: E402
@@ -618,6 +619,38 @@ async def refused_counts():
         )
 
 
+async def cancelled_cleanup():
+    """What a refused statement raises when closing its cursor goes wrong too: a cancellation is never swallowed, and any other error never hides the refusal."""
+    calls = {
+        "execute": lambda db: db.execute("INSERT INTO t (a) VALUES (?)", (1,)),
+        "executemany in one statement": lambda db: db.executemany("INSERT INTO t (a) VALUES (?)", [(1,), (2,)]),
+        "executemany in several": lambda db: db.executemany("DELETE FROM t WHERE a = ?", [(1,), (2,)]),
+        "run_many": lambda db: db.run_many([("DELETE FROM t WHERE a = 1", ()), ("DELETE FROM t WHERE a = 2", ())]),
+    }
+
+    def refuse(sql):
+        raise errors.IntegrityError(1062, "Duplicate entry")
+
+    for name, call in calls.items():
+        for broken, expected in ((asyncio.CancelledError(), asyncio.CancelledError), (RuntimeError("close"), None)):
+
+            class Closing(DriverCursor):
+                async def close(self, error=broken):
+                    raise error
+
+            conn = W.make_connection(refuse)
+            conn.cursor = lambda conn=conn, kind=Closing: kind(conn)
+            raised = None
+            try:
+                await call(M.Session(conn))
+            except BaseException as error:
+                raised = error
+            check(
+                isinstance(raised, expected or errors.IntegrityError) and not conn.connected,
+                f"{name}: refused, and closing its cursor raises {type(broken).__name__}: {type(raised).__name__} comes out and the connection is closed (connected={conn.connected})",
+            )
+
+
 def no_old_driver():
     root = Path(os.getcwd())
     found = []
@@ -659,6 +692,7 @@ async def main():
     await escaping_and_logger()
     await refused_statements()
     await refused_counts()
+    await cancelled_cleanup()
     no_old_driver()
     print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     sys.exit(1 if FAILS else 0)

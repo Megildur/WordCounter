@@ -144,6 +144,18 @@ class Session:
         if callable(close) and getattr(self.connection, "connected", True):
             close()
 
+    async def _drop_cursor(self, cursor: Any) -> None:
+        """Closes the cursor of a statement that failed, and the connection too when that goes wrong. Only a cancellation comes out of it, so the caller's `raise` reports the statement's own error for anything else."""
+        if sql_batch.connection_closed(self.connection):
+            return
+        try:
+            await self._close_cursor(cursor)
+        except Exception:
+            self._close_connection()
+        except BaseException:
+            self._close_connection()
+            raise
+
     async def _run_single(self, cursor: DriverCursor, sql: str, params: tuple[Any, ...], begin: bool) -> None:
         try:
             if begin:
@@ -155,11 +167,7 @@ class Session:
         except BaseException as error:
             if sql_batch.must_close_connection(cursor, error):
                 sql_batch.close_connection(cursor)
-            else:
-                try:
-                    await self._close_cursor(cursor)
-                except BaseException:
-                    sql_batch.close_connection(cursor)
+            await self._drop_cursor(cursor)
             raise
 
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> Cursor:
@@ -191,11 +199,7 @@ class Session:
         try:
             self.trips += (await sql_batch.run_many(cursor, batch)).queries
         except BaseException:
-            if not sql_batch.connection_closed(self.connection):
-                try:
-                    await self._close_cursor(cursor)
-                except BaseException:
-                    sql_batch.close_connection(cursor)
+            await self._drop_cursor(cursor)
             raise
         self._cursors.append(cursor)
         return Cursor(cursor)
@@ -213,13 +217,15 @@ class Session:
         cursor = self.connection.cursor()
         try:
             outcomes = await sql_batch.run_many(cursor, batch)
-        finally:
-            if not sql_batch.connection_closed(self.connection):
-                try:
-                    await self._close_cursor(cursor)
-                except BaseException:
-                    self._close_connection()
-                    raise
+        except BaseException:
+            await self._drop_cursor(cursor)
+            raise
+        if not sql_batch.connection_closed(self.connection):
+            try:
+                await self._close_cursor(cursor)
+            except BaseException:
+                self._close_connection()
+                raise
         self.trips += outcomes.queries
         return outcomes[1:] if begin else outcomes
 
