@@ -526,13 +526,15 @@ def close_at_once(pool: asyncmy.Pool) -> None:
     pool.terminate()
     for connection in list(pool._free):
         _close(connection)
+    # The pool counts what is on this list as open.
+    pool._free.clear()
 
 
 async def create_pool() -> asyncmy.Pool:
     """Opens the MySQL pool (up to MYSQL_POOL_MAX connections) in one try with a bounded connect timeout. A server that can't be reached raises, and main.py's start-up waits and tries again (resilience.Backoff), while a refused login, a missing database or a TLS handshake that can't succeed ends the start. With MYSQL_SSL_MODE set to a TLS mode, every connection is encrypted (a server without TLS fails the handshake) and the first one is checked to be. A try that fails or is cancelled partway closes every connection it opened."""
     if not (config.MYSQL_HOST and config.MYSQL_USER):
         raise RuntimeError(
-            "MySQL isn't set up. Add MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD and MYSQL_DB to .env."
+            "MySQL isn't set up. Add MYSQL_HOST and MYSQL_USER to .env, with the other MySQL settings the README lists."
         )
     # Built before the try, so a mode that isn't one of the four stops the start at once.
     tls = runtime.build_ssl_context(config.MYSQL_SSL_MODE, config.MYSQL_SSL_CA)

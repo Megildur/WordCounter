@@ -248,7 +248,7 @@ SCHEMA = tuple(
         PRIMARY KEY (guild_id, user_id))""",
         # analyzed_at is the snowflake of the moment the analysis finished for the member (NULL for rows saved before it was kept), so a later edit or delete can tell whether the analysis ran after a reset wiped their counts.
         """CREATE TABLE IF NOT EXISTS analyzed_users (
-        user_id BIGINT NOT NULL, guild_id BIGINT NOT NULL, analyzed_at BIGINT,
+        user_id BIGINT NOT NULL, guild_id BIGINT NOT NULL, analyzed_at BIGINT NULL,
         PRIMARY KEY (user_id, guild_id),
         INDEX idx_analyzed_users_guild (guild_id, user_id))""",
         """CREATE TABLE IF NOT EXISTS emojis_channels (

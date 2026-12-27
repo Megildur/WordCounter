@@ -10,6 +10,7 @@ import datetime
 import decimal
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -313,7 +314,7 @@ async def close_cut_off():
     for conn in conns:
         conn.ensure_closed = silent
     db = D.WordCounterDatabase(SimpleNamespace())
-    db.pool = W.make_pool(conns)
+    pool = db.pool = W.make_pool(conns)
     in_use = await db.pool.acquire()
     with mock.patch.object(D, "POOL_CLOSE_SECONDS", 0.05), mock.patch.object(D.log, "warning") as warned:
         await asyncio.wait_for(db.close(), 2)
@@ -322,6 +323,35 @@ async def close_cut_off():
         not in_use.connected and not left and warned.call_count == 1,
         f"a pool that can't be closed in time leaves no connection open, in use or free ({len(left)} left open)",
     )
+    check(pool.size == 0, f"and the pool no longer counts the connections it closed ({pool.size} counted)")
+
+
+async def missing_settings():
+    """What stops the start is the settings with no default, and the error names those."""
+    for host, user in (("", "u"), ("db.example", "")):
+        with mock.patch.object(M.config, "MYSQL_HOST", host), mock.patch.object(M.config, "MYSQL_USER", user):
+            try:
+                await M.create_pool()
+                said = ""
+            except RuntimeError as error:
+                said = str(error)
+        check(
+            "MYSQL_HOST" in said
+            and "MYSQL_USER" in said
+            and not any(name in said for name in ("MYSQL_PORT", "MYSQL_DB")),
+            f"with MYSQL_HOST {host!r} and MYSQL_USER {user!r} the error asks for the two that are needed ({said!r})",
+        )
+
+
+def added_columns_match():
+    """A database made today and one upgraded to today have the same columns: each ADDED_COLUMNS definition is the one in its CREATE TABLE."""
+    tables = {D.CREATED_TABLE.match(statement).group(1): statement for statement in D.EVERY_TABLE}
+    differ = [
+        f"{table}.{column}"
+        for table, column, definition in D.ADDED_COLUMNS
+        if not re.search(rf"[\s(`]{column}`? {re.escape(definition)}\s*[,)]", tables.get(table, ""))
+    ]
+    check(not differ, f"every column added later is written the same in its CREATE TABLE ({differ})")
 
 
 async def cancelled_read():
@@ -1008,6 +1038,8 @@ async def main():
     await partial_pools()
     await host_limit()
     await close_cut_off()
+    await missing_settings()
+    added_columns_match()
     await cancelled_read()
     await keep_warm_against_recycle()
     await escaping_and_logger()
