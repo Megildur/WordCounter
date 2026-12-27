@@ -11,6 +11,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.utils import discord_shims
 from cogs.utils.components import (
     ATTACH_FILES_NEEDED,
     BRAND_COLOR,
@@ -273,11 +274,11 @@ class AdTurn:
     def __init__(self, bucket: app_commands.Cooldown) -> None:
         self.bucket = bucket
         # The start of the minute this turn opened; the next turn taken in the channel opens a new one.
-        self.window = bucket._window
+        self.window = discord_shims.window_start(bucket)
 
     def give_back(self) -> None:
         """Frees the channel's turn when the card didn't go out, unless a later post has taken a turn since (this try failed after its minute was over), whose minute stands."""
-        if self.bucket._window == self.window:
+        if discord_shims.window_start(self.bucket) == self.window:
             self.bucket.reset()
 
 

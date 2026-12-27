@@ -91,7 +91,7 @@ def screen(bot: Any, event: str, args: Sequence[Any], kwargs: dict[str, Any]) ->
         name = "on_" + event
         for listener in bot.extra_events.get(name, ()):
             if getattr(getattr(listener, "__self__", None), GUARD, False):
-                bot._schedule_event(listener, name, *args, **kwargs)
+                discord_shims.send_event(bot, listener, name, *args, **kwargs)
     return True
 
 

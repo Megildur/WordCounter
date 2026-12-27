@@ -69,7 +69,7 @@ def connection_closed(connection: Any) -> bool:
 
 def close_connection(cursor: Any) -> None:
     """Closes the cursor's underlying connection so the pool discards it instead of handing out a desynchronized socket."""
-    conn = getattr(cursor, "connection", None) or getattr(cursor, "_connection", None)
+    conn = getattr(cursor, "connection", None)
     close = getattr(conn, "close", None)
     if callable(close):
         try:

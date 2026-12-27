@@ -9,11 +9,12 @@ import io
 import logging
 import secrets
 import traceback
+from typing import Any
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.ui import ActionRow, Container, LayoutView, Modal, Separator, TextDisplay
-from discord.ui.view import BaseView
+from discord.ui import ActionRow, Container, LayoutView, Separator, TextDisplay
+from cogs.utils import discord_shims
 from cogs.utils.components import (
     ERROR_COLOR,
     NEUTRAL_COLOR,
@@ -248,46 +249,31 @@ async def handle_interaction_error(
 class ErrorHandler(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._old_tree_error = None
-        self._old_view_error = None
-        self._old_modal_error = None
+        self._put_back = None
 
     async def cog_load(self) -> None:
-        self._old_tree_error = self.bot.tree.on_error
-        self.bot.tree.on_error = self.tree_on_error
-
-        # These hooks replace `on_error` on the BaseView and Modal classes themselves, so every view and modal reports through here unless it defines its own `on_error`. `cog_unload` puts the originals back.
-        self._old_view_error = BaseView.on_error
-
-        async def view_on_error(
-            view: BaseView, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
-        ) -> None:
-            item_name = getattr(item, "label", None) or getattr(item, "custom_id", None) or type(item).__name__
-            await handle_interaction_error(interaction, error, f"component '{item_name}' in {type(view).__name__}")
-
-        BaseView.on_error = view_on_error
-
-        self._old_modal_error = Modal.on_error
-
-        async def modal_on_error(modal: Modal, interaction: discord.Interaction, error: Exception) -> None:
-            await handle_interaction_error(
-                interaction, error, f"modal '{getattr(modal, 'title', None) or type(modal).__name__}'"
-            )
-
-        Modal.on_error = modal_on_error
+        self._put_back = discord_shims.install_error_hooks(
+            self.bot.tree, command=self.tree_on_error, component=self.component_on_error, form=self.form_on_error
+        )
 
     async def cog_unload(self) -> None:
-        if self._old_tree_error:
-            self.bot.tree.on_error = self._old_tree_error
-        if self._old_view_error:
-            BaseView.on_error = self._old_view_error
-        if self._old_modal_error:
-            Modal.on_error = self._old_modal_error
+        if self._put_back:
+            self._put_back()
+
+    async def component_on_error(
+        self, view: discord.ui.View | LayoutView, interaction: discord.Interaction, error: Exception, item: Any
+    ) -> None:
+        item_name = getattr(item, "label", None) or getattr(item, "custom_id", None) or type(item).__name__
+        await handle_interaction_error(interaction, error, f"component '{item_name}' in {type(view).__name__}")
+
+    async def form_on_error(self, form: discord.ui.Modal, interaction: discord.Interaction, error: Exception) -> None:
+        await handle_interaction_error(
+            interaction, error, f"modal '{getattr(form, 'title', None) or type(form).__name__}'"
+        )
 
     async def tree_on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         # discord.py runs a command's own error handler and then tree.on_error. The stock tree handler skips commands that handle their own errors, so this one does too, or the person would get two replies.
-        has_local_handler = getattr(interaction.command, "_has_any_error_handlers", None)
-        if has_local_handler is not None and has_local_handler():
+        if discord_shims.handles_own_errors(interaction.command):
             return
         await handle_interaction_error(interaction, error, "slash or context command")
 

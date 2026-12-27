@@ -14,6 +14,7 @@ from typing import Any
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 import weakref
 import discord
+from cogs.utils import discord_shims
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.rules import Author, Place
 
@@ -396,7 +397,7 @@ class SteadyIds:
         seen: dict[str, int] = {}
         for item in self.walk_children():  # type: ignore[attr-defined]
             # Link buttons aren't dispatchable; a provided id is already steady.
-            if not item.is_dispatchable() or getattr(item, "_provided_custom_id", True):
+            if not item.is_dispatchable() or discord_shims.has_own_custom_id(item):
                 continue
             action = _action_name(item)
             count = seen.get(action, 0)

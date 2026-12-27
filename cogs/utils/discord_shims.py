@@ -260,3 +260,69 @@ def has_interaction_gate(source: Any, name: str) -> bool:
 def session_loading(bot: Any) -> bool:
     """Whether the servers of a gateway session that began are still being loaded."""
     return getattr(bot._connection, "_ready_task", None) is not None
+
+
+# DPY-SHIM: blacklist-schedule-event
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: discord.py has a public way to send an event to chosen listeners only.
+# `dispatch` sends an event to every listener, and a banned member's may only reach the cogs that act on them.
+def send_event(bot: Any, listener: Callable[..., Any], name: str, *args: Any, **kwargs: Any) -> None:
+    """Runs one listener for an event, in a task of its own that reports its errors like any other listener's."""
+    bot._schedule_event(listener, name, *args, **kwargs)
+
+
+# DPY-SHIM: view-steady-ids
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: discord.py tells publicly whether a control was given its custom ID.
+# A control nobody named gets a random ID each time it is built, and only those may be replaced.
+def has_own_custom_id(item: Any) -> bool:
+    """Whether the control was given its custom ID, instead of getting a random one from discord.py. True for one that doesn't say."""
+    return bool(getattr(item, "_provided_custom_id", True))
+
+
+# DPY-SHIM: error-handler-hooks
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: discord.py has a global error handler for views and forms, and a public way to ask whether a command handles its own errors.
+# The hooks replace `on_error` on the BaseView and Modal classes themselves, so every view and form reports through them unless it defines its own.
+def install_error_hooks(tree: Any, *, command: Any, component: Any, form: Any) -> Callable[[], None]:
+    """Sends errors to `command(interaction, error)`, `component(view, interaction, error, item)` and `form(modal, interaction, error)`. Returns what puts the handlers from before back."""
+    view_class, form_class = discord.ui.view.BaseView, discord.ui.Modal
+    before = (tree.on_error, view_class.on_error, form_class.on_error)
+
+    # Plain functions, because only those become methods of the view or form they are called on.
+    async def on_view_error(view: Any, interaction: Any, error: Exception, item: Any) -> None:
+        await component(view, interaction, error, item)
+
+    async def on_form_error(modal: Any, interaction: Any, error: Exception) -> None:
+        await form(modal, interaction, error)
+
+    tree.on_error, view_class.on_error, form_class.on_error = command, on_view_error, on_form_error
+
+    def put_back() -> None:
+        tree.on_error, view_class.on_error, form_class.on_error = before
+
+    return put_back
+
+
+def handles_own_errors(command: Any) -> bool:
+    """Whether the app command, or a group or cog it is in, has an error handler of its own. discord.py runs `tree.on_error` after that one."""
+    has_handler = getattr(command, "_has_any_error_handlers", None)
+    return has_handler is not None and has_handler()
+
+
+# DPY-SHIM: loop-own-before
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: `tasks.Loop` tells publicly which `before_loop` it has.
+# A loop has room for one `before_loop`, so adding a wait means running the loop's own first.
+def before_loop_of(loop: Any) -> Callable[..., Any] | None:
+    """The coroutine function the loop runs before its first turn, or None."""
+    return loop._before_loop
+
+
+# DPY-SHIM: cooldown-window
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: `app_commands.Cooldown` tells publicly when its window began.
+# A turn is given back only while nobody has taken a later one, and `Cooldown` tells what is left, not whose window it is.
+def window_start(cooldown: Any) -> float:
+    """When the cooldown's current window began, by the clock its turns are taken with. Each new window has another start."""
+    return cooldown._window

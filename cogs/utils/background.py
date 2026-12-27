@@ -22,6 +22,8 @@ from typing import Any
 from discord.ext import commands
 from discord.ext import tasks as discord_tasks
 
+from cogs.utils import discord_shims
+
 log = logging.getLogger(__name__)
 
 # How long an unload waits for the tasks it cancelled to end. A cancelled task usually ends at once; one that doesn't (a step that ignores cancellation) is left behind and logged, so one stuck task can't hold up the whole shutdown, which has to end before the host kills the process.
@@ -57,7 +59,7 @@ def spread_loops(cog: commands.Cog) -> None:
 def _begin_later(loop: discord_tasks.Loop) -> None:
     period = (loop.hours or 0) * 3600 + (loop.minutes or 0) * 60 + (loop.seconds or 0)
     seconds = next(_spread) * GOLDEN_STEP % 1 * min(LOOP_SPREAD_SECONDS, period)
-    own_wait = loop._before_loop
+    own_wait = discord_shims.before_loop_of(loop)
 
     async def wait(*args: Any) -> None:
         if own_wait is not None:

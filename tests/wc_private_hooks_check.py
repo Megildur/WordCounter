@@ -4,16 +4,23 @@ Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_private_hooks_check.py
 """
 
+import ast
 import asyncio
 import itertools
 import os
+import pathlib
 import sys
+import tokenize
 import types
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 
 import discord  # noqa: E402
+from asyncmy.connection import Connection, MySQLResult  # noqa: E402
+from asyncmy.pool import Pool  # noqa: E402
+from discord import app_commands  # noqa: E402
+from discord.ext import commands, tasks  # noqa: E402
 
 from cogs import stats_panel  # noqa: E402
 from cogs.utils import blacklist, discord_shims, expired, startup  # noqa: E402
@@ -417,6 +424,295 @@ async def a_session_loading():
     )
 
 
+async def one_listener():
+    """blacklist-schedule-event"""
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    heard, failed = [], []
+    done = asyncio.Event()
+
+    async def on_message(*args, **kwargs):
+        heard.append((args, kwargs))
+        raise LookupError("the listener's own")
+
+    async def other(*args):
+        heard.append("another listener")
+
+    async def on_error(name, *args, **kwargs):
+        failed.append((name, type(sys.exception()).__name__))
+        done.set()
+
+    bot.add_listener(on_message, "on_message")
+    bot.add_listener(other, "on_message")
+    bot.on_error = on_error
+    async with bot:
+        discord_shims.send_event(bot, on_message, "on_message", "hello", extra=1)
+        check(heard == [], "a listener runs in a task of its own")
+        async with asyncio.timeout(5):
+            await done.wait()
+    check(heard == [(("hello",), {"extra": 1})], f"only the listener asked for hears the event ({heard})")
+    check(failed == [("on_message", "LookupError")], f"its error is reported like any other listener's ({failed})")
+
+
+def custom_ids():
+    """view-steady-ids"""
+    kinds = {
+        "button": discord.ui.Button,
+        "string menu": discord.ui.Select,
+        "user menu": discord.ui.UserSelect,
+        "role menu": discord.ui.RoleSelect,
+        "channel menu": discord.ui.ChannelSelect,
+        "mentionable menu": discord.ui.MentionableSelect,
+        "text box": discord.ui.TextInput,
+    }
+    wrong = [
+        name
+        for name, kind in kinds.items()
+        for given in ({}, {"custom_id": "x"})
+        if discord_shims.has_own_custom_id(kind(**given)) is not bool(given)
+    ]
+    check(not wrong, f"a control says whether it was given its custom ID ({wrong})")
+    check(discord_shims.has_own_custom_id(types.SimpleNamespace()), "one that doesn't say is left alone")
+
+
+async def error_hooks():
+    """error-handler-hooks"""
+    tree = commands.Bot(command_prefix="!", intents=discord.Intents.none()).tree
+    view_class, form_class = discord.ui.view.BaseView, discord.ui.Modal
+    before = (tree.on_error, view_class.on_error, form_class.on_error)
+    told = []
+
+    async def command(interaction, error):
+        told.append(("command", interaction, error))
+
+    async def component(view, interaction, error, item):
+        told.append((view, interaction, error, item))
+
+    async def form(modal, interaction, error):
+        told.append((modal, interaction, error))
+
+    class OwnHandler(discord.ui.View):
+        async def on_error(self, interaction, error, item):
+            told.append("its own")
+
+    old, new, modal = discord.ui.View(), discord.ui.LayoutView(), discord.ui.Modal(title="Form")
+    put_back = discord_shims.install_error_hooks(tree, command=command, component=component, form=form)
+    try:
+        await tree.on_error("press", "error")
+        for view in (old, new, OwnHandler()):
+            await view.on_error("press", "error", "item")
+        await modal.on_error("press", "error")
+    finally:
+        put_back()
+    check(
+        told
+        == [
+            ("command", "press", "error"),
+            (old, "press", "error", "item"),
+            (new, "press", "error", "item"),
+            "its own",
+            (modal, "press", "error"),
+        ],
+        "errors of commands, views and forms reach the handlers, and a view's own handler keeps its own",
+    )
+    check(
+        (tree.on_error, view_class.on_error, form_class.on_error) == before,
+        "and the handlers from before are put back",
+    )
+
+    async def nothing(interaction):
+        pass
+
+    async def handler(interaction, error):
+        pass
+
+    async def menu(interaction, message: discord.Message):
+        pass
+
+    class Handled(app_commands.Group):
+        async def on_error(self, interaction, error):
+            pass
+
+    def built(group=None, own=False):
+        made = app_commands.Command(name="thing", description="x", callback=nothing)
+        if own:
+            made.error(handler)
+        if group:
+            group.add_command(made)
+        return made
+
+    plain_menu, handled_menu = (app_commands.ContextMenu(name=name, callback=menu) for name in ("A", "B"))
+    handled_menu.error(handler)
+    asked = {
+        "a command without one": (built(), False),
+        "a command with one": (built(own=True), True),
+        "a command in a group without one": (built(app_commands.Group(name="g", description="x")), False),
+        "a command in a group with one": (built(Handled(name="g", description="x")), True),
+        "a right-click app without one": (plain_menu, False),
+        "a right-click app with one": (handled_menu, True),
+        "no command": (None, False),
+    }
+    wrong = [name for name, (made, want) in asked.items() if discord_shims.handles_own_errors(made) is not want]
+    check(not wrong, f"a command says whether it handles its own errors ({wrong})")
+
+
+def loops():
+    """loop-own-before"""
+
+    async def turn():
+        pass
+
+    plain, waits = tasks.loop(seconds=5)(turn), tasks.loop(seconds=5)(turn)
+    waits.before_loop(turn)
+    check(
+        discord_shims.before_loop_of(plain) is None and discord_shims.before_loop_of(waits) is turn,
+        "a loop tells what it runs before its first turn",
+    )
+
+
+def cooldown_windows():
+    """cooldown-window"""
+    turn = app_commands.Cooldown(1, 60)
+    turn.update_rate_limit(100.0)
+    first = discord_shims.window_start(turn)
+    refused = turn.update_rate_limit(130.0)
+    check(
+        first == 100.0 and refused == 30.0 and discord_shims.window_start(turn) == first,
+        "a cooldown's window begins with the turn that opened it, and a refused one leaves it",
+    )
+    turn.update_rate_limit(161.0)
+    check(discord_shims.window_start(turn) == 161.0, "the next turn opens a window of its own")
+
+
+async def database_driver():
+    """asyncmy: what the pool, the connections and the cursors keep to themselves, which keep_warm, mysql and sql_batch read"""
+    pool = Pool(minsize=0, maxsize=1)
+    waiting, used, closing = list(pool._free), set(pool._used), pool._closing
+    pool.close()
+    check((waiting, used, closing, pool._closing) == ([], set(), False, True), "asyncmy's pool tells what it holds")
+    conn = Connection()
+    conn._last_usage = 5.0
+    check(
+        conn._loop is asyncio.get_running_loop() and conn.last_usage == 5.0 and conn._stream_broken is True,
+        "asyncmy's connection tells its loop, its last use (which can be moved) and a socket that is gone",
+    )
+    check(
+        conn.cursor()._result is None and not MySQLResult(conn).has_next,
+        "asyncmy's cursor tells its answer, and the answer whether another follows",
+    )
+
+
+# discord.py's names that WordCounter also uses for things of its own, so only discord.py's owners of them are looked for: `self._state` in a module is that module's.
+SHARED_NAMES = {"_connection", "_state"}
+# asyncmy's connection has a `_loop` too, and `database_driver` checks it.
+OTHER_OWNERS = {("cogs/utils/keep_warm.py", "_loop"), ("cogs/utils/mysql.py", "_loop")}
+
+
+def names_in(tree):
+    """(name, line, whether it's asked of `self`) for each private attribute read, set, looked up by name or imported from discord."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            yield node.attr, node.lineno, isinstance(node.value, ast.Name) and node.value.id in ("self", "cls")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) > 1:
+            if node.func.id in ("getattr", "setattr", "hasattr", "delattr") and isinstance(node.args[1], ast.Constant):
+                yield str(node.args[1].value), node.lineno, False
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "discord":
+            for name in node.names:
+                yield name.name, node.lineno, False
+
+
+def is_private(name):
+    return name.startswith("_") and not name.startswith("__") and name != "_"
+
+
+def defined_in(tree):
+    """The private names a file makes itself: functions, classes, class and module values, and attributes it sets on `self`."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield node.name
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            yield node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            if isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"):
+                yield node.attr
+
+
+def private_uses(files, discord_names):
+    """Where `files` ({name: tree}) use a private name of discord.py's that isn't theirs: one the file makes itself, or one it asks of `self` that a base class in another file makes."""
+    own = {file: set(defined_in(tree)) for file, tree in files.items()}
+    anywhere = set().union(*own.values())
+
+    def is_theirs(file, name, on_self):
+        if name in SHARED_NAMES:
+            return on_self
+        return name in own[file] or (on_self and name in anywhere) or (file, name) in OTHER_OWNERS
+
+    return [
+        f"{file}:{line} {name}"
+        for file, tree in files.items()
+        for name, line, on_self in names_in(tree)
+        if name == "parsers" or (is_private(name) and name in discord_names and not is_theirs(file, name, on_self))
+    ]
+
+
+def private_names_stay_here():
+    """Every shim: nothing but discord_shims touches discord.py's private parts"""
+
+    def parsed(path):
+        return ast.parse(path.read_text("utf-8-sig"))
+
+    discord_names = {"_connection"}
+    for path in pathlib.Path(discord.__file__).parent.rglob("*.py"):
+        tree = parsed(path)
+        discord_names.update(filter(is_private, itertools.chain(defined_in(tree), (n for n, _, _ in names_in(tree)))))
+    # discord.py uses some of Python's own too.
+    discord_names -= set(dir(sys))
+    planted = ast.parse(
+        "from discord.app_commands.tree import _retrieve_guild_ids\n"
+        "bot._connection.parsers['X'] = getattr(entry, '_target_id', None)\n"
+        "setattr(loop, '_before_loop', None)\n"
+        "self._state = self._mine = self._mine()\n"
+        "interaction._state.store_view(view)\n"
+        "self._children = bucket._window\n"
+    )
+    # Another file with a `_window` of its own doesn't make a cooldown's one ours, and `_children` is a base class's.
+    elsewhere = ast.parse("self._window = self._children = 1")
+    found = sorted(use.split(" ")[1] for use in private_uses({"x": planted, "y": elsewhere}, discord_names))
+    check(
+        found == ["_before_loop", "_connection", "_retrieve_guild_ids", "_state", "_target_id", "_window", "parsers"],
+        f"the scan sees names that are read, set, looked up and imported ({found})",
+    )
+    shims = pathlib.Path(discord_shims.__file__)
+    root = shims.parents[2]
+    files = {
+        path.relative_to(root).as_posix(): parsed(path)
+        for path in (*root.glob("*.py"), *(root / "cogs").rglob("*.py"), *(root / "web").rglob("*.py"))
+        if path != shims
+    }
+    uses = private_uses(files, discord_names)
+    check(
+        "main.py" in files and not uses,
+        f"discord.py's private parts are touched only in discord_shims ({'; '.join(uses)})",
+    )
+
+
+def every_shim_is_labelled():
+    """Every shim: a label that says what it waits for, and a contract test named after it here"""
+    with open(discord_shims.__file__, "rb") as source:
+        comments = [
+            token.string[1:].strip() for token in tokenize.tokenize(source.readline) if token.type == tokenize.COMMENT
+        ]
+    shims, bad = [], []
+    for number, comment in enumerate(comments):
+        if comment.startswith("DPY-SHIM: "):
+            shims.append(comment.removeprefix("DPY-SHIM: "))
+            after = comments[number + 1 : number + 3]
+            if [text.split(":")[0] for text in after] != ["Upstream", "Retire when"] or "https://" not in after[0]:
+                bad.append(shims[-1])
+    check(shims and not bad and len(set(shims)) == len(shims), f"each shim says what it waits for ({bad or shims})")
+    tested = {(func.__doc__ or "").split(":")[0] for func in globals().values() if isinstance(func, types.FunctionType)}
+    check(not (missing := set(shims) - tested), f"each shim has a contract test here ({missing})")
+
+
 def main():
     obfuscated_channels()
     order_of_gates()
@@ -425,6 +721,14 @@ def main():
     asyncio.run(who_is_listening())
     asyncio.run(self_check())
     asyncio.run(a_session_loading())
+    asyncio.run(one_listener())
+    custom_ids()
+    asyncio.run(error_hooks())
+    loops()
+    cooldown_windows()
+    asyncio.run(database_driver())
+    private_names_stay_here()
+    every_shim_is_labelled()
     print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nALL PASS")
     sys.exit(1 if FAILS else 0)
 
