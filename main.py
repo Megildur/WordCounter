@@ -1,6 +1,6 @@
 """Entry point: `python main.py` sets up logging, builds the bot and loads every extension.
 
-The website in `web/` is one of the extensions and serves from the same process; it loads first, so /health answers while the start waits. The database connects while the extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
+The website in `web/` is one of the extensions and serves from the same process; it loads before the login, so /health answers while the start waits for Discord or the database. The database connects while the other extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
 """
 
 import os
@@ -108,6 +108,10 @@ class MyBot(commands.Bot):
             super().dispatch(event_name, *args, **kwargs)
 
     async def login(self, token: str) -> None:
+        # Set before the website can take a request, so none of them connects the database itself or reads it before its tables and the blacklist are ready (`ensure_connected`); `_connect_database` clears it.
+        self.db.waiting_at_start = True
+        # Before anything is asked of Discord, because setup_hook runs only once Discord has answered: /health answers (503, "starting") for as long as the start waits for Discord or the database.
+        await self._load("web")
         # discord.py makes its HTTP session when it logs in, from this connector, so it is set here, where an event loop is running.
         # limit=0 is what discord.py uses when it makes the connector itself: no cap on open connections. Lookups go through aiodns unless DNS_RESOLVER=threaded (http.make_connector).
         self.http.connector = make_connector(limit=0, ttl_dns_cache=DNS_CACHE_SECONDS)
@@ -151,7 +155,7 @@ class MyBot(commands.Bot):
         )
 
     async def _connect_database(self) -> None:
-        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start; SIGTERM or SIGINT ends the wait, and so does the database being closed meanwhile. `db.waiting_at_start`, which setup_hook sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
+        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start; SIGTERM or SIGINT ends the wait, and so does the database being closed meanwhile. `db.waiting_at_start`, which login sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
         backoff = resilience.Backoff()
         outage = resilience.tracker("database")
         while True:
@@ -189,14 +193,10 @@ class MyBot(commands.Bot):
 
         asyncio.get_running_loop().set_exception_handler(handle_async_exception)
 
-        # Set before the website can take a request, so none of them connects the database itself or reads it before its tables and the blacklist are ready (`ensure_connected`); `_connect_database` clears it.
-        self.db.waiting_at_start = True
         # The database connects while the extensions load: none of them reads it while loading (a loop that does waits for ready, and tests/wc_shutdown_check.py checks the ones that don't), and Discord sends no event before setup_hook returns, which waits for both.
         connecting = asyncio.create_task(self._timed_connect())
         try:
             loading = time.monotonic()
-            # The website first, so /health answers (503, "starting") during a start that waits for the database or Discord.
-            await self._load("web")
             await self._load_extensions()
             extensions_took = time.monotonic() - loading
             database_took = await connecting

@@ -1,6 +1,6 @@
 """Checks how WordCounter starts while the host has no internet or the database is down (main.py).
 
-The website loads before the other extensions, so /health answers 503 during the wait, and the database connects while they all load; a failed load or a stop ends the connect too and waits for it. The database and the blacklist are tried again with a growing, capped wait for as long as the server can't be reached, as one warning and one line when it's over; a refused login, a missing database, a TLS setting the server doesn't meet and a bug end the start at once; the stop event (SIGTERM or SIGINT) ends the wait at once. From before the website loads until the tables are ready and the banned IDs are loaded, a website request fails at once instead of waiting, setting the database up a second time or being answered without the blacklist. setup_hook is safe to run again after a retried login: loaded extensions are skipped and the interaction parser is wrapped once. A gateway session that starts or resumes ends a Discord or network outage.
+The website loads before the first try to log in, so /health answers 503 during a wait for Discord or the database, and the database connects while the other extensions load; a failed load or a stop ends the connect too and waits for it. The database and the blacklist are tried again with a growing, capped wait for as long as the server can't be reached, as one warning and one line when it's over; a refused login, a missing database, a TLS setting the server doesn't meet and a bug end the start at once; the stop event (SIGTERM or SIGINT) ends the wait at once. From before the website loads until the tables are ready and the banned IDs are loaded, a website request fails at once instead of waiting, setting the database up a second time or being answered without the blacklist. setup_hook is safe to run again after a retried login: loaded extensions are skipped and the interaction parser is wrapped once. A gateway session that starts or resumes ends a Discord or network outage.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_startup_outage_check.py
@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
+import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
@@ -69,7 +70,7 @@ class FakeDb:
 def bot_with(db):
     bot = main.MyBot()
     bot.db = db
-    # As setup_hook leaves it before the website loads.
+    # As login() leaves it before the website loads.
     db.waiting_at_start = True
     return bot
 
@@ -266,7 +267,12 @@ async def set_up_before_requests():
     async def keep_warm(pool, on_answer=None):
         return None
 
+    async def discord_login(self, token):
+        # discord.py runs setup_hook at the end of its login.
+        await self.setup_hook()
+
     with (
+        mock.patch.object(discord.Client, "login", discord_login),
         mock.patch.object(database_module, "create_pool", create_pool),
         mock.patch.object(database_module, "keep_warm", keep_warm),
         mock.patch.object(db, "create_tables", create_tables),
@@ -276,7 +282,7 @@ async def set_up_before_requests():
         mock.patch.object(main.blacklist, "install", lambda b: None),
         mock.patch.object(main.startup, "install", lambda b: None),
     ):
-        starting = asyncio.ensure_future(bot.setup_hook())
+        starting = asyncio.ensure_future(bot.login("token"))
         await asyncio.wait_for(in_schema.wait(), 5)
         answers = [await request(db) for _ in range(3)]
         seen["checking the tables"] = (set(answers), db.pool is not None, bot.blacklisted)
@@ -334,18 +340,65 @@ async def new_database():
     )
 
 
+async def website_before_discord():
+    """While Discord can't be reached, login() never gets as far as setup_hook, so the website is up before the first try."""
+    for broken in (False, True):
+        bot = main.MyBot()
+        order = []
+
+        async def load_extension(name, bot=bot, order=order, broken=broken):
+            order.append((name, bot.db.waiting_at_start))
+            if broken:
+                raise RuntimeError("a broken website")
+            bot._BotBase__extensions[name] = object()
+
+        async def discord_login(self, token, order=order):
+            order.append("login")
+            if order.count("login") < 3:
+                raise ConnectionError("Discord can't be reached")
+
+        async def connect(reconnect=True, order=order):
+            order.append("connect")
+
+        raised = None
+        with (
+            mock.patch.object(bot, "load_extension", load_extension),
+            mock.patch.object(discord.Client, "login", discord_login),
+            mock.patch.object(bot, "connect", connect),
+        ):
+            async with bot:
+                try:
+                    await resilience.start_with_retry(bot, "token", backoff=resilience.Backoff(base=0.01))
+                except RuntimeError as error:
+                    raised = error
+                # The stand-in isn't a module, so close() couldn't unload it.
+                bot._BotBase__extensions.clear()
+        resilience._trackers.clear()
+        if broken:
+            check(
+                order == [("web", True)] and str(raised) == "a broken website",
+                f"a website that can't load ends the start ({order}, {raised})",
+            )
+        else:
+            check(
+                order == [("web", True), "login", "login", "login", "connect"] and raised is None,
+                f"the website loads once, before the first try to log in and with the database marked as not ready, so /health answers while Discord is down ({order})",
+            )
+
+
 async def setup_order():
     order = []
     installs = []
     bot = main.MyBot()
     loaded = bot._BotBase__extensions
+    # As login() leaves it before Discord has answered.
+    loaded["web"] = object()
 
     async def load_extension(name):
         order.append(name)
-        if name == "web":
-            # The website reads its templates in a thread as it loads, which is when the database's connect goes on.
-            await asyncio.sleep(0)
-            order.append("web loaded")
+        # A real extension that waits for something as it loads is when the database's connect goes on.
+        await asyncio.sleep(0)
+        order.append(f"{name} loaded")
         loaded[name] = object()
 
     async def connect():
@@ -366,16 +419,14 @@ async def setup_order():
         await bot.setup_hook()
     cogs_loaded = [i for i, name in enumerate(first) if name.startswith("cogs.") and name != "cogs.utils.timing"]
     check(
-        first[0] == "web"
-        and first.index("database-start") < first.index("web loaded")
-        and cogs_loaded[-1] < first.index("database"),
-        f"the website loads first, the database connects while it and the cogs load, and setup_hook waits for it ({first[:3]}, last cog at {cogs_loaded[-1]}, connected at {first.index('database')})",
+        first.index("database-start") < first.index(f"{first[0]} loaded") and cogs_loaded[-1] < first.index("database"),
+        f"the database connects while the extensions load, and setup_hook waits for it ({first[:3]}, last cog at {cogs_loaded[-1]}, connected at {first.index('database')})",
     )
     check(
-        first.count("web") == 1
-        and set(main.CORE_EXTENSIONS) <= set(first)
+        "web" not in first
+        and all(first.count(name) == 1 for name in main.CORE_EXTENSIONS if name != "web")
         and any(name.startswith("cogs.") for name in first),
-        "then every core extension and cog loads once",
+        "every core extension and cog loads once, without the website, which login() has loaded",
     )
     check(
         order == ["database-start", "database"] and installs == ["expired", "startup", "blacklist"],
@@ -452,8 +503,8 @@ async def run():
     await closed_during_wait()
     await set_up_before_requests()
     await new_database()
+    await website_before_discord()
     await setup_order()
-    await failed_load_stops_connect("web")
     await failed_load_stops_connect("cogs.voice")
     await recovery_events()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
