@@ -108,6 +108,8 @@ class MyBot(commands.Bot):
         self.blacklisted: set[int] = set()
         self._told_ready = False
         self._shutting_down = False
+        # The one task that shuts WordCounter down, once close() has been called.
+        self._shutdown: asyncio.Task[None] | None = None
         # Set by runtime.run_bot when SIGTERM or SIGINT asks the bot to stop, which ends a start-up wait for the database.
         self.stopping: asyncio.Event | None = None
         # Whether setup_hook has wrapped the interaction parser; it runs again when a failed login is retried.
@@ -251,12 +253,19 @@ class MyBot(commands.Bot):
             if filename.endswith(".py"):
                 await self._load(f"cogs.{filename[:-3]}")
 
+    async def __aexit__(self, *exc: object) -> None:
+        # discord.py's own waits only for its part of a close that has already begun, which ends before the database has closed.
+        await self.close()
+
     async def close(self) -> None:
-        if self._shutting_down:
-            await super().close()
-            return
-        # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
-        self._shutting_down = True
+        """Shuts WordCounter down once, on a task of its own. Every caller waits for that one shutdown, so a second close() can't stop Discord's side while the cogs are still saving, and a caller that is cancelled doesn't cut it off."""
+        if self._shutdown is None:
+            # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
+            self._shutting_down = True
+            self._shutdown = asyncio.create_task(self._shut_down())
+        await asyncio.shield(self._shutdown)
+
+    async def _shut_down(self) -> None:
         began = time.monotonic()
         others, last = unload_order(tuple(self.extensions))
         try:

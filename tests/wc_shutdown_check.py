@@ -8,6 +8,7 @@
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
 - UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The limits of its stages add up to less than SHUTDOWN_BUDGET_SECONDS and each covers the waits inside it; a whole shutdown against a database that never answers, or where nothing answers at all, keeps to them, with every count that can still be saved in the last write.
 - The extensions of a stage unload side by side; one that never ends is named in the log and left behind, one that fails stops nothing else, and neither does an HTTP session that can't be closed.
+- A second close(), one that is cancelled and the end of `async with bot` all wait for the shutdown that is under way and change nothing about it.
 - With no time left a last save still queues what it holds, and one that ignores its cancel is left behind. The join log's thread is waited for off the event loop.
 
 Run from the WordCounter repo root:
@@ -616,6 +617,49 @@ async def side_by_side():
         )
 
 
+async def closes_overlap():
+    """A close() that arrives while another is under way waits for that one, whoever asks and at whatever point, and changes nothing about its order."""
+    real_close = commands.Bot.close
+    for how in ("close()", "a close() that is cancelled", "the end of `async with bot`", "the end, late"):
+        async with limited_bot("zl_last", "zl_one") as (bot, events, _):
+            bot.db.pool = empty_pool(order := [])
+
+            async def discord_closes(self, events=events):
+                events.append("discord closed")
+                await real_close(self)
+
+            async def until(done):
+                async with asyncio.timeout(5):
+                    while not done():
+                        await asyncio.sleep(0.01)
+
+            with mock.patch.object(commands.Bot, "close", discord_closes):
+                first = asyncio.create_task(bot.close())
+                await until(lambda events=events: "zl_one began" in events)
+                if how == "the end, late":
+                    await until(bot.is_closed)
+                other = asyncio.create_task(
+                    bot.__aexit__(None, None, None) if how.startswith("the end") else bot.close()
+                )
+                await asyncio.sleep(0)
+                if how == "a close() that is cancelled":
+                    other.cancel()
+                    await asyncio.gather(other, return_exceptions=True)
+                    waited = not first.done()
+                else:
+                    await asyncio.wait_for(other, 5)
+                    await asyncio.sleep(0)
+                    waited = first.done()
+                await asyncio.wait_for(first, 5)
+                await bot.close()
+            wanted = ["zl_one began", "zl_one ended", "zl_last began", "zl_last ended", "discord closed"]
+            check(events == wanted, f"{how} during a close leaves its order alone ({events})")
+            check(
+                waited and order.count("pool.close") == 1,
+                f"{how} during a close waits for it, and the pool closes once ({waited}, {order})",
+            )
+
+
 async def session_fails():
     """The HTTP session failing to close doesn't leave the database's last write running on its own."""
     bot = main.MyBot()
@@ -1142,6 +1186,7 @@ async def run():
     await closing_races()
     await second_cancel()
     await side_by_side()
+    await closes_overlap()
     await session_fails()
     await stuck_commit()
     await slow_join_log()
