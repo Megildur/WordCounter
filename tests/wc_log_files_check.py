@@ -1,17 +1,22 @@
-"""Checks where WordCounter's log files are kept and what can be written to them, without Discord or a database.
+"""Checks where WordCounter's log files are kept, for how long, and what can be written to them, without Discord or a database.
 
 - A log file is kept beside main.py, whatever folder the bot was started from, and is made with its first line, not when `main` is imported.
 - Text that UTF-8 can't hold (half of an emoji, as a cut-off name can end in) is logged with a replacement, in the file and on the console, instead of losing the line.
+- A log file is deleted 90 days after its last line, as the Privacy Policy says, however few files there are, and no other file is.
 
 Run from the WordCounter repo root:
     python tests/wc_log_files_check.py
 """
 
 import json
+import logging
+import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -42,8 +47,38 @@ def check(ok, message):
     failed += not ok
 
 
+def dated(folder, name, days_ago):
+    """A file last written to `days_ago` days ago."""
+    path = Path(folder, name)
+    path.write_text("an old line\n", encoding="utf-8")
+    written = time.time() - days_ago * 86_400
+    os.utime(path, (written, written))
+    return path
+
+
+def deleted_by_age():
+    with tempfile.TemporaryDirectory() as root, mock.patch.object(config, "ROOT", Path(root)):
+        # Few files, because the bot was off for a while: a limit on how many there are would keep every one of them.
+        old, recent = dated(root, "discord.log.2026-01-05", 91), dated(root, "discord.log.2026-01-07", 89)
+        others = [
+            dated(root, name, 200) for name in ("discord.log.zip", "discord.log.2026-01-01.bak", "other.log.2026-01-01")
+        ]
+        handler = config.daily_log_handler("discord.log")
+        try:
+            check(not old.exists(), "a log file from more than 90 days ago is deleted at the start, even a single one")
+            check(recent.exists(), "one from 89 days ago is kept")
+            check(all(path.exists() for path in others), "and so is every file that isn't one of its own")
+            aged = dated(root, "discord.log.2026-01-06", 91)
+            handler.emit(logging.LogRecord("check", logging.INFO, "", 0, "today's line", None, None))
+            handler.doRollover()
+            check(not aged.exists() and recent.exists(), "they are deleted at midnight too, while the bot runs")
+        finally:
+            handler.close()
+
+
 def main():
     check(getattr(config, "ROOT", None) == REPO, "the log files' folder is the one main.py is in")
+    deleted_by_age()
     with tempfile.TemporaryDirectory() as scratch:
         root, elsewhere = Path(scratch, "root"), Path(scratch, "elsewhere")
         root.mkdir()

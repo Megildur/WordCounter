@@ -1,10 +1,13 @@
 """Settings read from the environment (a .env file is loaded on import) and the constants shared by the bot and the website."""
 
 from __future__ import annotations
+import contextlib
 import hashlib
 import logging
 import math
 import os
+import re
+import time
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from dotenv import load_dotenv
@@ -101,19 +104,37 @@ SOURCE_URL = "https://github.com/Megildur/WordCounter"
 BOTZILLA_URL = "https://bot-zilla.app"
 DEVELOPER_ID = 1535886540847325305
 DEVELOPER_INVITE_URL = _env("DEVELOPER_INVITE_URL", "https://discord.gg/2X4fUapJ")
+# The Privacy Policy (section 03) promises log files are deleted after this many days.
 LOG_RETENTION_DAYS = 90
 
 
+class RetentionFileHandler(TimedRotatingFileHandler):
+    """Starts a new log file at midnight and deletes the old ones by age, at each start and each midnight. TimedRotatingFileHandler's backupCount counts files, not days, so while the bot is off for a week it would keep logs longer than the Privacy Policy allows. Botzilla's LogRetention.py has the same handler."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path, when="midnight", backupCount=0, encoding="utf-8", errors="replace", delay=True)
+        self.prune()
+
+    def doRollover(self) -> None:
+        super().doRollover()
+        self.prune()
+
+    def prune(self) -> None:
+        """Deletes this log's dated files that were last written to more than LOG_RETENTION_DAYS days ago, and nothing else."""
+        cutoff = time.time() - LOG_RETENTION_DAYS * 86_400
+        log_file = Path(self.baseFilename)
+        dated = re.compile(re.escape(log_file.name) + r"\.\d{4}-\d{2}-\d{2}", re.ASCII)
+        # A file or folder that can't be read or deleted now doesn't stop the bot; the next midnight tries again.
+        with contextlib.suppress(OSError):
+            for path in list(log_file.parent.iterdir()):
+                with contextlib.suppress(OSError):
+                    if dated.fullmatch(path.name) and path.stat().st_mtime < cutoff:
+                        path.unlink()
+
+
 def daily_log_handler(filename: str) -> logging.Handler:
-    """A log file that rotates at midnight and keeps LOG_RETENTION_DAYS files in total (today's plus the rotated ones). A name without a folder is kept beside main.py, not in the folder the bot was started from, so every start writes to and rotates the same files. The file is made with its first line, and a character UTF-8 can't hold (half of an emoji) becomes a question mark instead of losing the line."""
-    return TimedRotatingFileHandler(
-        ROOT / filename,
-        when="midnight",
-        backupCount=LOG_RETENTION_DAYS - 1,
-        encoding="utf-8",
-        errors="replace",
-        delay=True,
-    )
+    """A log file that starts anew at midnight and is deleted once it is LOG_RETENTION_DAYS days old. A name without a folder is kept beside main.py, not in the folder the bot was started from, so every start writes to and deletes the same files. The file is made with its first line, and a character UTF-8 can't hold (half of an emoji) becomes a question mark instead of losing the line."""
+    return RetentionFileHandler(ROOT / filename)
 
 
 def invite_url(client_id: int | None = None) -> str:
