@@ -1,4 +1,4 @@
-"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is between its count and its delete, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Callers that arrive while the database is being set up wait for its tables, and a close under way opens nothing and closes everything even when it is cancelled. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
+"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is between its count and its delete, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Callers that arrive while the database is being set up wait for its tables, and a close under way opens nothing and closes everything even when it is cancelled. Who has seen the update note isn't kept in memory when the note was hidden while that was read. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_pool_concurrency_check.py
@@ -479,10 +479,43 @@ async def connecting_while_closing():
     )
 
 
+async def notice_hidden_while_read():
+    """The update note is hidden while a read of who has seen it is on the wire: the read's answer is about rows that are gone, so memory must not keep it."""
+    wire = Wire(2)
+    db = database(wire)
+    held = wire.gate("SELECT 1 FROM update_notice_seen")
+    reading = asyncio.create_task(db.update_notice_seen(77, 88))
+    await asyncio.wait_for(wire.arrived["SELECT 1 FROM update_notice_seen"].wait(), 2)
+    await asyncio.wait_for(db.dismiss_update_notice(77), 2)
+    held.set()
+    seen = await asyncio.wait_for(reading, 2)
+    check(
+        seen and (77, 88) not in db._notice_seen,
+        "a member read as having seen the update note while it was being hidden isn't kept in memory",
+    )
+    del wire.gates["SELECT 1 FROM update_notice_seen"]
+    check(
+        await db.update_notice_seen(77, 88) and (77, 88) in db._notice_seen,
+        "the next read, with nothing hidden meanwhile, is kept",
+    )
+
+    with mock.patch.object(D, "MAX_NOTICE_SEEN", 2):
+        db._notice_seen.clear()
+        for user in (1, 2):
+            db._remember_notice_seen((5, user))
+        await db.update_notice_seen(5, 1)
+        db._remember_notice_seen((5, 3))
+    check(
+        list(db._notice_seen) == [(5, 1), (5, 3)],
+        f"a full memory of who has seen the note lets go of the pair unused for longest ({list(db._notice_seen)})",
+    )
+
+
 async def main():
     with mock.patch.object(keep_warm, "PING_TIMEOUT_SECONDS", 1.0):
         await connecting()
         await connecting_while_closing()
+        await notice_hidden_while_read()
         await reads_side_by_side()
         await sessions_are_per_task()
         same_ok, other_ran = await fines_and_pay(mutate=False)

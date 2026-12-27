@@ -694,6 +694,8 @@ class WordCounterDatabase(
         self._web_servers: dict[int, tuple[float, list[dict[str, Any]], asyncio.TimerHandle | None]] = {}
         # (server, member) pairs known to have seen the update note, so each command doesn't ask the database again (MAX_NOTICE_SEEN at most).
         self._notice_seen: OrderedDict[tuple[int, int], None] = OrderedDict()
+        # How many times `forget_update_notice_seen` ran, so an answer read before one of them isn't kept after it.
+        self._notice_epoch = 0
 
     @property
     def db(self) -> Session | None:
@@ -960,20 +962,23 @@ class WordCounterDatabase(
         self.forget_update_notice_seen(guild_id)
 
     async def update_notice_seen(self, guild_id: int, user_id: int) -> bool:
-        """Whether the member has seen the update note in the server. A yes is kept in memory; a no is read again next time."""
+        """Whether the member has seen the update note in the server. A yes is kept in memory, unless the note was hidden or data deleted while it was read; a no is read again next time."""
         key = (guild_id, user_id)
         if key in self._notice_seen:
+            self._notice_seen.move_to_end(key)
             return True
+        epoch = self._notice_epoch
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute("SELECT 1 FROM update_notice_seen WHERE guild_id = ? AND user_id = ?", key)
             seen = await cursor.fetchone() is not None
-        if seen:
+        if seen and epoch == self._notice_epoch:
             self._remember_notice_seen(key)
         return seen
 
     async def mark_update_notice_seen(self, guild_id: int, user_id: int) -> None:
-        """Saves that the member has seen the update note in the server, only while the note's row is there: both run under the server's lock, which hiding the note takes too, so a note hidden meanwhile leaves no row behind. The row is read first rather than inserted from, because the session treats any write that names guild_settings as a change to every server's cached rules."""
+        """Saves that the member has seen the update note in the server, only while the note's row is there: both run under the server's lock, which hiding the note takes too, so a note hidden meanwhile leaves no row behind. The note's row is read by itself rather than inside the INSERT, because the session takes any write that names guild_settings for a change to the server's rules and forgets the ones it keeps."""
+        epoch = self._notice_epoch
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
             cursor = await self.db.execute(
@@ -986,7 +991,8 @@ class WordCounterDatabase(
                 (guild_id, user_id, time.time()),
             )
             await self.db.commit()
-        self._remember_notice_seen((guild_id, user_id))
+        if epoch == self._notice_epoch:
+            self._remember_notice_seen((guild_id, user_id))
 
     def _remember_notice_seen(self, key: tuple[int, int]) -> None:
         self._notice_seen[key] = None
@@ -995,7 +1001,8 @@ class WordCounterDatabase(
             self._notice_seen.popitem(last=False)
 
     def forget_update_notice_seen(self, target_id: int) -> None:
-        """Drops what memory holds about who has seen the update note, for a server's ID or a user's (an ID is never both)."""
+        """Drops what memory holds about who has seen the update note, for a server's ID or a user's (an ID is never both). Answers still being read are not kept either."""
+        self._notice_epoch += 1
         for key in [key for key in self._notice_seen if target_id in key]:
             del self._notice_seen[key]
 
