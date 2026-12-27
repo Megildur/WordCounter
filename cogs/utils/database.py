@@ -444,7 +444,7 @@ ACTIVITY_KEY_NAMES: dict[str, tuple[str, ...]] = {
 }
 # The most changes that may wait in memory. Reaching it merges each row's additions (ActivityBuffer.make_room); past it new ones are dropped, so a database that stays down can't use up the bot's memory.
 ACTIVITY_LIMIT = 50_000
-# While the database can't be reached, the waiting counts are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
+# When the waiting counts can't be written, they are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
 ACTIVITY_RETRY_SECONDS = 5.0
 ACTIVITY_RETRY_MAX_SECONDS = 60.0
 # The longest a cancelled flush waits for the commit it had already sent (one round trip, about 90 ms), after which its connection is closed. Only a cancel reaches it: shutdown, or a write that ran out of its time.
@@ -1430,12 +1430,14 @@ class WordCounterDatabase(
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
 
     async def _flush_regularly(self) -> None:
-        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again. While the database can't be reached, the counts stay in memory and the next try waits longer each time (ACTIVITY_RETRY_SECONDS up to ACTIVITY_RETRY_MAX_SECONDS), counted on the database's outage tracker instead of logged; the first write that works saves them all."""
+        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again. When a write fails, the counts stay in memory and the next try waits longer each time (ACTIVITY_RETRY_SECONDS up to ACTIVITY_RETRY_MAX_SECONDS): a database that can't be reached is counted on its outage tracker, and any other refusal is logged once every ACTIVITY_LOG_SECONDS at most. The first write that works saves them all. While the start is still setting the database up (`waiting_at_start`) nothing is tried, so a count the website made meanwhile isn't taken for an outage."""
         backoff = resilience.Backoff(ACTIVITY_RETRY_SECONDS, 2.0, ACTIVITY_RETRY_MAX_SECONDS)
         wait = config.ACTIVITY_FLUSH_SECONDS
         try:
             while self._activity:
                 await asyncio.sleep(wait)
+                if self.waiting_at_start:
+                    continue
                 try:
                     await self.flush_activity()
                     wait = config.ACTIVITY_FLUSH_SECONDS
@@ -1443,11 +1445,11 @@ class WordCounterDatabase(
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:
+                    # The changes are kept, and the next round tries again.
+                    wait = backoff.next_delay()
                     if resilience.is_transient_error(error):
                         resilience.tracker("database").record_failure(error, "saving the waiting counts")
-                        wait = backoff.next_delay()
                         continue
-                    # The changes are kept, and the next round tries again.
                     now = time.monotonic()
                     if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:
                         self._activity_logged = now

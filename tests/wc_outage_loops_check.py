@@ -1,6 +1,6 @@
 """Checks what keeps WordCounter's background work going through an outage, quietly.
 
-Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that the server answered and that worked to its end ends a database outage; one that sent nothing or lost its connection doesn't. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. The activity buffer merges each row's neighbouring additions when it is full, which writes exactly the same counts (also with subtractions and the floor of zero, over random sequences), so new counts are kept instead of dropped; it drops only when the rows alone fill it, and doesn't walk the buffer again at every message then.
+Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that the server answered and that worked to its end ends a database outage; one that sent nothing or lost its connection doesn't. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. It waits longer the same way when the database refuses the write, and tries nothing while the start hasn't set the database up. The activity buffer merges each row's neighbouring additions when it is full, which writes exactly the same counts (also with subtractions and the floor of zero, over random sequences), so new counts are kept instead of dropped; it drops only when the rows alone fill it, and doesn't walk the buffer again at every message then.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_loops_check.py
@@ -229,6 +229,81 @@ async def flusher_backoff():
     check(not db._activity, "the counts it kept are written by the first write that works")
 
 
+async def flusher_refused():
+    """A write the database refuses for a reason no outage explains (a deadlock, say) is tried again after a growing wait too, and logged once a minute at most."""
+    resilience._trackers.clear()
+    db = D.WordCounterDatabase(bot=None)
+    db._activity.add(("counters", (1, 2, 3)), 5)
+    waits, tries = [], []
+
+    async def flush_activity():
+        tries.append(len(tries))
+        if len(tries) <= 6:
+            raise mysql_errors.OperationalError(1213, "Deadlock found when trying to get lock")
+        if len(tries) == 8:
+            db._activity.take()
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    steps = iter([5.0, 10.0, 20.0, 40.0, 60.0, 60.0])
+    logged = Collect()
+    D.log.addHandler(logged)
+    try:
+        with (
+            mock.patch.object(db, "flush_activity", flush_activity),
+            mock.patch.object(D.asyncio, "sleep", sleep),
+            mock.patch.object(D.resilience.Backoff, "next_delay", lambda self: next(steps)),
+        ):
+            await db._flush_regularly()
+    finally:
+        D.log.removeHandler(logged)
+    normal = config.ACTIVITY_FLUSH_SECONDS
+    check(
+        waits == [normal, 5.0, 10.0, 20.0, 40.0, 60.0, 60.0, normal],
+        f"a write refused over and over is tried again after a growing wait, up to a minute, then at the normal pace ({waits})",
+    )
+    warned = [record for record in logged.records if record.levelno >= logging.WARNING]
+    check(
+        len(warned) == 1 and not resilience.offline(),
+        f"it is logged once and isn't taken for an outage ({len(warned)} lines, {resilience.offline()})",
+    )
+
+
+async def flusher_at_start():
+    """The website answers before the database is set up, so counts can wait before anything can be written: that is no outage, and they are written once the start is over."""
+    resilience._trackers.clear()
+    db = D.WordCounterDatabase(bot=None)
+    db.waiting_at_start = True
+    db._activity.add(("counters", (1, 2, 3)), 5)
+    slept, written = [], []
+
+    async def flush_held():
+        written.append(len(slept))
+        db._activity.take()
+
+    async def connected():
+        if db.waiting_at_start:
+            raise resilience.DatabaseUnavailable("the database isn't ready yet")
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 4:
+            db.waiting_at_start = False
+
+    with (
+        mock.patch.object(db, "ensure_connected", connected),
+        mock.patch.object(db, "_flush_held", flush_held),
+        mock.patch.object(D.asyncio, "sleep", sleep),
+    ):
+        await db._flush_regularly()
+    normal = config.ACTIVITY_FLUSH_SECONDS
+    check(
+        not resilience.offline() and slept == [normal] * 4 and written == [4],
+        f"counts that wait for the start are no outage, and are written as soon as it is over ({resilience.offline()}, {slept}, written after {written})",
+    )
+
+
 async def flusher_without_a_connection():
     """The host refuses the pool another connection (1203, the user has all it is allowed): the counts wait, and the refusal is counted on the outage like any other."""
     resilience._trackers.clear()
@@ -380,6 +455,8 @@ async def main():
     await keep_warm_recovery()
     await block_success_recovers()
     await flusher_backoff()
+    await flusher_refused()
+    await flusher_at_start()
     await flusher_without_a_connection()
     compaction()
     await queue_keeps_counts_when_full()
