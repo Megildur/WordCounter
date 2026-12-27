@@ -383,13 +383,15 @@ def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
 
 
 def welcome_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Returns where to post the welcome: the system channel, otherwise the first text channel by position, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None."""
+    """Returns where to post the welcome: the system channel, otherwise the first text channel by position, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None. A channel Discord hides from the bot is passed over, because an administrator's cached permissions there say yes to everything."""
     me = guild.me
     if me is None:
         return None
     candidates = [guild.system_channel] + sorted(guild.text_channels, key=lambda c: (c.position, c.id))
     for channel in candidates:
-        if channel is not None and all(getattr(channel.permissions_for(me), name) for name in WELCOME_NEEDS):
+        if channel is None or discord_shims.is_obfuscated_channel(channel):
+            continue
+        if all(getattr(channel.permissions_for(me), name) for name in WELCOME_NEEDS):
             return channel
     return None
 

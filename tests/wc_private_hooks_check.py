@@ -27,6 +27,7 @@ from asyncmy.pool import Pool  # noqa: E402
 from discord import app_commands  # noqa: E402
 from discord.ext import commands, tasks  # noqa: E402
 
+from cogs import help as help_cog  # noqa: E402
 from cogs import stats_panel  # noqa: E402
 from cogs.utils import blacklist, discord_shims, expired, startup  # noqa: E402
 
@@ -201,6 +202,18 @@ def unseen_channels():
     except discord.ClientException as error:
         missing = repr(error)
     check(missing == everything, f"a thread whose channel isn't in memory lacks everything too ({missing})")
+
+
+def join_welcome():
+    """Where the join welcome goes when Discord hides channels from the bot, which the cache may still call an administrator."""
+    system, first, second = (channel_payload("text", number) for number in (70, 71, 72))
+    hidden = [channel_payload("text", number, hidden=True) for number in (70, 71)]
+    places = []
+    for channels in ([system, first, second], [*hidden, second], hidden):
+        guild = server(channels)[2]
+        guild._system_channel_id = 70
+        places.append(getattr(help_cog.welcome_channel(guild), "id", None))
+    check(places == [70, 72, None], f"the welcome passes over a channel Discord hides from the bot ({places})")
 
 
 class Forever(discord.ui.DynamicItem[discord.ui.Button], template=r"forever:(?P<n>[0-9]+)"):
@@ -1121,6 +1134,7 @@ def every_shim_is_labelled():
 def main():
     obfuscated_channels()
     unseen_channels()
+    join_welcome()
     order_of_gates()
     presses_that_go_wrong()
     asyncio.run(a_held_press())
