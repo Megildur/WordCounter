@@ -82,10 +82,12 @@ JAR_SCHEMA = tuple(
         PRIMARY KEY (guild_id, started))""",
         """CREATE TABLE IF NOT EXISTS swears_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, channel_id, user_id))""",
+        PRIMARY KEY (guild_id, channel_id, user_id),
+        INDEX idx_swears_channels_user (guild_id, user_id))""",
         """CREATE TABLE IF NOT EXISTS swears_users (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_swears_users_rank (guild_id, count))""",
     )
 )
 

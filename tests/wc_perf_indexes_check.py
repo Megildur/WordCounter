@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import sys
 import types
 
@@ -13,6 +14,9 @@ from cogs.utils import swear_store as S
 from cogs.utils.sql_batch import Outcome
 
 FAILS = []
+
+# The columns of each PRIMARY KEY (...) and INDEX name (...) in a CREATE TABLE.
+KEY_COLUMNS = re.compile(r"(?:PRIMARY KEY|INDEX \w+) \(([^)]+)\)")
 
 
 def check(cond, msg):
@@ -87,7 +91,7 @@ async def test_indexes() -> None:
     for tbl, col, _ in D.ADDED_COLUMNS:
         col_rows.append((tbl, col))
 
-    # 1. Pre-existing tables missing all 7 indexes -> 1 run_many metadata read + 7 ADD INDEX alters.
+    # 1. Pre-existing tables missing every added index -> 1 run_many metadata read + an ADD INDEX for each.
     db = D.WordCounterDatabase(types.SimpleNamespace())
     session = FakeSession(col_rows, idx_rows=[("counters", "PRIMARY")])
     db.db_session = FakeLock(session, db)
@@ -97,9 +101,9 @@ async def test_indexes() -> None:
         session.run_many_calls == 1,
         f"create_tables reads COLUMNS + STATISTICS in 1 run_many RT ({session.run_many_calls})",
     )
-    check(len(alters) == 7, f"create_tables adds all 7 missing indexes on pre-existing tables ({len(alters)})")
+    check(len(alters) == 20, f"create_tables adds all 20 missing indexes on pre-existing tables ({len(alters)})")
 
-    # 2. All 7 indexes already present -> 0 DDL alters.
+    # 2. Every added index already present -> 0 DDL alters.
     idx_rows = [(tbl, idx) for tbl, idx, _ in D.ADDED_INDEXES]
     session2 = FakeSession(col_rows, idx_rows=idx_rows)
     db.db_session = FakeLock(session2, db)
@@ -194,12 +198,42 @@ async def test_indexes() -> None:
         got = await db.initialize_database()
         check(calls == want_calls and got == want, f"initialize_database with {result}: {calls} -> {got}")
 
-    # 7. Every ADDED_INDEXES entry is also declared in SCHEMA or JAR_SCHEMA.
-    ddl_blob = "\n".join((*D.SCHEMA, *S.JAR_SCHEMA))
+    # 7. Every ADDED_INDEXES entry is also declared in its own table's CREATE TABLE.
+    created = {
+        D.CREATED_TABLE.match(statement).group(1): statement
+        for statement in (*D.SCHEMA, *S.JAR_SCHEMA)
+        if D.CREATED_TABLE.match(statement)
+    }
     for table, index_name, cols_sql in D.ADDED_INDEXES:
         check(
-            index_name in ddl_blob and cols_sql in ddl_blob,
+            f"INDEX {index_name} ({cols_sql})" in created[table],
             f"CREATE TABLE schema defines {table}.{index_name} ({cols_sql})",
+        )
+
+    # 8. What the pruning, the leaderboards, a keyword's totals and the resets filter and sort by starts a key of its table, so none of them reads a whole table or a whole server.
+    keys = {
+        table: [tuple(part.strip() for part in found.split(",")) for found in KEY_COLUMNS.findall(statement)]
+        for table, statement in created.items()
+    }
+    for table, wanted in (
+        ("daily_counts", ("day",)),
+        ("daily_keywords", ("day",)),
+        ("keyword_user", ("guild_id", "keyword", "count")),
+        ("server", ("guild_id", "count")),
+        ("message_user", ("guild_id", "messages")),
+        ("attachments_users", ("guild_id", "count")),
+        ("emojis_users", ("guild_id", "count")),
+        ("swears_users", ("guild_id", "count")),
+        ("voice_users", ("guild_id", "seconds")),
+        ("voice_monthly", ("guild_id", "channel_id")),
+        ("attachments_channels", ("guild_id", "user_id")),
+        ("emojis_channels", ("guild_id", "user_id")),
+        ("swears_channels", ("guild_id", "user_id")),
+        ("keyword_channel", ("guild_id", "user_id")),
+    ):
+        check(
+            any(key[: len(wanted)] == wanted for key in keys[table]),
+            f"{table} has a key that starts with ({', '.join(wanted)})",
         )
 
 

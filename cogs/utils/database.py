@@ -178,7 +178,8 @@ SCHEMA = tuple(
         PRIMARY KEY (guild_id, channel_id))""",
         """CREATE TABLE IF NOT EXISTS server (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_server_rank (guild_id, count))""",
         # `ignore` is a reserved word in MySQL, so it is always written with backticks.
         """CREATE TABLE IF NOT EXISTS `ignore` (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
@@ -221,32 +222,39 @@ SCHEMA = tuple(
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, day INT NOT NULL,
         metric VARCHAR(16) NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, day, metric),
-        INDEX idx_daily_counts_day (guild_id, day))""",
+        INDEX idx_daily_counts_day (guild_id, day),
+        INDEX idx_daily_counts_prune (day, metric, guild_id))""",
         """CREATE TABLE IF NOT EXISTS daily_keywords (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL,
         day INT NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, keyword, day),
-        INDEX idx_daily_keywords_day (guild_id, day))""",
+        INDEX idx_daily_keywords_day (guild_id, day),
+        INDEX idx_daily_keywords_prune (day))""",
         """CREATE TABLE IF NOT EXISTS keyword_channel (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, user_id BIGINT NOT NULL,
         count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, channel_id, keyword, user_id))""",
+        PRIMARY KEY (guild_id, channel_id, keyword, user_id),
+        INDEX idx_keyword_channel_user (guild_id, user_id))""",
         """CREATE TABLE IF NOT EXISTS keyword_user (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id, keyword))""",
+        PRIMARY KEY (guild_id, user_id, keyword),
+        INDEX idx_keyword_user_kw (guild_id, keyword, count))""",
         """CREATE TABLE IF NOT EXISTS attachments_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, channel_id, user_id))""",
+        PRIMARY KEY (guild_id, channel_id, user_id),
+        INDEX idx_attachments_channels_user (guild_id, user_id))""",
         """CREATE TABLE IF NOT EXISTS attachments_users (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_attachments_users_rank (guild_id, count))""",
         """CREATE TABLE IF NOT EXISTS message_channels (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, messages BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id),
         INDEX idx_message_channels_channel (guild_id, channel_id, messages))""",
         """CREATE TABLE IF NOT EXISTS message_user (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, messages BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_message_user_rank (guild_id, messages))""",
         # analyzed_at is the snowflake of the moment the analysis finished for the member (NULL for rows saved before it was kept), so a later edit or delete can tell whether the analysis ran after a reset wiped their counts.
         """CREATE TABLE IF NOT EXISTS analyzed_users (
         user_id BIGINT NOT NULL, guild_id BIGINT NOT NULL, analyzed_at BIGINT NULL,
@@ -254,10 +262,12 @@ SCHEMA = tuple(
         INDEX idx_analyzed_users_guild (guild_id, user_id))""",
         """CREATE TABLE IF NOT EXISTS emojis_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, channel_id, user_id))""",
+        PRIMARY KEY (guild_id, channel_id, user_id),
+        INDEX idx_emojis_channels_user (guild_id, user_id))""",
         """CREATE TABLE IF NOT EXISTS emojis_users (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_emojis_users_rank (guild_id, count))""",
         """CREATE TABLE IF NOT EXISTS monthly_user_stats (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
         year INT NOT NULL, month INT NOT NULL,
@@ -308,7 +318,8 @@ SCHEMA = tuple(
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
         year INT NOT NULL, month INT NOT NULL, seconds BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, year, month),
-        INDEX idx_voice_monthly_month (guild_id, year, month))""",
+        INDEX idx_voice_monthly_month (guild_id, year, month),
+        INDEX idx_voice_monthly_channel (guild_id, channel_id))""",
         *ANALYTICS_SCHEMA,
     )
 )
@@ -504,6 +515,21 @@ ADDED_INDEXES = (
     ("jar_fines", "idx_jar_fines_at", "fined_at"),
     ("jar_fines", "idx_jar_fines_member", "guild_id, user_id, fined_at"),
     ("monthly_user_keywords", "idx_monthly_kw_channel", "guild_id, channel_id"),
+    # `prune_daily` deletes old days of every server at once, holding the flush lock.
+    ("daily_counts", "idx_daily_counts_prune", "day, metric, guild_id"),
+    ("daily_keywords", "idx_daily_keywords_prune", "day"),
+    ("keyword_user", "idx_keyword_user_kw", "guild_id, keyword, count"),
+    ("server", "idx_server_rank", "guild_id, count"),
+    ("message_user", "idx_message_user_rank", "guild_id, messages"),
+    ("attachments_users", "idx_attachments_users_rank", "guild_id, count"),
+    ("emojis_users", "idx_emojis_users_rank", "guild_id, count"),
+    ("swears_users", "idx_swears_users_rank", "guild_id, count"),
+    ("voice_monthly", "idx_voice_monthly_channel", "guild_id, channel_id"),
+    # A member's reset or deletion looks for their rows in every channel.
+    ("keyword_channel", "idx_keyword_channel_user", "guild_id, user_id"),
+    ("attachments_channels", "idx_attachments_channels_user", "guild_id, user_id"),
+    ("emojis_channels", "idx_emojis_channels_user", "guild_id, user_id"),
+    ("swears_channels", "idx_swears_channels_user", "guild_id, user_id"),
 )
 
 
