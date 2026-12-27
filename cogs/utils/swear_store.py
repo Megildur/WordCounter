@@ -517,7 +517,6 @@ class SwearJarQueries:
         await self._write(
             [
                 (
-                    # The fined flag is a placeholder too: executemany (sql_batch.many_rows, folding as asyncmy's does) sends one multi-row statement only when every item of the VALUES list is a placeholder, and with a literal 0 it would run one statement per row while holding the flush lock.
                     """INSERT INTO jar_days (guild_id, user_id, day, messages, fined) VALUES (?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE messages = messages + VALUES(messages)""",
                     # Not turned into a list here: `_write` reads it just before it queues for `_flush_lock`, with no await in between, so the caller can leave rows out up to that moment and a reset or deletion queued later (they hold the flush lock too) runs after this write.

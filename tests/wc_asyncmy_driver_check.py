@@ -6,6 +6,7 @@ Run from the WordCounter root:
 
 import ast
 import asyncio
+import datetime
 import decimal
 import logging
 import os
@@ -651,6 +652,61 @@ async def cancelled_cleanup():
             )
 
 
+async def row_batches():
+    """Statements of many rows: none is bigger than MAX_BYTES once the driver has escaped it, a VALUES group may hold a literal beside its placeholders, and the count of a statement run in parts is the count of all of them."""
+    conn = W.make_connection()
+    cursor = conn.cursor()
+    insert = "INSERT INTO t (a, b) VALUES (%s, %s) ON DUPLICATE KEY UPDATE b = VALUES(b)"
+    day = datetime.datetime(2026, 12, 26, 23, 59, 59, 999999)
+    values = {
+        "emoji": "😀" * 200,
+        "double quotes": '"' * 400,
+        "backslashes": "\\" * 400,
+        "null characters": "\0" * 400,
+        "bytes": b"\xff" * 400,
+        "nothing": None,
+        "a long number": -(2**63),
+        "a float": -1.2345678901234567e-300,
+        "a decimal": decimal.Decimal("-12345678901234567890.1234567890"),
+        "a date and time": day,
+        "true": True,
+    }
+    for name, value in values.items():
+        rows = [(number, value) for number in range(300)]
+        with mock.patch.object(sql_batch, "MAX_BYTES", 5_000):
+            statements = sql_batch.many_rows(insert, rows)
+        sizes = [len(cursor.mogrify(sql, args).encode("utf-8")) for sql, args in statements]
+        sent = [args[at : at + 2] for _, args in statements for at in range(0, len(args), 2)]
+        check(
+            max(sizes) <= 5_000 and sent == rows,
+            f"300 rows of {name}: {len(statements)} statements, the biggest {max(sizes)} bytes of 5,000, every row in order",
+        )
+
+    periods = "INSERT IGNORE INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL)"
+    statements = sql_batch.many_rows(periods, [(number, 5) for number in range(100)], mark="?")
+    check(
+        len(statements) == 1 and statements[0][0].count("(?, ?, NULL)") == 100 and len(statements[0][1]) == 200,
+        f"100 rows with a literal NULL among the placeholders are one statement ({len(statements)})",
+    )
+    for group in ("(0, ?)", "(?, -1.5, ?)", "( NULL , ? )"):
+        marks = group.count("?")
+        statements = sql_batch.many_rows(f"INSERT INTO t VALUES {group}", [(1,) * marks, (2,) * marks], mark="?")
+        check(
+            [sql for sql, _ in statements] == [f"INSERT INTO t VALUES {group}, {group}"],
+            f"a group of {group} is repeated as it is written ({statements})",
+        )
+    for sql in ("INSERT INTO t VALUES (NOW(), ?)", "INSERT INTO t VALUES (1, 2)", "DELETE FROM t WHERE a = ?"):
+        rows = [(1,), (2,)] if "?" in sql else [(), ()]
+        check(len(sql_batch.many_rows(sql, rows, mark="?")) == 2, f"{sql} stays one statement a row")
+
+    conn = W.make_connection(lambda sql: 1)
+    lock, _, _ = lock_for(conn)
+    async with lock as db:
+        gone = await db.executemany("DELETE FROM t WHERE id = ?", [(1,), (2,), (3,)])
+        one = await db.execute("DELETE FROM t WHERE id = 4")
+    check(gone.rowcount == 3 and one.rowcount == 1, f"three deletes of one row each count 3 rows ({gone.rowcount})")
+
+
 def no_old_driver():
     root = Path(os.getcwd())
     found = []
@@ -693,6 +749,7 @@ async def main():
     await refused_statements()
     await refused_counts()
     await cancelled_cleanup()
+    await row_batches()
     no_old_driver()
     print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     sys.exit(1 if FAILS else 0)

@@ -72,13 +72,15 @@ def _row(row: Sequence[Any] | None) -> tuple[Any, ...] | None:
 
 
 class Cursor:
-    def __init__(self, cursor: DriverCursor) -> None:
+    def __init__(self, cursor: DriverCursor, rowcount: int | None = None) -> None:
         self._cursor = cursor
+        # The rows of every statement together when the cursor ran several, because the driver's own count is one statement's.
+        self._rowcount = rowcount
 
     @property
     def rowcount(self) -> int:
         # Rows matched, not rows changed, because create_pool sets CLIENT.FOUND_ROWS. An UPDATE that writes the same values still counts.
-        return self._cursor.rowcount
+        return self._cursor.rowcount if self._rowcount is None else self._rowcount
 
     @property
     def description(self):
@@ -181,7 +183,7 @@ class Session:
     async def executemany(self, sql: str, rows: Iterable[Sequence[Any]]) -> Cursor | None:
         """Runs one statement for many rows and returns None when there are no rows.
 
-        An `INSERT ... VALUES (...)` becomes multi-row statements, as asyncmy's executemany makes it, and fills in only the VALUES list; a big one is cut into several so none passes the server's packet limit (sql_batch.MAX_BYTES). A `?` anywhere else, such as in `ON DUPLICATE KEY UPDATE`, gets no value, so bulk upserts write `VALUES(col)` there. Anything else is one statement a row. Several statements go through run_many, one round trip for each MAX_BYTES of them; the cursor returned is the last statement's.
+        An `INSERT ... VALUES (...)` of placeholders, NULL and plain numbers becomes multi-row statements, cut so none passes the server's packet limit (sql_batch.MAX_BYTES). One with a `?` after its VALUES list too, such as in `ON DUPLICATE KEY UPDATE`, is one statement a row, so bulk upserts write `VALUES(col)` there. Anything else is one statement a row as well. Several statements go through run_many, one round trip for each MAX_BYTES of them, and the cursor returned counts the rows of all of them.
         """
         rows = [tuple(row) for row in rows]
         if not rows:
@@ -197,12 +199,13 @@ class Session:
         batch = ([("START TRANSACTION", ())] if begin else []) + statements
         cursor = self.connection.cursor()
         try:
-            self.trips += (await sql_batch.run_many(cursor, batch)).queries
+            outcomes = await sql_batch.run_many(cursor, batch)
         except BaseException:
             await self._drop_cursor(cursor)
             raise
+        self.trips += outcomes.queries
         self._cursors.append(cursor)
-        return Cursor(cursor)
+        return Cursor(cursor, sum(outcome.rowcount for outcome in outcomes))
 
     async def run_many(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[sql_batch.Outcome]:
         """Runs `statements` (with `?` placeholders) in one round trip (more only past sql_batch.MAX_BYTES), opening the block's transaction in it if one of them needs it, and returns each one's outcome with Decimal values normalized."""

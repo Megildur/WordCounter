@@ -19,7 +19,7 @@ from cogs.utils import resilience
 
 Statement = tuple[str, Sequence[Any]]
 
-# A quarter of the host's 16 MB max_allowed_packet, so a row's estimated size (its repr) can be far off and still fit.
+# A quarter of the host's 16 MB max_allowed_packet, which leaves room for one row that is bigger than this by itself.
 MAX_BYTES = 4_000_000
 
 # The numbers MySQL's own client library uses: the connection failed, was lost (2006, 2013) or is out of step (2014). The server's refusals of a statement are below and above them.
@@ -79,11 +79,11 @@ def close_connection(cursor: Any) -> None:
 
 
 def _one_row(mark: str) -> re.Pattern[str]:
-    """An INSERT or REPLACE whose one VALUES group is all `mark` placeholders, with what comes after it (ON DUPLICATE KEY UPDATE): the shape asyncmy's executemany folds into one statement."""
-    m = re.escape(mark)
-    return re.compile(
-        r"^(\s*(?:INSERT|REPLACE)\b.+?\bVALUES\s*)(\(\s*%s(?:\s*,\s*%s)*\s*\))(.*)$" % (m, m), re.IGNORECASE | re.DOTALL
-    )
+    """An INSERT or REPLACE whose one VALUES group is `mark` placeholders, at least one, with NULL or plain numbers among them, and what comes after it (ON DUPLICATE KEY UPDATE). Such a group can be repeated for every row."""
+    place = re.escape(mark)
+    literal = r"(?:NULL|-?\d+(?:\.\d+)?)"
+    group = rf"\(\s*(?:{literal}\s*,\s*)*{place}(?:\s*,\s*(?:{place}|{literal}))*\s*\)"
+    return re.compile(rf"^(\s*(?:INSERT|REPLACE)\b.+?\bVALUES\s*)({group})(.*)$", re.IGNORECASE | re.DOTALL)
 
 
 _ONE_ROW = {"%s": _one_row("%s"), "?": _one_row("?")}
@@ -104,8 +104,19 @@ class Outcome:
     lastrowid: int
 
 
+def _most_bytes(value: Any) -> int:
+    """The most bytes `value` can take in a query. The driver puts text in quotes with at most one backslash for each character it escapes, and writes bytes as two hex digits each; the longest of the rest is a date with its time, or a Decimal of all its digits."""
+    if isinstance(value, str):
+        return len(value.encode("utf-8")) * 2 + 2
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) * 2 + 12
+    if isinstance(value, decimal.Decimal):
+        return len(str(value)) + 2
+    return 32
+
+
 def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> list[Statement]:
-    """The statements that write `rows` with `sql` (placeholders written as `mark`: MySQL's `%s`, or the `?` the rest of the code writes): multi-row statements of at most about MAX_BYTES each when `sql` is an INSERT of one VALUES group, as executemany sends it, or one statement a row otherwise."""
+    """The statements that write `rows` with `sql` (placeholders written as `mark`: MySQL's `%s`, or the `?` the rest of the code writes): multi-row statements of at most MAX_BYTES each when `sql` is an INSERT of one VALUES group (_one_row), or one statement a row otherwise. Only a row that is bigger by itself passes MAX_BYTES, in a statement of its own."""
     rows = [tuple(row) for row in rows]
     match = _ONE_ROW[mark].match(sql)
     if not rows or match is None or mark in match.group(3):
@@ -113,14 +124,15 @@ def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> list
     head, group, tail = match.groups()
     statements: list[Statement] = []
     chunk: list[tuple] = []
-    size = 0
+    around = len((head + tail).encode("utf-8"))
+    size = around
     for row in rows:
-        cost = len(repr(row)) + len(group)
+        cost = sum(map(_most_bytes, row)) + len(group) + 2
         if chunk and size + cost > MAX_BYTES:
             statements.append(
                 (head + ", ".join([group] * len(chunk)) + tail, tuple(value for one in chunk for value in one))
             )
-            chunk, size = [], 0
+            chunk, size = [], around
         chunk.append(row)
         size += cost
     statements.append((head + ", ".join([group] * len(chunk)) + tail, tuple(value for one in chunk for value in one)))
