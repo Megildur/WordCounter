@@ -1,6 +1,6 @@
 """Checks how WordCounter starts while the host has no internet or the database is down (main.py).
 
-The website loads before the database, so /health answers 503 during the wait, and the database then connects while the other extensions load; a failed load or a stop ends the connect too and waits for it. The database and the blacklist are tried again with a growing, capped wait for as long as the server can't be reached, as one warning and one line when it's over; a refused login, a missing database, a TLS setting the server doesn't meet and a bug end the start at once; the stop event (SIGTERM or SIGINT) ends the wait at once. From before the website loads until the tables are ready and the banned IDs are loaded, a website request fails at once instead of waiting, setting the database up a second time or being answered without the blacklist. setup_hook is safe to run again after a retried login: loaded extensions are skipped and the interaction parser is wrapped once. A gateway session that starts or resumes ends a Discord or network outage.
+The website loads before the other extensions, so /health answers 503 during the wait, and the database connects while they all load; a failed load or a stop ends the connect too and waits for it. The database and the blacklist are tried again with a growing, capped wait for as long as the server can't be reached, as one warning and one line when it's over; a refused login, a missing database, a TLS setting the server doesn't meet and a bug end the start at once; the stop event (SIGTERM or SIGINT) ends the wait at once. From before the website loads until the tables are ready and the banned IDs are loaded, a website request fails at once instead of waiting, setting the database up a second time or being answered without the blacklist. setup_hook is safe to run again after a retried login: loaded extensions are skipped and the interaction parser is wrapped once. A gateway session that starts or resumes ends a Discord or network outage.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_startup_outage_check.py
@@ -255,7 +255,7 @@ async def set_up_before_requests():
 
     async def load_extension(name):
         if name == "web":
-            # The website takes requests from here on, before the connect has begun.
+            # The website takes requests from here on, before the pool is open.
             seen["website up"] = (await request(db), len(pools))
         loaded[name] = object()
 
@@ -285,7 +285,7 @@ async def set_up_before_requests():
         seen["started"] = (await request(db), bot.blacklisted)
     check(
         seen.get("website up") == ("refused", 0),
-        f"a request that comes before the connect has begun is refused and opens no pool ({seen.get('website up')})",
+        f"a request that comes before the pool is open is refused and opens no pool ({seen.get('website up')})",
     )
     check(
         seen.get("between tries") == ("refused", True),
@@ -342,6 +342,10 @@ async def setup_order():
 
     async def load_extension(name):
         order.append(name)
+        if name == "web":
+            # The website reads its templates in a thread as it loads, which is when the database's connect goes on.
+            await asyncio.sleep(0)
+            order.append("web loaded")
         loaded[name] = object()
 
     async def connect():
@@ -363,9 +367,9 @@ async def setup_order():
     cogs_loaded = [i for i, name in enumerate(first) if name.startswith("cogs.") and name != "cogs.utils.timing"]
     check(
         first[0] == "web"
-        and "database-start" in first
-        and first.index("database-start") < cogs_loaded[-1] < first.index("database"),
-        f"the website loads first, then the database connects while the cogs load, and setup_hook waits for it ({first[:2]}, connect at {first.index('database-start')}, last cog at {cogs_loaded[-1]}, connected at {first.index('database')})",
+        and first.index("database-start") < first.index("web loaded")
+        and cogs_loaded[-1] < first.index("database"),
+        f"the website loads first, the database connects while it and the cogs load, and setup_hook waits for it ({first[:3]}, last cog at {cogs_loaded[-1]}, connected at {first.index('database')})",
     )
     check(
         first.count("web") == 1
@@ -384,14 +388,14 @@ async def setup_order():
     )
 
 
-async def failed_load_stops_connect():
+async def failed_load_stops_connect(broken):
     bot = main.MyBot()
     loaded = bot._BotBase__extensions
     state = {"cancelled": False, "ended": False}
 
     async def load_extension(name):
-        # A cog, which loads after the folder is listed in a thread, so the connect is under way by then.
-        if name == "cogs.voice":
+        if name == broken:
+            # The connect is under way by the time this fails.
             await asyncio.sleep(0)
             raise RuntimeError("a broken extension")
         loaded[name] = object()
@@ -422,7 +426,7 @@ async def failed_load_stops_connect():
         isinstance(raised, RuntimeError)
         and state == {"cancelled": True, "ended": True}
         and time.monotonic() - began < 1,
-        f"an extension that fails to load ends the start, and the database connect is cancelled and waited for ({type(raised).__name__}, {state})",
+        f"{broken} failing to load ends the start, and the database connect is cancelled and waited for ({type(raised).__name__}, {state})",
     )
 
 
@@ -449,7 +453,8 @@ async def run():
     await set_up_before_requests()
     await new_database()
     await setup_order()
-    await failed_load_stops_connect()
+    await failed_load_stops_connect("web")
+    await failed_load_stops_connect("cogs.voice")
     await recovery_events()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

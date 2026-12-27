@@ -1,6 +1,6 @@
 """Entry point: `python main.py` sets up logging, builds the bot and loads every extension.
 
-The website in `web/` is one of the extensions and serves from the same process; it loads first, so /health answers while the start waits. The database then connects while the other extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
+The website in `web/` is one of the extensions and serves from the same process; it loads first, so /health answers while the start waits. The database connects while the extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
 """
 
 import os
@@ -186,14 +186,14 @@ class MyBot(commands.Bot):
 
         # Set before the website can take a request, so none of them connects the database itself or reads it before its tables and the blacklist are ready (`ensure_connected`); `_connect_database` clears it.
         self.db.waiting_at_start = True
-        # The website first, so /health answers (503, "starting") during a start that waits for the database or Discord.
-        web_took = await self._load("web")
         # The database connects while the extensions load: none of them reads it while loading (a loop that does waits for ready, and tests/wc_shutdown_check.py checks the ones that don't), and Discord sends no event before setup_hook returns, which waits for both.
         connecting = asyncio.create_task(self._timed_connect())
         try:
             loading = time.monotonic()
+            # The website first, so /health answers (503, "starting") during a start that waits for the database or Discord.
+            await self._load("web")
             await self._load_extensions()
-            extensions_took = web_took + time.monotonic() - loading
+            extensions_took = time.monotonic() - loading
             database_took = await connecting
         except BaseException:
             # A failed load or a stop (SIGTERM) ends the connect as well, and waits for it so its pool isn't left half open.
