@@ -52,8 +52,8 @@ class KeywordAlerts:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    async def close(self, timeout: float = background.STOP_SECONDS) -> None:
-        """Cancels the alerts still running and waits up to `timeout` for them to end, so none reads the database after it closes."""
+    async def close(self, timeout: float | None = None) -> None:
+        """Cancels the alerts still running and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
         tasks = list(self.tasks)
         for task in tasks:
             task.cancel()

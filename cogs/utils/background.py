@@ -1,4 +1,4 @@
-"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `wait_ended` and `cancel_loop`.
+"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `wait_ended` and `cancel_loop`.
 
 `spread_loops(cog)`, which `MyBot.add_cog` calls for every cog, gives each of its `tasks.Loop`s its own moment to begin, up to LOOP_SPREAD_SECONDS after it is started. A cog whose loop has to run straight away names it: `loops_at_once = ("minute",)`.
 
@@ -8,13 +8,15 @@ A cog's `cog_unload` saves what it holds only after the loops and tasks it cance
         await background.cancel_loop(self.checkpoint)
         await self.save_what_is_held()
 
-That save is bounded too, so a database that stopped answering can't hold up the shutdown.
+That save is bounded too (`save_within`, or `hand_over` for counts the database already holds), so a database that stopped answering can't hold up the shutdown.
 """
 
 import asyncio
+import contextlib
+import contextvars
 import itertools
 import logging
-from collections.abc import Awaitable, Iterable
+from collections.abc import Coroutine, Iterable, Iterator
 from typing import Any
 
 from discord.ext import commands
@@ -26,6 +28,10 @@ log = logging.getLogger(__name__)
 STOP_SECONDS = 1.0
 # How long an unload waits for the counts it put with the database's waiting ones to be written (`hand_over`). Short, because a write cut off here puts its counts back with the waiting ones. Only a commit that has begun can't be taken back: it gets a moment more to end (database.COMMIT_WAIT_SECONDS), and one that doesn't is logged there and its counts dropped, since they may have been saved.
 HAND_OVER_SECONDS = 0.25
+# How long a save that ran out of its time gets to put its counts back, or to let the commit it had sent end: a little more than database.COMMIT_WAIT_SECONDS.
+CUT_OFF_SECONDS = 0.6
+# When the waits of this file have to be over, by the event loop's clock (`ends_within`).
+_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar("unload_deadline", default=None)
 # How long after its start a loop may have its first turn (`spread_loops`), and how many loops have been given a moment so far.
 LOOP_SPREAD_SECONDS = 25.0
 _spread = itertools.count()
@@ -61,21 +67,61 @@ def _begin_later(loop: discord_tasks.Loop) -> None:
     loop.before_loop(wait)
 
 
-async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: float = STOP_SECONDS) -> None:
-    """Waits up to `timeout` for tasks that were cancelled to end, without raising what they raised. The current task is skipped, so a task may stop itself."""
+@contextlib.contextmanager
+def ends_within(seconds: float) -> Iterator[None]:
+    """Gives every wait of this file inside the block, and in the tasks started in it, one deadline to share, `seconds` from now or the one already set when that is earlier."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    outer = _deadline.get()
+    token = _deadline.set(deadline if outer is None else min(outer, deadline))
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def time_left(timeout: float) -> float:
+    """`timeout`, or what is left until the deadline of `ends_within` when that is less (never below 0, which still lets a cancelled task take its turn)."""
+    deadline = _deadline.get()
+    if deadline is None:
+        return timeout
+    return max(0.0, min(timeout, deadline - asyncio.get_running_loop().time()))
+
+
+async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: float | None = None) -> None:
+    """Waits up to `timeout` (STOP_SECONDS when None) for tasks that were cancelled to end, without raising what they raised. The current task is skipped, so a task may stop itself."""
     current = asyncio.current_task()
     pending = {task for task in tasks if task is not None and task is not current and not task.done()}
     if not pending:
         return
+    timeout = time_left(STOP_SECONDS if timeout is None else timeout)
     _, still = await asyncio.wait(pending, timeout=timeout)
     if still:
         log.warning("%d %s task(s) were still running %.1f s after being stopped", len(still), what, timeout)
 
 
-async def hand_over(save: Awaitable[Any], what: str, timeout: float = HAND_OVER_SECONDS) -> None:
-    """Waits up to `timeout` for an unload's last write of counts that are already with the database's waiting ones. One that fails or runs out of time is logged, not raised: what it didn't send stays with the waiting counts, for the next write or, at shutdown, the database's last one."""
+async def save_within(save: Coroutine[Any, Any, None], what: str, timeout: float) -> None:
+    """Runs a save for up to `timeout` and raises what it raises, or TimeoutError when it was cut off. It runs on a task of its own, so with no time left it still takes its first step, up to where it first waits. One that was cut off gets CUT_OFF_SECONDS to end, and one still running after that is left behind and logged."""
+    timeout = time_left(timeout)
+    task = asyncio.create_task(save)
     try:
-        await asyncio.wait_for(save, timeout)
+        await asyncio.wait({task}, timeout=timeout)
+    finally:
+        # Cut off, by the limit or because the caller was cancelled.
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=CUT_OFF_SECONDS)
+            if not task.done():
+                log.warning("Saving the last %s was still running %.1f s after it was cut off", what, CUT_OFF_SECONDS)
+    if not task.done() or task.cancelled():
+        raise TimeoutError
+    task.result()
+
+
+async def hand_over(save: Coroutine[Any, Any, None], what: str, timeout: float | None = None) -> None:
+    """Waits up to `timeout` (HAND_OVER_SECONDS when None) for an unload's last write of counts that go with the database's waiting ones in its first step. One that fails or runs out of time is logged, not raised: what it didn't send stays with the waiting counts, for the next write or, at shutdown, the database's last one."""
+    timeout = time_left(HAND_OVER_SECONDS if timeout is None else timeout)
+    try:
+        await save_within(save, what, timeout)
     except TimeoutError:
         # Not called a loss: a commit that had begun may still have got through, and everything else waits for the next write.
         log.info("The last %s took longer than %.2f s to write as its module unloaded", what, timeout)
@@ -83,7 +129,7 @@ async def hand_over(save: Awaitable[Any], what: str, timeout: float = HAND_OVER_
         log.warning("The last %s couldn't be written as its module unloaded (%s)", what, type(error).__name__)
 
 
-async def cancel_loop(loop: Any, timeout: float = STOP_SECONDS) -> None:
+async def cancel_loop(loop: Any, timeout: float | None = None) -> None:
     """Cancels a `tasks.Loop` and waits for the run it cut off to end."""
     task = loop.get_task()
     loop.cancel()

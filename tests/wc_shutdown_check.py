@@ -6,16 +6,21 @@
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
 - The database's regular write of the waiting counts ends before the cogs save, so one that hangs doesn't keep the swear jar from its last save, and its batch joins the last write.
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
-- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS, and a whole shutdown against a database that never answers keeps to them, with every count that can still be saved in the last write.
+- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The limits of its stages add up to less than SHUTDOWN_BUDGET_SECONDS and each covers the waits inside it; a whole shutdown against a database that never answers, or where nothing answers at all, keeps to them, with every count that can still be saved in the last write.
+- The extensions of a stage unload side by side; one that never ends is named in the log and left behind, one that fails stops nothing else, and neither does an HTTP session that can't be closed.
+- With no time left a last save still queues what it holds, and one that ignores its cancel is left behind. The join log's thread is waited for off the event loop.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_shutdown_check.py
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import sys
+import tempfile
+import threading
 import time
 import types
 from pathlib import Path
@@ -26,13 +31,14 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import aiohttp  # noqa: E402
 from aiohttp import web as aiohttp_web  # noqa: E402
-from discord.ext import tasks  # noqa: E402
+from discord.ext import commands, tasks  # noqa: E402
 
 from cogs.utils import background, blacklist, config, expired, resilience, startup  # noqa: E402
 
-# main.py sets up logging when it is imported; the daily log file is swapped for nothing so the check writes no file.
+# main.py sets up logging when it is imported, and Server_log.py has a log file too; the daily log files are swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
     import main  # noqa: E402
+    import Server_log  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs import analyze_chat, swear_jar, voice  # noqa: E402
@@ -478,35 +484,298 @@ async def unload_order_and_budget():
     for name in main.UNLOAD_LAST:
         check((root / (name.replace(".", "/") + ".py")).is_file(), f"UNLOAD_LAST names a real extension file ({name})")
     loaded = ("web", "Status", "cogs.analytics", "cogs.counter", "cogs.swear_jar", "cogs.voice")
-    order = main.unload_order(loaded)
+    others, last = main.unload_order(loaded)
     check(
-        order[-1] == "cogs.analytics"
-        and sorted(order) == sorted(loaded)
-        and order[:-1] == [n for n in loaded if n != "cogs.analytics"],
-        f"analytics unloads last and the rest in load order ({order})",
+        last == ["cogs.analytics"] and others == [n for n in loaded if n != "cogs.analytics"],
+        f"analytics unloads after all the others ({others}, {last})",
     )
-    budget = (
-        # Side by side; aiohttp waits for the requests, then for the ones it cancelled (`website_takes_twice`).
-        max(2 * wc_web.WEB_SHUTDOWN_SECONDS, main.GATEWAY_CLOSE_SECONDS + main.GATE_ANSWERS_SECONDS)
-        + analyze_chat.UNLOAD_WAIT
-        + background.STOP_SECONDS
-        + swear_jar.UNLOAD_SAVE_SECONDS
-        # The voice time, then the website answers.
-        + 2 * background.HAND_OVER_SECONDS
-        # The commit that was on its way when the database stopped answering; everything after it stops at its first statement.
-        + D.COMMIT_WAIT_SECONDS
-        + D.SHUTDOWN_FLUSH_SECONDS
-        + D.COMMIT_WAIT_SECONDS
-        + D.POOL_CLOSE_SECONDS
+
+    # The limits as a real close hands them out, one stage after another.
+    stages = []
+    real_stage = main.MyBot._stage
+    bot = main.MyBot()
+    began = time.monotonic()
+
+    async def recorded(self, seconds, steps):
+        stages.append((time.monotonic() - began, seconds))
+        await real_stage(self, seconds, steps)
+
+    with mock.patch.object(main.MyBot, "_stage", recorded):
+        await bot.close()
+    limits = (
+        main.CONNECTIONS_SECONDS,
+        main.MODULES_SECONDS,
+        main.LAST_MODULES_SECONDS,
+        main.DISCORD_CLOSE_SECONDS,
+        main.DATABASE_SECONDS,
     )
     check(
-        budget <= main.SHUTDOWN_BUDGET_SECONDS <= 10,
-        f"the shutdown's bounded waits add up to {budget:.2f} s, within {main.SHUTDOWN_BUDGET_SECONDS:.0f} s",
+        [seconds for _, seconds in stages[:-1]] == list(limits[:-1])
+        and sum(limits) < main.SHUTDOWN_BUDGET_SECONDS <= 10
+        and main.DATABASE_SECONDS <= stages[-1][1] <= sum(limits),
+        f"the stages' limits add up to {sum(limits):.2f} s, less than the {main.SHUTDOWN_BUDGET_SECONDS:.0f} s a shutdown may take, and the last stage gets what the others left ({stages})",
+    )
+    margin = main.STAGE_END_SECONDS
+    # aiohttp waits for the requests, then for the ones it cancelled (`website_takes_twice`).
+    check(
+        max(2 * wc_web.WEB_SHUTDOWN_SECONDS, main.GATEWAY_CLOSE_SECONDS, background.STOP_SECONDS)
+        <= main.CONNECTIONS_SECONDS - margin,
+        "the website, the gateway and the database's own tasks fit in the first stage",
     )
     check(
-        background.STOP_SECONDS > D.COMMIT_WAIT_SECONDS,
-        "a loop cancelled in the middle of a commit has time to end before its unload stops waiting for it",
+        swear_jar.UNLOAD_SAVE_SECONDS == 1.5
+        and max(analyze_chat.UNLOAD_WAIT, background.STOP_SECONDS + swear_jar.UNLOAD_SAVE_SECONDS)
+        <= main.MODULES_SECONDS - margin
+        and background.STOP_SECONDS + swear_jar.UNLOAD_SAVE_SECONDS + background.CUT_OFF_SECONDS < main.MODULES_SECONDS,
+        "the swear jar's last save keeps its 1.5 s after a loop that was slow to stop, and a commit it had sent still ends in its stage",
     )
+    check(
+        background.HAND_OVER_SECONDS + background.CUT_OFF_SECONDS < main.LAST_MODULES_SECONDS,
+        "so does the hand-over of the website's answers in the stage after it",
+    )
+    check(
+        background.STOP_SECONDS > D.COMMIT_WAIT_SECONDS and background.CUT_OFF_SECONDS > D.COMMIT_WAIT_SECONDS,
+        "a loop or a save cancelled in the middle of a commit has time to end before its unload stops waiting for it",
+    )
+
+
+# Modules for the limits of a shutdown: each takes a moment to unload, or never ends and won't be cancelled while its name is in HANGING.
+LIMIT_EXTENSIONS = {
+    name: f"""
+import asyncio
+from discord.ext import commands
+from zl_record import EVENTS, HANGING
+
+class Limited(commands.Cog, name="{name}"):
+    async def cog_unload(self):
+        EVENTS.append("{name} began")
+        while "{name}" in HANGING:
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                pass
+        await asyncio.sleep(0.2)
+        EVENTS.append("{name} ended")
+
+async def setup(bot):
+    await bot.add_cog(Limited())
+"""
+    for name in ("zl_one", "zl_two", "zl_hangs", "zl_last")
+} | {"zl_record": "EVENTS = []\nHANGING = set()\n"}
+
+
+@contextlib.asynccontextmanager
+async def limited_bot(*names):
+    """A bot with those of LIMIT_EXTENSIONS loaded."""
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(main, "UNLOAD_LAST", ("zl_last",)):
+        for name, source in LIMIT_EXTENSIONS.items():
+            Path(tmp, f"{name}.py").write_text(source, encoding="utf-8")
+        sys.path.insert(0, tmp)
+        try:
+            bot = main.MyBot()
+            for name in names:
+                await bot.load_extension(name)
+            import zl_record
+
+            try:
+                yield bot, zl_record.EVENTS, zl_record.HANGING
+            finally:
+                zl_record.HANGING.clear()
+                await asyncio.sleep(0.3)
+        finally:
+            sys.path.remove(tmp)
+            for name in LIMIT_EXTENSIONS:
+                sys.modules.pop(name, None)
+
+
+async def side_by_side():
+    """Modules that don't need each other unload at the same time, so slow ones share one wait, and one that never ends is left behind."""
+    async with limited_bot("zl_last", "zl_two", "zl_one") as (bot, events, _):
+        await bot.close()
+        check(
+            events[:2] == ["zl_two began", "zl_one began"] and events[4:] == ["zl_last began", "zl_last ended"],
+            f"modules unload side by side and the last ones after them ({events})",
+        )
+
+    async with limited_bot("zl_hangs", "zl_one", "zl_last") as (bot, events, hanging):
+        hanging.add("zl_hangs")
+        bot.db.pool = empty_pool(order := [])
+        with (
+            mock.patch.object(main, "MODULES_SECONDS", 0.5, create=True),
+            mock.patch.object(main.log, "warning") as warned,
+        ):
+            closing = asyncio.create_task(bot.close())
+            await asyncio.wait({closing}, timeout=5)
+            ended = closing.done()
+            hanging.clear()
+            await closing
+        named = [call.args for call in warned.call_args_list if "zl_hangs" in str(call.args)]
+        check(
+            ended and named and {"zl_one ended", "zl_last ended"} <= set(events) and "pool.close" in order,
+            f"a module that never ends doesn't cost the others their last saves, nor the database its close, and the log names it ({events}, {order}, {named})",
+        )
+
+
+async def session_fails():
+    """The HTTP session failing to close doesn't leave the database's last write running on its own."""
+    bot = main.MyBot()
+    bot.db.pool = empty_pool([])
+
+    async def flush_held():
+        await asyncio.sleep(0.1)
+        bot.db._activity.take()
+
+    async def fails():
+        raise OSError("no")
+
+    bot.db._flush_held = flush_held
+    bot.db._activity.add(("server", (1, 2)), 3)
+    with mock.patch.object(main, "close_session", fails), mock.patch.object(main.log, "error") as logged:
+        try:
+            await bot.close()
+            raised = None
+        except OSError as error:
+            raised = error
+        waited = bot.db._closed and not bot.db._activity
+        await asyncio.sleep(0.2)
+    check(
+        waited and raised is None and logged.call_count == 1,
+        f"an HTTP session that can't be closed is logged, and the last write is still waited for ({waited}, {raised!r}, {logged.call_count} logged)",
+    )
+
+
+async def stuck_commit():
+    """An unload's last write that takes longer to clean up than a commit may is left behind."""
+    let_go = asyncio.Event()
+
+    async def stubborn():
+        while not let_go.is_set():
+            try:
+                await let_go.wait()
+            except asyncio.CancelledError:
+                continue
+
+    handing = asyncio.create_task(background.hand_over(stubborn(), "voice time", 0.02))
+    began = time.monotonic()
+    await asyncio.wait({handing}, timeout=2)
+    took = time.monotonic() - began
+    let_go.set()
+    await handing
+    check(took < 1.0, f"a last write that ignores its cancel holds its unload only for its bounds ({took:.2f} s)")
+
+
+async def no_time_left():
+    """With no time left, a hand-over still puts its counts with the waiting ones, which is its first step."""
+    queued = []
+
+    async def save():
+        queued.append(1)
+        await asyncio.sleep(5)
+
+    with background.ends_within(0):
+        await background.hand_over(save(), "voice time")
+    check(queued == [1], f"a hand-over with no time left still queues its counts ({queued})")
+
+
+async def slow_join_log():
+    """The writer of the join log, held up by the disk, doesn't hold the event loop."""
+    cog = Server_log.ServerJoinLogger(mock.Mock())
+    real_stop, hold = cog.listener.stop, threading.Event()
+
+    def stop():
+        hold.wait(1.0)
+        real_stop()
+
+    cog.listener.stop = stop
+    turns = 0
+
+    async def count_turns():
+        nonlocal turns
+        while True:
+            await asyncio.sleep(0.01)
+            turns += 1
+
+    counting = asyncio.create_task(count_turns())
+    with mock.patch.object(background, "STOP_SECONDS", 0.2), mock.patch.object(background.log, "warning") as warned:
+        began = time.monotonic()
+        await cog.cog_unload()
+        took = time.monotonic() - began
+    counting.cancel()
+    hold.set()
+    check(
+        turns > 2 and took < 0.8 and warned.call_count == 1,
+        f"a join log whose disk hangs leaves the loop running and is given up on ({turns} turns, {took:.2f} s, {warned.call_count} warnings)",
+    )
+
+
+async def nothing_answers():
+    """A whole shutdown where nothing answers and nothing can be cancelled (but the pool's wait, which the driver ends at a cancel), with every limit cut to a fifth."""
+    scale = 0.2
+    released, asked = asyncio.Event(), set()
+
+    async def pool_in_use():
+        asked.add("pool")
+        await released.wait()
+
+    async def never(what):
+        asked.add(what)
+        while not released.is_set():
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                continue
+
+    patches = [
+        mock.patch.object(module, name, getattr(module, name) * scale)
+        for module in (main, background, D)
+        for name in vars(module)
+        if name.endswith("_SECONDS") and not name.startswith(("LOOP_SPREAD", "ACTIVITY_", "DNS_"))
+    ]
+    async with limited_bot("zl_one", "zl_hangs", "zl_last") as (bot, _, hanging):
+        hanging.update(("zl_one", "zl_hangs", "zl_last"))
+        budget = main.SHUTDOWN_BUDGET_SECONDS * scale
+        db = bot.db
+        db.pool = types.SimpleNamespace(
+            close=lambda: None, wait_closed=pool_in_use, terminate=lambda: asked.add("terminate"), _free=[]
+        )
+        db._keeper = asyncio.create_task(never("keep-warm"))
+        db._flusher = asyncio.create_task(never("flusher"))
+        db._flush_held = lambda: never("last write")
+        db._activity.add(("server", (1, 2)), 3)
+        bot.web_runner = types.SimpleNamespace(cleanup=lambda: never("website"))
+        bot.ws = types.SimpleNamespace(open=True, close=lambda code: never("gateway"))
+        notice = asyncio.create_task(never("notice"))
+        startup._TASKS.add(notice)
+        await asyncio.sleep(0)
+        for patch in patches:
+            patch.start()
+        try:
+            with (
+                mock.patch.object(commands.Bot, "close", lambda self: never("Discord")),
+                mock.patch.object(main, "close_session", lambda: never("HTTP session")),
+                mock.patch.object(D.log, "error") as lost,
+            ):
+                began = time.monotonic()
+                closing = asyncio.create_task(bot.close())
+                await asyncio.wait({closing}, timeout=budget + 3)
+                took = time.monotonic() - began
+                ended = closing.done()
+        finally:
+            for patch in patches:
+                patch.stop()
+            released.set()
+            hanging.clear()
+        startup._TASKS.discard(notice)
+        await asyncio.gather(notice, closing, return_exceptions=True)
+        check(
+            ended
+            and took < budget + 0.3
+            and {"website", "gateway", "last write", "terminate", "Discord", "HTTP session"} <= asked,
+            f"a shutdown where nothing at all answers still ends inside its budget ({took:.2f} s of {budget:.2f} s, {sorted(asked)})",
+        )
+        check(
+            any("lost" in call.args[0] for call in lost.call_args_list), "and the counts it couldn't write are reported"
+        )
 
 
 async def website_takes_twice():
@@ -573,8 +842,8 @@ async def hung_database(flush_seconds):
             bot.get_cog("VoiceTime").ledger.settle_guild(1, {10: set(range(100, 140))}, time.time() - 90)
             began = time.monotonic()
     took = time.monotonic() - began
-    # The jar's save, the last write, and with ACTIVITY_FLUSH_SECONDS at 0 the two hand-overs.
-    bound = 0.6 + (2 * background.HAND_OVER_SECONDS if flush_seconds <= 0 else 0)
+    # The jar's save beside the voice time's hand-over, the last write, and with ACTIVITY_FLUSH_SECONDS at 0 the website answers' hand-over.
+    bound = 0.6 + (background.HAND_OVER_SECONDS if flush_seconds <= 0 else 0)
     check(
         0.5 < took < bound + 0.5,
         f"ACTIVITY_FLUSH_SECONDS {flush_seconds}: with a database that never answers the shutdown takes its bounds and no longer ({took:.2f} s, bounds {bound:.2f} s)",
@@ -872,6 +1141,12 @@ async def run():
     await database_closed()
     await closing_races()
     await second_cancel()
+    await side_by_side()
+    await session_fails()
+    await stuck_commit()
+    await slow_join_log()
+    await nothing_answers()
+    await no_time_left()
     await unload_order_and_budget()
     await website_takes_twice()
     await hung_database(2.0)

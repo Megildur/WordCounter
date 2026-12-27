@@ -18,6 +18,7 @@ import logging
 import logging.handlers
 import queue
 import sys
+from collections.abc import Coroutine
 from typing import Any
 import discord
 from discord.ext import commands
@@ -62,18 +63,28 @@ COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
 CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands", "web", "cogs.utils.timing")
 # Unloaded after every other extension, so it still counts the commands that finish while the others stop, and its last hand-over joins the waiting counts after theirs (the voice time closed at unload goes in there too), all written as the database closes. discord.py would unload in load order, which puts analytics first.
 UNLOAD_LAST = ("cogs.analytics",)
-# How long shutdown waits for Discord to answer the gateway's close.
-GATEWAY_CLOSE_SECONDS = 1.0
-# How long it then waits for the notices the interaction gates are still sending.
+# The first stage of the shutdown: the website closing (twice web.WEB_SHUTDOWN_SECONDS at most), beside the gateway, whose close Discord gets GATEWAY_CLOSE_SECONDS to answer, and the database's own loops (background.STOP_SECONDS).
+CONNECTIONS_SECONDS = 1.25
+GATEWAY_CLOSE_SECONDS = 0.75
+# Every extension but UNLOAD_LAST, side by side. The longest is the swear jar: a loop that ignores its cancel (background.STOP_SECONDS), then its last day counts (swear_jar.UNLOAD_SAVE_SECONDS). Beside them, the notices the interaction gates are still sending get GATE_ANSWERS_SECONDS.
+MODULES_SECONDS = 3.25
 GATE_ANSWERS_SECONDS = 0.5
-# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS twice) beside the gateway and the gates' last notices (GATEWAY_CLOSE_SECONDS and GATE_ANSWERS_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the swear jar's last day counts (swear_jar.UNLOAD_SAVE_SECONDS), the last voice time and website answers (background.HAND_OVER_SECONDS each), the commit that was on its way when the database stopped answering (database.COMMIT_WAIT_SECONDS), the last write with its commit (database.SHUTDOWN_FLUSH_SECONDS and COMMIT_WAIT_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
+# UNLOAD_LAST: the last website answers (background.HAND_OVER_SECONDS).
+LAST_MODULES_SECONDS = 1.0
+# Closing discord.py's own HTTP session.
+DISCORD_CLOSE_SECONDS = 0.5
+# The last write of the waiting counts and the pool, beside the shared HTTP session. This is the least it gets: what the stages before it left over goes to it too.
+DATABASE_SECONDS = 3.6
+# What a stage keeps back from the deadline it gives its steps, so a step whose wait ran out there can still end by itself.
+STAGE_END_SECONDS = 0.25
+# How long a shutdown may take: the host kills the process about 10 seconds after asking it to stop. The stages above are each cut off after their own limit, and tests/wc_shutdown_check.py keeps the sum of the limits under this; a normal stop takes a second or two.
 SHUTDOWN_BUDGET_SECONDS = 10.0
 
 
-def unload_order(loaded: tuple[str, ...]) -> list[str]:
-    """The loaded extensions in the order shutdown unloads them: the order they loaded, then UNLOAD_LAST."""
+def unload_order(loaded: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """The loaded extensions in the two groups shutdown unloads, each group side by side: every one but UNLOAD_LAST, then UNLOAD_LAST."""
     last = [name for name in UNLOAD_LAST if name in loaded]
-    return [name for name in loaded if name not in last] + last
+    return [name for name in loaded if name not in last], last
 
 
 class MyBot(commands.Bot):
@@ -247,21 +258,54 @@ class MyBot(commands.Bot):
         # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
         self._shutting_down = True
         began = time.monotonic()
-        # The website and the gateway stop first, side by side, so no request races the unloads and Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
+        others, last = unload_order(tuple(self.extensions))
         try:
-            # Beside them the database's own tasks end, so none is still writing when the cogs save what they hold.
-            await asyncio.gather(self._close_website(), self._end_gateway(), self.db.begin_closing())
-            for name in unload_order(tuple(self.extensions)):
-                try:
-                    await self.unload_extension(name)
-                except Exception:
-                    # discord.py logs a cog_unload that raises by itself; its own close() drops anything else unload_extension raises without a word.
-                    log.exception("Error unloading %s while shutting down", name)
-            # Closes the HTTP session; the extensions are already gone, and a cog added without one is removed here.
-            await super().close()
+            # The website and the gateway stop first, so no request races the unloads and Discord stops sending events and presses nothing would be left to answer. Beside them the database's own tasks end, so none is still writing when the cogs save what they hold.
+            await self._stage(
+                CONNECTIONS_SECONDS,
+                {
+                    "closing the website": self._close_website(),
+                    "closing the gateway": self._close_gateway(),
+                    "stopping the database's loops": self.db.begin_closing(),
+                },
+            )
+            await self._stage(MODULES_SECONDS, self._unloads(others) | {"the last notices": self._end_notices()})
+            await self._stage(LAST_MODULES_SECONDS, self._unloads(last))
+            # Closes discord.py's HTTP client; the extensions are already gone, and a cog added without one is removed here.
+            await self._stage(DISCORD_CLOSE_SECONDS, {"closing discord.py": super().close()})
         finally:
-            await asyncio.gather(close_session(), self.db.close())
-            log.info("Shut down cleanly in %.1f s", time.monotonic() - began)
+            # The database writes what the unloads handed over before its pool closes, so it gets all the time that is left.
+            limits = (
+                CONNECTIONS_SECONDS + MODULES_SECONDS + LAST_MODULES_SECONDS + DISCORD_CLOSE_SECONDS + DATABASE_SECONDS
+            )
+            await self._stage(
+                max(DATABASE_SECONDS, limits - (time.monotonic() - began)),
+                {"closing the database": self.db.close(), "closing the HTTP session": close_session()},
+            )
+            log.info("Shut down in %.1f s", time.monotonic() - began)
+
+    async def _stage(self, seconds: float, steps: dict[str, Coroutine[Any, Any, Any]]) -> None:
+        """Runs one stage of the shutdown: its steps side by side, for `seconds` at most. The waits of cogs/utils/background.py inside them share a deadline a little before that; a step still running at the end is named in the log, cancelled and left behind. A step that fails is logged and never stops the others or the stages after it."""
+        if not steps:
+            return
+        with background.ends_within(max(0.0, seconds - STAGE_END_SECONDS)):
+            tasks = {asyncio.create_task(step, name=name): name for name, step in steps.items()}
+        try:
+            _, late = await asyncio.wait(tasks, timeout=seconds)
+        except asyncio.CancelledError:
+            for task in tasks:
+                task.cancel()
+            raise
+        for task, name in tasks.items():
+            if task in late:
+                task.cancel()
+                log.warning("Shutting down: %s was still running after %.1f s, so it was cut off", name, seconds)
+            elif not task.cancelled() and (error := task.exception()) is not None:
+                log.error("Shutting down: %s failed", name, exc_info=error)
+
+    def _unloads(self, names: list[str]) -> dict[str, Coroutine[Any, Any, Any]]:
+        # discord.py logs a cog_unload that raises by itself; its own close() drops anything else unload_extension raises without a word, so the extensions are unloaded here.
+        return {f"unloading {name}": self.unload_extension(name) for name in names}
 
     async def _close_website(self) -> None:
         runner = getattr(self, "web_runner", None)
@@ -273,12 +317,11 @@ class MyBot(commands.Bot):
         except Exception:
             log.exception("Error closing web server")
 
-    async def _end_gateway(self) -> None:
-        """Closes the gateway, then lets the notices the interaction gates are still sending (start-up, banned, expired menu) go out while the HTTP session is open; one that takes longer than GATE_ANSWERS_SECONDS is cancelled."""
-        await self._close_gateway()
+    async def _end_notices(self) -> None:
+        """Lets the notices the interaction gates are still sending (start-up, banned, expired menu) go out while the HTTP session is open; no press arrives any more, so these are the last. One that takes longer than GATE_ANSWERS_SECONDS is cancelled."""
         answers = {*startup._TASKS, *blacklist._TASKS, *expired._TASKS}
         if answers:
-            _, late = await asyncio.wait(answers, timeout=GATE_ANSWERS_SECONDS)
+            _, late = await asyncio.wait(answers, timeout=background.time_left(GATE_ANSWERS_SECONDS))
             for task in late:
                 task.cancel()
 

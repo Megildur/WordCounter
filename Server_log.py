@@ -1,12 +1,13 @@
 """Records the servers the bot joins or leaves (a banned server's events never reach it), in bot_server_joins.log and, when BOT_WEBHOOK_URL is set, as a card posted to that Discord webhook."""
 
 from __future__ import annotations
+import asyncio
 import logging
 import logging.handlers
 import queue
 import discord
 from discord.ext import commands
-from cogs.utils import people
+from cogs.utils import background, people
 from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, safe_name
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
@@ -52,9 +53,12 @@ class ServerJoinLogger(commands.Cog):
     async def cog_unload(self) -> None:
         # The named logger outlives the cog, so the handler must come off or a reload would write every line twice.
         self.logger.removeHandler(self.handler)
-        self.listener.stop()
         self.handler.close()
-        self.file_handler.close()
+        # Stopping the listener joins its thread, which may be waiting for the disk, so it happens off the event loop. The file stays open while a write is still under way.
+        stopping = asyncio.create_task(asyncio.to_thread(self.listener.stop))
+        await background.wait_ended([stopping], "join log")
+        if stopping.done():
+            self.file_handler.close()
 
     async def send_webhook_message(self, view: discord.ui.LayoutView) -> None:
         if not WEBHOOK_URL:

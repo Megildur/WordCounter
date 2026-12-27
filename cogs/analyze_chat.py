@@ -25,7 +25,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.http import Route
-from cogs.utils import blacklist, resilience
+from cogs.utils import background, blacklist, resilience
 from cogs.utils.components import (
     NEUTRAL_COLOR,
     SUCCESS_COLOR,
@@ -806,8 +806,7 @@ class AnalyzeChat(commands.Cog):
         pending = [task for task in self._tasks if task is not asyncio.current_task()]
         for task in pending:
             task.cancel()
-        if pending:
-            await asyncio.wait(pending, timeout=UNLOAD_WAIT)
+        await background.wait_ended(pending, "analysis", UNLOAD_WAIT)
 
     def _spawn(self, coroutine: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coroutine)

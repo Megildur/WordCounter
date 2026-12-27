@@ -1059,7 +1059,7 @@ class SwearJar(commands.Cog):
         await background.cancel_loop(self.upkeep)
         self.bot.tree.remove_command(self.fine_menu.name, type=self.fine_menu.type)
         try:
-            await asyncio.wait_for(self._flush_days(), UNLOAD_SAVE_SECONDS)
+            await background.save_within(self._flush_days(), "day counts", UNLOAD_SAVE_SECONDS)
         except Exception as error:
             log.error(
                 "The swear jar's last day counts (%s) couldn't be saved on unload and may be lost: %s",

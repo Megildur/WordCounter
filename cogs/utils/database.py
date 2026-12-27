@@ -449,7 +449,7 @@ ACTIVITY_RETRY_SECONDS = 5.0
 ACTIVITY_RETRY_MAX_SECONDS = 60.0
 # The longest a cancelled flush waits for the commit it had already sent (one round trip, about 90 ms), after which its connection is closed. Only a cancel reaches it: shutdown, or a write that ran out of its time.
 COMMIT_WAIT_SECONDS = 0.5
-# How long shutdown's last write of the waiting counts may take (plus COMMIT_WAIT_SECONDS for a commit it had sent), and how long a pool still being opened and the pool's connections get to close before they are forced. A last write is a round trip or two, but after an outage it can hold hours of counts; these bound a database that stopped answering, so the shutdown ends before the host kills the process (main.py has the whole budget).
+# How long shutdown's last write of the waiting counts may take when the stages before it left the time for it (it always gets over 2 seconds, and then background.CUT_OFF_SECONDS to end, which covers a commit it had sent), and how long a pool still being opened and the pool's connections get to close before they are forced. A last write is a round trip or two, but after an outage it can hold hours of counts; these bound a database that stopped answering, so the shutdown ends before the host kills the process (main.py has the whole budget).
 SHUTDOWN_FLUSH_SECONDS = 3.0
 POOL_CLOSE_SECONDS = 0.5
 # A change that couldn't be saved is logged at most this often.
@@ -797,7 +797,9 @@ class WordCounterDatabase(
         else:
             try:
                 # While the database is still open, or the counts that were still waiting would be lost. A write cut off by the time limit puts its counts back (or, mid-commit, waits for the commit), and they are reported lost below.
-                await asyncio.wait_for(self.flush_activity(), SHUTDOWN_FLUSH_SECONDS)
+                rest = background.CUT_OFF_SECONDS + POOL_CLOSE_SECONDS
+                limit = max(0.0, background.time_left(SHUTDOWN_FLUSH_SECONDS + rest) - rest)
+                await background.save_within(self.flush_activity(), "waiting counts", limit)
             except Exception as error:
                 # Nothing waits when the write got through just as its time ran out, or when its commit's outcome isn't known, which has been logged.
                 if self._activity:
