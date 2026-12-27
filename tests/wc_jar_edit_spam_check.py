@@ -11,9 +11,12 @@ import sys
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import discord  # noqa: E402
 from fake_mysql import translate  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
+from cogs.utils import mysql as M  # noqa: E402
+from cogs.utils.sql_batch import Outcome  # noqa: E402
 from wc_sqlite_db import sqlite_table  # noqa: E402
 from wc_standin import locks  # noqa: E402
 
@@ -45,6 +48,13 @@ class Session:
 
     async def execute(self, sql, args=()):
         return Cursor(self.conn.execute(translate(sql), tuple(args)))
+
+    async def run_many(self, statements):
+        outcomes = []
+        for sql, params in statements:
+            cursor = self.conn.execute(translate(sql), tuple(params))
+            outcomes.append(Outcome(cursor.rowcount, cursor.fetchall(), cursor.lastrowid or 0))
+        return outcomes
 
     async def commit(self):
         self.conn.commit()
@@ -103,6 +113,13 @@ async def main():
     check(await fine(11, 2, 3) == (1, False), "an old row without units is measured against its amount")
     balance = store.db.conn.execute("SELECT balance FROM jar_members WHERE guild_id = 1 AND user_id = 2").fetchone()[0]
     check(balance == -8, f"the member was charged 4 + 2 + 1 + 1 = 8 in all: {balance}")
+    before = discord.utils.time_snowflake(discord.utils.utcnow())
+    stamp = S.now_snowflake()
+    after = discord.utils.time_snowflake(discord.utils.utcnow(), high=True)
+    check(
+        S.now_snowflake is D.now_snowflake is getattr(M, "now_snowflake", None) and before <= stamp <= after,
+        f"the jar and the counters stamp their rows with one now_snowflake, which agrees with discord.py's ({before} <= {stamp} <= {after})",
+    )
     print()
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 

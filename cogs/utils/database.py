@@ -55,6 +55,7 @@ from cogs.utils.mysql import (
     SessionPool,
     close_at_once,
     create_pool,
+    now_snowflake,
     roll_back,
     running_task,
 )
@@ -85,9 +86,6 @@ def _error_summary(error: BaseException) -> str:
 UserActivity = tuple[Mapping[Any, Any], ...]
 # What `_write` takes: pairs of an SQL statement and the rows to run it with.
 Statements = Sequence[tuple[str, Sequence[Sequence[Any]]]]
-
-# A Discord snowflake ID holds its creation time as milliseconds since this moment, 2015-01-01 UTC.
-DISCORD_EPOCH_MS = 1420070400000
 
 # Every counter table with a single count column (monthly_user_stats has four and uses the MONTHLY_* statements): its key columns in the order the INSERT and `_key_values` use, and the column that holds the count. The statements for these tables are built from this, so a new counter table starts here.
 COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
@@ -395,11 +393,6 @@ def _notice_reset(guild_id: int) -> tuple[str, tuple[Any, ...]]:
         guild_id,
         UPDATE_NOTICE,
     )
-
-
-def now_snowflake() -> int:
-    """The current time as a Discord snowflake, so a moment can be compared with message IDs. Tracking periods and reset markers use it."""
-    return (int(time.time() * 1000) - DISCORD_EPOCH_MS) << 22
 
 
 @cache

@@ -7,9 +7,8 @@ from __future__ import annotations
 import time
 from typing import Any
 from collections.abc import Callable, Iterable, Mapping, Sequence
-import discord
 from cogs.utils import sql_batch
-from cogs.utils.mysql import TABLE_OPTIONS
+from cogs.utils.mysql import TABLE_OPTIONS, now_snowflake
 
 # jar_prune_fines deletes a message's fine record after this many days. After that the message menu says the message wasn't fined.
 FINE_HISTORY_DAYS = 30
@@ -117,32 +116,8 @@ SWEAR_USER_UPSERT = """INSERT INTO swears_users (guild_id, user_id, count) VALUE
 SwearCounts = Mapping[int, Mapping[int, int]]
 
 
-def now_snowflake() -> int:
-    """Returns the current time as a Discord snowflake, so it can be compared with message ids."""
-    return discord.utils.time_snowflake(discord.utils.utcnow())
-
-
 class SwearJarQueries:
     """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) and the resets that delete them also hold `_flush_lock`, after the server's lock."""
-
-    async def _run_batch(self, statements: Sequence[tuple[str, Sequence[Any]]]) -> list[sql_batch.Outcome]:
-        """Runs `statements` in 1 round trip via `run_many`, or sequentially for lightweight test doubles without `run_many`."""
-        if hasattr(self.db, "run_many"):
-            return await self.db.run_many(statements)
-        outcomes: list[sql_batch.Outcome] = []
-        for sql, params in statements:
-            cursor = await self.db.execute(sql, tuple(params))
-            rows = (
-                list(await cursor.fetchall())
-                if getattr(cursor, "description", None) or sql.lstrip().upper().startswith("SELECT")
-                else []
-            )
-            outcomes.append(
-                sql_batch.Outcome(
-                    int(getattr(cursor, "rowcount", 0) or 0), rows, int(getattr(cursor, "lastrowid", 0) or 0)
-                )
-            )
-        return outcomes
 
     async def jar_settings(self, guild_id: int) -> dict[str, Any]:
         await self.ensure_connected()
@@ -307,7 +282,7 @@ class SwearJarQueries:
         await self.ensure_connected()
         params = (guild_id, user_id)
         async with self.db_session:
-            member_out, swears_out, week_out = await self._run_batch(
+            member_out, swears_out, week_out = await self.db.run_many(
                 [
                     (
                         "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
@@ -363,7 +338,7 @@ class SwearJarQueries:
             statements.append(("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,)))
 
         async with self.db_session:
-            outcomes = await self._run_batch(statements)
+            outcomes = await self.db.run_many(statements)
         idx = 0
         settings_rows = outcomes[idx].rows
         idx += 1
@@ -499,7 +474,7 @@ class SwearJarQueries:
                     member,
                 )
             )
-            outcomes = await self._run_batch(statements)
+            outcomes = await self.db.run_many(statements)
             reached = None
             # The connection uses the FOUND_ROWS flag, so rowcount counts matched rows and is non-zero whenever a goal was open.
             if outcomes[goal_update_index].rowcount and outcomes[goal_select_index].rows:
@@ -548,7 +523,7 @@ class SwearJarQueries:
                 rows.append((guild_id, user_id, balance + credit_for(streak), streak, max(best, streak)))
                 credited.append((user_id, streak))
             # The new totals are worked out above and saved as absolute values, because a multi-row insert can't take placeholders in the update part. The server's lock is held throughout, and every fine and member reset for the server takes it too, so nothing changes the balances in between.
-            await self._run_batch(
+            await self.db.run_many(
                 [
                     *sql_batch.many_rows(
                         """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)

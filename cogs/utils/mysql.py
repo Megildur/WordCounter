@@ -29,6 +29,8 @@ from cogs.utils import config, keep_warm, resilience, runtime, sql_batch
 DatabaseError = errors.MySQLError
 # Added to every CREATE TABLE. utf8mb4_bin makes text comparisons case-sensitive.
 TABLE_OPTIONS = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+# A Discord snowflake ID holds its creation time as milliseconds since this moment, 2015-01-01 UTC.
+DISCORD_EPOCH_MS = 1420070400000
 # A connection idle longer than this is replaced when the pool hands it out. The host's MySQL drops one idle for 180 seconds (its wait_timeout), so this comes first.
 RECYCLE_SECONDS = 170
 # How long one try to open a connection waits for the server before it fails. main.py's start-up tries again while the server can't be reached.
@@ -58,6 +60,11 @@ _KEPT_TABLE = re.compile(
 
 # asyncmy logs each note MySQL attaches to a statement (such as "table already exists" from CREATE TABLE IF NOT EXISTS) as a warning on its own logger; they are expected, so only its errors are shown.
 logging.getLogger("asyncmy").setLevel(logging.ERROR)
+
+
+def now_snowflake() -> int:
+    """The current time as a Discord snowflake, so a moment can be compared with message IDs. Tracking periods, reset markers and the swear jar's coverage use it."""
+    return (int(time.time() * 1000) - DISCORD_EPOCH_MS) << 22
 
 
 def mysql_sql(sql: str) -> str:
