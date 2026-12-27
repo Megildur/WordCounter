@@ -23,6 +23,7 @@ from cogs import analyze_chat as A  # noqa: E402
 from cogs import stats_panel as P  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils.mysql import LostCommit  # noqa: E402
 
 FAILS = []
 
@@ -622,6 +623,37 @@ async def stats_panel_backoff():
         interaction = SimpleNamespace(followup=SimpleNamespace(send=mock.AsyncMock()))
         await cog._post(interaction, (1, 10, 100), Channel(10))
         check(list(cog._backoff) == [2], f"a panel posted anew starts without a wait ({list(cog._backoff)})")
+
+        # The COMMIT of the new place got no answer, so what the database holds afterwards decides what is said and which message goes.
+        titles = {}
+        for label, held in (
+            ("saved", {"return_value": (1, 11, 999)}),
+            ("not saved", {"return_value": (1, 10, 100)}),
+            ("unknown", {"side_effect": mysql_errors.OperationalError(2006, "gone")}),
+        ):
+            cog._say, cog._delete_message = mock.AsyncMock(), mock.AsyncMock()
+            with (
+                mock.patch.object(cog.bot.db, "save_stats_panel", mock.AsyncMock(side_effect=LostCommit(2013, "lost"))),
+                mock.patch.object(cog.bot.db, "stats_panel", mock.AsyncMock(**held)),
+            ):
+                await cog._post(interaction, (1, 10, 100), Channel(11))
+            titles[label] = (
+                cog._say.await_args.args[1],
+                [call.args[1] for call in cog._delete_message.await_args_list],
+            )
+        del cog._say, cog._delete_message
+        check(
+            titles["saved"][1] == [100] and titles["saved"][0] != "Couldn't save it",
+            f"a move that was saved after all counts as one, and the old panel goes ({titles['saved']})",
+        )
+        check(
+            titles["not saved"] == ("Couldn't save it", [999]),
+            f"one that wasn't takes the new panel down and says so ({titles['not saved']})",
+        )
+        check(
+            titles["unknown"] == ("Not sure it was saved", [999]),
+            f"one nobody can tell about is never called failed ({titles['unknown']})",
+        )
         await cog.on_guild_remove(guilds[2])
         check(not cog._backoff, f"a server that is left takes its wait along ({cog._backoff})")
         fresh()

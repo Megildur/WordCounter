@@ -13,7 +13,7 @@ import discord
 from discord.ext import commands, tasks
 from cogs.utils import background, cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
-from cogs.utils.mysql import DatabaseError
+from cogs.utils.mysql import DatabaseError, LostCommit
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from web.pages import command_reference
 
@@ -390,6 +390,27 @@ class StatsPanel(commands.Cog):
         await self._delete_message(self.bot.get_channel(current[1]), current[2])
         await self._say(interaction, "Stats panel removed", "It's deleted and won't be posted again.")
 
+    async def _save_place(self, place: tuple[int, int, int]) -> bool | None:
+        """Save where a server's panel is now. True when it is saved, False when it isn't, and None when the database stopped answering before it said. When the save's answer was lost, what is saved now decides."""
+        try:
+            await self.bot.db.save_stats_panel(*place)
+            saved = True
+        except LostCommit:
+            log.warning("The answer to saving the stats panel was lost", exc_info=True)
+            try:
+                saved = await self.bot.db.stats_panel(place[0]) == place
+            except Exception:
+                log.warning("Could not check whether the stats panel was saved", exc_info=True)
+                saved = None
+        except Exception:
+            log.warning("Could not save the stats panel", exc_info=True)
+            saved = False
+        if saved is not False:
+            self._mutated.add(place[0])
+            # A new panel's message is fresh, whatever kept the old one from being updated.
+            self._backoff.pop(place[0], None)
+        return saved
+
     async def _post(
         self, interaction: discord.Interaction, current: tuple[int, int, int] | None, channel: discord.TextChannel
     ) -> None:
@@ -414,21 +435,17 @@ class StatsPanel(commands.Cog):
                 ERROR_COLOR,
             )
             return
-        try:
-            await self.bot.db.save_stats_panel(channel.guild.id, channel.id, message.id)
-            self._mutated.add(channel.guild.id)
-            # The new panel's message is fresh, whatever kept the old one from being updated.
-            self._backoff.pop(channel.guild.id, None)
-        except Exception:
-            # A panel nobody updates is worse than saying it failed, and the old one, if there was one, is still there.
-            log.warning("Could not save the stats panel", exc_info=True)
+        saved = await self._save_place((channel.guild.id, channel.id, message.id))
+        if not saved:
+            # A panel nobody updates is worse than saying it failed. If it was saved after all, the next update posts it again.
             await self._delete_message(channel, message.id)
-            await self._say(
-                interaction,
-                "Couldn't save it",
-                "WordCounter took the new panel down again. The old one, if there was one, is still there. Try again in a moment.",
-                ERROR_COLOR,
-            )
+            if saved is None:
+                title = "Not sure it was saved"
+                body = f"The database stopped answering, so WordCounter took the new panel down again. If it was saved, it's back in {channel.mention} within about {UPDATE_MINUTES} minutes. Use the command without a channel in a moment to see where the panel is."
+            else:
+                title = "Couldn't save it"
+                body = "WordCounter took the new panel down again. The old one, if there was one, is still there. Try again in a moment."
+            await self._say(interaction, title, body, ERROR_COLOR)
             return
         if current is not None:
             await self._delete_message(self.bot.get_channel(current[1]), current[2])
