@@ -6,9 +6,13 @@ import logging
 import math
 import os
 from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# The folder main.py is in.
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _env(key: str, default: str = "") -> str:
@@ -39,7 +43,7 @@ WEBHOOK_URL = _env("BOT_WEBHOOK_URL")
 ALLOWED_GUILD_IDS: list[int] = _parse_ids(_env("ALLOWED_GUILDS"))
 
 SITE_URL = _env("BASE_URL", "https://wordcounter.dev").rstrip("/")
-# Turns on limiting the website's requests by visitor address, and says where the address is: `cloudflare` reads CF-Connecting-IP on connections from Cloudflare's ranges or with a verified enforcing X-Origin-Secret (for NATted origins) and falls back to the public connecting address on direct-origin traffic; a custom header name trusts that header only from TRUSTED_PROXY_CIDRS; `peer` uses the public connecting address directly. Unset, nothing is limited by address.
+# Turns on limiting the website's requests by visitor address, and says where the address is: `cloudflare` reads CF-Connecting-IP on connections from Cloudflare's ranges or with a verified enforcing X-Origin-Secret (for NATted origins), and limits nothing by address on any other connection, whose address may be a proxy's; a custom header name trusts that header only from TRUSTED_PROXY_CIDRS; `peer` uses the public connecting address directly. Unset, nothing is limited by address.
 CLIENT_IP_HEADER = _env("CLIENT_IP_HEADER")
 TRUSTED_PROXY_CIDRS = _env("TRUSTED_PROXY_CIDRS")
 WEB_HOST = _env("WEB_HOST", "0.0.0.0")
@@ -101,8 +105,15 @@ LOG_RETENTION_DAYS = 90
 
 
 def daily_log_handler(filename: str) -> logging.Handler:
-    """A log file that rotates at midnight and keeps LOG_RETENTION_DAYS files in total (today's plus the rotated ones)."""
-    return TimedRotatingFileHandler(filename, when="midnight", backupCount=LOG_RETENTION_DAYS - 1, encoding="utf-8")
+    """A log file that rotates at midnight and keeps LOG_RETENTION_DAYS files in total (today's plus the rotated ones). A name without a folder is kept beside main.py, not in the folder the bot was started from, so every start writes to and rotates the same files. The file is made with its first line, and a character UTF-8 can't hold (half of an emoji) becomes a question mark instead of losing the line."""
+    return TimedRotatingFileHandler(
+        ROOT / filename,
+        when="midnight",
+        backupCount=LOG_RETENTION_DAYS - 1,
+        encoding="utf-8",
+        errors="replace",
+        delay=True,
+    )
 
 
 def invite_url(client_id: int | None = None) -> str:

@@ -1,6 +1,6 @@
 """Entry point: `python main.py` sets up logging, builds the bot and loads every extension.
 
-The website in `web/` is one of the extensions and serves from the same process; it loads before the login, so /health answers while the start waits for Discord or the database. The database connects while the other extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). Run it from the repo root, because `cogs/`, `Data/` and the log files are found by relative path.
+The website in `web/` is one of the extensions and serves from the same process; it loads before the login, so /health answers while the start waits for Discord or the database. The database connects while the other extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). The log files are kept beside this file, whatever folder it is started from.
 """
 
 import os
@@ -27,10 +27,10 @@ from cogs.utils.config import API_TOKEN, daily_log_handler
 from cogs.utils.database import WordCounterDatabase
 from cogs.utils.http import close_session, make_connector
 
-# Print as UTF-8 so non-ASCII text in log lines, like emoji in server names, can't raise on a console with a legacy code page.
+# Print as UTF-8, so non-ASCII text in log lines, like emoji in server names, can't raise on a console with a legacy code page. UTF-8 can't hold half of an emoji, which prints as a question mark.
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
-        stream.reconfigure(encoding="utf-8")
+        stream.reconfigure(encoding="utf-8", errors="replace")
 
 formatter = logging.Formatter(fmt="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 file_handler = daily_log_handler("discord.log")
