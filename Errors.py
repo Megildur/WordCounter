@@ -20,6 +20,7 @@ from cogs.utils.components import (
     NEUTRAL_COLOR,
     AuthorOnlyView,
     error_view,
+    is_hidden,
     is_member_timed_out,
     make_button,
 )
@@ -191,10 +192,12 @@ async def handle_interaction_error(
     else:
         command_name = context_name
     guild_info = f"'{interaction.guild.name}' ({interaction.guild_id})" if interaction.guild else "DMs"
-    channel_name = getattr(interaction.channel, "name", None)
-    channel_info = (
-        f"#{channel_name} ({interaction.channel_id})" if channel_name else f"channel {interaction.channel_id}"
-    )
+    if is_hidden(interaction.channel):
+        channel_info = f"hidden channel ({interaction.channel_id})"
+    elif name := getattr(interaction.channel, "name", None):
+        channel_info = f"#{name} ({interaction.channel_id})"
+    else:
+        channel_info = f"channel {interaction.channel_id}"
     expected = isinstance(
         error,
         (

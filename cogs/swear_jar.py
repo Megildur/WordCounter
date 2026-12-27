@@ -26,6 +26,7 @@ from cogs.utils.components import (
     Callback,
     acknowledge,
     can_attach,
+    channel_name,
     create_v2_container,
     create_v2_view,
     error_view,
@@ -508,22 +509,14 @@ class JarSettingsView(SectionMenu):
         container.add_item(discord.ui.ActionRow(include_select))
         container.add_item(discord.ui.ActionRow(exclude_select))
         if self.rules:
-            options = []
-            for cid in sorted(self.rules)[:25]:
-                channel = self.guild.get_channel(cid)
-                if isinstance(channel, discord.CategoryChannel):
-                    name = f"{channel.name} (category)"
-                elif channel is not None:
-                    name = f"#{channel.name}"
-                else:
-                    name = f"Deleted channel {cid}"
-                options.append(
-                    discord.SelectOption(
-                        label=name[:100],
-                        value=str(cid),
-                        description="Also listens" if self.rules[cid] == "include" else "Never listens",
-                    )
+            options = [
+                discord.SelectOption(
+                    label=channel_name(self.guild, cid)[:100],
+                    value=str(cid),
+                    description="Also listens" if self.rules[cid] == "include" else "Never listens",
                 )
+                for cid in sorted(self.rules)[:25]
+            ]
             remove_select = discord.ui.Select(placeholder="Remove exceptions", options=options, max_values=len(options))
             remove_select.callback = self._on_rule(None)
             container.add_item(discord.ui.ActionRow(remove_select))

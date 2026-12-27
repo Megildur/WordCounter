@@ -21,6 +21,7 @@ from cogs.utils.components import (
     Callback,
     acknowledge,
     activity_line,
+    channel_name,
     create_v2_container,
     error_view,
     format_channel_or_category,
@@ -313,17 +314,11 @@ class SettingsMenuView(RulesPages, SectionMenu):
         container.add_item(discord.ui.ActionRow(channel_select))
 
         if active_list:
-            options = []
             # A select holds at most 25 options, so only the first 25 can be removed one by one. Clear list covers the rest.
-            for cid in active_list[:25]:
-                channel = self.guild.get_channel(cid)
-                if isinstance(channel, discord.CategoryChannel):
-                    label = f"{channel.name} (category)"
-                elif channel is not None:
-                    label = f"#{channel.name}"
-                else:
-                    label = f"Deleted channel {cid}"
-                options.append(discord.SelectOption(label=label[:100], value=str(cid)))
+            options = [
+                discord.SelectOption(label=channel_name(self.guild, cid)[:100], value=str(cid))
+                for cid in active_list[:25]
+            ]
             remove_select = discord.ui.Select(
                 placeholder=remove_placeholder, options=options, min_values=1, max_values=len(options)
             )
@@ -698,7 +693,7 @@ class LeaderboardPaginator(ButtonPaginator):
         self.guild = guild
         self.channel = channel
         self.is_category = isinstance(channel, discord.CategoryChannel)
-        self.channel_ids, _ = lookup.expand_channels(guild, channel.id if channel else None)
+        self.channel_ids, self.place_label = lookup.expand_channels(guild, channel.id if channel else None)
         self.window = lookup.window(timeframe, utc_offset)
         self.timeframe = timeframe
         self.utc_offset = utc_offset
@@ -808,11 +803,7 @@ class LeaderboardPaginator(ButtonPaginator):
             await acknowledge(interaction, "a leaderboard button press")
 
     async def format_page(self, chunk: list) -> discord.ui.Container:
-        where = (
-            (f"the {self.channel.name} category" if self.is_category else self.channel.mention)
-            if self.channel
-            else "this server"
-        )
+        where = self.place_label if self.channel else "this server"
         fields: list[tuple[str, str]] = []
         if self.category == "keywords":
             description = f"Who says each keyword most in {where}"

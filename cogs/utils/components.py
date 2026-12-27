@@ -588,10 +588,28 @@ async def explain_private(interaction: discord.Interaction, why: str) -> None:
     await interaction.followup.send(view=view, ephemeral=True)
 
 
+def is_hidden(channel: Any) -> bool:
+    """Whether WordCounter can't see this channel, or the channel a thread is in, so its name here is one Discord made up."""
+    is_obfuscated = discord_shims.is_obfuscated_channel
+    return is_obfuscated(channel) or is_obfuscated(getattr(channel, "parent", None))
+
+
+def channel_name(guild: discord.Guild, channel_id: int) -> str:
+    """A channel's or category's name for a menu option, where a mention can't be used. One WordCounter can't see, or that is gone, is told by its ID."""
+    channel = guild.get_channel(channel_id)
+    if channel is None:
+        return f"Deleted channel {channel_id}"
+    is_category = isinstance(channel, discord.CategoryChannel)
+    if is_hidden(channel):
+        return f"Hidden {'category' if is_category else 'channel'} {channel_id}"
+    return f"{channel.name} (category)" if is_category else f"#{channel.name}"
+
+
 def format_channel_or_category(guild: discord.Guild, target_id: int) -> str:
+    """A channel or category in text: a mention for a channel, which Discord hides by itself, and the name for a category, or its ID when WordCounter can't see it."""
     if target_id == 1:
         return "**Entire server**"
     channel = guild.get_channel(target_id)
     if isinstance(channel, discord.CategoryChannel):
-        return f"**{channel.name}** (category)"
+        return f"**Hidden category** ({target_id})" if is_hidden(channel) else f"**{channel.name}** (category)"
     return channel.mention if channel is not None else f"<#{target_id}>"

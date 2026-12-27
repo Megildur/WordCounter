@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, UTC
 from typing import Any
 from collections.abc import Sequence
 
+from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.rules import TIMEFRAMES
 from cogs.utils.voice_time import duration
 
@@ -419,13 +420,13 @@ async def keyword_leaders(
 
 
 def expand_channels(guild: Any, channel_id: int | None) -> tuple[tuple[int, ...], str]:
-    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it; threads count under their channel), or ((), 'the whole server') for none."""
+    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it; threads count under their channel), or ((), 'the whole server') for none. The label of a category WordCounter can't see says so, since its name here is one Discord made up."""
     if channel_id is None:
         return (), "the whole server"
     channel = guild.get_channel(channel_id)
     children = getattr(channel, "channels", None)
     if children is not None:
-        return tuple(child.id for child in children) or (
-            channel_id,
-        ), f"the {getattr(channel, 'name', 'category')} category"
+        hidden = is_obfuscated_channel(channel)
+        label = "a category WordCounter can't see" if hidden else f"the {channel.name} category"
+        return tuple(child.id for child in children) or (channel_id,), label
     return (channel_id,), f"<#{channel_id}>"
