@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 import logging
 from asyncmy import errors as asyncmy_errors
 
-from cogs.utils import config, resilience, sql_batch
+from cogs.utils import background, config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import (
     PRESETS,
@@ -657,7 +657,7 @@ class WordCounterDatabase(
         self._setup_lock = asyncio.Lock()
         # Set by main.py from before the website loads until the tables are ready and the blacklist is loaded, so a website request meanwhile fails at once (ensure_connected) instead of waiting, racing the set-up or being answered without the blacklist.
         self.waiting_at_start = False
-        # Set as `close` begins, so counts that still arrive join its last write or are reported lost and start no flusher that would outlive it, and nothing opens a pool or a keep-warm task any more.
+        # Set as `begin_closing` begins, so counts that still arrive join its last write or are reported lost and start no flusher that would outlive it, and nothing opens a pool or a keep-warm task any more.
         self._closing = False
         # Set by `close` once its last write is done, so nothing still running at shutdown (a website request, a straggling task) opens a new pool after it.
         self._closed = False
@@ -728,14 +728,14 @@ class WordCounterDatabase(
         return lock
 
     async def connect_pool(self) -> None:
-        """Opens the pool and its keep-warm task, once. Raises DatabaseClosed (a ConnectionError) from the moment `close` begins, which every block that finds no pool (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown and no keep-warm task outlives it."""
+        """Opens the pool and its keep-warm task, once. Raises DatabaseClosed (a ConnectionError) from the moment `begin_closing` begins, which every block that finds no pool (SessionPool) and `ensure_connected` come through, so the pool is never opened again at shutdown and no keep-warm task outlives it."""
         async with self._connect_lock:
             if self._closing or self._closed:
                 raise resilience.DatabaseClosed("database is closed")
             if self.pool is None:
                 pool = await create_pool()
                 if self._closing or self._closed:
-                    # `close` ran while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does, and at once, since nothing bounds a wait for a server that stopped answering.
+                    # The shutdown began while this waited for the server, so the pool is nobody's: its connections end here instead of staying open until the process does, and at once, since nothing bounds a wait for a server that stopped answering.
                     close_at_once(pool)
                     raise resilience.DatabaseClosed("database is closed")
                 self.pool, self._tables_due = pool, True
@@ -765,10 +765,20 @@ class WordCounterDatabase(
                 if self.pool is None or self._tables_due:
                     await self._set_up()
 
+    async def begin_closing(self) -> None:
+        """Ends the keep-warm task and the flusher and starts neither again; counts that still arrive wait for the last write (`close`). main.py calls it before the cogs unload, because a flusher whose write hangs holds `_flush_lock`, which the swear jar's last save needs. The flusher is waited for, so the batch it was writing is back with the waiting counts before the last write takes them."""
+        self._closing = True
+        keeper, self._keeper = self._keeper, None
+        flusher, self._flusher = self._flusher, None
+        for task in (keeper, flusher):
+            if task is not None:
+                task.cancel()
+        await background.wait_ended([keeper, flusher], "database")
+
     async def close(self) -> None:
         """Writes the waiting counts one last time (at most SHUTDOWN_FLUSH_SECONDS), then marks the database closed, drops the kept website server lists and closes the pool, also when it is cancelled partway. A pool that never opened isn't opened for it. main.py calls it after every cog has unloaded, so what they handed over at unload is in that last write."""
-        self._closing = True
         try:
+            await self.begin_closing()
             await self._write_last()
         finally:
             self._closed = True
@@ -777,16 +787,7 @@ class WordCounterDatabase(
             await self._close_pool()
 
     async def _write_last(self) -> None:
-        """Ends the keep-warm task and the flusher, then writes the waiting counts, for `close`. What can't be written is logged as lost."""
-        keeper, self._keeper = self._keeper, None
-        if keeper is not None:
-            keeper.cancel()
-            await asyncio.gather(keeper, return_exceptions=True)
-        flusher, self._flusher = self._flusher, None
-        if flusher is not None:
-            flusher.cancel()
-            # Waited for, because a flusher that is in the middle of a write would otherwise put its batch back in memory after the last write took what was waiting.
-            await asyncio.gather(flusher, return_exceptions=True)
+        """Writes the waiting counts, for `close`. What can't be written is logged as lost."""
         if self.pool is None:
             # A start that ended before the database answered. Writing would open a pool and set the database up in the middle of the shutdown, for the website's few answers during the wait.
             if self._activity:
@@ -1446,7 +1447,7 @@ class WordCounterDatabase(
             return
         for table, key, delta in changes:
             self._activity.add((table, key), delta)
-        # Once `close` has begun only its own last write saves them, and a flusher started now would only fail on the closed database.
+        # Once `begin_closing` has begun only the last write in `close` saves them, and a flusher started now would only fail on the closed database.
         if self._closing:
             return
         if config.ACTIVITY_FLUSH_SECONDS > 0 and (self._flusher is None or self._flusher.done()):

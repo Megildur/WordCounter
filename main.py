@@ -249,7 +249,8 @@ class MyBot(commands.Bot):
         began = time.monotonic()
         # The website and the gateway stop first, side by side, so no request races the unloads and Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
         try:
-            await asyncio.gather(self._close_website(), self._end_gateway())
+            # Beside them the database's own tasks end, so none is still writing when the cogs save what they hold.
+            await asyncio.gather(self._close_website(), self._end_gateway(), self.db.begin_closing())
             for name in unload_order(tuple(self.extensions)):
                 try:
                     await self.unload_extension(name)

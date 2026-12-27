@@ -4,6 +4,7 @@
 - Counter's unload cancels and waits for its keyword alerts and its prune loop; VoiceTime's waits for its checkpoint before it closes every stretch; the other loops' unloads wait too.
 - After the database closes nothing opens a new pool or starts a new flusher; its last write runs while it is still open and is bounded; a commit cancelled twice still counts once.
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
+- The database's regular write of the waiting counts ends before the cogs save, so one that hangs doesn't keep the swear jar from its last save, and its batch joins the last write.
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
 - UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS, and a whole shutdown against a database that never answers keeps to them, with every count that can still be saved in the last write.
 
@@ -594,6 +595,41 @@ async def hung_database(flush_seconds):
     )
 
 
+async def write_in_the_way():
+    """The regular write of the waiting counts hangs, holding the lock every counter write takes, when the bot stops: the swear jar still saves its day counts, and the counts of the write that was cut off go with the last one."""
+    bot = main.MyBot()
+    db = bot.db
+    hung, saved, last = asyncio.Event(), [], []
+
+    async def flush_held():
+        if not hung.is_set():
+            hung.set()
+            await asyncio.sleep(30)
+        last.extend(db._activity.take())
+
+    async def jar_write(rows):
+        async with db._flush_lock:
+            saved.extend(rows)
+
+    db._flush_held, db.jar_add_day_messages = flush_held, jar_write
+    with (
+        mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 0.01),
+        mock.patch.object(D, "SHUTDOWN_FLUSH_SECONDS", 0.3),
+        mock.patch.object(D.log, "error") as lost,
+    ):
+        async with bot:
+            db.pool = empty_pool([])
+            await bot.load_extension("cogs.swear_jar")
+            sys.modules["cogs.swear_jar"].UNLOAD_SAVE_SECONDS = 0.3
+            bot.get_cog("SwearJar").day_counts[(1, 2, 20000)] += 4
+            db._hold([("server", (1, 2), 3)])
+            await asyncio.wait_for(hung.wait(), 5)
+    check(
+        saved == [(1, 2, 20000, 4)] and last == [("server", (1, 2))] and not lost.call_count,
+        f"a write of the waiting counts that hangs doesn't keep the swear jar from its last save ({saved}, last write {last}, {lost.call_count} errors)",
+    )
+
+
 async def straight_away():
     """ACTIVITY_FLUSH_SECONDS at 0 with a database that answers: unloading one module, as a reload does, still saves what it held at once."""
     db = D.WordCounterDatabase(types.SimpleNamespace())
@@ -840,6 +876,7 @@ async def run():
     await website_takes_twice()
     await hung_database(2.0)
     await hung_database(0)
+    await write_in_the_way()
     await straight_away()
     await cut_off_checkpoint()
     await late_commit()
