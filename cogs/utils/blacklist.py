@@ -1,14 +1,15 @@
 """Keeps banned users and servers from using WordCounter.
 
-Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` wraps discord.py's INTERACTION_CREATE parser to answer them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and changed by /owner blacklist. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's.
+Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` adds an interaction gate that answers them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and changed by /owner blacklist. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's.
 """
 
 from __future__ import annotations
-import asyncio
 import logging
 from typing import Any
 from collections.abc import Iterator, Sequence
 import discord
+from cogs.utils import discord_shims
+from cogs.utils.background import Background
 from cogs.utils.components import ERROR_COLOR, create_v2_view
 from cogs.utils.config import SUPPORT_EMAIL, SUPPORT_URL
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -22,8 +23,7 @@ GUARD = "acts_on_blacklisted"
 USER_TYPES = (discord.user.BaseUser, discord.Member)
 # High-frequency internal or non-actionable gateway events that never need blacklist reflection.
 _SKIP_EVENTS = frozenset({"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing"})
-# Keeps the refusal tasks referenced until they finish, because the event loop only holds weak references to tasks.
-_TASKS: set[asyncio.Task] = set()
+_background = Background()
 
 
 def ids(bot: Any) -> set[int]:
@@ -140,32 +140,19 @@ async def _refuse(interaction: discord.Interaction, kind: str) -> None:
 
 
 def install(bot: discord.Client) -> None:
-    """Wraps discord.py's INTERACTION_CREATE parser so banned users and servers never reach commands, buttons or modals.
+    """Call from setup_hook. The first of the interaction gates (`discord_shims.INTERACTION_GATE_ORDER`), so commands, autocomplete, buttons, menus and forms from someone banned are answered here and nothing after it sees them. Installing twice does nothing."""
 
-    That parser hands interactions straight to the command tree and the views, not through `dispatch`, so `screen` can't see them. Installing twice does nothing.
-    """
-    state = bot._connection
-    original = state.parsers["INTERACTION_CREATE"]
-    # The marker set on the wrapper below tells a second call that the parser is already wrapped.
-    if getattr(original, "blacklist_gate", False):
-        return
-
-    def parse(data: dict) -> None:
-        kind = blocked_kind(bot, data)
+    def gate(press: discord_shims.InteractionPress) -> bool:
+        kind = blocked_kind(bot, press.data)
         if kind is None:
-            original(data)
-            return
-        try:
-            interaction = discord.Interaction(data=data, state=state)
-        except Exception as error:
-            log.warning("Couldn't answer a blacklisted interaction: %s", error)
-            return
-        # The parser is not async, so the reply runs as its own task.
-        task = asyncio.get_running_loop().create_task(_refuse(interaction, kind))
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
+            return False
+        interaction = press.interaction(log, "Couldn't answer a blacklisted interaction")
+        if interaction is not None:
+            _background.spawn(_refuse(interaction, kind))
+        return True
 
-    parse.blacklist_gate = True
-    # Carries the marker of the start-up gate's wrapper when that one is underneath, for startup.install to see.
-    parse.startup_gate = getattr(original, "startup_gate", False)
-    state.parsers["INTERACTION_CREATE"] = parse
+    discord_shims.add_interaction_gate(bot, "blacklist", gate)
+
+
+def uninstall(bot: discord.Client) -> None:
+    discord_shims.remove_interaction_gate(bot, "blacklist")

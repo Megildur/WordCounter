@@ -899,8 +899,7 @@ async def nothing_answers():
         db._activity.add(("server", (1, 2)), 3)
         bot.web_runner = types.SimpleNamespace(cleanup=lambda: never("website"))
         bot.ws = types.SimpleNamespace(open=True, close=lambda code: never("gateway"))
-        notice = asyncio.create_task(never("notice"))
-        startup._TASKS.add(notice)
+        notice = startup._background.spawn(never("notice"))
         await asyncio.sleep(0)
         for patch in patches:
             patch.start()
@@ -920,7 +919,6 @@ async def nothing_answers():
                 patch.stop()
             released.set()
             hanging.clear()
-        startup._TASKS.discard(notice)
         await asyncio.gather(notice, closing, return_exceptions=True)
         check(
             ended
@@ -1224,16 +1222,13 @@ async def last_notices():
             await asyncio.sleep(30)
 
         async with bot:
-            tasks_ = [asyncio.create_task(notice()), asyncio.create_task(never())]
-            for task in tasks_:
-                gate._TASKS.add(task)
-                task.add_done_callback(gate._TASKS.discard)
+            tasks_ = [gate._background.spawn(notice()), gate._background.spawn(never())]
             began = time.monotonic()
         took = time.monotonic() - began
         name = gate.__name__.rpartition(".")[2]
         check(
-            sent == [True] and tasks_[1].done() and not gate._TASKS and took < main.GATE_ANSWERS_SECONDS + 1,
-            f"a stop lets the {name} gate's notice go out and cancels one that never ends ({sent}, {len(gate._TASKS)} left, {took:.2f} s)",
+            sent == [True] and tasks_[1].done() and not len(gate._background) and took < main.GATE_ANSWERS_SECONDS + 1,
+            f"a stop lets the {name} gate's notice go out and cancels one that never ends ({sent}, {len(gate._background)} left, {took:.2f} s)",
         )
         for task in tasks_:
             task.cancel()

@@ -4,6 +4,8 @@ Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_private_hooks_check.py
 """
 
+import asyncio
+import itertools
 import os
 import sys
 import types
@@ -14,7 +16,7 @@ sys.path.insert(0, os.getcwd())
 import discord  # noqa: E402
 
 from cogs import stats_panel  # noqa: E402
-from cogs.utils import discord_shims  # noqa: E402
+from cogs.utils import blacklist, discord_shims, expired, startup  # noqa: E402
 
 FAILS = []
 
@@ -147,8 +149,282 @@ def obfuscated_channels():
     )
 
 
+class Forever(discord.ui.DynamicItem[discord.ui.Button], template=r"forever:(?P<n>[0-9]+)"):
+    def __init__(self, n):
+        super().__init__(discord.ui.Button(label="x", custom_id=f"forever:{n}"))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(int(match["n"]))
+
+
+def press_payload(custom_id, *, kind=3, message_id=555, component_type=2):
+    """A press as the gateway sends it, whole enough for discord.py to build an interaction from it."""
+    data = {"custom_id": custom_id} | ({"component_type": component_type} if kind == 3 else {"components": []})
+    return {
+        "id": "4242",
+        "application_id": "1",
+        "type": kind,
+        "token": "t",
+        "version": 1,
+        "entitlements": [],
+        "authorizing_integration_owners": {},
+        "attachment_size_limit": 1,
+        "channel": {"id": "5", "type": 1, "recipients": []},
+        "user": {"id": "10", "username": "Someone", "discriminator": "0", "avatar": None},
+        "data": data,
+    } | ({"message": {"id": str(message_id)}} if kind == 3 else {})
+
+
+def order_of_gates():
+    """interaction-create-gate: the chain"""
+    names = discord_shims.INTERACTION_GATE_ORDER
+    orders = set()
+    for order in itertools.permutations(names):
+        ran = []
+        client = discord.Client(intents=discord.Intents.none())
+        parsers = client._connection.parsers
+        parsers["INTERACTION_CREATE"] = lambda data, into=ran: into.append("discord.py")
+        for name in order:
+            discord_shims.add_interaction_gate(client, name, lambda press, name=name, into=ran: into.append(name))
+        parsers["INTERACTION_CREATE"](press_payload("x"))
+        orders.add(tuple(ran))
+    check(
+        orders == {(*names, "discord.py")}
+        and names.index("blacklist") < names.index("startup") < names.index("expired"),
+        f"the gates run in one order, whatever order they were installed in ({orders})",
+    )
+
+    client = discord.Client(intents=discord.Intents.none())
+    state = client._connection
+    parsers = state.parsers
+    untouched = parsers["INTERACTION_CREATE"]
+    check(
+        untouched == state.parse_interaction_create,
+        "discord.py keeps its INTERACTION_CREATE parser in the connection's parsers",
+    )
+    seen = []
+    parsers["INTERACTION_CREATE"] = seen.append
+    first, second = [], []
+    discord_shims.add_interaction_gate(
+        client, "blacklist", lambda press: first.append(press) or press.data["id"] == "1"
+    )
+    chain = parsers["INTERACTION_CREATE"]
+    discord_shims.add_interaction_gate(client, "blacklist", second.append)
+    discord_shims.add_interaction_gate(client, "startup", second.append)
+    chain({"id": "1", "type": 2})
+    check(
+        parsers["INTERACTION_CREATE"] is chain and len(first) == 1 and not second and not seen,
+        "a press a gate takes reaches neither the next gate nor discord.py, and a gate added twice runs once",
+    )
+    chain({"id": "2", "type": 2})
+    check(len(first) == 2 and len(second) == 1 and len(seen) == 1, "a press no gate takes goes on to discord.py")
+
+    def on_top(data):
+        chain(data)
+
+    parsers["INTERACTION_CREATE"] = on_top
+    discord_shims.add_interaction_gate(client, "expired", lambda press: None)
+    check(
+        parsers["INTERACTION_CREATE"] is on_top and discord_shims.has_interaction_gate(client, "expired"),
+        "a gate added after something else wrapped the parser joins the same chain",
+    )
+    for name in names:
+        discord_shims.remove_interaction_gate(client, name)
+    on_top({"id": "3", "type": 2})
+    check(
+        parsers["INTERACTION_CREATE"] is on_top and len(seen) == 2 and len(first) == 2,
+        "gates taken out under another wrapper leave that one in place and let every press through",
+    )
+
+    client = discord.Client(intents=discord.Intents.none())
+    parsers = client._connection.parsers
+    untouched = parsers["INTERACTION_CREATE"]
+    for gate in (blacklist, startup, expired):
+        gate.install(client)
+    there = [name for name in names if discord_shims.has_interaction_gate(client, name)]
+    for gate in (blacklist, startup, expired):
+        gate.uninstall(client)
+        gate.uninstall(client)
+    check(
+        there == list(names)
+        and parsers["INTERACTION_CREATE"] == untouched
+        and not any(discord_shims.has_interaction_gate(client, name) for name in names),
+        f"WordCounter's own gates go in and come out, and the last one out gives discord.py its parser back ({there})",
+    )
+
+
+async def a_held_press():
+    """interaction-create-gate: a gate may keep a press for a moment"""
+    client = discord.Client(intents=discord.Intents.none())
+    state, parsers = client._connection, client._connection.parsers
+    path, held = [], []
+    parsers["INTERACTION_CREATE"] = lambda data: path.append(data["id"])
+    discord_shims.add_interaction_gate(client, "blacklist", lambda press: path.append("blacklist"))
+    discord_shims.add_interaction_gate(
+        client, "startup", lambda press: path.append("startup") or not held.append(press)
+    )
+    discord_shims.add_interaction_gate(client, "expired", lambda press: path.append("expired"))
+    parsers["INTERACTION_CREATE"](press_payload("late"))
+    before = list(path)
+    late = discord.ui.View(timeout=None).add_item(discord.ui.Button(custom_id="late"))
+    was = held[0].listening
+    state.store_view(late, 555)
+    again = (held[0].listening, held[0].look_again(), held[0].listening)
+    late.stop()
+    held[0].go_on()
+    check(
+        before == ["blacklist", "startup"] and path == ["blacklist", "startup", "expired", "4242"],
+        f"a gate that held a press can send it on through the gates after it, once ({path})",
+    )
+    check(was is False and again == (False, True, True), f"and can look again who is listening ({was}, {again})")
+
+
+def presses_that_go_wrong():
+    """interaction-create-gate: a press is never lost, and never ends the gateway connection"""
+    client = discord.Client(intents=discord.Intents.none())
+    parsers = client._connection.parsers
+    seen, built = [], []
+    parsers["INTERACTION_CREATE"] = seen.append
+
+    def broken(press):
+        raise RuntimeError("a bug")
+
+    discord_shims.add_interaction_gate(client, "blacklist", broken)
+    with mock.patch.object(discord_shims, "log") as log:
+        try:
+            parsers["INTERACTION_CREATE"](press_payload("x"))
+            escaped = None
+        except Exception as error:
+            escaped = error
+    check(
+        escaped is None and len(seen) == 1 and log.exception.call_count == 1,
+        f"a gate that raises is logged and the press goes on ({escaped!r}, {len(seen)})",
+    )
+    discord_shims.remove_interaction_gate(client, "blacklist")
+
+    log = mock.Mock()
+    discord_shims.add_interaction_gate(
+        client, "expired", lambda press: built.append(press.interaction(log, "Couldn't answer"))
+    )
+    parsers["INTERACTION_CREATE"](press_payload("x"))
+    parsers["INTERACTION_CREATE"]({"type": 3})
+    check(
+        isinstance(built[0], discord.Interaction)
+        and built[1] is None
+        and log.warning.call_args.args == ("Couldn't answer",),
+        f"a gate gets a real interaction to answer, or None and a line in its log when discord.py can't build one ({built})",
+    )
+
+
+async def who_is_listening():
+    """interaction-create-gate: the view store"""
+    client = discord.Client(intents=discord.Intents.none())
+    state = client._connection
+
+    def view(custom_id):
+        made = discord.ui.View(timeout=None)
+        made.add_item(discord.ui.Button(custom_id=custom_id))
+        return made
+
+    sent, added, form = view("sent"), view("added"), discord.ui.Modal(title="Form", custom_id="form")
+    state.store_view(sent, 555)
+    client.add_view(added)
+    state.store_view(form)
+    client.add_dynamic_items(Forever)
+    heard = {
+        "a view on its message": (press_payload("sent"), True),
+        "the same id on another message": (press_payload("sent", message_id=556), False),
+        "another kind of control with that id": (press_payload("sent", component_type=3), False),
+        "a view added for every message": (press_payload("added", message_id=9), True),
+        "a button class": (press_payload("forever:7", message_id=9), True),
+        "an open form": (press_payload("form", kind=5), True),
+        "a form nobody waits for": (press_payload("old", kind=5), False),
+        "a button with an open form's id": (press_payload("form"), False),
+    }
+    wrong = {
+        name: got
+        for name, (data, want) in heard.items()
+        if (got := discord_shims.listening_for(state, data)) is not want
+    }
+    check(not wrong, f"a press is matched with the views, forms and button classes discord.py holds ({wrong})")
+    sent.stop()
+    form.stop()
+    check(
+        discord_shims.listening_for(state, press_payload("sent")) is False
+        and discord_shims.listening_for(state, press_payload("form", kind=5)) is False,
+        "a view or form that was stopped isn't listening any more",
+    )
+
+
+async def self_check():
+    """interaction-create-gate: the check that keeps a changed discord.py from having working presses answered as expired"""
+
+    class Refiled(dict):
+        """What discord.py would hold if it filed things under other keys."""
+
+        def __setitem__(self, key, value):
+            super().__setitem__(("filed", str(key)), value)
+
+    def refile(name):
+        return lambda store: setattr(store, name, Refiled())
+
+    changes = {
+        "as it is": (lambda store: None, True),
+        "messages filed another way": (refile("_views"), False),
+        "forms filed another way": (refile("_modals"), False),
+        "button classes filed another way": (refile("_dynamic_items"), False),
+        "no forms": (lambda store: delattr(store, "_modals"), False),
+        "no button classes": (lambda store: delattr(store, "_dynamic_items"), False),
+        "nothing taken out again": (lambda store: setattr(store, "remove_view", lambda view: None), False),
+    }
+    wrong = {}
+    for name, (change, want) in changes.items():
+        client = discord.Client(intents=discord.Intents.none())
+        change(client._connection._view_store)
+        if (got := discord_shims.knows_who_listens(client)) is not want:
+            wrong[name] = got
+    check(not wrong, f"the self-check covers views, forms and button classes ({wrong})")
+
+    left = {}
+    for name, broken in (("works", None), ("breaks", RuntimeError("changed"))):
+        client = discord.Client(intents=discord.Intents.none())
+        store = client._connection._view_store
+        with mock.patch.object(discord_shims, "listening_for", side_effect=broken, wraps=discord_shims.listening_for):
+            discord_shims.knows_who_listens(client)
+        held = [store._views, store._modals, store._dynamic_items, store._synced_message_views]
+        if any(held):
+            left[name] = held
+    check(not left, f"the self-check leaves nothing registered, not even when it breaks halfway ({left})")
+
+
+async def a_session_loading():
+    """session-loading"""
+    client = discord.Client(intents=discord.Intents.none())
+    state = client._connection
+    state.guild_ready_timeout = 0
+    loading = [discord_shims.session_loading(client)]
+    for _ in range(2):
+        state.parse_ready({"user": {"id": "1", "username": "bot", "discriminator": "0", "avatar": None}, "guilds": []})
+        loading.append(discord_shims.session_loading(client))
+        async with asyncio.timeout(5):
+            while state._ready_task is not None:
+                await asyncio.sleep(0)
+        loading.append(discord_shims.session_loading(client))
+    check(
+        loading == [False, True, False, True, False],
+        f"a session is loading from its READY until its servers are in, a second session too ({loading})",
+    )
+
+
 def main():
     obfuscated_channels()
+    order_of_gates()
+    presses_that_go_wrong()
+    asyncio.run(a_held_press())
+    asyncio.run(who_is_listening())
+    asyncio.run(self_check())
+    asyncio.run(a_session_loading())
     print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nALL PASS")
     sys.exit(1 if FAILS else 0)
 

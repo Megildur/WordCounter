@@ -16,7 +16,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import discord  # noqa: E402
 
-from cogs.utils import blacklist, config, expired, startup  # noqa: E402
+from cogs.utils import blacklist, config, discord_shims, expired, startup  # noqa: E402
 
 # main.py sets up logging when it is imported; the daily log file is swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
@@ -64,7 +64,7 @@ AUTOCOMPLETE = payload(discord.InteractionType.autocomplete, {"id": "1", "name":
 async def settle():
     """Waits for the answers the gates send from tasks of their own."""
     async with asyncio.timeout(5):
-        while startup._TASKS or blacklist._TASKS or expired._TASKS:
+        while any(len(gate._background) for gate in (startup, blacklist, expired)):
             await asyncio.sleep(0)
 
 
@@ -78,12 +78,13 @@ async def main():
     def original(data):
         reached.append(data)
 
-    original.blacklist_gate = True
     parsers["INTERACTION_CREATE"] = original
     startup.install(client)
     gate = parsers["INTERACTION_CREATE"]
-    check(gate is not original and gate.startup_gate, "install puts the gate in front of discord.py's parser")
-    check(gate.blacklist_gate, "and keeps the blacklist's mark, so its gate isn't put in twice")
+    check(
+        gate is not original and discord_shims.has_interaction_gate(client, "startup"),
+        "install puts the gate in front of discord.py's parser",
+    )
     startup.install(client)
     check(parsers["INTERACTION_CREATE"] is gate, "installing it again changes nothing")
 

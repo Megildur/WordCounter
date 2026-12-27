@@ -432,7 +432,7 @@ async def setup_order():
         "every core extension and cog loads once, without the website, which login() has loaded",
     )
     check(
-        order == ["database-start", "database"] and installs == ["hidden channels", "expired", "startup", "blacklist"],
+        order == ["database-start", "database"] and installs == ["hidden channels", "blacklist", "startup", "expired"],
         f"setup_hook run again after a retried login loads nothing twice and wraps the parser once ({order}, {installs})",
     )
     root_filters = [type(f).__name__ for handler in logging.getLogger().handlers for f in handler.filters]

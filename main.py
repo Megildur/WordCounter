@@ -112,7 +112,7 @@ class MyBot(commands.Bot):
         self._shutdown: asyncio.Task[None] | None = None
         # Set by runtime.run_bot when SIGTERM or SIGINT asks the bot to stop, which ends a start-up wait for the database.
         self.stopping: asyncio.Event | None = None
-        # Whether setup_hook has wrapped the interaction parser; it runs again when a failed login is retried.
+        # Whether setup_hook has installed the interaction gates; it runs again when a failed login is retried.
         self._installed = False
 
     def dispatch(self, event_name: str, /, *args: Any, **kwargs: Any) -> None:
@@ -237,10 +237,10 @@ class MyBot(commands.Bot):
         if not self._installed:
             # Before the gateway connects, so every channel it sends remembers whether Discord hides it from the bot.
             discord_shims.install_channel_obfuscation_shim()
-            # Each install wraps the interaction parser, so blacklist, installed last, runs first: banned users are turned away (the banned IDs are loaded before Discord sends anything), then nobody gets through while the servers are loading, then a press on a menu nobody listens for any more is answered as expired.
-            expired.install(self)
-            startup.install(self)
+            # The interaction gates, in the order discord_shims.INTERACTION_GATE_ORDER runs them: banned users are turned away (the banned IDs are loaded before Discord sends anything), then nobody gets through while the servers are loading, then a press on a menu nobody listens for any more is answered as expired.
             blacklist.install(self)
+            startup.install(self)
+            expired.install(self)
             self._installed = True
 
         # The default for every command is server installs and server use only. A command can override it, like /help does.
@@ -330,11 +330,8 @@ class MyBot(commands.Bot):
 
     async def _end_notices(self) -> None:
         """Lets the notices the interaction gates are still sending (start-up, banned, expired menu) go out while the HTTP session is open; no press arrives any more, so these are the last. One that takes longer than GATE_ANSWERS_SECONDS is cancelled."""
-        answers = {*startup._TASKS, *blacklist._TASKS, *expired._TASKS}
-        if answers:
-            _, late = await asyncio.wait(answers, timeout=background.time_left(GATE_ANSWERS_SECONDS))
-            for task in late:
-                task.cancel()
+        gates = (blacklist, startup, expired)
+        await asyncio.gather(*(gate._background.let_finish(GATE_ANSWERS_SECONDS) for gate in gates))
 
     async def _close_gateway(self) -> None:
         """Ends the gateway session with code 1000 before the extensions unload. Safe only because close() runs from runtime.run_bot's `async with bot` once connect() has returned: while connect() runs, discord.py answers a close it didn't start by resuming the session (Botzilla's MyBot._close_gateway is the same)."""

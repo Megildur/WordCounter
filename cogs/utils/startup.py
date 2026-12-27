@@ -1,19 +1,19 @@
 """Answers commands and buttons with a private "still starting up" notice until the bot has loaded its servers and members.
 
-Discord sends interactions as soon as the bot connects, before the caches are filled, and a reconnect that opens a new session empties them and fills them again. `install` wraps discord.py's INTERACTION_CREATE parser so nothing reaches the commands meanwhile (`loading`).
+Discord sends interactions as soon as the bot connects, before the caches are filled, and a reconnect that opens a new session empties them and fills them again. `install` adds an interaction gate, after the blacklist's, so nothing reaches the commands meanwhile (`loading`).
 """
 
 from __future__ import annotations
-import asyncio
 import logging
 import discord
+from cogs.utils import discord_shims
+from cogs.utils.background import Background
 from cogs.utils.components import WARNING_COLOR, create_v2_view
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
-# asyncio only keeps weak references to tasks, so the answers are held here until they finish.
-_TASKS: set[asyncio.Task] = set()
+_background = Background()
 
 
 def starting_up_view() -> discord.ui.LayoutView:
@@ -38,32 +38,23 @@ async def _answer(interaction: discord.Interaction) -> None:
 
 
 def loading(bot: discord.Client) -> bool:
-    """Whether the bot's servers and members are still being loaded: at start-up, and again when a reconnect opens a new session, which empties them first while `is_ready()` stays True. discord.py keeps the task that loads them in `_ready_task` until it ends."""
-    return not bot.is_ready() or getattr(bot._connection, "_ready_task", None) is not None
+    """Whether the bot's servers and members are still being loaded: at start-up, and again when a reconnect opens a new session, which empties them first while `is_ready()` stays True."""
+    return not bot.is_ready() or discord_shims.session_loading(bot)
 
 
 def install(bot: discord.Client) -> None:
-    """Wraps the gateway's INTERACTION_CREATE parser, which is private discord.py state. Safe to call more than once."""
-    state = bot._connection
-    original = state.parsers["INTERACTION_CREATE"]
-    if getattr(original, "startup_gate", False):
-        return
+    """Call from setup_hook. One of the interaction gates (`discord_shims.INTERACTION_GATE_ORDER`), after the blacklist's, so someone banned is told of the ban instead. Installing twice does nothing."""
 
-    def parse(data: dict) -> None:
+    def gate(press: discord_shims.InteractionPress) -> bool:
         if not loading(bot):
-            original(data)
-            return
-        try:
-            interaction = discord.Interaction(data=data, state=state)
-        except Exception as error:
-            log.warning("Couldn't answer an interaction during startup: %s", error)
-            return
-        # The parser is a plain function, so the reply is sent from a task.
-        task = asyncio.get_running_loop().create_task(_answer(interaction))
-        _TASKS.add(task)
-        task.add_done_callback(_TASKS.discard)
+            return False
+        interaction = press.interaction(log, "Couldn't answer an interaction during startup")
+        if interaction is not None:
+            _background.spawn(_answer(interaction))
+        return True
 
-    parse.startup_gate = True
-    # Carries the marker of the blacklist's wrapper when that one is underneath, for blacklist.install to see.
-    parse.blacklist_gate = getattr(original, "blacklist_gate", False)
-    state.parsers["INTERACTION_CREATE"] = parse
+    discord_shims.add_interaction_gate(bot, "startup", gate)
+
+
+def uninstall(bot: discord.Client) -> None:
+    discord_shims.remove_interaction_gate(bot, "startup")

@@ -1,4 +1,4 @@
-"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `log_failure`, `wait_ended` and `cancel_loop`, and its `Background` has a `close_all` for the tasks it holds.
+"""When a cog's loops begin, and stopping its loops and tasks at unload and waiting for them to end. Botzilla's Source/Utils/Background.py has the same `spread_loops`, `ends_within`, `time_left`, `log_failure`, `wait_ended`, `cancel_loop` and `Background`, which holds the tasks nobody waits for.
 
 `spread_loops(cog)`, which `MyBot.add_cog` calls for every cog, gives each of its `tasks.Loop`s its own moment to begin, up to LOOP_SPREAD_SECONDS after it is started. A cog whose loop has to run straight away names it: `loops_at_once = ("minute",)`.
 
@@ -114,6 +114,42 @@ async def close_all(tasks: Iterable[asyncio.Task | None], what: str, timeout: fl
     for task in stopping:
         task.cancel()
     await wait_ended(stopping, what, timeout)
+
+
+def log_spawned(task: asyncio.Task) -> None:
+    """The done callback of a task nobody waits for: logs what it raised with the name of the function it ran."""
+    log_failure(task, f"Background task {getattr(task.get_coro(), '__qualname__', task.get_name())}")
+
+
+class Background:
+    """Holds tasks that nobody waits for until they end, because asyncio itself keeps only weak references to them."""
+
+    def __init__(self) -> None:
+        self._tasks: set[asyncio.Task] = set()
+
+    def __len__(self) -> int:
+        return len(self._tasks)
+
+    def spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
+        """Starts `coro` on a task and returns it. What it raises is logged."""
+        # The task may outlive the unload or the last save that starts it, so it doesn't take over their deadline.
+        context = contextvars.copy_context()
+        context.run(_deadline.set, None)
+        task = asyncio.get_running_loop().create_task(coro, context=context)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(log_spawned)
+        return task
+
+    async def let_finish(self, timeout: float) -> None:
+        """Gives the running tasks up to `timeout` to end on their own, then stops the rest as close_all does."""
+        if self._tasks:
+            await asyncio.wait(list(self._tasks), timeout=time_left(timeout))
+        await self.close_all()
+
+    async def close_all(self, timeout: float | None = None) -> None:
+        """Cancels every task and waits up to `timeout` (STOP_SECONDS when None) for them to end."""
+        await close_all(list(self._tasks), "background", timeout)
 
 
 async def save_within(save: Coroutine[Any, Any, None], what: str, timeout: float) -> None:
