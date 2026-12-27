@@ -6,6 +6,7 @@ Run from the WordCounter repo root:
 
 import ast
 import asyncio
+import gc
 import itertools
 import os
 import pathlib
@@ -411,13 +412,15 @@ async def a_session_loading():
     state = client._connection
     state.guild_ready_timeout = 0
     loading = [discord_shims.session_loading(client)]
-    for _ in range(2):
-        state.parse_ready({"user": {"id": "1", "username": "bot", "discriminator": "0", "avatar": None}, "guilds": []})
-        loading.append(discord_shims.session_loading(client))
-        async with asyncio.timeout(5):
-            while state._ready_task is not None:
-                await asyncio.sleep(0)
-        loading.append(discord_shims.session_loading(client))
+    user = {"id": "1", "username": "bot", "discriminator": "0", "avatar": None}
+    async with client:
+        for _ in range(2):
+            state.parse_ready({"user": user, "guilds": []})
+            loading.append(discord_shims.session_loading(client))
+            async with asyncio.timeout(5):
+                while state._ready_task is not None:
+                    await asyncio.sleep(0)
+            loading.append(discord_shims.session_loading(client))
     check(
         loading == [False, True, False, True, False],
         f"a session is loading from its READY until its servers are in, a second session too ({loading})",
@@ -583,6 +586,130 @@ def cooldown_windows():
     check(discord_shims.window_start(turn) == 161.0, "the next turn opens a window of its own")
 
 
+async def turns(count=20):
+    """Lets every task that can run do so, `count` times over."""
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+async def permission_lookups():
+    """permission-endpoints"""
+    asked, clock = [], types.SimpleNamespace(now=1000.0)
+    answer = {"permissions": str(discord.Permissions(view_channel=True, connect=True).value)}
+    gate = asyncio.Event()
+    gate.set()
+
+    async def request(route, **options):
+        asked.append((route.method, route.url.removeprefix(route.BASE), options))
+        await gate.wait()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def refused(status):
+        reply = types.SimpleNamespace(status=status, reason="")
+        return (discord.Forbidden if status == 403 else discord.NotFound)(reply, {"code": 50001, "message": "no"})
+
+    bot = types.SimpleNamespace(http=types.SimpleNamespace(request=request))
+    member, role = discord_shims.fetch_guild_member_permissions, discord_shims.fetch_guild_role_permissions
+    channel_member = discord_shims.fetch_channel_member_permissions
+    channel_role = discord_shims.fetch_channel_role_permissions
+    with mock.patch.object(discord_shims, "time", types.SimpleNamespace(monotonic=lambda: clock.now)):
+        discord_shims.invalidate_perm_cache()
+        got = [await member(bot, 1, 7), await role(bot, 1, 8), await channel_member(bot, 1, 5, 7)]
+        got += [await channel_role(bot, 1, 5, 8), await channel_member(bot, 1, 5, 7, implicit=False)]
+        check(
+            asked
+            == [
+                ("GET", "/guilds/1/permissions/member/7", {}),
+                ("GET", "/guilds/1/permissions/role/8", {}),
+                ("GET", "/channels/5/permissions/member/7", {}),
+                ("GET", "/channels/5/permissions/role/8", {}),
+                ("GET", "/channels/5/permissions/member/7", {"params": {"implicit": "false"}}),
+            ],
+            f"the four lookups ask at Discord's own addresses ({asked})",
+        )
+        check(
+            all(p == discord.Permissions(view_channel=True, connect=True) for p in got), "and read the permissions back"
+        )
+
+        asked.clear()
+        got[0].update(administrator=True)
+        again = await member(bot, 1, 7)
+        check(not asked and not again.administrator, "a second look is remembered, and nobody can change what is kept")
+        clock.now += discord_shims.PERM_CACHE_TTL + 1
+        await member(bot, 1, 7)
+        check(len(asked) == 1, "but not for long")
+
+        await member(bot, 2, 7)
+        asked.clear()
+        discord_shims.invalidate_perm_cache(1)
+        await asyncio.gather(member(bot, 1, 7), member(bot, 2, 7))
+        check([path for _, path, _ in asked] == ["/guilds/1/permissions/member/7"], "one server's can be forgotten")
+
+        asked.clear()
+        discord_shims.invalidate_perm_cache()
+        gate.clear()
+        looks = [asyncio.create_task(member(bot, 1, 7)) for _ in range(3)]
+        await turns()
+        looks[0].cancel()
+        await turns()
+        gate.set()
+        ended = await asyncio.gather(*looks, return_exceptions=True)
+        check(
+            len(asked) == 1 and isinstance(ended[0], asyncio.CancelledError) and ended[1] == ended[2] == got[1],
+            f"looks at the same moment share one request, and one that gives up leaves the others theirs ({ended})",
+        )
+
+        asked.clear()
+        discord_shims.invalidate_perm_cache()
+        gate.clear()
+        early = asyncio.create_task(member(bot, 1, 7))
+        await turns()
+        discord_shims.invalidate_perm_cache(1)
+        late = asyncio.create_task(member(bot, 1, 7))
+        await turns()
+        gate.set()
+        await asyncio.gather(early, late)
+        await member(bot, 1, 7)
+        check(len(asked) == 2, f"an answer asked for before the change isn't kept or shared after it ({len(asked)})")
+
+        for answer, kind in ((refused(403), discord.Forbidden), (refused(404), discord.NotFound), ({}, KeyError)):
+            asked.clear()
+            discord_shims.invalidate_perm_cache()
+            tries = await asyncio.gather(member(bot, 1, 7), return_exceptions=True)
+            tries += await asyncio.gather(member(bot, 1, 7), return_exceptions=True)
+            check(
+                len(asked) == 2 and all(isinstance(error, kind) for error in tries),
+                f"a lookup that fails says so and is asked again ({kind.__name__}: {tries})",
+            )
+
+        unheard = []
+        asyncio.get_running_loop().set_exception_handler(lambda _, context: unheard.append(context["message"]))
+        gate.clear()
+        answer = refused(403)
+        left = asyncio.create_task(member(bot, 1, 7))
+        await turns()
+        left.cancel()
+        await asyncio.gather(left, return_exceptions=True)
+        gate.set()
+        await turns()
+        gc.collect()
+        check(not unheard, f"a failure nobody waits for any more isn't reported as an unhandled one ({unheard})")
+
+        answer, asked[:] = {"permissions": "0"}, []
+        with mock.patch.object(discord_shims, "PERM_CACHE_MAX", 2):
+            for user in (1, 2, 1, 3, 1, 2):
+                await member(bot, 1, user)
+        check([path[-1] for _, path, _ in asked] == list("1232"), f"the one unused longest makes room ({asked})")
+    discord_shims.invalidate_perm_cache()
+    check(
+        not hasattr(discord.http.HTTPClient, "get_guild_member_permissions")
+        and not hasattr(discord.Guild, "fetch_permissions_for"),
+        "discord.py still can't fetch permissions, so the shim is needed",
+    )
+
+
 async def database_driver():
     """asyncmy: what the pool, the connections and the cursors keep to themselves, which keep_warm, mysql and sql_batch read"""
     pool = Pool(minsize=0, maxsize=1)
@@ -726,6 +853,7 @@ def main():
     asyncio.run(error_hooks())
     loops()
     cooldown_windows()
+    asyncio.run(permission_lookups())
     asyncio.run(database_driver())
     private_names_stay_here()
     every_shim_is_labelled()

@@ -4,7 +4,10 @@ Each piece is a shim: a `# DPY-SHIM: <id>` comment above it names it, links what
 """
 
 from __future__ import annotations
+import asyncio
 import logging
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from typing import Any
 import discord
@@ -326,3 +329,95 @@ def before_loop_of(loop: Any) -> Callable[..., Any] | None:
 def window_start(cooldown: Any) -> float:
     """When the cooldown's current window began, by the clock its turns are taken with. Each new window has another start."""
     return cooldown._window
+
+
+# DPY-SHIM: permission-endpoints
+# Upstream: https://github.com/Rapptz/discord.py/pull/10545
+# Retire when: the pinned discord.py has `fetch_permissions_for` on servers and channels.
+# Discord works out what someone may do where the cache can't: in a channel WordCounter sees only as hidden, or a thread whose parent isn't cached. Each look is a request, so a check that runs often keeps working it out from the cache.
+PERM_CACHE_TTL = 15.0
+PERM_CACHE_MAX = 2000
+_perm_cache: OrderedDict[tuple, tuple[float, int]] = OrderedDict()
+_perm_inflight: dict[tuple, asyncio.Task[int]] = {}
+
+
+async def _fetch_perms_cached(
+    key: tuple, bot: Any, route: discord.http.Route, params: dict[str, str] | None = None, *, ttl: float | None = None
+) -> discord.Permissions:
+    """What the route answers, kept for `ttl` seconds (PERM_CACHE_TTL by default) under `key`, whose second part is the server's ID. Looks at the same moment share one request, and a failed one is never kept."""
+    kept = _perm_cache.get(key)
+    if kept is not None and time.monotonic() - kept[0] < (PERM_CACHE_TTL if ttl is None else ttl):
+        _perm_cache.move_to_end(key)
+        return discord.Permissions(kept[1])
+    task = _perm_inflight.get(key)
+    if task is None:
+
+        async def ask() -> int:
+            answer = await (bot.http.request(route, params=params) if params else bot.http.request(route))
+            return int(answer["permissions"])
+
+        def done(ended: asyncio.Task[int]) -> None:
+            # Reading the error here keeps asyncio from reporting it when everyone who asked has given up.
+            failed = ended.cancelled() or ended.exception() is not None
+            if _perm_inflight.get(key) is not ended:
+                return
+            del _perm_inflight[key]
+            if not failed:
+                _perm_cache[key] = (time.monotonic(), ended.result())
+                _perm_cache.move_to_end(key)
+                while len(_perm_cache) > PERM_CACHE_MAX:
+                    _perm_cache.popitem(last=False)
+
+        task = _perm_inflight[key] = asyncio.create_task(ask())
+        task.add_done_callback(done)
+    # Someone who stops waiting must not take the answer from the others.
+    return discord.Permissions(await asyncio.shield(task))
+
+
+def invalidate_perm_cache(guild_id: int | None = None) -> None:
+    """Forgets what was fetched for the server, or for all of them. An answer still on its way was worked out before the change, so it is neither kept nor given to anyone who asks from now on."""
+    for kept in (_perm_cache, _perm_inflight):
+        for key in [key for key in kept if guild_id is None or key[1] == guild_id]:
+            del kept[key]
+
+
+async def fetch_guild_member_permissions(
+    bot: Any, guild_id: int, user_id: int, *, ttl: float | None = None
+) -> discord.Permissions:
+    """The member's server-wide permissions, asked from Discord. Raises discord.py's own errors, and the caller sets a time limit."""
+    route = discord.http.Route(
+        "GET", "/guilds/{guild_id}/permissions/member/{user_id}", guild_id=guild_id, user_id=user_id
+    )
+    return await _fetch_perms_cached(("gm", guild_id, user_id), bot, route, ttl=ttl)
+
+
+async def fetch_guild_role_permissions(
+    bot: Any, guild_id: int, role_id: int, *, ttl: float | None = None
+) -> discord.Permissions:
+    """The role's server-wide permissions, asked from Discord. Raises discord.py's own errors, and the caller sets a time limit."""
+    route = discord.http.Route(
+        "GET", "/guilds/{guild_id}/permissions/role/{role_id}", guild_id=guild_id, role_id=role_id
+    )
+    return await _fetch_perms_cached(("gr", guild_id, role_id), bot, route, ttl=ttl)
+
+
+async def fetch_channel_member_permissions(
+    bot: Any, guild_id: int, channel_id: int, user_id: int, *, implicit: bool = True, ttl: float | None = None
+) -> discord.Permissions:
+    """The member's permissions in the channel, asked from Discord; a thread answers with its parent's. WordCounter needs View Channel there, and Connect in a voice channel, or this raises Forbidden. `implicit` also takes away what a missing permission makes useless, which Discord never does for a bot. The caller sets a time limit."""
+    route = discord.http.Route(
+        "GET", "/channels/{channel_id}/permissions/member/{user_id}", channel_id=channel_id, user_id=user_id
+    )
+    key = ("cm", guild_id, channel_id, user_id, implicit)
+    return await _fetch_perms_cached(key, bot, route, None if implicit else {"implicit": "false"}, ttl=ttl)
+
+
+async def fetch_channel_role_permissions(
+    bot: Any, guild_id: int, channel_id: int, role_id: int, *, implicit: bool = True, ttl: float | None = None
+) -> discord.Permissions:
+    """The role's permissions in the channel, asked from Discord, with the same needs and the same `implicit` as `fetch_channel_member_permissions`."""
+    route = discord.http.Route(
+        "GET", "/channels/{channel_id}/permissions/role/{role_id}", channel_id=channel_id, role_id=role_id
+    )
+    key = ("cr", guild_id, channel_id, role_id, implicit)
+    return await _fetch_perms_cached(key, bot, route, None if implicit else {"implicit": "false"}, ttl=ttl)
