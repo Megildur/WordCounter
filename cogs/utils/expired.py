@@ -1,9 +1,10 @@
 """Answers a press on a menu, or a form sent from one, that nobody is listening for, instead of leaving Discord's "This interaction failed" on screen. Botzilla's Source/Utils/Expired.py does the same.
 
-A menu stops listening when its view times out, when the bot restarts, or when a new menu replaces it on the same message (a menu that redraws itself keeps its control IDs through `SteadyIds`), but its message keeps its old buttons. discord.py drops a press on such a button without answering. `install` adds an interaction gate, after the blacklist's and the start-up one, and when `discord_shims.listening_for` finds no view, form or button class for a press, answers privately that the menu has expired.
+A menu stops listening when its view times out, when the bot restarts, or when a new menu replaces it on the same message (a menu that redraws itself keeps its control IDs through `SteadyIds`), but its message keeps its old buttons. discord.py drops a press on such a button without answering. `install` adds an interaction gate, after the blacklist's and the start-up one, and when `discord_shims.listening_for` finds no view, form or button class for a press, even a moment later, answers privately that the menu has expired.
 """
 
 from __future__ import annotations
+import asyncio
 import logging
 import discord
 from cogs.utils import discord_shims
@@ -14,6 +15,9 @@ from cogs.utils.resilience import DISCORD_REST_ERRORS
 log = logging.getLogger(__name__)
 
 _background = Background()
+
+# discord.py starts listening for a menu's buttons, or for a form, only once Discord has answered the request that sent it, and someone quick can press before that. The wait and the answer have to fit the limit main.py gives the last notices at shutdown (GATE_ANSWERS_SECONDS).
+WAIT_SECONDS = 0.25
 
 
 def expired_view() -> discord.ui.LayoutView:
@@ -34,12 +38,26 @@ async def _answer(interaction: discord.Interaction) -> None:
         log.warning("Couldn't tell someone their menu expired", exc_info=True)
 
 
-def _gate(press: discord_shims.InteractionPress) -> None:
-    if press.data.get("type") in (discord_shims.COMPONENT, discord_shims.MODAL_SUBMIT) and press.listening is False:
+async def _look_again(press: discord_shims.InteractionPress) -> None:
+    """Sends the press on once something listens for it, or answers it when nothing does within `WAIT_SECONDS`."""
+    loop = asyncio.get_running_loop()
+    until = loop.time() + WAIT_SECONDS
+    while press.look_again() is False and loop.time() < until:  # noqa: ASYNC110 - discord.py's view store has no event to wait on, so it is polled
+        await asyncio.sleep(0.03)
+    expired = press.listening is False
+    # discord.py drops an expired press, but on_interaction listeners see it like any other.
+    press.go_on()
+    if expired:
         interaction = press.interaction(log, "Couldn't answer a press on an expired menu")
         if interaction is not None:
-            # The press still goes on to discord.py, which drops it, so listeners of on_interaction see it as before.
-            _background.spawn(_answer(interaction))
+            await _answer(interaction)
+
+
+def _gate(press: discord_shims.InteractionPress) -> bool:
+    if press.data.get("type") in (discord_shims.COMPONENT, discord_shims.MODAL_SUBMIT) and press.listening is False:
+        _background.spawn(_look_again(press))
+        return True
+    return False
 
 
 def install(bot: discord.Client) -> None:
