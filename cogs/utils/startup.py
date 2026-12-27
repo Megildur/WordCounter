@@ -19,7 +19,7 @@ _TASKS: set[asyncio.Task] = set()
 def starting_up_view() -> discord.ui.LayoutView:
     return create_v2_view(
         "Still starting up",
-        "WordCounter is still loading its servers and counts. Try again in a few seconds.",
+        "WordCounter is still loading its servers and members. Try again in a few seconds.",
         color=WARNING_COLOR,
     )
 

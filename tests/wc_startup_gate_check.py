@@ -104,7 +104,10 @@ async def main():
                 if isinstance(item, discord.ui.TextDisplay)
             )
             check(
-                send.await_count == 1 and shown.get("ephemeral") is True and "Still starting up" in text,
+                send.await_count == 1
+                and shown.get("ephemeral") is True
+                and "Still starting up" in text
+                and "loading its servers and members." in text,
                 f"{name} gets one private notice that the bot is still starting ({text!r})",
             )
         send.reset_mock()
