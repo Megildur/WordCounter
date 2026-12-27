@@ -63,14 +63,14 @@ class ServerJoinLogger(commands.Cog):
     async def send_webhook_message(self, view: discord.ui.LayoutView) -> None:
         if not WEBHOOK_URL:
             return
-        # A bad URL or an HTTP error from the post is logged and swallowed, so it doesn't break the join and leave handlers.
+        # A bad URL, an HTTP error or a post that never got an answer is logged and swallowed, so it doesn't break the join and leave handlers.
         try:
             await discord.Webhook.from_url(WEBHOOK_URL, session=get_session()).send(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except (discord.HTTPException, ValueError) as error:
-            self.logger.error("Webhook message failed: %s", error)
+        except (*DISCORD_REST_ERRORS, ValueError) as error:
+            self.logger.error("Webhook message failed: %s: %s", type(error).__name__, error)
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:

@@ -780,7 +780,7 @@ async def session_fails():
         await asyncio.sleep(0.1)
         bot.db._activity.take()
 
-    async def fails():
+    async def fails(**kwargs):
         raise OSError("no")
 
     bot.db._flush_held = flush_held
@@ -906,7 +906,7 @@ async def nothing_answers():
         try:
             with (
                 mock.patch.object(commands.Bot, "close", lambda self: never("Discord")),
-                mock.patch.object(main, "close_session", lambda: never("HTTP session")),
+                mock.patch.object(main, "close_session", lambda **kwargs: never("HTTP session")),
                 mock.patch.object(D.log, "error") as lost,
             ):
                 began = time.monotonic()

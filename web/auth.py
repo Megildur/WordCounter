@@ -308,9 +308,9 @@ async def fetch_login(
     }
     if code_verifier:
         form["code_verifier"] = code_verifier
-    session = get_session()
     headers: dict[str, str] = {}
     try:
+        session = get_session()
         async with session.post(f"{API}/oauth2/token", data=form) as resp:
             if resp.status != 200:
                 log.warning("Discord token exchange failed with status %s", resp.status)

@@ -291,7 +291,7 @@ class MyBot(commands.Bot):
             )
             await self._stage(
                 max(DATABASE_SECONDS, limits - (time.monotonic() - began)),
-                {"closing the database": self.db.close(), "closing the HTTP session": close_session()},
+                {"closing the database": self.db.close(), "closing the HTTP session": close_session(for_good=True)},
             )
             log.info("Shut down in %.1f s", time.monotonic() - began)
 
