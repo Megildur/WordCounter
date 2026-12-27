@@ -167,16 +167,43 @@ def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> tup
     return face, text.rstrip() + "..."
 
 
+# The kinds of picture that websites and Discord send. Pillow unpacks some others, icon files among them, as it opens them, before their size can be checked.
+WEB_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "AVIF")
+
+
+def open_image(
+    data: bytes | None, *, max_pixels: int = 16_000_000, max_side: int = 8192, exif: bool = True
+) -> Image.Image | None:
+    """A picture that came from outside, unpacked as RGBA and turned upright (`exif`), or None when it can't be read or is over the limits. An animated one gives its first frame. Botzilla's PixelArt.open_image does the same.
+
+    The size is checked before anything is unpacked: a file of a few kilobytes can hold a picture that takes hundreds of megabytes of memory.
+    """
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data), formats=WEB_FORMATS) as picture:
+            width, height = picture.size
+            if max(width, height) > max_side or width * height > max_pixels:
+                log.debug("Left out a picture of %s x %s", width, height)
+                return None
+            picture.load()
+            if exif:
+                try:
+                    ImageOps.exif_transpose(picture, in_place=True)
+                except Exception:
+                    log.debug("Could not read which way up a picture goes", exc_info=True)
+            return picture.convert("RGBA")
+    except Exception:
+        log.debug("Could not read a picture", exc_info=True)
+        return None
+
+
 def square_picture(data: bytes | None, size: int) -> Image.Image:
-    """Crops an avatar to a size by size square, using the first frame of an animated one. A missing or unreadable picture becomes a plain navy tile."""
-    if data:
-        try:
-            with Image.open(io.BytesIO(data)) as picture:
-                picture.seek(0)
-                return ImageOps.fit(picture.convert("RGBA"), (size, size), Image.Resampling.LANCZOS)
-        except Exception:
-            log.debug("Could not read an avatar", exc_info=True)
-    return Image.new("RGBA", (size, size), NAVY + (255,))
+    """Crops an avatar to a size by size square, using the first frame of an animated one. A missing, unreadable or oversized picture becomes a plain navy tile."""
+    picture = open_image(data)
+    if picture is None:
+        return Image.new("RGBA", (size, size), NAVY + (255,))
+    return ImageOps.fit(picture, (size, size), Image.Resampling.LANCZOS)
 
 
 def png_bytes(card: Image.Image) -> bytes:
