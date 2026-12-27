@@ -6,11 +6,15 @@ Run from the WordCounter repo root:
 
 import ast
 import asyncio
+import functools
 import gc
+import importlib
+import inspect
 import itertools
 import os
 import pathlib
 import sys
+import textwrap
 import tokenize
 import types
 from unittest import mock
@@ -879,6 +883,40 @@ def private_names_stay_here():
     )
 
 
+def nothing_is_overridden():
+    """Every shim: no class has a private name that a discord.py class under it has too, which would run in discord.py's place"""
+
+    @functools.cache
+    def private_names_of(kind):
+        return set(filter(is_private, defined_in(ast.parse(textwrap.dedent(inspect.getsource(kind))))))
+
+    def clashes(kinds):
+        return {
+            f"{kind.__name__}.{name} ({base.__qualname__})"
+            for kind in kinds
+            for base in kind.__mro__[1:]
+            if base.__module__.split(".")[0] == "discord"
+            for name in private_names_of(kind) & private_names_of(base)
+        }
+
+    class Panel(discord.ui.LayoutView):
+        def _refresh(self):
+            self._parent = self._mine = None
+
+    found = clashes([Panel])
+    check(found == {"Panel._refresh (BaseView)"}, f"a view's `_refresh` is discord.py's too ({found})")
+    root = pathlib.Path(discord_shims.__file__).parents[2]
+    kinds = []
+    for path in (*root.glob("*.py"), *(root / "cogs").rglob("*.py"), *(root / "web").rglob("*.py")):
+        # Importing main.py sets up the bot's log files.
+        if path.name != "main.py":
+            name = ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
+            members = vars(importlib.import_module(name)).values()
+            kinds += [kind for kind in members if isinstance(kind, type) and kind.__module__ == name]
+    found = clashes(kinds)
+    check(stats_panel.StatsPanel in kinds and not found, f"nothing replaces a private part of discord.py ({found})")
+
+
 def every_shim_is_labelled():
     """Every shim: a label that says what it waits for, and a contract test named after it here"""
     with open(discord_shims.__file__, "rb") as source:
@@ -914,6 +952,7 @@ def main():
     cdn_addresses()
     asyncio.run(database_driver())
     private_names_stay_here()
+    nothing_is_overridden()
     every_shim_is_labelled()
     print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nALL PASS")
     sys.exit(1 if FAILS else 0)

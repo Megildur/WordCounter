@@ -381,22 +381,22 @@ class KeywordCountsView(AuthorOnlyView):
         container.add_item(discord.ui.ActionRow(timeframe))
         self.add_item(container)
 
-    async def _refresh(self, interaction: discord.Interaction) -> None:
+    async def _show_new_counts(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press on Keyword Counts")
         await self.load()
         await interaction.edit_original_response(view=self)
 
     async def _server(self, interaction: discord.Interaction) -> None:
         self.here = False
-        await self._refresh(interaction)
+        await self._show_new_counts(interaction)
 
     async def _channel(self, interaction: discord.Interaction) -> None:
         self.here = True
-        await self._refresh(interaction)
+        await self._show_new_counts(interaction)
 
     async def _on_timeframe(self, interaction: discord.Interaction) -> None:
         self.timeframe = interaction.data["values"][0]
-        await self._refresh(interaction)
+        await self._show_new_counts(interaction)
 
     async def on_timeout(self) -> None:
         message, self.message = self.message, None
