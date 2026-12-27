@@ -16,24 +16,36 @@ def _env(key: str, default: str = "") -> str:
     return os.getenv(key, "").strip() or default
 
 
+def _parse_port(raw: str, default: int) -> int:
+    """A port number, for the website and MySQL: `default` when it is unset or not a plain number from 1 to 65535. The length is checked first, because int() refuses thousands of digits. Botzilla's Runtime.parse_port does the same."""
+    raw = raw.strip()
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 5):
+        return default
+    return int(raw) if 1 <= int(raw) <= 65535 else default
+
+
+def _parse_ids(raw: str) -> list[int]:
+    """The server IDs in a comma-separated list. An entry that isn't a plain number of up to 20 digits, the longest a Discord ID can be, is skipped. Botzilla's AllowedGuilds.ids does the same."""
+    parts = (part.strip() for part in raw.split(","))
+    return [int(part) for part in parts if part.isascii() and part.isdigit() and len(part) <= 20]
+
+
 API_TOKEN = _env("API_TOKEN")
 SUPPORT_URL = _env("BOT_SERVER", "https://discord.gg/prUsgFHvRS")
 # Where people can write for help, next to the support server. Discord link buttons can't open a mail program, so views show it as text.
 SUPPORT_EMAIL = _env("SUPPORT_EMAIL", "support@wordcounter.dev")
 WEBHOOK_URL = _env("BOT_WEBHOOK_URL")
-# The servers where the owner commands exist, from a comma-separated list. Parts that aren't numbers are ignored.
-ALLOWED_GUILD_IDS: list[int] = [
-    int(part) for part in os.getenv("ALLOWED_GUILDS", "").replace(" ", "").split(",") if part.isdigit()
-]
+# The servers where the owner commands exist, from a comma-separated list. Parts that aren't server IDs are ignored.
+ALLOWED_GUILD_IDS: list[int] = _parse_ids(_env("ALLOWED_GUILDS"))
 
 SITE_URL = _env("BASE_URL", "https://wordcounter.dev").rstrip("/")
 # Turns on limiting the website's requests by visitor address, and says where the address is: `cloudflare` reads CF-Connecting-IP on connections from Cloudflare's ranges or with a verified enforcing X-Origin-Secret (for NATted origins) and falls back to the public connecting address on direct-origin traffic; a custom header name trusts that header only from TRUSTED_PROXY_CIDRS; `peer` uses the public connecting address directly. Unset, nothing is limited by address.
 CLIENT_IP_HEADER = _env("CLIENT_IP_HEADER")
 TRUSTED_PROXY_CIDRS = _env("TRUSTED_PROXY_CIDRS")
 WEB_HOST = _env("WEB_HOST", "0.0.0.0")
-WEB_PORT = int(next((raw for raw in (_env("WEB_PORT"), _env("SERVER_PORT")) if raw.isdigit()), "8080"))
+WEB_PORT = _parse_port(_env("WEB_PORT"), _parse_port(_env("SERVER_PORT"), 8080))
 MYSQL_HOST = _env("MYSQL_HOST")
-MYSQL_PORT = int(_env("MYSQL_PORT")) if _env("MYSQL_PORT").isdigit() else 3306
+MYSQL_PORT = _parse_port(_env("MYSQL_PORT"), 3306)
 MYSQL_USER = _env("MYSQL_USER")
 # The password is read as it is, without trimming.
 MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
