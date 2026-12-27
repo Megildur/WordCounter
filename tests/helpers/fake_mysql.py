@@ -225,8 +225,15 @@ class FakeCursor:
                     raise TypeError("not all arguments converted during string formatting")
             if "%s" in postfix:
                 raise errors.ProgrammingError(1064, "You have an error in your SQL syntax near '%s'")
+        if not rows:
+            return None
+        changed = 0
         for args in rows:
             await self.execute(sql, args)
+            changed += self.rowcount
+        # Like asyncmy: the count of every row together, returned and kept.
+        self.rowcount = changed
+        return changed
 
     async def fetchall(self):
         if self._rows is not None:
