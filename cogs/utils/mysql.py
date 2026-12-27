@@ -116,7 +116,7 @@ class LostCommit(errors.OperationalError):
     """A COMMIT was sent and its answer never came, so MySQL may or may not have saved the block's writes: nothing that would count twice is written again. It is an OperationalError 2013 too, so whatever handles an outage handles it without knowing this class. Any other error out of a block means that what it hadn't committed yet wasn't saved."""
 
 
-def _answer_lost(error: BaseException) -> bool:
+def answer_lost(error: BaseException) -> bool:
     """Whether a COMMIT that failed with `error` may have been carried out: it was cut off, or its answer was lost or couldn't be read. One that never left (2006, asyncmy's "Not connected") or that the server refused wasn't."""
     if not isinstance(error, Exception):
         return True
@@ -283,7 +283,7 @@ class Session:
                 await self.connection.commit()
             except BaseException as error:
                 self._close_connection()
-                if _answer_lost(error):
+                if answer_lost(error):
                     self.lost_commit = error
                     if isinstance(error, Exception):
                         raise _lost_commit() from error

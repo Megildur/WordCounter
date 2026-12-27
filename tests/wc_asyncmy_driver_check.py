@@ -652,6 +652,68 @@ async def refused_counts():
         )
 
 
+async def refused_commits():
+    """What happens to waiting counts when their COMMIT fails: they go on waiting when it surely wasn't carried out, and are let go only when it may have been, so none is added twice. With one row of the batch refused, the rows are written one at a time, and the same holds for the row whose COMMIT failed; the ones after it always wait."""
+    for name, trouble, kept in (
+        ("refused (1213)", errors.OperationalError(1213, "Deadlock"), True),
+        ("never sent (2006)", errors.OperationalError(2006, "gone away"), True),
+        ("never sent (Not connected)", errors.InterfaceError(0, "Not connected"), True),
+        ("sent and never answered (2013)", errors.OperationalError(2013, "Lost connection"), False),
+        ("cut off", asyncio.CancelledError(), False),
+    ):
+        for way, answer, left_when_lost, all_left in (
+            ("at once", None, 0, 3),
+            ("row by row", refusing(1690, "777"), 1, 2),
+        ):
+            conn = W.make_connection(answer)
+            failing_ok(conn, "COMMIT", trouble)
+            layer = D.WordCounterDatabase(bot=None)
+            layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)
+            layer.db_session.mark_used(conn)
+            for user, amount in ((2, 777), (3, 4), (4, 5)):
+                layer._activity.add(("server", (1, user)), amount)
+            logged = mock.Mock()
+            raised = None
+            with mock.patch.object(D.log, "error", logged):
+                try:
+                    async with layer.db_session as session:
+                        await layer.flush_into(session)
+                except (errors.MySQLError, asyncio.CancelledError) as error:
+                    raised = error
+            left = len(dict(layer._activity.take().items()))
+            unsure = any("outcome isn't known" in str(call.args[0]) for call in logged.call_args_list)
+            check(
+                raised is not None
+                and left == (all_left if kept else left_when_lost)
+                and unsure is (not kept and isinstance(trouble, Exception))
+                and conn.wire.trips.count("COMMIT") == 1,
+                f"counts written {way} whose COMMIT was {name}: {left} rows still waiting, {'said to be unsure' if unsure else 'no word of doubt'} ({raised!r})",
+            )
+
+
+async def lost_resets():
+    """Deleting a server's counts makes every total kept from before it be read again, also when the COMMIT's answer was lost: the counts may be gone."""
+    for name, reset in (
+        ("reset_counts", lambda db: db.reset_counts(5)),
+        ("allow_reanalysis", lambda db: db.allow_reanalysis(5)),
+        ("reset_entire_server", lambda db: db.reset_entire_server(5)),
+    ):
+        conn = W.make_connection()
+        failing_ok(conn, "COMMIT", errors.OperationalError(2013, "Lost connection"))
+        layer = D.WordCounterDatabase(bot=None)
+        layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)
+        layer.db_session.mark_used(conn)
+        before, raised = layer.counts_version(5), None
+        try:
+            await reset(layer)
+        except errors.MySQLError as error:
+            raised = error
+        check(
+            isinstance(raised, M.LostCommit) and layer.counts_version(5) != before,
+            f"{name} whose COMMIT's answer was lost still makes the kept totals be read again ({raised!r})",
+        )
+
+
 async def cancelled_cleanup():
     """What a refused statement raises when closing its cursor goes wrong too: a cancellation is never swallowed, and any other error never hides the refusal."""
     calls = {
@@ -1045,6 +1107,7 @@ async def main():
     await escaping_and_logger()
     await refused_statements()
     await refused_counts()
+    await refused_commits()
     await cancelled_cleanup()
     await row_batches()
     await new_connections()

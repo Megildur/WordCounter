@@ -53,6 +53,7 @@ from cogs.utils.mysql import (
     DatabaseError,
     Session,
     SessionPool,
+    answer_lost,
     close_at_once,
     create_pool,
     now_snowflake,
@@ -534,6 +535,11 @@ def _counts_wait(error: BaseException) -> bool:
     if not isinstance(error, Exception) or sql_batch.connection_lost(error):
         return True
     return isinstance(error, sql_batch.errors.OperationalError) and error.args[0] not in ROW_REFUSED_CODES
+
+
+def _commit_unknown(error: BaseException) -> bool:
+    """Whether counts whose COMMIT failed with `error` may have been saved all the same. False only for one MySQL refused or never got, which surely saved nothing."""
+    return not isinstance(error, DatabaseError) or answer_lost(error)
 
 
 class _Planned:
@@ -1421,20 +1427,22 @@ class WordCounterDatabase(
             committing = True
             await self._commit_batch(session)
         except BaseException as error:
-            if not committing and _counts_wait(error):
-                # Nothing is wrong with the counts, so put them back before any rollback await that could itself be cancelled.
+            unknown = committing and _commit_unknown(error)
+            waits = not unknown and (committing or _counts_wait(error))
+            if waits:
+                # Nothing is wrong with the counts and none were saved, so put them back before any rollback await that could itself be cancelled.
                 self._activity.restore(taken)
             if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
                 await self._rollback(session)
-            if committing:
-                # Whether the server had already committed when this failed can't be known, and putting the batch back could count it twice. Writing each message on its own never wrote one twice either, so it is dropped and said so.
+            if unknown:
+                # The server may have committed before this failed, and putting the batch back could count it twice. Writing each message on its own never wrote one twice either, so it is dropped and said so.
                 if isinstance(error, Exception):
                     log.error(
                         "Waiting counts may not have been saved: the commit failed and its outcome isn't known, so they are not written again: %s",
                         _error_summary(error),
                     )
                 raise
-            if _counts_wait(error):
+            if waits:
                 raise
             # The database refused something in the batch (a value out of range, or a mistake in the code). Holding the whole batch back would make every database block fail until the bot restarts, so the rows are written one at a time and only the one that is refused is dropped.
             await self._write_activity_by_row(session, taken)
@@ -1487,14 +1495,16 @@ class WordCounterDatabase(
                 committing = True
                 await self._commit_batch(session)
             except BaseException as error:
-                if committing:
+                unknown = committing and _commit_unknown(error)
+                waits = not unknown and (committing or _counts_wait(error))
+                if unknown:
                     # As in flush_into: the rows after this one wait, this one isn't written twice.
                     self._activity.restore(dict(rows[position + 1 :]))
-                elif _counts_wait(error):
+                elif waits:
                     self._activity.restore(dict(rows[position:]))
                 if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
                     await self._rollback(session)
-                if committing:
+                if unknown:
                     if isinstance(error, Exception):
                         log.error(
                             "Waiting counts for one row of %s may not have been saved: the commit failed and its outcome isn't known, so it is not written again: %s",
@@ -1502,7 +1512,7 @@ class WordCounterDatabase(
                             _error_summary(error),
                         )
                     raise
-                if _counts_wait(error):
+                if waits:
                     raise
                 # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
                 log.warning(
