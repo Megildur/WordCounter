@@ -139,19 +139,26 @@ def runs():
         calls == {"entered": True, "token": "token", "connected": True, "closed": True},
         f"run_bot logs in and connects (reconnect on) inside `async with bot`, which closes it ({calls})",
     )
-    for error in (KeyboardInterrupt, asyncio.CancelledError):
+    cancelled = asyncio.CancelledError
+    for error, signalled in ((KeyboardInterrupt, False), (cancelled, True), (cancelled, False)):
+        stopped = Bot()
 
-        def raising(coro, loop_factory=None, error=error):
+        def raising(coro, loop_factory=None, bot=stopped, error=error, signalled=signalled):
             coro.close()
+            if signalled:
+                bot.stopping.set()
             raise error()
 
         with mock.patch.object(runtime.asyncio, "run", raising):
             try:
-                runtime.run_bot(Bot(), "t")
+                runtime.run_bot(stopped, "t")
                 quiet = True
             except BaseException:
                 quiet = False
-        check(quiet, f"{error.__name__} out of the run ends it quietly")
+        check(
+            quiet == (signalled or error is KeyboardInterrupt),
+            f"{error.__name__} out of the run {'ends it quietly' if quiet else 'is raised'} ({'a' if signalled else 'no'} signal asked for it)",
+        )
     code = code_of(runtime.run_bot)
     check(
         "sys.platform != 'win32'" in code

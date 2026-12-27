@@ -8,7 +8,7 @@
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
 - UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The limits of its stages add up to less than SHUTDOWN_BUDGET_SECONDS and each covers the waits inside it; a whole shutdown against a database that never answers, or where nothing answers at all, keeps to them, with every count that can still be saved in the last write.
 - The extensions of a stage unload side by side; one that never ends is named in the log and left behind, one that fails stops nothing else, and neither does an HTTP session that can't be closed.
-- A second close(), one that is cancelled and the end of `async with bot` all wait for the shutdown that is under way and change nothing about it.
+- A second close(), one that is cancelled and the end of `async with bot` all wait for the shutdown that is under way and change nothing about it; nor does a SIGTERM or SIGINT, and a run that failed still ends with its error.
 - With no time left a last save still queues what it holds, and one that ignores its cancel is left behind. The join log's thread is waited for off the event loop.
 
 Run from the WordCounter repo root:
@@ -34,7 +34,7 @@ import aiohttp  # noqa: E402
 from aiohttp import web as aiohttp_web  # noqa: E402
 from discord.ext import commands, tasks  # noqa: E402
 
-from cogs.utils import background, blacklist, config, expired, resilience, startup  # noqa: E402
+from cogs.utils import background, blacklist, config, expired, resilience, runtime, startup  # noqa: E402
 
 # main.py sets up logging when it is imported, and Server_log.py has a log file too; the daily log files are swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
@@ -660,6 +660,44 @@ async def closes_overlap():
             )
 
 
+async def signal_mid_close():
+    """The host's stop signal arriving while a bot that failed is already closing: the last saves still finish, and the run still ends with the error."""
+    for signame in ("SIGTERM", "SIGINT"):
+        async with limited_bot("zl_last", "zl_one") as (bot, events, _):
+            bot.db.pool = empty_pool(order := [])
+            handlers = {}
+
+            def loop_factory(handlers=handlers):
+                loop = asyncio.new_event_loop()
+                loop.add_signal_handler = handlers.__setitem__
+                return loop
+
+            async def fails(token, bot=bot, events=events, handlers=handlers, signame=signame):
+                async def signal_later():
+                    while "zl_one began" not in events:
+                        await asyncio.sleep(0.01)
+                    handlers[getattr(runtime.signal, signame)]()
+
+                bot.signalled = asyncio.create_task(signal_later())
+                raise RuntimeError("a start that failed")
+
+            with (
+                mock.patch.object(bot, "login", fails),
+                mock.patch.object(runtime, "loop_factory", lambda factory=loop_factory: factory),
+                mock.patch.object(runtime.sys, "platform", "linux"),
+            ):
+                try:
+                    await asyncio.to_thread(runtime.run_bot, bot, "token")
+                    ended = "without an error"
+                except RuntimeError as error:
+                    ended = str(error)
+            check(
+                events[-1:] == ["zl_last ended"] and order.count("pool.close") == 1 and bot.stopping.is_set(),
+                f"{signame} during a close leaves the last saves and the pool their time ({events}, {order})",
+            )
+            check(ended == "a start that failed", f"and the run still ends with the error that stopped it ({ended})")
+
+
 async def session_fails():
     """The HTTP session failing to close doesn't leave the database's last write running on its own."""
     bot = main.MyBot()
@@ -1187,6 +1225,7 @@ async def run():
     await second_cancel()
     await side_by_side()
     await closes_overlap()
+    await signal_mid_close()
     await session_fails()
     await stuck_commit()
     await slow_join_log()
