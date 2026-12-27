@@ -1,6 +1,6 @@
 """Answers commands and buttons with a private "still starting up" notice until the bot has loaded its servers and members.
 
-Discord sends interactions as soon as the bot connects, before the caches are filled. `install` wraps discord.py's INTERACTION_CREATE parser so nothing reaches the commands until `bot.is_ready()`.
+Discord sends interactions as soon as the bot connects, before the caches are filled, and a reconnect that opens a new session empties them and fills them again. `install` wraps discord.py's INTERACTION_CREATE parser so nothing reaches the commands meanwhile (`loading`).
 """
 
 from __future__ import annotations
@@ -33,6 +33,13 @@ async def _answer(interaction: discord.Interaction) -> None:
             await interaction.response.send_message(view=starting_up_view(), ephemeral=True)
     except DISCORD_REST_ERRORS as error:
         log.debug("Could not answer an interaction during startup: %s", error)
+    except Exception:
+        log.warning("Couldn't answer an interaction during startup", exc_info=True)
+
+
+def loading(bot: discord.Client) -> bool:
+    """Whether the bot's servers and members are still being loaded: at start-up, and again when a reconnect opens a new session, which empties them first while `is_ready()` stays True. discord.py keeps the task that loads them in `_ready_task` until it ends."""
+    return not bot.is_ready() or getattr(bot._connection, "_ready_task", None) is not None
 
 
 def install(bot: discord.Client) -> None:
@@ -43,7 +50,7 @@ def install(bot: discord.Client) -> None:
         return
 
     def parse(data: dict) -> None:
-        if bot.is_ready():
+        if not loading(bot):
             original(data)
             return
         try:
@@ -57,6 +64,6 @@ def install(bot: discord.Client) -> None:
         task.add_done_callback(_TASKS.discard)
 
     parse.startup_gate = True
-    # This wrapper is the outer one, so it carries the blacklist's marker for blacklist.install to see.
+    # Carries the marker of the blacklist's wrapper when that one is underneath, for blacklist.install to see.
     parse.blacklist_gate = getattr(original, "blacklist_gate", False)
     state.parsers["INTERACTION_CREATE"] = parse

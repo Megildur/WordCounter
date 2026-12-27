@@ -64,7 +64,9 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 UNLOAD_LAST = ("cogs.analytics",)
 # How long shutdown waits for Discord to answer the gateway's close.
 GATEWAY_CLOSE_SECONDS = 1.0
-# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS twice) beside the gateway (GATEWAY_CLOSE_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the swear jar's last day counts (swear_jar.UNLOAD_SAVE_SECONDS), the last voice time and website answers (background.HAND_OVER_SECONDS each), the commit that was on its way when the database stopped answering (database.COMMIT_WAIT_SECONDS), the last write with its commit (database.SHUTDOWN_FLUSH_SECONDS and COMMIT_WAIT_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
+# How long it then waits for the notices the interaction gates are still sending.
+GATE_ANSWERS_SECONDS = 0.5
+# The shutdown has to end before the host kills the process. Its waits, each bounded: the website (web.WEB_SHUTDOWN_SECONDS twice) beside the gateway and the gates' last notices (GATEWAY_CLOSE_SECONDS and GATE_ANSWERS_SECONDS), /analyze_chat's crawls (analyze_chat.UNLOAD_WAIT), a loop that ignores its cancel (background.STOP_SECONDS), the swear jar's last day counts (swear_jar.UNLOAD_SAVE_SECONDS), the last voice time and website answers (background.HAND_OVER_SECONDS each), the commit that was on its way when the database stopped answering (database.COMMIT_WAIT_SECONDS), the last write with its commit (database.SHUTDOWN_FLUSH_SECONDS and COMMIT_WAIT_SECONDS) and the pool (database.POOL_CLOSE_SECONDS). tests/wc_shutdown_check.py keeps their sum at most this; a normal stop takes a second or two.
 SHUTDOWN_BUDGET_SECONDS = 10.0
 
 
@@ -215,10 +217,10 @@ class MyBot(commands.Bot):
 
     async def _load_extensions(self) -> None:
         if not self._installed:
-            # Each install wraps the interaction parser, so startup, installed last, runs first: nobody gets through before the bot is ready, then banned users are turned away, then a press on a menu nobody listens for any more is answered as expired.
+            # Each install wraps the interaction parser, so blacklist, installed last, runs first: banned users are turned away (the banned IDs are loaded before Discord sends anything), then nobody gets through while the servers are loading, then a press on a menu nobody listens for any more is answered as expired.
             expired.install(self)
-            blacklist.install(self)
             startup.install(self)
+            blacklist.install(self)
             self._installed = True
 
         # The default for every command is server installs and server use only. A command can override it, like /help does.
@@ -242,7 +244,7 @@ class MyBot(commands.Bot):
         began = time.monotonic()
         # The website and the gateway stop first, side by side, so no request races the unloads and Discord stops sending events and presses nothing would be left to answer; then the extensions, analytics last (UNLOAD_LAST); and the HTTP session and the database last of all, which writes what the unloads handed over before its pool closes.
         try:
-            await asyncio.gather(self._close_website(), self._close_gateway())
+            await asyncio.gather(self._close_website(), self._end_gateway())
             for name in unload_order(tuple(self.extensions)):
                 try:
                     await self.unload_extension(name)
@@ -264,6 +266,15 @@ class MyBot(commands.Bot):
             await runner.cleanup()
         except Exception:
             log.exception("Error closing web server")
+
+    async def _end_gateway(self) -> None:
+        """Closes the gateway, then lets the notices the interaction gates are still sending (start-up, banned, expired menu) go out while the HTTP session is open; one that takes longer than GATE_ANSWERS_SECONDS is cancelled."""
+        await self._close_gateway()
+        answers = {*startup._TASKS, *blacklist._TASKS, *expired._TASKS}
+        if answers:
+            _, late = await asyncio.wait(answers, timeout=GATE_ANSWERS_SECONDS)
+            for task in late:
+                task.cancel()
 
     async def _close_gateway(self) -> None:
         """Ends the gateway session with code 1000 before the extensions unload. Safe only because close() runs from runtime.run_bot's `async with bot` once connect() has returned: while connect() runs, discord.py answers a close it didn't start by resuming the session (Botzilla's MyBot._close_gateway is the same)."""

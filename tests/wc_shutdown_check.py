@@ -5,7 +5,7 @@
 - After the database closes nothing opens a new pool or starts a new flusher; its last write runs while it is still open and is bounded; a commit cancelled twice still counts once.
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
-- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS, and a whole shutdown against a database that never answers keeps to them, with every count that can still be saved in the last write.
+- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The bounds of every wait add up to at most SHUTDOWN_BUDGET_SECONDS, and a whole shutdown against a database that never answers keeps to them, with every count that can still be saved in the last write.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_shutdown_check.py
@@ -27,7 +27,7 @@ import aiohttp  # noqa: E402
 from aiohttp import web as aiohttp_web  # noqa: E402
 from discord.ext import tasks  # noqa: E402
 
-from cogs.utils import background, config, resilience  # noqa: E402
+from cogs.utils import background, blacklist, config, expired, resilience, startup  # noqa: E402
 
 # main.py sets up logging when it is imported; the daily log file is swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
@@ -486,7 +486,7 @@ async def unload_order_and_budget():
     )
     budget = (
         # Side by side; aiohttp waits for the requests, then for the ones it cancelled (`website_takes_twice`).
-        max(2 * wc_web.WEB_SHUTDOWN_SECONDS, main.GATEWAY_CLOSE_SECONDS)
+        max(2 * wc_web.WEB_SHUTDOWN_SECONDS, main.GATEWAY_CLOSE_SECONDS + main.GATE_ANSWERS_SECONDS)
         + analyze_chat.UNLOAD_WAIT
         + background.STOP_SECONDS
         + swear_jar.UNLOAD_SAVE_SECONDS
@@ -750,6 +750,36 @@ async def full_close():
     )
 
 
+async def last_notices():
+    """A notice an interaction gate is sending when the bot stops goes out before the HTTP session closes; one Discord never takes is cancelled."""
+    for gate in (startup, blacklist, expired):
+        bot = main.MyBot()
+        sent = []
+
+        async def notice(bot=bot, sent=sent):
+            await asyncio.sleep(0.02)
+            sent.append(not bot.is_closed())
+
+        async def never():
+            await asyncio.sleep(30)
+
+        async with bot:
+            tasks_ = [asyncio.create_task(notice()), asyncio.create_task(never())]
+            for task in tasks_:
+                gate._TASKS.add(task)
+                task.add_done_callback(gate._TASKS.discard)
+            began = time.monotonic()
+        took = time.monotonic() - began
+        name = gate.__name__.rpartition(".")[2]
+        check(
+            sent == [True] and tasks_[1].done() and not gate._TASKS and took < main.GATE_ANSWERS_SECONDS + 1,
+            f"a stop lets the {name} gate's notice go out and cancels one that never ends ({sent}, {len(gate._TASKS)} left, {took:.2f} s)",
+        )
+        for task in tasks_:
+            task.cancel()
+        await asyncio.gather(*tasks_, return_exceptions=True)
+
+
 async def before_ready():
     """The analytics loop while the start still waits: it hands nothing over before the bot is ready, and a start that ends there opens no database pool to write the website's answers."""
     opened = []
@@ -814,6 +844,7 @@ async def run():
     await cut_off_checkpoint()
     await late_commit()
     await full_close()
+    await last_notices()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

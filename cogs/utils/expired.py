@@ -72,6 +72,8 @@ async def _answer(interaction: discord.Interaction) -> None:
         await interaction.response.send_message(view=expired_view(), ephemeral=True)
     except DISCORD_REST_ERRORS as error:
         log.debug("Could not tell someone their menu expired: %s", error)
+    except Exception:
+        log.warning("Couldn't tell someone their menu expired", exc_info=True)
 
 
 def install(bot: discord.Client) -> None:

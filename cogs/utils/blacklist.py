@@ -127,7 +127,7 @@ def banned_view(kind: str) -> discord.ui.LayoutView:
 
 
 async def _refuse(interaction: discord.Interaction, kind: str) -> None:
-    """Answers an interaction from a banned user, or in a banned server, with the ban notice that only the person who triggered it sees, or with no choices for autocomplete. Discord errors are only logged."""
+    """Answers an interaction from a banned user, or in a banned server, with the ban notice that only the person who triggered it sees, or with no choices for autocomplete. Errors are only logged."""
     try:
         if interaction.type is discord.InteractionType.autocomplete:
             await interaction.response.autocomplete([])
@@ -135,6 +135,8 @@ async def _refuse(interaction: discord.Interaction, kind: str) -> None:
             await interaction.response.send_message(view=banned_view(kind), ephemeral=True)
     except DISCORD_REST_ERRORS as error:
         log.debug("Could not answer a blacklisted interaction: %s", error)
+    except Exception:
+        log.warning("Couldn't answer a blacklisted interaction", exc_info=True)
 
 
 def install(bot: discord.Client) -> None:
@@ -164,4 +166,6 @@ def install(bot: discord.Client) -> None:
         task.add_done_callback(_TASKS.discard)
 
     parse.blacklist_gate = True
+    # Carries the marker of the start-up gate's wrapper when that one is underneath, for startup.install to see.
+    parse.startup_gate = getattr(original, "startup_gate", False)
     state.parsers["INTERACTION_CREATE"] = parse

@@ -374,7 +374,7 @@ async def setup_order():
         "then every core extension and cog loads once",
     )
     check(
-        order == ["database-start", "database"] and installs == ["expired", "blacklist", "startup"],
+        order == ["database-start", "database"] and installs == ["expired", "startup", "blacklist"],
         f"setup_hook run again after a retried login loads nothing twice and wraps the parser once ({order}, {installs})",
     )
     root_filters = [type(f).__name__ for handler in logging.getLogger().handlers for f in handler.filters]
