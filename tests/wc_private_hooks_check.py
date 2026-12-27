@@ -63,8 +63,8 @@ def channel_payload(kind, channel_id, *, hidden=False, name=None, flags=None):
     return data
 
 
-def server(channels=()):
-    """discord.py's own ConnectionState with one server in it, where the bot is an administrator as far as the cache knows."""
+def server(channels=(), permissions=8):
+    """discord.py's own ConnectionState with one server in it, where the bot is an administrator as far as the cache knows, or has just `permissions`."""
     client = discord.Client(intents=discord.Intents.all())
     state = client._connection
     state.user = types.SimpleNamespace(id=ME)
@@ -77,7 +77,7 @@ def server(channels=()):
             "owner_id": "1",
             "roles": [
                 role | {"id": str(GUILD), "position": 0, "permissions": "0"},
-                role | {"id": str(ADMIN_ROLE), "position": 1, "permissions": "8"},
+                role | {"id": str(ADMIN_ROLE), "position": 1, "permissions": str(permissions)},
             ],
             "members": [
                 {
@@ -162,6 +162,45 @@ def obfuscated_channels():
         and discord_shims.is_obfuscated_channel(types.SimpleNamespace(is_obfuscated=lambda: True)),
         "no channel is not hidden, and a discord.py that can tell by itself is believed",
     )
+
+
+def unseen_channels():
+    """What the bot can do in a channel it can't see, read from discord.py's own channels: nothing, whatever else it's allowed there."""
+    everything = ("View Channel", "Send Messages", "Attach Files")
+    allowed = discord.Permissions(view_channel=True, send_messages=True, attach_files=True, embed_links=True).value
+    for number, kind in enumerate(CHANNEL_TYPES):
+        private = channel_payload(kind, 40 + number)
+        private["permission_overwrites"] = [{"id": str(GUILD), "type": 0, "allow": "0", "deny": str(1 << 10)}]
+        guild = server([private, channel_payload(kind, 50 + number)], allowed)[2]
+        missing = [stats_panel.missing_in(guild.get_channel(number + first)) for first in (40, 50)]
+        check(missing == [everything, ()], f"a private {kind} channel lacks everything the panel needs ({missing})")
+
+    state, guild = server([], allowed)[1:]
+    thread = discord.Thread(
+        guild=guild,
+        state=state,
+        data={
+            "id": "60",
+            "guild_id": str(GUILD),
+            "parent_id": "61",
+            "owner_id": "1",
+            "name": "a-thread",
+            "type": 11,
+            "message_count": 0,
+            "member_count": 0,
+            "rate_limit_per_user": 0,
+            "thread_metadata": {
+                "archived": False,
+                "auto_archive_duration": 60,
+                "archive_timestamp": "2026-01-01T00:00:00+00:00",
+            },
+        },
+    )
+    try:
+        missing = stats_panel.missing_in(thread)
+    except discord.ClientException as error:
+        missing = repr(error)
+    check(missing == everything, f"a thread whose channel isn't in memory lacks everything too ({missing})")
 
 
 class Forever(discord.ui.DynamicItem[discord.ui.Button], template=r"forever:(?P<n>[0-9]+)"):
@@ -1081,6 +1120,7 @@ def every_shim_is_labelled():
 
 def main():
     obfuscated_channels()
+    unseen_channels()
     order_of_gates()
     presses_that_go_wrong()
     asyncio.run(a_held_press())

@@ -70,11 +70,18 @@ def up_for(seconds: int) -> str:
     return " ".join(parts)
 
 
-def missing_in(channel: discord.abc.GuildChannel) -> tuple[str, ...]:
-    """The names of what the bot lacks in `channel` to post the panel, or nothing. It lacks everything in a channel Discord hides from it, even while the cache still says it's an administrator, as it does for a moment after losing that."""
+def missing_in(channel: discord.abc.GuildChannel | discord.Thread) -> tuple[str, ...]:
+    """The names of what the bot lacks in `channel` to post the panel, or nothing. It lacks everything in a channel it can't see: one Discord hides from it, even while the cache still says it's an administrator, as it does for a moment after losing that, a private one, and a thread whose channel isn't in memory."""
+    everything = tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS)
     if is_obfuscated_channel(channel):
-        return tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS)
-    permissions = channel.permissions_for(channel.guild.me)
+        return everything
+    try:
+        permissions = channel.permissions_for(channel.guild.me)
+    except discord.ClientException:
+        return everything
+    # discord.py leaves a private category's other permissions as they are.
+    if not permissions.view_channel:
+        return everything
     return tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS if not getattr(permissions, name))
 
 
