@@ -26,7 +26,10 @@ def get_session() -> aiohttp.ClientSession:
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession(
-            connector=make_connector(limit=30, ttl_dns_cache=300.0), timeout=aiohttp.ClientTimeout(total=10)
+            connector=make_connector(limit=30, ttl_dns_cache=300.0),
+            # Everybody's requests share this session, logging in to the website included, so a cookie a site sets for one person must never go along with another's.
+            cookie_jar=aiohttp.DummyCookieJar(),
+            timeout=aiohttp.ClientTimeout(total=10),
         )
     return _session
 
