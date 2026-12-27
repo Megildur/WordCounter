@@ -33,7 +33,7 @@ def loop_factory(platform: str | None = None) -> Callable[[], asyncio.AbstractEv
 
 
 def run_bot(bot: Any, token: str) -> None:
-    """Starts the bot and runs it until it is closed, on the loop `loop_factory` picks. The login is tried again while Discord can't be reached, and a wrong token ends the run (resilience.start_with_retry). Off Windows, SIGTERM (what a host sends to stop a process) and SIGINT (Ctrl+C, or a panel's stop) set `bot.stopping` and cancel the run, so a start that is waiting for the internet or the database stops at once and `async with bot` closes the bot, saving what it holds in memory instead of dying mid-write. A signal that arrives while the bot is closing already leaves that close alone, and a run that failed still raises its error. On Windows, Ctrl+C ends it the same way through KeyboardInterrupt."""
+    """Starts the bot and runs it until it is closed, on the loop `loop_factory` picks. The login is tried again while Discord can't be reached, and a wrong token ends the run (resilience.start_with_retry). Off Windows, SIGTERM (what a host sends to stop a process) and SIGINT (Ctrl+C, or a panel's stop) set `bot.stopping` and cancel the run, so a start that is waiting for the internet or the database stops at once and `async with bot` closes the bot, saving what it holds in memory instead of dying mid-write. A signal that arrives while the bot is closing already leaves that close alone, and a run that failed still raises its error. On Windows, which only development uses, Ctrl+C ends the run through KeyboardInterrupt: `async with bot` closes the bot then too, but one pressed while the bot is closing already cuts that close off, last write included, and hides the error of a run that failed."""
     factory = loop_factory()
     stop = bot.stopping = asyncio.Event()
 
@@ -58,7 +58,7 @@ def run_bot(bot: Any, token: str) -> None:
     try:
         asyncio.run(runner(), loop_factory=factory)
     except KeyboardInterrupt:
-        # asyncio.run has cancelled what was left and closed the loop, and `async with bot` closed the bot.
+        # asyncio.run has cancelled what was left, a close that was still under way included, and closed the loop.
         return
     except asyncio.CancelledError:
         # The signal's own cancel is a clean stop too; any other is a fault, and has to reach the host as one.

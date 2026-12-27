@@ -258,7 +258,7 @@ class MyBot(commands.Bot):
         await self.close()
 
     async def close(self) -> None:
-        """Shuts WordCounter down once, on a task of its own. Every caller waits for that one shutdown, so a second close() can't stop Discord's side while the cogs are still saving, and a caller that is cancelled doesn't cut it off."""
+        """Shuts WordCounter down once, on a task of its own. Every caller waits for that one shutdown, so a second close() can't stop Discord's side while the cogs are still saving, and a caller that is cancelled doesn't cut it off. Only the end of the event loop does (Ctrl+C during it on Windows, see runtime.run_bot)."""
         if self._shutdown is None:
             # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
             self._shutting_down = True
