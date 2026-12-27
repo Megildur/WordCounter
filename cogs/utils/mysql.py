@@ -1,6 +1,6 @@
 """A thin async layer over asyncmy, so the rest of the code writes `?` placeholders and borrows pooled connections.
 
-`SessionPool` is what `WordCounterDatabase.db_session` is. `async with db_session` borrows one connection from the pool and makes `owner.db` that block's `Session` for the task that opened it. The connection autocommits: a block's first write (or locking read) begins a transaction in the same round trip, and that transaction is committed when the block ends and rolled back if it raised, so a block's writes still succeed or fail together while a block that only read has nothing to commit. If the connection was lost before that commit (the server then rolls the transaction back), the block's end raises OperationalError 2013 even though the block itself finished, so its writes are never taken as saved.
+`SessionPool` is what `WordCounterDatabase.db_session` is. `async with db_session` borrows one connection from the pool and makes `owner.db` that block's `Session` for the task that opened it. The connection autocommits: a block's first write (or locking read) begins a transaction in the same round trip, and that transaction is committed when the block ends and rolled back if it raised, so a block's writes still succeed or fail together while a block that only read has nothing to commit. If the connection was lost before that commit (the server then rolls the transaction back), the block's end raises OperationalError 2013 even though the block itself finished, so its writes are never taken as saved. If the connection was lost during the commit, nobody can know which way it went, and that raises LostCommit.
 
 Blocks run side by side, up to MYSQL_POOL_MAX connections. Reads before a block's first write run outside its transaction, so a block that reads a value and writes back what it worked out from it must not race another block doing the same: the database layer runs those under a lock per server, and every write to the counter tables under its flush lock (database.py), never under one lock for everything.
 
@@ -21,6 +21,7 @@ from collections.abc import Iterable, Sequence
 import asyncmy
 from asyncmy import errors
 from asyncmy.constants import CLIENT
+from asyncmy.constants.CR import CR_SERVER_GONE_ERROR, CR_SERVER_LOST
 from asyncmy.cursors import Cursor as DriverCursor
 from cogs.utils import config, keep_warm, resilience, runtime, sql_batch
 
@@ -104,9 +105,28 @@ class Cursor:
         await self.close()
 
 
+class LostCommit(errors.OperationalError):
+    """A COMMIT was sent and its answer never came, so MySQL may or may not have saved the block's writes: nothing that would count twice is written again. It is an OperationalError 2013 too, so whatever handles an outage handles it without knowing this class. Any other error out of a block means that what it hadn't committed yet wasn't saved."""
+
+
+def _answer_lost(error: BaseException) -> bool:
+    """Whether a COMMIT that failed with `error` may have been carried out: it was cut off, or its answer was lost or couldn't be read. One that never left (2006, asyncmy's "Not connected") or that the server refused wasn't."""
+    if not isinstance(error, Exception):
+        return True
+    if isinstance(error, errors.InterfaceError) or error.args[:1] == (CR_SERVER_GONE_ERROR,):
+        return False
+    return sql_batch.connection_lost(error)
+
+
+def _lost_commit() -> LostCommit:
+    return LostCommit(CR_SERVER_LOST, "The connection was lost before MySQL said whether the writes were saved")
+
+
 class Session:
     def __init__(self, connection: asyncmy.Connection, owner: Any = None) -> None:
         self.connection = connection
+        # What a COMMIT failed with when nobody can know whether it was carried out.
+        self.lost_commit: BaseException | None = None
         # The database layer, told to forget the rows it keeps in memory once this block changed them.
         self._owner = owner
         # The start of the first statement of the block, so a lock held for too long can say what held it. Never the values.
@@ -249,13 +269,17 @@ class Session:
                 raise
 
     async def commit(self) -> None:
-        """Commits the block's transaction; with none open (nothing written yet) there is nothing to send. A commit that fails closes the connection, so the block's end can't commit again on a socket that may be out of step."""
+        """Commits the block's transaction; with none open (nothing written yet) there is nothing to send. A commit that fails closes the connection, so nothing commits again on a socket that may be out of step, and one whose answer was lost raises LostCommit (a cancellation stays one)."""
         if self.connection.get_transaction_status():
             self.trips += 1
             try:
                 await self.connection.commit()
-            except BaseException:
+            except BaseException as error:
                 self._close_connection()
+                if _answer_lost(error):
+                    self.lost_commit = error
+                    if isinstance(error, Exception):
+                        raise _lost_commit() from error
                 raise
         # At once, so a block that goes on after its commit doesn't leave the old rows in memory until it ends.
         self.forget_kept()
@@ -310,7 +334,7 @@ def running_task() -> asyncio.Task | None:
 
 
 class SessionPool:
-    """The async context manager behind `db_session`. Each block borrows its own connection from the pool as a `Session`, so blocks run side by side, sets it as the owner's `db` for the task that opened it (through the owner's `session_var`, a ContextVar, when it has one), and commits the block's transaction on a clean exit or rolls it back when the block raised (a block that wrote nothing has none). A clean exit whose transaction can't be committed because the connection is gone raises OperationalError 2013.
+    """The async context manager behind `db_session`. Each block borrows its own connection from the pool as a `Session`, so blocks run side by side, sets it as the owner's `db` for the task that opened it (through the owner's `session_var`, a ContextVar, when it has one), and commits the block's transaction on a clean exit or rolls it back when the block raised (a block that wrote nothing has none). A clean exit whose transaction can't be committed because the connection is gone raises OperationalError 2013, and one whose COMMIT got no answer raises LostCommit.
 
     The open block is kept in a ContextVar with the task that opened it, so each task sees only its own session and a task started from inside a block (which copies the context) never sees its parent's. Both ContextVars are reset by their tokens when the block ends, however it ends. Opening a block inside a block of the same task raises RuntimeError, because the second would take a second connection and the first could wait on it forever.
     """
@@ -400,15 +424,18 @@ class SessionPool:
             closed = sql_batch.connection_closed(connection)
             if closed:
                 _close(connection)
+                if kind is None and session.lost_commit is not None:
+                    # The block caught its own commit's failure and went on, but its writes still can't be called saved.
+                    raise _lost_commit() from session.lost_commit
                 # A write block that ended cleanly on a dead socket never committed; raise instead of silently pretending it did.
                 if kind is None and connection.get_transaction_status():
-                    raise errors.OperationalError(2013, "Lost connection to MySQL server before commit")
+                    raise errors.OperationalError(CR_SERVER_LOST, "Lost connection to MySQL server before commit")
             # Only a block that opened a transaction has one to end; one that only read sends nothing here.
             elif connection.get_transaction_status():
-                session.trips += 1
                 if kind is None:
-                    await connection.commit()
+                    await session.commit()
                 else:
+                    session.trips += 1
                     await roll_back(connection)
                     closed = sql_batch.connection_closed(connection)
             # A block that sent nothing, or whose connection is gone, says nothing about the server: its connection has been idle for as long as before, and an outage isn't over.

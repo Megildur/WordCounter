@@ -46,7 +46,8 @@ from cogs.utils.components import (
     private_followup,
 )
 from cogs.utils.counting import NOTHING, MessageStats
-from cogs.utils.database import DAILY_KEEP_DAYS
+from cogs.utils.database import DAILY_KEEP_DAYS, CommitOutcomeUnknown
+from cogs.utils.mysql import LostCommit
 from cogs.utils.rules import Author, Place, ServerRules, day_number
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
@@ -151,6 +152,13 @@ def member_deleted_view(who: str) -> discord.ui.LayoutView:
         f"{who}'s data was deleted while their messages were being counted, so nothing is saved for them.",
         color=NEUTRAL_COLOR,
     )
+
+
+def stopped_text(error: Exception) -> str:
+    """What the card says when an analysis stopped on `error` before anything was known to be saved."""
+    if isinstance(error, (LostCommit, CommitOutcomeUnknown)):
+        return "The database stopped answering while the analysis was being saved, so it may or may not have been saved. You can run it again."
+    return "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
 
 
 def can_pass(error: Exception) -> bool:
@@ -1768,14 +1776,12 @@ class AnalyzeChat(commands.Cog):
             await status.show(
                 self._summary_view(guild, "member", members, tally, int(tally.has_counts), keywords, progress)
             )
-        except Exception:
+        except Exception as error:
             log.exception("Analysis of %s in guild %s failed", target.id, guild.id)
             if saved:
                 message = f"{target.mention}'s past messages were saved, but the summary couldn't be shown. Check `/stats user`."
             else:
-                message = (
-                    "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
-                )
+                message = stopped_text(error)
             await status.show(error_view(message))
         finally:
             self._finished(guild.id)
@@ -1821,13 +1827,9 @@ class AnalyzeChat(commands.Cog):
                 await self.bot.db.start_analysis_run(
                     guild.id, "server", coverage.scan_before, *status.ids, [member.id for member in pending]
                 )
-            except Exception:
+            except Exception as error:
                 log.exception("Server analysis setup in guild %s failed", guild.id)
-                await status.show(
-                    error_view(
-                        "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
-                    )
-                )
+                await status.show(error_view(stopped_text(error)))
                 return
             await self._run_crawl(guild, status)
         finally:
@@ -1852,13 +1854,9 @@ class AnalyzeChat(commands.Cog):
                 if await self._stop_if_blocked(status, guild.id):
                     return
                 await self.bot.db.start_analysis_run(guild.id, "swears", coverage.scan_before, *status.ids, [])
-            except Exception:
+            except Exception as error:
                 log.exception("Swears analysis setup in guild %s failed", guild.id)
-                await status.show(
-                    error_view(
-                        "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
-                    )
-                )
+                await status.show(error_view(stopped_text(error)))
                 return
             await self._run_crawl(guild, status)
         finally:

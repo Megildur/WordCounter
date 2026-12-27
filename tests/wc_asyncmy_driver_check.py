@@ -25,7 +25,8 @@ from asyncmy.constants import CLIENT  # noqa: E402
 from asyncmy.cursors import Cursor as DriverCursor  # noqa: E402
 
 import asyncmy_wire as W  # noqa: E402
-from cogs.utils import database as D, keep_warm, mysql as M, sql_batch  # noqa: E402
+from cogs import analyze_chat as A  # noqa: E402
+from cogs.utils import database as D, keep_warm, mysql as M, resilience, sql_batch  # noqa: E402
 
 FAILS = []
 
@@ -899,6 +900,78 @@ async def explicit_commits():
     check(forgotten == [5, None], f"a write after the commit is forgotten at the block's end ({forgotten})")
 
 
+async def lost_commits():
+    """A COMMIT that was sent and whose answer was lost may have been carried out, so it raises LostCommit. Every other failure of a block means nothing was saved, and comes out as it was raised."""
+    lost = getattr(M, "LostCommit", None)
+    if lost is None:
+        check(False, "mysql.py has a LostCommit")
+        return
+
+    async def nothing(db):
+        return None
+
+    async def commit(db):
+        await db.commit()
+
+    async def swallow(db):
+        try:
+            await db.commit()
+        except errors.MySQLError, asyncio.CancelledError:
+            pass
+
+    for name, block in (("at the block's end", nothing), ("inside the block", commit), ("caught in it", swallow)):
+        for trouble in (errors.OperationalError(2013, "Lost connection"), errors.OperationalError(2014, "Out of Sync")):
+            conn = W.make_connection()
+            failing_ok(conn, "COMMIT", trouble)
+            lock, pool, _ = lock_for(conn)
+            raised = await ended(lock, block)
+            check(
+                type(raised) is lost
+                and raised.args[0] == 2013
+                and raised.__cause__ is trouble
+                and resilience.is_transient_error(raised)
+                and conn.wire.trips.count("COMMIT") == 1
+                and pool.freesize == 0,
+                f"a COMMIT {name} that fails with {trouble.args[0]} is a LostCommit, still an outage, and is sent once ({raised!r})",
+            )
+        for trouble in (errors.OperationalError(2006, "gone away"), errors.OperationalError(1213, "Deadlock")):
+            conn = W.make_connection()
+            failing_ok(conn, "COMMIT", trouble)
+            lock, pool, _ = lock_for(conn)
+            raised = await ended(lock, block)
+            check(
+                isinstance(raised, errors.OperationalError) and type(raised) is not lost and pool.freesize == 0,
+                f"a COMMIT {name} that fails with {trouble.args[0]} (never sent, or refused) isn't one ({raised!r})",
+            )
+
+    conn = W.make_connection()
+    failing_ok(conn, "COMMIT", asyncio.CancelledError())
+    lock, pool, _ = lock_for(conn)
+    raised = await ended(lock, swallow)
+    check(type(raised) is lost, f"a block that goes on after its COMMIT was cut off ends in a LostCommit ({raised!r})")
+
+    conn = W.make_connection()
+    lock, pool, _ = lock_for(conn)
+
+    async def hang_up(db, conn=conn):
+        conn._proto.eof = True
+
+    raised = await ended(lock, hang_up)
+    check(
+        type(raised) is errors.OperationalError and "COMMIT" not in conn.wire.trips,
+        f"a connection lost before the COMMIT was sent isn't one: nothing was saved ({raised!r})",
+    )
+
+    for error, said in (
+        (lost("x"), "may or may not have been saved"),
+        (D.CommitOutcomeUnknown("x"), "may or may not have been saved"),
+        (errors.OperationalError(2013, "Lost connection"), "nothing was saved"),
+        (ValueError("x"), "nothing was saved"),
+    ):
+        text = A.stopped_text(error)
+        check(said in text, f"/analyze_chat says after {type(error).__name__}: {text}")
+
+
 def no_old_driver():
     root = Path(os.getcwd())
     found = []
@@ -945,6 +1018,7 @@ async def main():
     await new_connections()
     await bounded_rollbacks()
     await explicit_commits()
+    await lost_commits()
     no_old_driver()
     print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILED'}")
     sys.exit(1 if FAILS else 0)
