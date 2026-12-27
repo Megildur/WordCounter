@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands, tasks
 from cogs.utils import background, cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
+from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.mysql import DatabaseError, LostCommit
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from web.pages import command_reference
@@ -70,7 +71,9 @@ def up_for(seconds: int) -> str:
 
 
 def missing_in(channel: discord.abc.GuildChannel) -> tuple[str, ...]:
-    """The names of what the bot lacks in `channel` to post the panel, or nothing."""
+    """The names of what the bot lacks in `channel` to post the panel, or nothing. It lacks everything in a channel Discord hides from it, even while the cache still says it's an administrator, as it does for a moment after losing that."""
+    if is_obfuscated_channel(channel):
+        return tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS)
     permissions = channel.permissions_for(channel.guild.me)
     return tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS if not getattr(permissions, name))
 

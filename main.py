@@ -22,7 +22,7 @@ from collections.abc import Coroutine
 from typing import Any
 import discord
 from discord.ext import commands
-from cogs.utils import background, blacklist, expired, nettrace, people, resilience, runtime, startup
+from cogs.utils import background, blacklist, discord_shims, expired, nettrace, people, resilience, runtime, startup
 from cogs.utils.config import API_TOKEN, daily_log_handler
 from cogs.utils.database import WordCounterDatabase
 from cogs.utils.http import close_session, make_connector
@@ -235,6 +235,8 @@ class MyBot(commands.Bot):
 
     async def _load_extensions(self) -> None:
         if not self._installed:
+            # Before the gateway connects, so every channel it sends remembers whether Discord hides it from the bot.
+            discord_shims.install_channel_obfuscation_shim()
             # Each install wraps the interaction parser, so blacklist, installed last, runs first: banned users are turned away (the banned IDs are loaded before Discord sends anything), then nobody gets through while the servers are loading, then a press on a menu nobody listens for any more is answered as expired.
             expired.install(self)
             startup.install(self)

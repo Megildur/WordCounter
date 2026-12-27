@@ -409,6 +409,9 @@ async def setup_order():
     with (
         mock.patch.object(bot, "load_extension", load_extension),
         mock.patch.object(bot, "_connect_database", connect),
+        mock.patch.object(
+            main.discord_shims, "install_channel_obfuscation_shim", lambda: installs.append("hidden channels")
+        ),
         mock.patch.object(main.expired, "install", lambda b: installs.append("expired")),
         mock.patch.object(main.blacklist, "install", lambda b: installs.append("blacklist")),
         mock.patch.object(main.startup, "install", lambda b: installs.append("startup")),
@@ -429,7 +432,7 @@ async def setup_order():
         "every core extension and cog loads once, without the website, which login() has loaded",
     )
     check(
-        order == ["database-start", "database"] and installs == ["expired", "startup", "blacklist"],
+        order == ["database-start", "database"] and installs == ["hidden channels", "expired", "startup", "blacklist"],
         f"setup_hook run again after a retried login loads nothing twice and wraps the parser once ({order}, {installs})",
     )
     root_filters = [type(f).__name__ for handler in logging.getLogger().handlers for f in handler.filters]
