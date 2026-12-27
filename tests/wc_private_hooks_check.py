@@ -102,9 +102,12 @@ def server(channels=()):
 
 def obfuscated_channels():
     """channel-obfuscated-flag"""
-    before_install = server(
-        [channel_payload("text", 900, hidden=True), channel_payload("text", 901, name="___hidden___")]
-    )
+    two, other_role, more_denied = (channel_payload("text", number, hidden=True) for number in (902, 903, 904))
+    two["permission_overwrites"].append({"id": str(ADMIN_ROLE), "type": 0, "allow": "0", "deny": "0"})
+    other_role["permission_overwrites"][0]["id"] = str(ADMIN_ROLE)
+    more_denied["permission_overwrites"][0]["deny"] = str(1 << 10 | 1 << 11)
+    look_alikes = [channel_payload("text", 901, name="___hidden___"), two, other_role, more_denied]
+    before_install = server([channel_payload("text", 900, hidden=True), *look_alikes])
     discord_shims.install_channel_obfuscation_shim()
     installed = discord.abc.GuildChannel._fill_overwrites
     discord_shims.install_channel_obfuscation_shim()
@@ -148,10 +151,10 @@ def obfuscated_channels():
         "a real channel someone named ___hidden___ isn't taken for a hidden one",
     )
     guild = before_install[2]
+    told = [channel.id for channel in guild.channels if discord_shims.is_obfuscated_channel(channel)]
     check(
-        discord_shims.is_obfuscated_channel(guild.get_channel(900))
-        and not discord_shims.is_obfuscated_channel(guild.get_channel(901)),
-        "a channel whose flags weren't kept is told by its name and its one overwrite together",
+        told == [900] and len(guild.channels) == 5,
+        f"a channel whose flags weren't kept is told by its name and exactly the one overwrite of a stand-in ({told})",
     )
     check(
         not discord_shims.is_obfuscated_channel(None)
@@ -372,6 +375,7 @@ async def who_is_listening():
         "another kind of control with that id": (press_payload("sent", component_type=3), False),
         "a view added for every message": (press_payload("added", message_id=9), True),
         "a button class": (press_payload("forever:7", message_id=9), True),
+        "an id that only begins like a button class": (press_payload("forever:7x", message_id=9), False),
         "an open form": (press_payload("form", kind=5), True),
         "a form nobody waits for": (press_payload("old", kind=5), False),
         "a button with an open form's id": (press_payload("form"), False),
@@ -403,6 +407,10 @@ async def self_check():
     def refile(name):
         return lambda store: setattr(store, name, Refiled())
 
+    def leave_out_layouts(store):
+        real = store.add_view
+        store.add_view = lambda view, *rest: None if isinstance(view, discord.ui.LayoutView) else real(view, *rest)
+
     changes = {
         "as it is": (lambda store: None, True),
         "messages filed another way": (refile("_views"), False),
@@ -411,6 +419,7 @@ async def self_check():
         "no forms": (lambda store: delattr(store, "_modals"), False),
         "no button classes": (lambda store: delattr(store, "_dynamic_items"), False),
         "nothing taken out again": (lambda store: setattr(store, "remove_view", lambda view: None), False),
+        "layout views kept somewhere else": (leave_out_layouts, False),
     }
     wrong = {}
     for name, (change, want) in changes.items():
@@ -548,6 +557,49 @@ async def error_hooks():
         "and the handlers from before are put back",
     )
 
+    async def breaks(interaction):
+        raise RuntimeError("broken")
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    bot.loop = asyncio.get_running_loop()
+    bot.tree.add_command(app_commands.Command(name="broken", description="x", callback=breaks))
+    state = bot._connection
+    button = discord.ui.Button(custom_id="broken-button")
+    row_button = discord.ui.Button(custom_id="broken-row-button")
+    button.callback = row_button.callback = breaks
+    old = discord.ui.View(timeout=None).add_item(button)
+    new = discord.ui.LayoutView(timeout=None).add_item(discord.ui.ActionRow(row_button))
+    modal = discord.ui.Modal(title="Form", custom_id="broken-form")
+    modal.on_submit = breaks
+    bot.add_view(old)
+    bot.add_view(new)
+    state.store_view(modal)
+    told.clear()
+    put_back = discord_shims.install_error_hooks(bot.tree, command=command, component=component, form=form)
+    try:
+        command_payload = press_payload("x", kind=2) | {"data": {"id": "9", "name": "broken", "type": 1}}
+        for payload in (
+            command_payload,
+            press_payload("broken-button"),
+            press_payload("broken-row-button"),
+            press_payload("broken-form", kind=5),
+        ):
+            state.parsers["INTERACTION_CREATE"](payload)
+            await turns()
+    finally:
+        put_back()
+    reached = [(who, str(getattr(error, "original", error)), *item) for who, _, error, *item in told]
+    check(
+        reached
+        == [
+            ("command", "broken"),
+            (old, "broken", button),
+            (new, "broken", row_button),
+            (modal, "broken"),
+        ],
+        f"and what goes wrong in a press discord.py routes itself gets there ({reached})",
+    )
+
     async def nothing(interaction):
         pass
 
@@ -644,6 +696,7 @@ async def permission_lookups():
         discord_shims.invalidate_perm_cache()
         got = [await member(bot, 1, 7), await role(bot, 1, 8), await channel_member(bot, 1, 5, 7)]
         got += [await channel_role(bot, 1, 5, 8), await channel_member(bot, 1, 5, 7, implicit=False)]
+        got.append(await channel_role(bot, 1, 5, 8, implicit=False))
         check(
             asked
             == [
@@ -652,6 +705,7 @@ async def permission_lookups():
                 ("GET", "/channels/5/permissions/member/7", {}),
                 ("GET", "/channels/5/permissions/role/8", {}),
                 ("GET", "/channels/5/permissions/member/7", {"params": {"implicit": "false"}}),
+                ("GET", "/channels/5/permissions/role/8", {"params": {"implicit": "false"}}),
             ],
             f"the four lookups ask at Discord's own addresses ({asked})",
         )
@@ -666,6 +720,25 @@ async def permission_lookups():
         clock.now += discord_shims.PERM_CACHE_TTL + 1
         await member(bot, 1, 7)
         check(len(asked) == 1, "but not for long")
+
+        looks = {"member": (member, 7), "role": (role, 8), "channel member": (channel_member, 5, 7)}
+        looks["channel role"] = (channel_role, 5, 8)
+        requests = {}
+        for name, (look, *ids) in looks.items():
+            discord_shims.invalidate_perm_cache()
+            await look(bot, 1, *ids)
+            asked.clear()
+            clock.now += discord_shims.PERM_CACHE_TTL + 5
+            await look(bot, 1, *ids, ttl=discord_shims.PERM_CACHE_TTL + 10)
+            kept = len(asked)
+            await look(bot, 1, *ids, ttl=1)
+            clock.now += 2
+            await look(bot, 1, *ids, ttl=1)
+            requests[name] = (kept, len(asked))
+        check(
+            set(requests.values()) == {(0, 2)},
+            f"a caller says how old an answer may be, longer or shorter, in all four ({requests})",
+        )
 
         await member(bot, 2, 7)
         asked.clear()
@@ -699,6 +772,18 @@ async def permission_lookups():
         await asyncio.gather(early, late)
         await member(bot, 1, 7)
         check(len(asked) == 2, f"an answer asked for before the change isn't kept or shared after it ({len(asked)})")
+
+        asked.clear()
+        discord_shims.invalidate_perm_cache()
+        gate.clear()
+        early = asyncio.create_task(member(bot, 1, 7))
+        await turns()
+        discord_shims.invalidate_perm_cache(1)
+        gate.set()
+        await early
+        await turns()
+        await member(bot, 1, 7)
+        check(len(asked) == 2, f"nor when nobody asked again before it came ({len(asked)})")
 
         for answer, kind in ((refused(403), discord.Forbidden), (refused(404), discord.NotFound), ({}, KeyError)):
             asked.clear()
