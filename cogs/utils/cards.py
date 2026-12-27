@@ -171,6 +171,22 @@ def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> tup
 WEB_FORMATS = ("PNG", "JPEG", "GIF", "WEBP", "AVIF")
 
 
+def webp_size(data: bytes) -> tuple[int, int] | None:
+    """(width, height) that a WebP file's first bytes give, or None when they aren't a WebP's. Pillow sets memory aside for the whole picture as it opens a WebP, so its size has to be known before that. Botzilla's PixelArt.webp_size is the same."""
+    if len(data) < 30 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    kind = data[12:16]
+    if kind == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+        # The top two bits of each number are a scale for showing it, not part of the size.
+        return int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF
+    if kind == b"VP8L":
+        bits = int.from_bytes(data[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if kind == b"VP8X":
+        return int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1
+    return None
+
+
 def open_image(
     data: bytes | None, *, max_pixels: int = 16_000_000, max_side: int = 8192, exif: bool = True
 ) -> Image.Image | None:
@@ -180,11 +196,18 @@ def open_image(
     """
     if not data:
         return None
+
+    def too_big(width: int, height: int) -> bool:
+        if max(width, height) <= max_side and width * height <= max_pixels:
+            return False
+        log.debug("Left out a picture of %s x %s", width, height)
+        return True
+
     try:
+        if (size := webp_size(data)) and too_big(*size):
+            return None
         with Image.open(io.BytesIO(data), formats=WEB_FORMATS) as picture:
-            width, height = picture.size
-            if max(width, height) > max_side or width * height > max_pixels:
-                log.debug("Left out a picture of %s x %s", width, height)
+            if too_big(*picture.size):
                 return None
             picture.load()
             if exif:

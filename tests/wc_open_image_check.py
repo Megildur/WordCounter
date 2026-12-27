@@ -63,6 +63,17 @@ def avatars():
             f"a {name} of {len(data):,} bytes that unpacks to a huge picture isn't unpacked ({sizes})",
         )
         check(got.size == (32, 32) and got.getpixel((16, 16)) == TILE, f"and the {name} becomes the plain tile")
+    turned = Image.Exif()
+    turned[0x0112] = 1
+    for kind, options in ((b"VP8 ", {}), (b"VP8L", {"lossless": True}), (b"VP8X", {"exif": turned})):
+        data = saved(Image.new("RGB", (9400, 9), RED), "WEBP", **options)
+        with mock.patch.object(cards.Image, "open", side_effect=AssertionError) as opened:
+            got = cards.open_image(data)
+        check(
+            data[12:16] == kind and got is None and not opened.called,
+            f"a {kind} WebP that is too wide isn't opened at all, because Pillow sets memory aside for it as it opens ({data[12:16]})",
+        )
+        check(cards.open_image(data, max_side=9400).size == (9400, 9), f"and a {kind} one at the limit opens")
     for name, data in (("nothing", None), ("no bytes", b""), ("text", b"hello"), ("a cut-off file", BOMB[:40])):
         got = cards.square_picture(data, 32)
         check(got.size == (32, 32) and got.getpixel((16, 16)) == TILE, f"{name} becomes the plain tile")
