@@ -9,10 +9,13 @@ import types
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.getcwd(), "tests", "helpers"))
+from asyncmy.errors import OperationalError
 from cogs import swear_jar as J
 from cogs.utils import database as D
 from cogs.utils import web_sessions as W
 from cogs.utils.sql_batch import Outcome, plain
+from wc_sqlite_db import make_db as make_sqlite_db
 
 FAILS = []
 
@@ -454,9 +457,149 @@ async def test_database_batching() -> None:
     check(failed is not None, "create_web_session raises when the session itself can't be saved")
 
 
+async def raised_by(work):
+    """The error `work` ends with, or None."""
+    try:
+        await work
+    except Exception as error:
+        return error
+    return None
+
+
+def clears(lock) -> int:
+    """How many times ended login sessions were cleared out through `lock`."""
+    return sum(
+        sql.startswith("DELETE FROM web_sessions WHERE expires")
+        for session in lock.sessions
+        for batch in session.run_many_batches
+        for sql, _ in batch
+    )
+
+
+def clock(wall, steady):
+    """Stands in for the `time` module where login sessions are kept, without stopping the event loop's own clock."""
+    return mock.patch.object(W, "time", types.SimpleNamespace(time=lambda: wall, monotonic=lambda: steady))
+
+
+async def test_login_sessions() -> None:
+    # A revoke whose answer is lost after the row went: a look-up that read the row meanwhile must not leave the session alive in memory.
+    for name, revoke in (
+        ("revoke_web_session", lambda db: db.revoke_web_session("seen")),
+        ("revoke_web_sessions", lambda db: db.revoke_web_sessions(7)),
+    ):
+        db, _ = make_db(lambda sql, params: Outcome(1, [(7,)], 0))
+
+        async def read_then_lost(statements, db=db):
+            check(await db.web_session_user("seen") == 7, f"{name}: the look-up reads the row before it goes")
+            raise OperationalError(2013, "Lost connection to MySQL server during query")
+
+        db._write = read_then_lost
+        failed = await raised_by(revoke(db))
+        check(
+            isinstance(failed, OperationalError) and "seen" not in db._web_kept,
+            f"{name} leaves nothing alive in memory when its answer is lost ({failed!r}, {dict(db._web_kept)})",
+        )
+
+    # Eleven logins in one second, and one after the clock was set back: the newest login is never the one dropped, whatever its hash sorts as.
+    for name, wall in (("in the same second as", 1000), ("on a clock set back behind", 900)):
+        db, conn = make_sqlite_db()
+        conn.executemany(
+            "INSERT INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, 7, 1000, 9000)",
+            [(f"a{number}",) for number in range(W.SESSIONS_PER_USER)],
+        )
+        with clock(wall, 50.0):
+            await db.create_web_session("zz", 7, 3600)
+        left = {row[0] for row in conn.execute("SELECT token_hash FROM web_sessions")}
+        check(
+            "zz" in left and len(left) == W.SESSIONS_PER_USER,
+            f"a login {name} ten others is kept, and one of the others goes ({sorted(left)})",
+        )
+
+    # Ended rows are cleared once for logins at the same moment, by a clock that no change of the time of day moves, and again after a login whose clearing failed.
+    class SlowLock(RecordingLock):
+        async def __aenter__(self):
+            await asyncio.sleep(0)
+            return await super().__aenter__()
+
+    db, _ = make_db()
+    db.db_session = lock = SlowLock(db)
+    with clock(1000, 5.0):
+        await asyncio.gather(db.create_web_session("one", 7, 3600), db.create_web_session("two", 8, 3600))
+    before = clears(lock)
+    check(before == 1, f"two logins at the same moment clear ended sessions once ({before})")
+    with clock(10, 5.0 + W.EXPIRED_PRUNE_SECONDS):
+        await db.create_web_session("three", 9, 3600)
+    check(clears(lock) == before + 1, f"a clock set back doesn't stop the clearing ({before}, {clears(lock)})")
+
+    def clearing_fails(sql, params):
+        if sql.startswith("DELETE FROM web_sessions WHERE expires"):
+            raise RuntimeError("lock wait timeout")
+        return Outcome(1, [], 0)
+
+    db, lock = make_db(clearing_fails)
+    with clock(1000, 5.0):
+        first = await raised_by(db.create_web_session("one", 7, 3600))
+        await raised_by(db.create_web_session("two", 7, 3600))
+    check(
+        first is None and clears(lock) == 2,
+        f"a clearing that failed is tried again by the next login ({first!r}, {clears(lock)})",
+    )
+
+    # Without a connection nothing was sent, so there is nothing to put right and no second wait.
+    class NoConnection(RecordingLock):
+        async def __aenter__(self):
+            self.acquires += 1
+            raise OperationalError(2003, "Can't connect to MySQL server")
+
+    db, _ = make_db()
+    db.db_session = lock = NoConnection(db)
+    failed = await raised_by(db.create_web_session("one", 7, 3600))
+    check(
+        isinstance(failed, OperationalError) and lock.acquires == 1,
+        f"a login the database gives no connection for asks once ({failed!r}, {lock.acquires})",
+    )
+
+    # A ban or "sign out everywhere" that lands while the save is going wrong ended this login too, so it isn't put back.
+    def ended_meanwhile(sql, params):
+        if sql == W.KEEP_NEWEST:
+            db.forget_web_sessions(7)
+            raise RuntimeError("deadlock in the tidy")
+        return Outcome(1, [], 0)
+
+    db, lock = make_db(ended_meanwhile)
+    failed = await raised_by(db.create_web_session("one", 7, 3600))
+    check(
+        failed is not None and lock.acquires == 1,
+        f"a login ended while its save went wrong isn't saved again ({failed!r}, {lock.acquires})",
+    )
+
+    # The tidying that fails is made up for: the session this one replaces is still ended, and when even that fails the login stands.
+    for name, breaks in (("", False), (" even when that fails", True)):
+
+        def tidy_fails(sql, params, breaks=breaks):
+            if sql == W.KEEP_NEWEST or (breaks and sql == W.END_SESSION):
+                raise RuntimeError("deadlock in the tidy")
+            return Outcome(1, [], 0)
+
+        db, lock = make_db(tidy_fails)
+        failed = await raised_by(db.create_web_session("one", 7, 3600, replace_hash="old"))
+        ended = [
+            sql
+            for session in lock.sessions[2:]
+            for batch in session.run_many_batches
+            for sql, params in batch
+            if sql == W.END_SESSION and params == ("old",)
+        ]
+        check(
+            failed is None and len(ended) == 1,
+            f"a login whose tidying failed ends the session it replaces by itself{name} ({failed!r}, {len(ended)})",
+        )
+
+
 async def main() -> int:
     await test_jar_record_fine_and_member_and_bundle()
     await test_database_batching()
+    await test_login_sessions()
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")
         return 1

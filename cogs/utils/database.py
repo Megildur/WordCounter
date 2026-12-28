@@ -702,6 +702,7 @@ class WordCounterDatabase(
         # Website sessions found alive or missing a moment ago (see web_sessions.py).
         self._web_kept: OrderedDict[str, tuple[float, int | None]] = OrderedDict()
         self._web_epoch = 0
+        self._web_pruned = float("-inf")
         self._web_servers: dict[int, tuple[float, list[dict[str, Any]], asyncio.TimerHandle | None]] = {}
         # (server, member) pairs known to have seen the update note, so each command doesn't ask the database again (MAX_NOTICE_SEEN at most).
         self._notice_seen: OrderedDict[tuple[int, int], None] = OrderedDict()
