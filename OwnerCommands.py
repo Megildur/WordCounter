@@ -31,6 +31,7 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.utils.config import ALLOWED_GUILD_IDS, PRIVACY_URL
+from cogs.utils.resilience import DISCORD_REST_ERRORS
 from paginator import ButtonPaginator
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands
 Kind = Literal["User", "Server"]
 NO_PINGS = discord.AllowedMentions.none()
 LISTED_TABLES = 40
+# How long a ban waits to hear who the owners are when discord.py hasn't asked Discord yet. The command is deferred by then, so it can wait longer than an error card does (Errors.py).
+OWNER_LOOKUP_SECONDS = 2.0
 # A page of the blacklist holds at most this many bans and this many characters of them, because a reason can be 500 characters long and Discord takes 4,000 characters of text in one message, the heading included (Botzilla's /owner blacklist pages the same way).
 BLACKLIST_PAGE = 10
 BLACKLIST_CHARACTERS = 3500
@@ -495,13 +498,13 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             return (await self.bot.fetch_user(user_id)).name
         except discord.NotFound:
             return None
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS:
             return ""
 
     async def _target(self, kind: str, raw: str) -> tuple[Target | None, str]:
         """Checks an ID and returns (Target, "") or (None, the reason it was refused).
 
-        WordCounter's own ID is refused. An ID of the wrong kind is refused when it can be told apart: one the bot can see is a channel's, a role's or (for a user) a server's, a Server ID that is really a user's, or a User ID that no user has. A server the bot isn't in is accepted without a name.
+        WordCounter's own ID is refused. An ID of the wrong kind is refused when it can be told apart: one the bot can see is a channel's, a role's or (for a user) a server's, a Server ID that is really a user's, or a User ID that no user has and nothing is stored under: someone who deleted their account can still ask for their data. That user and a server the bot isn't in are accepted without a name.
         """
         target_id = snowflake(raw)
         if target_id is None:
@@ -524,8 +527,12 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             if name:
                 return None, "That ID is a user's. Pick **User** instead."
             return Target(target_id, blacklist.SERVER, None), ""
-        if name is None:
-            return None, "No Discord user has that ID. If it's a server's, pick **Server** instead."
+        if name is None and await blacklist.entry(self.bot, target_id) is None:
+            if (await self.bot.db.find_by_id(target_id, blacklist.USER)).empty:
+                return (
+                    None,
+                    "No Discord user has that ID, and nothing is stored under it. If it's a server's, pick **Server** instead.",
+                )
         return Target(target_id, blacklist.USER, name or None), ""
 
     @app_commands.command(name="delete_data", description="Delete everything WordCounter stores about a user or server")
@@ -705,7 +712,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         await interaction.response.defer(ephemeral=True)
         target, problem = await self._target(kind, target_id)
         if target is not None:
-            problem = await self._protected(target)
+            problem = await self._protected(target, interaction.user.id)
         if problem:
             await interaction.followup.send(view=error_view(problem, title="Can't blacklist that"), ephemeral=True)
             return
@@ -725,10 +732,20 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         await interaction.followup.send(view=view, ephemeral=True)
         view.interaction = interaction
 
-    async def _protected(self, target: Target) -> str:
-        """Returns why this target can't be banned (an owner, or a server where the owner commands live), or an empty string when it can."""
-        if target.kind == blacklist.USER and await self.bot.is_owner(discord.Object(id=target.id)):
-            return "That's an owner of WordCounter."
+    async def _protected(self, target: Target, asked_by: int) -> str:
+        """Returns why the administrator `asked_by` can't ban this target (themselves, an owner, someone while Discord can't say who the owners are, or a server where the owner commands live), or an empty string when they can."""
+        if target.kind == blacklist.USER:
+            if target.id == asked_by:
+                return "That's your own ID."
+            try:
+                owner = await asyncio.wait_for(
+                    self.bot.is_owner(discord.Object(id=target.id)), timeout=OWNER_LOOKUP_SECONDS
+                )
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Couldn't ask Discord who the owners are before a ban: %r", error)
+                return "Couldn't check whether that's an owner. Try again in a moment."
+            if owner:
+                return "That's an owner of WordCounter."
         if target.kind == blacklist.SERVER and target.id in ALLOWED_GUILD_IDS:
             return "That server is in `ALLOWED_GUILDS`, where the owner commands live."
         return ""

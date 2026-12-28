@@ -8,12 +8,12 @@ import asyncio
 import contextlib
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from wc_owner_data_check import ADMIN, ALICE, BOB, FAILS, G, O, Press, S, check, fill, make_bot, watched  # noqa: E402
+from wc_owner_data_check import ADMIN, ALICE, BOB, FAILS, G, HOME, O, Press, S, check, fill, make_bot, watched  # noqa: E402
 from wc_sqlite_db import Block, SqliteSession, make_db  # noqa: E402
 from cogs.utils import blacklist, mysql  # noqa: E402
 
@@ -254,8 +254,33 @@ async def two_at_once():
     check(not banned(conn, ALICE) and ALICE not in bot.blacklisted, "a ban read while it is lifted stays lifted")
 
 
+async def bans_that_lock_out():
+    """An owner, the administrator who asks and a server with the owner commands can't be banned, and neither can someone while Discord can't say who the owners are."""
+
+    async def never(user):
+        await asyncio.sleep(3600)
+
+    for name, kind, target_id, is_owner, says in (
+        ("an owner", "User", ALICE, AsyncMock(return_value=True), "an owner of WordCounter"),
+        ("yourself", "User", ADMIN, AsyncMock(return_value=False), "your own ID"),
+        ("a server with /owner", "Server", HOME, AsyncMock(return_value=False), "ALLOWED_GUILDS"),
+        ("someone while the look-up fails", "User", ALICE, AsyncMock(side_effect=TimeoutError()), "Try again"),
+        ("someone while the look-up hangs", "User", ALICE, never, "Try again"),
+    ):
+        db, conn = make_db()
+        bot = make_bot(db, users={ALICE, ADMIN})
+        bot.is_owner = is_owner
+        with patch.object(O, "OWNER_LOOKUP_SECONDS", 0.05, create=True):
+            asked, _ = await asyncio.wait_for(ban(bot, kind, target_id), 5)
+        check(
+            not banned(conn, target_id) and "Can't blacklist that" in asked.text and says in asked.text,
+            f"banning {name} is refused ({asked.text.splitlines()[-1:]})",
+        )
+
+
 async def main() -> int:
     for case in (
+        bans_that_lock_out,
         a_ban_whose_answer_is_lost,
         lifting_whose_answer_is_lost,
         banning_again,

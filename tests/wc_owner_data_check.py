@@ -38,7 +38,7 @@ ADMIN = 100000000000000001
 BOT = 100000000000000002
 G, G2 = 210000000000000001, 220000000000000002
 CHANNEL, ROLE = 310000000000000001, 320000000000000002
-ALICE, BOB = 710000000000000007, 810000000000000008
+ALICE, BOB, CAROL = 710000000000000007, 810000000000000008, 910000000000000009
 
 
 def check(cond, msg):
@@ -236,6 +236,48 @@ async def wrong_ids_are_named():
         check(O.snowflake(raw) is None, f"a channel or role mention isn't an ID of a user or server ({raw})")
     check(O.snowflake(f"<@{ALICE}>") == ALICE and O.snowflake(f"<@!{ALICE}>") == ALICE, "a user mention still is")
     check(O.snowflake(str(2**63)) is None and O.snowflake("1" * 20) is None, "an ID no column can hold is refused")
+
+
+async def deleted_accounts():
+    """Someone who deleted their Discord account can still have their data exported and deleted, and be told what stays; a mistyped ID, which nothing is stored under, is still refused."""
+    db, conn = make_db()
+    fill(conn)
+    conn.execute("INSERT INTO count_ignored_users (guild_id, user_id) VALUES (?, ?)", (G, ALICE))
+    conn.commit()
+    bot = make_bot(db)
+    asked = Press()
+    await O.OwnerCog.export_data.callback(O.OwnerCog(bot), asked, "User", str(ALICE))
+    check(len(asked.files) == 1, f"a deleted account's data can be exported ({asked.text.splitlines()[:2]})")
+    asked, pressed = await delete(bot, "User", ALICE)
+    left = conn.execute("SELECT COUNT(*) FROM server WHERE user_id = ?", (ALICE,)).fetchone()[0]
+    check(pressed is not None and left == 0, f"and deleted ({asked.text.splitlines()[:2]})")
+    asked = Press()
+    await O.OwnerCog.kept_data.callback(O.OwnerCog(bot), asked, "User", str(ALICE))
+    check("Records WordCounter keeps" in asked.text, f"and what stays can be posted ({asked.text.splitlines()[:2]})")
+    conn.execute("INSERT INTO blacklist VALUES (?, 'user', NULL, ?, 0)", (CAROL, ADMIN))
+    conn.commit()
+    asked = Press()
+    await O.OwnerCog.kept_data.callback(O.OwnerCog(bot), asked, "User", str(CAROL))
+    check("A ban from using" in asked.text, f"also when only a ban does ({asked.text.splitlines()[:2]})")
+    asked, pressed = await delete(bot, "User", CAROL + 1)
+    check(
+        pressed is None and "No Discord user has that ID" in asked.text and "nothing is stored" in asked.text,
+        f"an ID that nobody has and nothing is stored under is refused ({asked.text.splitlines()[:2]})",
+    )
+
+
+async def discord_out_of_reach():
+    """When Discord can't be asked for the user's name, the command goes on without it."""
+    for failure in (TimeoutError(), ConnectionResetError(), discord.HTTPException(MagicMock(status=503), "down")):
+        db, conn = make_db()
+        fill(conn)
+        bot = make_bot(db)
+        bot.fetch_user = AsyncMock(side_effect=failure)
+        asked, pressed = await delete(bot, "User", ALICE)
+        check(
+            pressed is not None and str(ALICE) in asked.text,
+            f"{type(failure).__name__} while asking for the name doesn't stop a deletion",
+        )
 
 
 async def views_and_odd_names():
@@ -611,6 +653,8 @@ async def main() -> int:
         only_the_right_kind,
         waiting_counts_go_by_kind,
         wrong_ids_are_named,
+        deleted_accounts,
+        discord_out_of_reach,
         views_and_odd_names,
         rows_that_come_and_go,
         lists_that_change_meanwhile,
