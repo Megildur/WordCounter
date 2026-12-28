@@ -1,4 +1,4 @@
-r"""Checks Errors.py against Botzilla's: the exception text and traceback go to an active administrator of an owner server or to the bot's owner (a slow or failing owner lookup is a no), the "Show traceback" button asks the same and is greyed out when its time is up, an error that belongs to an outage is counted instead of logged, and the tree's error handler leaves a command with its own error handler alone.
+r"""Checks Errors.py against Botzilla's: the exception text and traceback go to an active administrator of an owner server or to the bot's owner (a slow or failing owner lookup is a no), the "Show traceback" button asks the same and is greyed out when its time is up, an error that belongs to an outage is counted instead of logged, what the person did gets a plain card and one INFO line, no card, traceback or log line holds a secret, and the tree's error handler leaves a command with its own error handler alone.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_errors_parity_check.py
@@ -336,6 +336,153 @@ async def tracebacks():
         check(escaped is None, f"a send Discord doesn't take isn't an error of its own ({escaped!r})")
 
 
+def bad_option(cause=None):
+    """An option discord.py couldn't turn into what the command takes: a value that doesn't fit, or `cause` raised while turning it."""
+    error = discord.app_commands.TransformerError("Dee", discord.AppCommandOptionType.user, mock.MagicMock())
+    error.__cause__ = cause and raised(cause)
+    return error
+
+
+async def told_apart():
+    """What the person did, what Discord still shows from an older version, and a bug each get their own log level and card, and the owner is only looked up for a bug."""
+    app = discord.app_commands
+    for error, says in (
+        (app.MissingPermissions(["manage_guild"]), "Manage Guild"),
+        (app.BotMissingPermissions(["embed_links"]), "Embed Links"),
+        (app.CommandOnCooldown(app.Cooldown(1, 60.0), 42.31), "42.3s"),
+        (app.CheckFailure("nope"), "isn't available here"),
+        (bad_option(), "option"),
+    ):
+        used = reported()
+        used.client.is_owner = mock.AsyncMock(return_value=True)
+        with logged() as lines:
+            await Errors.handle_interaction_error(used, error)
+        [card] = used.shown
+        name = type(error).__name__
+        check(
+            [level for level, _ in lines] == [logging.INFO] and "\n" not in lines[0][1],
+            f"{name} is one INFO line ({lines})",
+        )
+        check(
+            says in texts(card) and "Something went wrong" not in texts(card),
+            f"{name} says what is the matter ({texts(card)!r})",
+        )
+        check(
+            "Reference" not in texts(card)
+            and "support server" not in texts(card)
+            and not buttons(card)
+            and card.is_finished()
+            and not used.client.is_owner.called,
+            f"{name} gets a plain card, without looking up the owner ({buttons(card)})",
+        )
+
+    command = types.SimpleNamespace(name="x", qualified_name="x")
+    for error in (app.CommandNotFound("x", []), app.CommandSignatureMismatch(command)):
+        used = reported()
+        used.client.is_owner = mock.AsyncMock(return_value=True)
+        with logged() as lines:
+            await Errors.handle_interaction_error(used, error)
+        [card] = used.shown
+        name = type(error).__name__
+        check(
+            [level for level, _ in lines] == [logging.WARNING] and "\n" not in lines[0][1] and name in lines[0][1],
+            f"{name} is one WARNING line ({lines})",
+        )
+        check(
+            "older version" in texts(card)
+            and "Reference:" in texts(card)
+            and not buttons(card)
+            and not used.client.is_owner.called,
+            f"{name} says that Discord shows an older version ({texts(card)!r})",
+        )
+
+    used = reported()
+    with logged() as lines:
+        await Errors.handle_interaction_error(used, bad_option(KeyError("a bug")))
+    check(
+        [level for level, _ in lines] == [logging.ERROR]
+        and "KeyError: 'a bug'" in lines[0][1]
+        and "KeyError" in texts(used.shown[0]),
+        f"an option whose own code broke is a bug, logged as the error it raised ({lines[0][1][-60:]!r})",
+    )
+    with logged() as lines:
+        used = reported(owner=False)
+        await Errors.handle_interaction_error(used, bad_option(mysql_errors.OperationalError(2013, "Lost connection")))
+        check(
+            not lines and resilience.tracker("database").offline and "Temporarily unavailable" in texts(used.shown[0]),
+            f"and one that couldn't reach the database is an outage ({lines})",
+        )
+
+    late = discord.NotFound(types.SimpleNamespace(status=404, reason="gone"), {"code": 10062, "message": "Unknown"})
+    for error in (late, wrapped(late)):
+        used = reported()
+        used.client.is_owner = mock.AsyncMock(return_value=True)
+        with logged() as lines:
+            await Errors.handle_interaction_error(used, error)
+        check(
+            [level for level, _ in lines] == [logging.WARNING]
+            and "\n" not in lines[0][1]
+            and not used.shown
+            and not used.client.is_owner.called,
+            f"a press answered too late is one WARNING line and no reply ({lines})",
+        )
+
+    used = reported()
+    used.response.send_message = mock.AsyncMock(side_effect=discord.InteractionResponded(mock.MagicMock()))
+    with logged():
+        await Errors.handle_interaction_error(used, wrapped(KeyError("a bug")))
+    check(
+        len(used.shown) == 1 and buttons(used.shown[0]) == ["Show traceback"],
+        f"an answer that went out first is followed by the card ({len(used.shown)})",
+    )
+
+
+async def installed():
+    """The cog from load to unload, and what each hook tells the reporter."""
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+    before = bot.tree.on_error, discord.ui.View.on_error, discord.ui.Modal.on_error
+    told = []
+
+    async def handle(interaction, error, context):
+        told.append(context)
+
+    cog = Errors.ErrorHandler(bot)
+    await cog.cog_unload()
+    with mock.patch.object(Errors, "handle_interaction_error", handle):
+        await cog.cog_load()
+        try:
+            await bot.tree.on_error(types.SimpleNamespace(command=None), RuntimeError("x"))
+            await discord.ui.View().on_error("press", RuntimeError("x"), discord.ui.Button(label="Save"))
+            await discord.ui.LayoutView().on_error("press", RuntimeError("x"), discord.ui.Button(custom_id="jar"))
+            await discord.ui.Modal(title="Bulk edit").on_error("press", RuntimeError("x"))
+        finally:
+            await cog.cog_unload()
+    check(
+        told
+        == [
+            "slash or context command",
+            "component 'Save' in View",
+            "component 'jar' in LayoutView",
+            "modal 'Bulk edit'",
+        ],
+        f"a loaded cog hears of commands, buttons and forms by name ({told})",
+    )
+    check(
+        (bot.tree.on_error, discord.ui.View.on_error, discord.ui.Modal.on_error) == before,
+        "and an unloaded one leaves nothing behind",
+    )
+    ctx = types.SimpleNamespace(command="wcquicksync")
+    with logged() as lines:
+        for error in (commands.CommandNotFound("x"), commands.NotOwner("x")):
+            await cog.on_command_error(ctx, error)
+        check(not lines, f"a text command that isn't one of WordCounter's says nothing ({lines})")
+        await cog.on_command_error(ctx, commands.CheckFailure("no"))
+        check(
+            [level for level, _ in lines] == [logging.INFO] and "\n" not in lines[0][1],
+            f"and one a check turned away is one INFO line ({lines})",
+        )
+
+
 async def local_handlers():
     handled = []
 
@@ -367,6 +514,8 @@ async def main():
     await in_public()
     await long_errors()
     await tracebacks()
+    await told_apart()
+    await installed()
     await local_handlers()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0

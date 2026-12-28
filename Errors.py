@@ -1,6 +1,6 @@
 """Error handling for slash commands, context menus, buttons, selects and modals.
 
-`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference (one that belongs to an outage is counted by `OutageLogFilter` instead), and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is taken away first; when Discord or the network doesn't let that be made sure, the message holds nothing private. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
+`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference (one that belongs to an outage is counted by `OutageLogFilter` instead), and the person gets an `ErrorDisplayView` (not for an expired interaction). What the person did or may not do, such as a cooldown, is one plain log line and a plain card without a reference. The reply is private, also after a public defer, where the "thinking" message is taken away first; when Discord or the network doesn't let that be made sure, the message holds nothing private. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
 """
 
 from __future__ import annotations
@@ -130,28 +130,66 @@ async def can_see_details(interaction: discord.Interaction) -> bool:
         return False
 
 
+def original_of(error: BaseException) -> BaseException:
+    """The error behind discord.py's wrapper: `.original` of a command that raised, and the cause of an option whose own code raised while it was turned into what the command takes."""
+    if isinstance(error, app_commands.TransformerError) and error.__cause__ is not None:
+        return error.__cause__
+    return getattr(error, "original", error)
+
+
+def is_expected(error: BaseException) -> bool:
+    """Whether the error is something the person did or may not do, which needs an answer and no developer."""
+    return isinstance(
+        original_of(error),
+        (
+            app_commands.MissingPermissions,
+            app_commands.BotMissingPermissions,
+            app_commands.CommandOnCooldown,
+            app_commands.CheckFailure,
+            app_commands.TransformerError,
+        ),
+    )
+
+
+def is_outdated(error: BaseException) -> bool:
+    """Whether Discord sent a command as an older or a newer version of WordCounter had it, which lasts until the commands are synced and the person's app has loaded them."""
+    return isinstance(error, (app_commands.CommandNotFound, app_commands.CommandSignatureMismatch))
+
+
 def format_error_details(error: BaseException, detailed: bool = False) -> tuple[str, str, str]:
     """Returns (title, description, full traceback) for an error, with the secrets in them hidden (`redact_secrets`).
 
-    discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and the start of its message, which can name file paths or the database host.
+    discord.py wraps an exception raised in a command, so the traceback and the Discord API checks use the one behind it (`original_of`). Missing permissions, cooldowns, failed checks, options that can't be used, commands Discord has an older version of, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and the start of its message, which can name file paths or the database host.
     """
-    original = getattr(error, "original", error)
+    original = original_of(error)
     full_traceback = "".join(traceback.format_exception(type(original), original, original.__traceback__)).strip()
     if not full_traceback:
         full_traceback = f"{type(original).__name__}: {original}"
     full_traceback = redact_secrets(full_traceback)
 
-    if isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions)):
-        missing = ", ".join(perm.replace("_", " ").title() for perm in error.missing_permissions)
-        if isinstance(error, app_commands.MissingPermissions):
+    if isinstance(original, (app_commands.MissingPermissions, app_commands.BotMissingPermissions)):
+        missing = ", ".join(perm.replace("_", " ").title() for perm in original.missing_permissions)
+        if isinstance(original, app_commands.MissingPermissions):
             return "Missing permissions", f"You need these permissions to use this command: `{missing}`", full_traceback
         return "Bot is missing permissions", f"WordCounter needs these permissions here: `{missing}`", full_traceback
-    if isinstance(error, app_commands.CommandOnCooldown):
-        return "Slow down", f"Try again in {error.retry_after:.1f}s.", full_traceback
-    if isinstance(error, app_commands.CheckFailure):
+    if isinstance(original, app_commands.CommandOnCooldown):
+        return "Slow down", f"Try again in {original.retry_after:.1f}s.", full_traceback
+    if isinstance(original, app_commands.CheckFailure):
         return (
             "Can't use that here",
             "This command isn't available here, or you don't meet its requirements.",
+            full_traceback,
+        )
+    if isinstance(original, app_commands.TransformerError):
+        return (
+            "Can't use that option",
+            "One of the options can't be used here, such as someone who isn't in this server or a channel that is gone. Pick another one and try again.",
+            full_traceback,
+        )
+    if is_outdated(error):
+        return (
+            "This command has changed",
+            "Discord is still showing an older version of it. Restart Discord, or try again later.",
             full_traceback,
         )
     if isinstance(original, discord.HTTPException):
@@ -204,12 +242,8 @@ async def drop_thinking_message(interaction: discord.Interaction) -> bool:
 async def handle_interaction_error(
     interaction: discord.Interaction, error: BaseException, context_name: str = "Command"
 ) -> None:
-    """Logs an interaction error with the command, user, server and channel, then shows the user an `ErrorDisplayView`. Slash commands, context menus, components and modals all end up here."""
-    original = getattr(error, "original", error)
-    detailed = await can_see_details(interaction)
-    title, description, full_traceback = format_error_details(error, detailed)
-    # Written in the log and shown to the person, so the developer can find the entry for a report.
-    reference = secrets.token_hex(3)
+    """Logs an interaction error with the command, user, server and channel, then shows the user what is the matter: a plain card for something they did or may not do, an `ErrorDisplayView` for anything else. Slash commands, context menus, components and modals all end up here."""
+    original = original_of(error)
 
     if interaction.command:
         command_name = interaction.command.name
@@ -224,59 +258,53 @@ async def handle_interaction_error(
         channel_info = f"#{name} ({interaction.channel_id})"
     else:
         channel_info = f"channel {interaction.channel_id}"
-    expected = isinstance(
-        error,
-        (
-            app_commands.MissingPermissions,
-            app_commands.BotMissingPermissions,
-            app_commands.CommandOnCooldown,
-            app_commands.CheckFailure,
-        ),
+    what = (
+        f"{context_name} '{command_name}' by {interaction.user} ({interaction.user.id}) in {guild_info}, {channel_info}"
     )
+
+    # Error 10062 is "Unknown interaction", usually because the 3 second window to answer had passed, so there is nothing to reply to.
+    if isinstance(original, discord.NotFound) and original.code == 10062:
+        log.warning("Too late to answer %s: %s", what, original)
+        return
+
+    # Written in the log and shown to the person, so the developer can find the entry for a report.
+    reference = secrets.token_hex(3)
+    expected, detailed = is_expected(error), False
     if expected:
-        log.info(
-            "Blocked [%s] %s '%s' by %s (%s) in %s, %s: %s",
+        log.info("Blocked %s: %s", what, format_error_details(error)[1])
+    elif is_outdated(error):
+        log.warning(
+            "Error [%s] in %s: Discord has another version of it (%s: %s)",
             reference,
-            context_name,
-            command_name,
-            interaction.user,
-            interaction.user.id,
-            guild_info,
-            channel_info,
-            description,
+            what,
+            type(original).__name__,
+            original,
         )
     else:
         # With the error itself in `exc_info` and not pasted in as text, OutageLogFilter sees it, and counts one that belongs to an outage instead of logging a traceback for every command.
-        log.error(
-            "Error [%s] in %s '%s' by %s (%s) in %s, %s",
-            reference,
-            context_name,
-            command_name,
-            interaction.user,
-            interaction.user.id,
-            guild_info,
-            channel_info,
-            exc_info=(type(original), original, original.__traceback__),
-        )
+        log.error("Error [%s] in %s", reference, what, exc_info=(type(original), original, original.__traceback__))
+        # Asked only here, because the owner may have to be looked up first, and the reply has 3 seconds.
+        detailed = await can_see_details(interaction)
 
-    # Error 10062 is "Unknown interaction", usually because the 3 second window to answer had passed, so there is nothing to reply to. It is logged above and skipped.
-    if isinstance(original, discord.NotFound) and original.code == 10062:
-        return
+    def card(detailed: bool) -> LayoutView:
+        title, description, full_traceback = format_error_details(error, detailed)
+        if expected:
+            return error_view(description, title=title)
+        return ErrorDisplayView(title, description, full_traceback if detailed else "", interaction.user.id, reference)
 
-    answered = interaction.response.is_done()
-    if answered and not await drop_thinking_message(interaction) and detailed:
-        # Everyone in the channel may see this follow-up, so the exception text and the traceback stay out of it.
-        detailed = False
-        title, description, _ = format_error_details(error)
-
-    view = ErrorDisplayView(title, description, full_traceback if detailed else "", interaction.user.id, reference)
     try:
-        if answered:
-            # The card is a message of its own here, so the interaction's first answer isn't what to grey out when its time is up.
-            view.message = await interaction.followup.send(view=view, ephemeral=True, wait=True)
-        else:
-            await interaction.response.send_message(view=view, ephemeral=True)
-            view.interaction = interaction
+        if not interaction.response.is_done():
+            view = card(detailed)
+            try:
+                await interaction.response.send_message(view=view, ephemeral=True)
+                view.interaction = interaction
+                return
+            except discord.InteractionResponded:
+                log.debug("Something else answered first, so the error follows it")
+        # Where everyone in the channel may see this follow-up, the exception text and the traceback stay out of it.
+        view = card(await drop_thinking_message(interaction) and detailed)
+        # The card is a message of its own here, so the interaction's first answer isn't what to grey out when its time is up.
+        view.message = await interaction.followup.send(view=view, ephemeral=True, wait=True)
     except DISCORD_REST_ERRORS as send_error:
         log.warning("Could not show the error to the user: %s", send_error)
 
@@ -316,7 +344,10 @@ class ErrorHandler(commands.Cog):
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
         if isinstance(error, (commands.CommandNotFound, commands.NotOwner)):
             return
-        original = getattr(error, "original", error)
+        if isinstance(error, commands.CheckFailure):
+            log.info("Blocked prefix command '%s': %s", ctx.command, error)
+            return
+        original = original_of(error)
         log.error(
             "Error in prefix command '%s'",
             ctx.command,
