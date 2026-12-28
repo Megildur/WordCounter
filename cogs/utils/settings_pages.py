@@ -64,9 +64,9 @@ PAGE_SETTINGS: dict[str, Sequence[str]] = {
     "voice": ("track_voice", "voice_count_muted", "voice_count_deafened", "voice_count_alone"),
     "display": ("private_replies", "include_left", "show_global", "contribute_global"),
 }
-# The parts of one keyword's page.
 # How many keywords a select lists at once (Discord's limit for a select's options).
 KEYWORDS_PER_SELECT = 25
+# The parts of one keyword's page.
 KEYWORD_PAGES = {"match": "Matching", "channels": "Channels", "people": "People", "alerts": "Alerts"}
 PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
 
