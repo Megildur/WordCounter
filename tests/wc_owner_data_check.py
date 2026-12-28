@@ -652,6 +652,33 @@ async def memory_goes_without_rows():
     check("Not finished" in asked.text and "`Holds`" in asked.text, f"one that fails is named ({asked.text})")
 
 
+async def a_cog_that_never_answers():
+    """A cog whose `forget_target` never ends is given up on and named, so the deletion still finishes and says so."""
+    db, conn = make_db()
+    fill(conn)
+    told = []
+    let_go = asyncio.Event()
+
+    async def stuck(target_id):
+        await let_go.wait()
+
+    async def forget_target(target_id):
+        told.append(target_id)
+
+    cogs = {"Stuck": SimpleNamespace(forget_target=stuck), "Holds": SimpleNamespace(forget_target=forget_target)}
+    bot = make_bot(db, users={ALICE}, cogs=cogs)
+    with patch.object(S, "COG_FORGET_SECONDS", 0.05):
+        deleting = asyncio.create_task(delete(bot, "User", ALICE))
+        done, _ = await asyncio.wait({deleting}, timeout=5)
+        let_go.set()
+        _, pressed = await deleting
+    left = conn.execute("SELECT COUNT(*) FROM server WHERE user_id = ?", (ALICE,)).fetchone()[0]
+    check(bool(done) and left == 0, f"the deletion doesn't wait for it for good ({left} rows left)")
+    check(told == [ALICE, ALICE], f"the other cogs are still told, before and after ({told})")
+    shown = pressed.text
+    check("Not finished" in shown and "`Stuck`" in shown and "`Holds`" not in shown, f"and it is named ({shown})")
+
+
 async def the_database_s_copies_go_without_rows():
     """What the database layer keeps in memory (a login's look-up, server lists, who has seen the update note, the version of the totals) goes too when the rows it was read from are gone already."""
     db, conn = make_db()
@@ -969,6 +996,7 @@ async def main() -> int:
         exports_that_fit_are_read,
         memory_goes_without_rows,
         the_database_s_copies_go_without_rows,
+        a_cog_that_never_answers,
         counting_goes_on_while_it_deletes,
         what_was_written_meanwhile_goes,
         breaking_off_partway,

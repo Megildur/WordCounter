@@ -57,6 +57,8 @@ TAKE_OUT_TRIES = 3
 DELETE_BATCH = 5000
 # How often a deletion looks for rows. The second look finds what a write that ran between two tables worked out from rows that were still there (the swear jar's daily pay turns a day into a balance).
 DELETE_PASSES = 2
+# How long a deletion waits for one cog to drop what it holds in memory. They only change memory, so one that takes this long is stuck.
+COG_FORGET_SECONDS = 10.0
 # A name that can stand between backticks in SQL as it is.
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9_]+")
 # What a deletion keeps, as paragraphs. The privacy page shows them under "What we keep after a deletion request", and /owner kept_data and /kept_data quote them, so the wording is changed here and nowhere else. Drafted without a lawyer, like the rest of the policy.
@@ -217,7 +219,7 @@ class Deleted:
 
 
 async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
-    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed (logged)."""
+    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed or didn't end within COG_FORGET_SECONDS (logged)."""
     unstopped = []
     bot.db.forget_activity(target_id, kind)
     bot.db.forget_copies(target_id, kind)
@@ -227,7 +229,8 @@ async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
         if forget_target is None:
             continue
         try:
-            await forget_target(target_id)
+            async with asyncio.timeout(COG_FORGET_SECONDS):
+                await forget_target(target_id)
         except Exception:
             log.exception("%s couldn't drop what it holds in memory for a deletion", name)
             unstopped.append(name)
