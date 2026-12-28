@@ -6,6 +6,7 @@ The accent colours, the container and view builders every reply uses, button and
 from __future__ import annotations
 import asyncio
 from collections import OrderedDict
+import hashlib
 import logging
 import os
 import re
@@ -29,6 +30,9 @@ ERROR_COLOR = discord.Colour(0xE04B3C)
 
 # A Components v2 message holds 4000 characters of text in all, so one container keeps its text under this.
 TEXT_BUDGET = 3800
+MAX_CUSTOM_ID = 100
+# Kept free at the end of a steady ID for the number that tells controls with the same name apart.
+STEADY_COUNT_ROOM = 3
 TRACKING_OFF_MESSAGE = "Tracking is off in this server. An admin can turn it on in `/settings`."
 SERVER_ONLY_MESSAGE = "This command only works in a server."
 
@@ -49,14 +53,29 @@ def make_button(
     *,
     disabled: bool = False,
     url: str | None = None,
+    key: str | None = None,
 ) -> discord.ui.Button:
-    """Builds a button. With `url` it is a link button, which has no callback and ignores `style` and `disabled`."""
+    """Builds a button. With `url` it is a link button, which has no callback and ignores `style` and `disabled`. `key` names the button for `SteadyIds`, where its callback and label don't: one of several alike, or one whose label changes while it stays the same button."""
     if url:
         return discord.ui.Button(label=label, style=discord.ButtonStyle.link, url=url)
     button = discord.ui.Button(label=label, style=style, disabled=disabled)
+    button.steady_key = key
     if callback is not None:
         button.callback = callback
     return button
+
+
+def toggle_button(
+    on: bool, callback: Callback, *, key: str, setting: str | None = None, disabled: bool = False
+) -> discord.ui.Button:
+    """The button for an on/off setting, green while a press on it is the way on or, with `setting`, while the setting is on.
+
+    Beside a line that says what the setting is, it reads "Turn off" or "Turn on". On its own, `setting` is the name it carries: "Words: On". `callback` saves the opposite of what the button showed. `key` names the setting for `SteadyIds`, and each way has an ID of its own, so a late second click on "Turn on" never presses the "Turn off" that took its place.
+    """
+    label = f"{setting}: {'On' if on else 'Off'}" if setting else "Turn off" if on else "Turn on"
+    green = on if setting else not on
+    style = discord.ButtonStyle.success if green else discord.ButtonStyle.secondary
+    return make_button(label, style, callback, disabled=disabled, key=f"{key}_{'off' if on else 'on'}")
 
 
 MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
@@ -362,27 +381,55 @@ def error_view(
     return create_v2_view(title=title, description=description, footer=footer, color=ERROR_COLOR)
 
 
+def short_hash(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _id_words(text: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", str(text)).strip("_")
+
+
 def _action_name(item: discord.ui.Item) -> str:
-    """What the control does: its callback's name, else its label or placeholder."""
+    """What the control does: the key it was given, else its callback's name with the words on it.
+
+    The words tell "Turn on" from "Turn off" when one callback does both, so a double click can't undo itself. Their numbers are left out, because a count changes while the button stays the same one.
+    """
+    key = getattr(item, "steady_key", None)
+    if key:
+        return _id_words(key) or short_hash(str(key))
     name = getattr(getattr(item, "callback", None), "__name__", "")
-    if name in ("", "callback", "<lambda>"):
-        name = getattr(item, "label", None) or getattr(item, "placeholder", None) or type(item).__name__
-    return re.sub(r"[^A-Za-z0-9_]+", "_", str(name)).strip("_")[:40] or "item"
+    parts = [] if name in ("", "callback", "<lambda>") else [_id_words(name)]
+    said = getattr(item, "label", None) or getattr(item, "placeholder", None) or getattr(item, "emoji", None)
+    if said:
+        # A label with no words in it (an emoji, a number to pick) is told apart by all of it.
+        parts.append(_id_words(re.sub(r"\d+", "", str(said))) or short_hash(str(said)))
+    return "_".join(filter(None, parts)) or type(item).__name__
 
 
 class SteadyIds:
     """Keeps each control's custom_id the same when a view redraws itself.
 
-    discord.py gives every control a random custom_id. When a view rebuilds its controls (a settings menu after a click, a paginator after Next), Discord is still tracking the control that was pressed; if its id changed, Discord shows "This interaction failed" on a press that worked and turns away a quick second press. Each id is built from what the control does after a short code made once per message, so ids stay put across redraws and never clash between messages. Controls given their own custom_id are left alone.
+    discord.py gives every control a random custom_id. When a view swaps in fresh controls (a settings menu after a change, a paginator after Next), a second press made before the new drawing shows still carries the old id, and with random ids it reaches nothing. Here each id is built from what the control does (`_action_name`), after a short code made once per message, so ids stay put across redraws and never clash between messages. A button that now does something else ("Turn on" that became "Turn off") has another id, so a second click meant for the old one never does the new thing; `expired.py` answers that click without a word. Controls given their own custom_id are left alone.
+
+    Several controls with the same callback name and the same words (a "Remove" on every line) are only numbered in the order they stand in, which shifts when one goes, so each needs a name of its own: `key=` on `make_button` and `toggle_button`, `steady_key` on any other control, or a callback with its own `__name__`.
+
+    Put it before LayoutView in the bases. A view that replaces another one on the same message calls steady_ids_from(old_view) before it's shown.
     """
 
+    # Tells apart two views of the same class.
     id_scope: str = ""
     _steady_prefix: str | None = None
 
     def steady_ids_from(self, other: Any) -> None:
         prefix = getattr(other, "_steady_prefix", None)
-        if prefix:
-            self._steady_prefix = prefix
+        if not prefix or prefix == self._steady_prefix:
+            return
+        self._steady_prefix = prefix
+        # A view whose components were built already (to measure it, say) has ids under its own code, which nobody has pressed yet.
+        for item in self.walk_children():  # type: ignore[attr-defined]
+            given = getattr(item, "steady_id", None)
+            if given and given == item.custom_id:
+                item.steady_id = ""
 
     def to_components(self) -> list[dict[str, Any]]:
         self._assign_steady_ids()
@@ -393,16 +440,27 @@ class SteadyIds:
             self._steady_prefix = os.urandom(4).hex()
         base = f"{self._steady_prefix}:{type(self).__name__}"
         if self.id_scope:
-            base += f":{re.sub(r'[^A-Za-z0-9_]+', '_', str(self.id_scope))[:30]}"
-        seen: dict[str, int] = {}
-        for item in self.walk_children():  # type: ignore[attr-defined]
-            # Link buttons aren't dispatchable; a provided id is already steady.
-            if not item.is_dispatchable() or discord_shims.has_own_custom_id(item):
-                continue
-            action = _action_name(item)
-            count = seen.get(action, 0)
-            seen[action] = count + 1
-            item.custom_id = (f"{base}:{action}" + (f":{count}" if count else ""))[:100]
+            base += f":{_id_words(self.id_scope)[:30]}"
+        # Link buttons aren't dispatchable; a provided id is already steady.
+        controls = [item for item in self.walk_children() if item.is_dispatchable()]  # type: ignore[attr-defined]
+        # discord.py marks an id given here as provided too; `steady_id` says it's ours, and it is empty when the id has to be made again.
+        unnamed = [
+            item
+            for item in controls
+            if not discord_shims.has_own_custom_id(item) or getattr(item, "steady_id", None) == ""
+        ]
+        taken = {item.custom_id for item in controls if item not in unnamed}
+        for item in unnamed:
+            name = f"{base}:{_action_name(item)}"
+            if len(name) > MAX_CUSTOM_ID - STEADY_COUNT_ROOM:
+                # Cut, but still different from another long name that starts the same way.
+                name = f"{name[: MAX_CUSTOM_ID - STEADY_COUNT_ROOM - 13]}_{short_hash(name)}"
+            custom_id, count = name, 0
+            while custom_id in taken:
+                count += 1
+                custom_id = f"{name}:{count}"
+            taken.add(custom_id)
+            item.custom_id = item.steady_id = custom_id
 
 
 async def acknowledge(interaction: discord.Interaction, what: str = "a press") -> None:

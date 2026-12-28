@@ -25,6 +25,7 @@ from cogs.utils.components import (
     listen_before_edit,
     make_button,
     send_ephemeral,
+    short_hash,
 )
 from cogs.utils.expired import expired_view
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -145,11 +146,19 @@ class SectionMenu(AuthorOnlyView):
         """Adds a question with a confirm button and a Cancel button, and one more confirm button for each (label, style, callback) in `more`, for a question that asks which of several things to do. The first of them that is pressed counts. Callers return straight after it, so the section's normal buttons stay hidden while the question is open."""
         container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.TextDisplay(text))
+        answers = (
+            (confirm_label, style, on_confirm),
+            *more,
+            ("Cancel", discord.ButtonStyle.secondary, self._cancel_confirmation),
+        )
+        # Named after the question, so a late click never answers one it wasn't meant for: neither the second click on the button that asked, which often has the same words, nor one meant for another question.
+        question = short_hash(text)
         container.add_item(
             discord.ui.ActionRow(
-                make_button(confirm_label, style, self._once(on_confirm)),
-                *(make_button(label, extra_style, self._once(callback)) for label, extra_style, callback in more),
-                make_button("Cancel", discord.ButtonStyle.secondary, self._once(self._cancel_confirmation)),
+                *(
+                    make_button(label, answer_style, self._once(callback), key=f"{question}_{label}")
+                    for label, answer_style, callback in answers
+                )
             )
         )
 

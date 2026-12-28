@@ -19,6 +19,7 @@ from cogs.utils.components import (
     error_view,
     make_button,
     manager_check_error,
+    toggle_button,
 )
 from cogs.utils.rules import (
     ALERT_MODES,
@@ -165,18 +166,18 @@ class RulesPages:
     def _toggle_rows(self, names: Sequence[str]) -> list[discord.ui.ActionRow]:
         settings = self.rules.settings
         buttons = [
-            make_button(
-                f"{SETTING_BY_NAME[name].label}: {on_off(getattr(settings, name))}",
-                discord.ButtonStyle.success if getattr(settings, name) else discord.ButtonStyle.secondary,
-                self._toggle(name),
+            toggle_button(
+                getattr(settings, name),
+                self._switch(name, not getattr(settings, name)),
+                key=name,
+                setting=SETTING_BY_NAME[name].label,
             )
             for name in names
         ]
         return [discord.ui.ActionRow(*buttons[start : start + 5]) for start in range(0, len(buttons), 5)]
 
-    def _toggle(self, name: str) -> Callback:
+    def _switch(self, name: str, value: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            value = not getattr(self.rules.settings, name)
             await self._save(interaction, {name: value}, f"{SETTING_BY_NAME[name].label} is {on_off(value).lower()}.")
 
         return callback
@@ -576,15 +577,17 @@ class RulesPages:
         container.add_item(self._mode_select("How it matches", MATCH_MODES, rule.match_mode, "match_mode", rule))
         container.add_item(
             discord.ui.ActionRow(
-                make_button(
-                    f"Exact case: {on_off(rule.case_sensitive)}",
-                    discord.ButtonStyle.success if rule.case_sensitive else discord.ButtonStyle.secondary,
+                toggle_button(
+                    rule.case_sensitive,
                     self._rule_flip(rule, "case_sensitive"),
+                    key="case_sensitive",
+                    setting="Exact case",
                 ),
-                make_button(
-                    f"Once per message: {on_off(rule.once_per_message)}",
-                    discord.ButtonStyle.success if rule.once_per_message else discord.ButtonStyle.secondary,
+                toggle_button(
+                    rule.once_per_message,
                     self._rule_flip(rule, "once_per_message"),
+                    key="once_per_message",
+                    setting="Once per message",
                 ),
             )
         )

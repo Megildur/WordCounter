@@ -38,6 +38,7 @@ from cogs.utils.components import (
     safe_name,
     summarize_channels,
     tab_rows,
+    toggle_button,
 )
 from cogs.utils.jar import (
     ACTIVE_DAY_MESSAGES,
@@ -435,11 +436,7 @@ class JarSettingsView(SectionMenu):
             container.add_item(
                 discord.ui.Section(
                     discord.ui.TextDisplay(f"**{name} swears:** {'On' if on else 'Off'}{note}"),
-                    accessory=make_button(
-                        "Turn off" if on else "Turn on",
-                        discord.ButtonStyle.secondary if on else discord.ButtonStyle.success,
-                        self._toggle_language(code),
-                    ),
+                    accessory=toggle_button(on, self._toggle_language(code), key=f"language_{code}"),
                 )
             )
         container.add_item(
