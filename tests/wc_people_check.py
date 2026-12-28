@@ -49,6 +49,12 @@ def counts():
     check(empty == people.GuildCounts(0, 0, False), f"a server with nothing known is 0 ({empty})")
     only_bots = people.guild_counts(server((), (90, 91), member_count=2))
     check(only_bots.humans == 0 and only_bots.bots == 2, "bots are never people")
+    nameless = types.SimpleNamespace(members=[types.SimpleNamespace(bot=False)] * 3, member_count=3)
+    try:
+        counted = people.guild_counts(nameless)
+    except AttributeError as error:
+        counted = error
+    check(counted == people.GuildCounts(3, 0, True), f"counting one server never collects its members' IDs ({counted})")
 
 
 def reach():
@@ -127,6 +133,22 @@ def everyone():
         bot = types.SimpleNamespace(guilds=[Watched(7, (1, 20)), banned], blacklisted={6})
         check(people.unique_users(bot) == (2, True), "a banned server's members aren't people WordCounter reaches")
         check(people.unique_users(None) == (0, True), "no bot reaches nobody")
+
+        # The owner's analytics page and the home page share one walk.
+        whole, part = Watched(8, (1, 2, 3)), Watched(9, (3, 4), member_count=12, chunked=False)
+        banned = Watched(10, (30,))
+        bot = types.SimpleNamespace(guilds=[whole, part, banned], blacklisted={10})
+        found = people.reach(bot)
+        check(found == people.Reach(4 + 10, 3 + 12, False), f"the reach adds the members not loaded yet ({found})")
+        check(people.unique_users(bot) == (4, False), "while the count of everybody stays a floor")
+        check(people.reach(bot) == found, "asked again, the reach is the same")
+        check((whole.walks, part.walks, banned.walks) == (1, 1, 0), "and the members were walked once for all of it")
+        now += 16
+        people.unique_users(bot)
+        people.reach(bot)
+        check((whole.walks, part.walks) == (2, 2), "an estimate is made again after some seconds, once for both")
+        bot.guilds = []
+        check(people.reach(bot) == people.Reach(0, 0, True), "with no servers it reaches nobody")
 
 
 def words():

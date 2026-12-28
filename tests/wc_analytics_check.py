@@ -1216,6 +1216,8 @@ async def owner_page_checks() -> None:
             "the reach counts people, not bots, as an estimate while members are missing",
         )
         world.guild.member_count = len(world.guild.members)
+        # The count is kept on the bot for some seconds.
+        world.bot.people_counted = None
         _, loaded, _ = await ask("GET", path, owner)
         check(
             '<dt>People in them<span class="an-tiles__note">7 across all servers, no bots</span></dt><dd>7</dd>'

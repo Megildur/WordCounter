@@ -492,7 +492,7 @@ async def owner_analytics(request: web.Request) -> web.Response:
     joins, leaves = values(GUILD_JOIN), values(GUILD_LEAVE)
     net = sum(joins) - sum(leaves)
     unread = "–"
-    reach = people.people_in(guilds)
+    reach = people.reach(bot)
     tiles = [
         ("Servers now", _count(len(guilds))),
         (
