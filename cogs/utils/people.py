@@ -1,4 +1,4 @@
-"""The one count of how many people WordCounter reaches: every person in a server with it, once, bots left out.
+"""The one count of how many people WordCounter reaches: every person in a server with it, once, bots and banned servers left out.
 
 The home page, the start-up log and the live stats panel all use this, so the number never differs between them. A bot is never counted as a person here or anywhere else WordCounter reports its reach.
 
@@ -11,25 +11,34 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-# The count walks every cached member, which is slow with a very large cache, and a busy home page asks for it on every visit.
+from cogs.utils import blacklist
+
+# The count walks every cached member, which is slow with a very large cache, and a busy home page asks for it on every visit. So it is kept for a while, and a count that is still growing for less long.
 CACHE_SECONDS = 60
-_cache: tuple[float, int] | None = None
+FLOOR_CACHE_SECONDS = 15
 
 
 def unique_users(bot: Any) -> tuple[int, bool]:
-    """Returns (people, complete): how many different non-bot members share a server with the bot, and whether every server's member list is fully loaded. While one isn't, the count is a floor and isn't kept, so the next ask counts again."""
-    global _cache
+    """(people, complete): how many different non-bot members share a server with WordCounter, and whether every server's member list is fully loaded. While one isn't, or a server is in an outage, the count is a floor. Banned servers are left out. What was counted is kept on the bot itself."""
     guilds = list(getattr(bot, "guilds", None) or ())
     if not guilds:
+        if bot is not None:
+            bot.people_counted = None
         return 0, True
-    if _cache is not None and time.monotonic() - _cache[0] < CACHE_SECONDS:
-        return _cache[1], True
-    people = set()
+    kept = getattr(bot, "people_counted", None)
+    if kept is not None and time.monotonic() < kept[0]:
+        return kept[1], kept[2]
+    banned = blacklist.ids(bot)
+    people: set[int] = set()
+    complete = True
     for guild in guilds:
-        people.update(member.id for member in guild.members if not member.bot)
-    complete = all(guild.chunked for guild in guilds)
-    if complete:
-        _cache = (time.monotonic(), len(people))
+        if getattr(guild, "id", None) in banned:
+            continue
+        ids, _, _, exact = _tally(guild)
+        people.update(ids)
+        complete = complete and exact
+    seconds = CACHE_SECONDS if complete else FLOOR_CACHE_SECONDS
+    bot.people_counted = (time.monotonic() + seconds, len(people), complete)
     return len(people), complete
 
 

@@ -1,10 +1,11 @@
-"""The people and bots counts (cogs/utils/people.py, the same as Botzilla's Source/Utils/People.py): bots are never counted as people, someone in two servers is one person, a server whose member list isn't all loaded adds its missing members as an estimate, a count of None or one that drifted below the cached list never breaks or stays an estimate, an unavailable server is still counted, and the support server's join and leave card shows people and bots apart. Run from the WordCounter repo root:
+"""The people and bots counts (cogs/utils/people.py, the same as Botzilla's Source/Utils/People.py): bots are never counted as people, someone in two servers is one person, a server whose member list isn't all loaded adds its missing members as an estimate, a count of None or one that drifted below the cached list never breaks or stays an estimate, an unavailable server is still counted, the one count of everybody is kept for a while (a floor for less long) and leaves banned servers out, and the support server's join and leave card shows people and bots apart. Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_people_check.py
 """
 
 import os
 import sys
 import types
+from unittest import mock
 
 import discord
 
@@ -71,6 +72,63 @@ def reach():
     check(gone == people.Reach(4, 4, False), f"an unavailable server stays in the count, as an estimate ({gone})")
 
 
+class Watched:
+    """A server that counts how often its members are read, like discord.py's `Guild.members`, which builds a new list of them each time."""
+
+    def __init__(self, guild_id, humans, member_count=None, unavailable=False, chunked=True):
+        self.id = guild_id
+        self.member_count = len(humans) if member_count is None else member_count
+        self.unavailable = unavailable
+        self.chunked = chunked
+        self.walks = 0
+        self._members = [types.SimpleNamespace(id=uid, bot=False) for uid in humans]
+
+    @property
+    def members(self):
+        self.walks += 1
+        return list(self._members)
+
+
+def everyone():
+    """The one count of people, which every visit to the home page asks for."""
+    now = 1_000.0
+    with mock.patch.object(people.time, "monotonic", lambda: now):
+        # Discord's count stays below the cached list, so guild.chunked never says yes again.
+        drifted = Watched(1, (1, 2, 3, 4), member_count=3, chunked=False)
+        bot = types.SimpleNamespace(guilds=[drifted])
+        answers = [people.unique_users(bot) for _ in range(5)]
+        check(answers == [(4, True)] * 5, f"a count that drifted below the list is a full one ({answers})")
+        check(drifted.walks == 1, f"and it is kept: the members are walked once for five visits ({drifted.walks})")
+        now += 61
+        people.unique_users(bot)
+        check(drifted.walks == 2, "after a minute it is counted again")
+
+        loading = Watched(2, (1, 2), member_count=50, chunked=False)
+        bot = types.SimpleNamespace(guilds=[loading])
+        answers = [people.unique_users(bot) for _ in range(5)]
+        check(answers == [(2, False)] * 5, f"a list still loading gives a floor ({answers})")
+        check(loading.walks == 1, f"which is kept too, or every visit would walk every member ({loading.walks})")
+        now += 16
+        loading.member_count = 2
+        check(people.unique_users(bot) == (2, True), "but only for some seconds, because it grows")
+
+        outage = types.SimpleNamespace(guilds=[Watched(3, (1,), unavailable=True)])
+        check(people.unique_users(outage) == (1, False), "a server in an outage makes it a floor")
+
+        other = types.SimpleNamespace(guilds=[Watched(4, (7, 8, 9))])
+        check(people.unique_users(other) == (3, True), "another bot's count is its own")
+        check(people.unique_users(bot) == (2, True), "and doesn't take the first one's place")
+        servers, other.guilds = other.guilds, []
+        check(people.unique_users(other) == (0, True), "with no servers there is nobody")
+        other.guilds = [*servers, Watched(5, (10,))]
+        check(people.unique_users(other) == (4, True), "and what was kept from before is forgotten")
+
+        banned = Watched(6, (20, 21), member_count=90, chunked=False)
+        bot = types.SimpleNamespace(guilds=[Watched(7, (1, 20)), banned], blacklisted={6})
+        check(people.unique_users(bot) == (2, True), "a banned server's members aren't people WordCounter reaches")
+        check(people.unique_users(None) == (0, True), "no bot reaches nobody")
+
+
 def words():
     said = people.people_and_bots(people.GuildCounts(1_234, 3, True))
     check(said == "1,234 people, 3 bots", f"people and bots ({said})")
@@ -95,6 +153,7 @@ def server_log_card():
 
 counts()
 reach()
+everyone()
 words()
 server_log_card()
 print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
