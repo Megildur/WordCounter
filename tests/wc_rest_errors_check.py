@@ -1,11 +1,12 @@
 """Checks that a dropped connection or a timeout from Discord's REST API is handled where a refusal is (C-WC-3).
 
-discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrapping it in HTTPException, so a catch of HTTPException alone lets those escape. These handle them as a refusal: the error reporter itself (no nested traceback on top of the one it reports), the replies that turn away a banned user, an expired menu or a press during start-up, the stats panel (which stops its pass, as for a 429), and the dashboard's member lookup (which answers the same "try again" 503). Every widened catch uses resilience.DISCORD_REST_ERRORS or NETWORK_ERRORS.
+discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrapping it in HTTPException, so a catch of HTTPException alone lets those escape. These handle them as a refusal: the error reporter itself (no nested traceback on top of the one it reports), the replies that turn away a banned user, an expired menu or a press during start-up, the stats panel (which stops its pass, as for a 429), the join and leave notices, and the dashboard's member lookup (which answers the same "try again" 503). Every widened catch uses resilience.DISCORD_REST_ERRORS or NETWORK_ERRORS.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rest_errors_check.py
 """
 
+import ast
 import asyncio
 import errno
 import logging
@@ -21,6 +22,7 @@ import discord  # noqa: E402
 from aiohttp import web  # noqa: E402
 
 import Errors  # noqa: E402
+import Server_log  # noqa: E402
 from cogs import stats_panel as P  # noqa: E402
 from cogs.utils import blacklist, expired, resilience, startup  # noqa: E402
 from web import dashboard  # noqa: E402
@@ -142,10 +144,49 @@ async def dashboard_lookup():
         )
 
 
+async def join_notice():
+    """A notice that can't be posted: an outage is counted, anything else is one warning in the main log, and no line holds the webhook's address."""
+    address = "https://discord.com/api/webhooks/1551875701748277299/" + "made-up-token_" * 5
+    refused = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), {"code": 10015, "message": "Unknown"})
+    timed_out = aiohttp.ConnectionTimeoutError(f"Connection timeout to host {address}")
+    cases = [(error, True) for error in (*NETWORK, timed_out)]
+    cases += [(refused, False), (aiohttp.InvalidURL(address), False), (None, False)]
+    for error, outage in cases:
+        lines = []
+        keep = SimpleNamespace(level=0, handle=lambda record, lines=lines: lines.append(record.getMessage()))
+        cog = SimpleNamespace(logger=mock.Mock())
+        post = mock.AsyncMock(side_effect=error)
+        # Without an error of its own, the case is a setting that isn't a webhook's address, which from_url refuses.
+        webhook = mock.Mock(return_value=SimpleNamespace(send=post)) if error else discord.Webhook.from_url
+        with (
+            mock.patch.object(Server_log, "WEBHOOK_URL", address if error else "https://example.com/made-up-token_"),
+            mock.patch.object(Server_log, "get_session", object),
+            mock.patch.object(discord.Webhook, "from_url", webhook),
+            mock.patch.dict(resilience._trackers, clear=True),
+            mock.patch.object(logging.getLogger(), "handlers", [keep]),
+        ):
+            logging.getLogger().setLevel(logging.INFO)
+            try:
+                await Server_log.ServerJoinLogger.send_webhook_message(cog, None)
+                await Server_log.ServerJoinLogger.send_webhook_message(cog, None)
+                escaped = None
+            except Exception as caught:
+                escaped = caught
+            counted = resilience.tracker("network").failures
+            logging.getLogger().setLevel(logging.CRITICAL)
+        name = type(error).__name__ if error else "an address that isn't a webhook's"
+        check(escaped is None and not cog.logger.error.called, f"a notice survives {name} ({escaped!r})")
+        check(
+            (counted, len(lines)) == ((2, 1) if outage else (0, 2)),
+            f"which is {'counted on the outage' if outage else 'a warning each time'} ({counted}, {len(lines)})",
+        )
+        check("made-up-token_" not in str(lines), "and no line holds the webhook's address")
+
+
 def widened():
     expected = {
         "Errors.py": 1,
-        "Server_log.py": 1,
+        "Server_log.py": 2,
         "cogs/utils/components.py": 2,
         "cogs/utils/blacklist.py": 1,
         "cogs/utils/expired.py": 1,
@@ -156,8 +197,13 @@ def widened():
     }
     wrong = {}
     for name, count in expected.items():
-        text = open(name, encoding="utf-8").read()
-        found = text.count("DISCORD_REST_ERRORS)") + text.count("except DISCORD_REST_ERRORS")
+        with open(name, encoding="utf-8") as file:
+            nodes = list(ast.walk(ast.parse(file.read())))
+        caught = [ast.unparse(node.type) for node in nodes if isinstance(node, ast.ExceptHandler) and node.type]
+        caught += [
+            ast.unparse(node) for node in nodes if isinstance(node, ast.Call) and "suppress" in ast.dump(node.func)
+        ]
+        found = sum("DISCORD_REST_ERRORS" in types for types in caught)
         if found < count:
             wrong[name] = found
     check(not wrong, f"each of those Discord calls catches DISCORD_REST_ERRORS ({wrong or 'all'})")
@@ -169,6 +215,7 @@ async def main():
     await gates()
     await stats_panel()
     await dashboard_lookup()
+    await join_notice()
     widened()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

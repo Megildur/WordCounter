@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.getcwd())
 import aiohttp  # noqa: E402
 from aiohttp import web  # noqa: E402
-from cogs.utils import http  # noqa: E402
+from cogs.utils import http, resilience  # noqa: E402
 
 FAILS = []
 
@@ -137,12 +137,14 @@ async def after_shutdown():
     check(got == (None, None), f"a login that arrives then fails like one Discord didn't answer ({got!r})")
     import Server_log
 
-    logged = []
-    cog = types.SimpleNamespace(logger=types.SimpleNamespace(error=lambda *args: logged.append(args)))
     address = "https://discord.com/api/webhooks/1551875701748277299/" + "a" * 68
-    with mock.patch.object(Server_log, "WEBHOOK_URL", address):
-        await Server_log.ServerJoinLogger.send_webhook_message(cog, None)
-    check(len(logged) == 1, f"and a log post that can't be sent is one logged line ({logged})")
+    with (
+        mock.patch.object(Server_log, "WEBHOOK_URL", address),
+        mock.patch.dict(resilience._trackers, clear=True),
+        mock.patch.object(resilience.log, "warning") as warned,
+    ):
+        await Server_log.ServerJoinLogger.send_webhook_message(types.SimpleNamespace(), None)
+    check(warned.call_count == 1, f"and a log post that can't be sent is one logged line ({warned.call_args_list})")
 
 
 for part in (cookies, closing, another_loop, after_shutdown):

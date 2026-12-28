@@ -12,7 +12,9 @@ from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, 
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
 from cogs.utils.redact import RedactingFormatter
-from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.resilience import DISCORD_REST_ERRORS, describe, is_transient_error, tracker
+
+log = logging.getLogger(__name__)
 
 
 async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
@@ -64,14 +66,17 @@ class ServerJoinLogger(commands.Cog):
     async def send_webhook_message(self, view: discord.ui.LayoutView) -> None:
         if not WEBHOOK_URL:
             return
-        # A bad URL, an HTTP error or a post that never got an answer is logged and swallowed, so it doesn't break the join and leave handlers.
+        # A post that fails is swallowed, so it doesn't break the join and leave handlers: counted when Discord can't be reached, and one line when it said no or the address is wrong. aiohttp quotes the address, token included, so only `describe` and the outage's own line, which hide it, write the error's text.
         try:
             await discord.Webhook.from_url(WEBHOOK_URL, session=get_session()).send(
                 view=view,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (*DISCORD_REST_ERRORS, ValueError) as error:
-            self.logger.error("Webhook message failed: %s: %s", type(error).__name__, error)
+            if is_transient_error(error):
+                tracker("network").record_failure(error, "posting a join or leave notice")
+            else:
+                log.warning("Could not post a join or leave notice: %s", describe(error))
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
