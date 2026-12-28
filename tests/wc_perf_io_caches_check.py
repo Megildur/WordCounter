@@ -54,6 +54,7 @@ async def test_server_log_and_http() -> None:
             Server_log, "daily_log_handler", lambda _name: logging.FileHandler(log_path, encoding="utf-8")
         ):
             cog = Server_log.ServerJoinLogger(bot)
+            await cog.cog_load()
             try:
                 check(cog.logger.propagate is False, "ServerJoinLogger sets logger.propagate = False")
                 check(cog.listener is not None, "ServerJoinLogger creates QueueListener")

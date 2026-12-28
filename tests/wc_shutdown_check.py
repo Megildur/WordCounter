@@ -839,6 +839,7 @@ async def no_time_left():
 async def slow_join_log():
     """The writer of the join log, held up by the disk, doesn't hold the event loop."""
     cog = Server_log.ServerJoinLogger(mock.Mock())
+    await cog.cog_load()
     real_stop, hold = cog.listener.stop, threading.Event()
 
     def stop():

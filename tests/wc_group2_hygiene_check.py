@@ -150,19 +150,14 @@ async def check_utilities() -> None:
 
     # 2. Server_log webhook send passes AllowedMentions.none()
     logger_cog = Server_log.ServerJoinLogger(SimpleNamespace())
-    try:
-        mock_wh = SimpleNamespace(send=AsyncMock())
-        with (
-            patch.object(Server_log, "WEBHOOK_URL", "https://discord.com/api/webhooks/1/abc"),
-            patch.object(Server_log, "get_session", return_value=object()),
-            patch.object(discord.Webhook, "from_url", return_value=mock_wh),
-        ):
-            await logger_cog.send_webhook_message(discord.ui.LayoutView())
-        assert (
-            mock_wh.send.call_args.kwargs.get("allowed_mentions").to_dict() == discord.AllowedMentions.none().to_dict()
-        )
-    finally:
-        await logger_cog.cog_unload()
+    mock_wh = SimpleNamespace(send=AsyncMock())
+    with (
+        patch.object(Server_log, "WEBHOOK_URL", "https://discord.com/api/webhooks/1/abc"),
+        patch.object(Server_log, "get_session", return_value=object()),
+        patch.object(discord.Webhook, "from_url", return_value=mock_wh),
+    ):
+        await logger_cog.send_webhook_message(discord.ui.LayoutView())
+    assert mock_wh.send.call_args.kwargs.get("allowed_mentions").to_dict() == discord.AllowedMentions.none().to_dict()
 
     # 3. Status.cycle catches unexpected exception without escaping
     status_cog = Status.Status.__new__(Status.Status)

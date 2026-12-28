@@ -8,7 +8,7 @@ import queue
 import discord
 from discord.ext import commands
 from cogs.utils import background, people
-from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, safe_name
+from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, one_line, safe_name
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
 from cogs.utils.redact import RedactingFormatter
@@ -29,11 +29,13 @@ async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
 
 
 def guild_log_view(bot: commands.Bot, guild: discord.Guild, owner: str, joined: bool) -> discord.ui.LayoutView:
+    """The card for the support server's public channel, so it never holds the server's or the owner's ID (the Privacy Policy says they aren't shown there)."""
+    servers = len(bot.guilds)
     return create_v2_view(
         "Joined server" if joined else "Left server",
-        f"**{safe_name(guild.name)}**",
+        f"**{safe_name(one_line(guild.name) or 'Unnamed server')}**",
         fields=[("Owner", safe_name(owner)), ("Members", people.people_and_bots(people.guild_counts(guild)))],
-        footer=f"Now in {len(bot.guilds):,} servers",
+        footer=f"Now in {servers:,} server{'' if servers == 1 else 's'}",
         thumbnail_url=guild.icon.url if guild.icon else None,
         color=SUCCESS_COLOR if joined else NEUTRAL_COLOR,
     )
@@ -43,6 +45,10 @@ class ServerJoinLogger(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.logger = logging.getLogger("bot_server_joins")
+        self.listener: logging.handlers.QueueListener | None = None
+
+    async def cog_load(self) -> None:
+        # Not in __init__: a cog that was built but never added is never unloaded, which would leave its file open and its thread running.
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
         self.file_handler = daily_log_handler("bot_server_joins.log")
@@ -54,6 +60,8 @@ class ServerJoinLogger(commands.Cog):
         self.listener.start()
 
     async def cog_unload(self) -> None:
+        if self.listener is None:
+            return
         # The named logger outlives the cog, so the handler must come off or a reload would write every line twice.
         self.logger.removeHandler(self.handler)
         self.handler.close()
@@ -87,7 +95,7 @@ class ServerJoinLogger(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        self.logger.info("Guild remove: %s (%s)", guild.name, guild.id)
+        self.logger.info("Guild remove: %s (%s), owner %s (%s)", guild.name, guild.id, guild.owner, guild.owner_id)
         await self.send_webhook_message(
             guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=False)
         )
