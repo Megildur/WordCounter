@@ -268,6 +268,56 @@ async def switches_say_what_they_do(state):
     check(message.id_of(name) == press_id, "back on, the switch has its first ID again")
 
 
+async def forms_during_a_redraw(state):
+    """A form opened from a panel that is being replaced saves over what the database holds by then, not over what that panel showed."""
+
+    async def fill_in_during(message, press, opener, *answers):
+        """Presses `opener` while `press` waits for its redraw to load, then sends the form with `answers`."""
+        await asyncio.sleep(0.05)
+        opened = message.press(opener)
+        await asyncio.sleep(0.05)
+        loading.set()
+        await press.done()
+        await send(message, opened, *answers)
+
+    async def send(message, opened, *answers):
+        for field, answer in zip(opened.response.modal.inputs, answers, strict=False):
+            field._value = answer
+        await message.submit(opened).done()
+
+    load_state = JarSettingsView.load_state
+    loading = asyncio.Event()
+
+    async def slow_load(self):
+        await loading.wait()
+        await load_state(self)
+
+    db, _ = make_db()
+    await db.jar_set_goal(GUILD_ID, "Pizza", 1000, 111, True)
+    menu = await jar_menu(db)
+    menu.active_tab = "goal"
+    message = put_up(state, menu, 610)
+    with patch.object(JarSettingsView, "load_state", slow_load):
+        await fill_in_during(message, message.press("Stop pinging @everyone"), "Change goal")
+    goal = await db.jar_goal(GUILD_ID)
+    check(not goal["ping"], "a goal changed while “Stop pinging @everyone” redraws stays without the ping")
+    check(goal["label"] == "Pizza" and goal["channel_id"] == 111, "and keeps its name and its channel")
+
+    menu = await jar_menu(db)
+    menu.active_tab = "words"
+    message = put_up(state, menu, 611)
+    adding = message.press("Add words")
+    await adding.done()
+    for field, answer in zip(adding.response.modal.inputs, ("fooz", "2"), strict=True):
+        field._value = answer
+    loading.clear()
+    with patch.object(JarSettingsView, "load_state", slow_load):
+        await fill_in_during(message, message.submit(adding), "Remove words", "fooz")
+    left = [word for word, _, removed in await db.jar_word_overrides(GUILD_ID) if not removed]
+    check(left == [], f"a word added a moment ago can be removed while the page redraws ({left})")
+    check("Removed 1 word(s)." in words(message.on_screen), "and the page says it was removed")
+
+
 KEYWORDS = [code_span(f"keyword {number}, or so") for number in range(300)]
 
 
@@ -1104,6 +1154,7 @@ async def main():
         question_buttons,
         double_clicks,
         switches_say_what_they_do,
+        forms_during_a_redraw,
         timeouts,
         confirmations,
         last_presses,

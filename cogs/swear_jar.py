@@ -740,7 +740,9 @@ class JarSettingsView(SectionMenu):
         return handler
 
     async def _apply_words(self, action: str, words: list[str], tier: int | None) -> str:
-        changes, forget, skipped = word_changes(action, words, tier, self.overrides)
+        # Read now, because the list this panel loaded can be out of date by the time its form is sent.
+        overrides = await self.bot.db.jar_word_overrides(self.guild.id)
+        changes, forget, skipped = word_changes(action, words, tier, overrides)
         if changes:
             await self.bot.db.jar_set_words(self.guild.id, changes)
         if forget:
@@ -882,7 +884,9 @@ class JarSettingsView(SectionMenu):
         if not label or target is None:
             done = self._done("Give the goal a name and an amount above zero.", WARNING_COLOR)
         else:
-            current = self.goal if self.goal and not self.goal["completed_at"] else None
+            # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
+            goal = await self.bot.db.jar_goal(self.guild.id)
+            current = goal if goal and not goal["completed_at"] else None
             # Changing a goal keeps its announcement channel. A new goal defaults to the current text channel (or a thread's parent text channel) if WordCounter can post there.
             channel_id = (
                 current["channel_id"]

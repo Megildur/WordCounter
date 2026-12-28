@@ -101,6 +101,7 @@ async def test_keywords_budget_and_web() -> None:
 async def test_swear_jar_goal_and_perms() -> None:
     bot = MagicMock()
     bot.db = MagicMock()
+    bot.db.jar_goal = AsyncMock(return_value=None)
     bot.db.jar_set_goal = AsyncMock()
     bot.db.jar_update_goal = AsyncMock()
     bot.db.jar_update = AsyncMock()
