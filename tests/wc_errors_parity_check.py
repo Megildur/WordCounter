@@ -115,6 +115,7 @@ async def timing_out():
         used.response = types.SimpleNamespace(is_done=lambda answered=answered: answered, send_message=show)
         used.followup = types.SimpleNamespace(send=show)
         used.edit_original_response = edit_answer
+        used.original_response = mock.AsyncMock(return_value=answer(loading=False, private=True))
         with mock.patch.object(Errors.log, "error"):
             await Errors.handle_interaction_error(used, RuntimeError("boom"))
         [(card, private)] = sent
@@ -231,6 +232,35 @@ async def outages():
         )
 
 
+async def in_public():
+    """After a public defer the first follow-up is seen by everyone while the "thinking" message is there, so the exception text only goes out once that is known to be gone."""
+    secret = RuntimeError("db host=10.0.0.5")
+    thinking = answer(loading=True, private=False)
+    down = discord.HTTPException(types.SimpleNamespace(status=503, reason="down"), "down")
+    gone = discord.NotFound(types.SimpleNamespace(status=404, reason="gone"), {"code": 10008, "message": "gone"})
+    for what, used, open_card in (
+        ("whose answer can't be checked", reported(answered=True, original=TimeoutError("slow")), False),
+        ("still thinking, which can't be taken away", reported(answered=True, original=thinking, delete=down), False),
+        ("still thinking, which is taken away", reported(answered=True, original=thinking), True),
+        ("still thinking, which went meanwhile", reported(answered=True, original=thinking, delete=gone), True),
+        ("whose answer was deleted", reported(answered=True, original=gone), True),
+        ("deferred privately", reported(answered=True, original=answer(loading=True, private=True)), True),
+        ("that answered in public", reported(answered=True, original=answer(loading=False, private=False)), True),
+        ("not answered yet", reported(), True),
+    ):
+        used.edit_original_response = mock.AsyncMock(side_effect=down)
+        with logged() as lines:
+            await Errors.handle_interaction_error(used, wrapped(secret))
+        [card] = used.shown
+        told = "10.0.0.5" in texts(card)
+        check(
+            told is open_card
+            and buttons(card) == (["Show traceback"] if open_card else [])
+            and "10.0.0.5" in lines[0][1],
+            f"a command {what} {'shows' if open_card else 'keeps back'} the exception text ({told}, {buttons(card)})",
+        )
+
+
 async def local_handlers():
     handled = []
 
@@ -259,6 +289,7 @@ async def main():
     await details()
     await timing_out()
     await outages()
+    await in_public()
     await local_handlers()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0

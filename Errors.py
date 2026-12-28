@@ -1,6 +1,6 @@
 """Error handling for slash commands, context menus, buttons, selects and modals.
 
-`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference (one that belongs to an outage is counted by `OutageLogFilter` instead), and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is removed first, as long as Discord and the network allow checking it. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
+`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference (one that belongs to an outage is counted by `OutageLogFilter` instead), and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is taken away first; when Discord or the network doesn't let that be made sure, the message holds nothing private. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from cogs.utils.components import (
     is_hidden,
     is_member_timed_out,
     make_button,
+    make_room,
 )
 from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
 from cogs.utils.resilience import DISCORD_REST_ERRORS, is_transient_error
@@ -171,14 +172,19 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
     return "Something went wrong", f"`{type(original).__name__}`: {details}", full_traceback
 
 
-async def drop_thinking_message(interaction: discord.Interaction) -> None:
-    """After a public defer the first follow-up replaces Discord's "thinking" message and can't be private, so an error that arrives while that message is still there removes it first, and its follow-up can be private. A reply that already holds real content is left alone, a message that is private already has nothing to hide, and so is anything that can't be checked. This runs while an error is being reported, so whatever it hits is swallowed."""
+async def drop_thinking_message(interaction: discord.Interaction) -> bool:
+    """After a public defer the first follow-up replaces Discord's "thinking" message and can't be private, so an error that arrives while that message is still there takes it away first (`make_room`). A reply that already holds real content, or that is private already, is left alone. Returns whether the next follow-up is sure to be private: False when Discord wouldn't say or the message can't be taken away. This runs while an error is being reported, so whatever it hits is swallowed."""
     try:
         original = await interaction.original_response()
         if original.flags.loading and not original.flags.ephemeral:
-            await interaction.delete_original_response()
+            await make_room(interaction)
+    except discord.NotFound:
+        # The answer was deleted, so there is nothing left for a follow-up to fill.
+        return True
     except Exception:
-        log.debug("Could not check whether the answer was still the thinking message", exc_info=True)
+        log.debug("Could not make sure that the thinking message is gone", exc_info=True)
+        return False
+    return True
 
 
 async def handle_interaction_error(
@@ -243,11 +249,15 @@ async def handle_interaction_error(
     if isinstance(original, discord.NotFound) and original.code == 10062:
         return
 
+    answered = interaction.response.is_done()
+    if answered and not await drop_thinking_message(interaction) and detailed:
+        # Everyone in the channel may see this follow-up, so the exception text and the traceback stay out of it.
+        detailed = False
+        title, description, _ = format_error_details(error)
+
     view = ErrorDisplayView(title, description, full_traceback if detailed else "", interaction.user.id, reference)
     try:
-        # If the command already answered or deferred, the error goes out as a follow-up, privately even after a public defer.
-        if interaction.response.is_done():
-            await drop_thinking_message(interaction)
+        if answered:
             # The card is a message of its own here, so the interaction's first answer isn't what to grey out when its time is up.
             view.message = await interaction.followup.send(view=view, ephemeral=True, wait=True)
         else:
