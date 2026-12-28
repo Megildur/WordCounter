@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 import Quicksync  # noqa: E402
 import Server_log  # noqa: E402
 import Status  # noqa: E402
+from cogs.utils import config  # noqa: E402
 
 IMPORT_TO_DIST = {
     "PIL": "pillow",
@@ -141,7 +142,7 @@ async def check_utilities() -> None:
         channel=SimpleNamespace(permissions_for=lambda _me: SimpleNamespace(send_messages=True)),
         send=AsyncMock(return_value=status_msg),
     )
-    with patch.object(Quicksync, "ALLOWED_GUILD_IDS", {100}):
+    with patch.object(Quicksync, "ALLOWED_GUILD_IDS", {100}), patch.object(config, "ALLOWED_GUILD_IDS", {100}):
         await Quicksync.QuickSync.quicksync.callback(cog, ctx)
     assert ctx.send.call_args.kwargs.get("allowed_mentions").to_dict() == discord.AllowedMentions.none().to_dict()
     edited_view = status_msg.edit.call_args.kwargs["view"]

@@ -15,6 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import ActionRow, Container, LayoutView, Separator, TextDisplay
 from cogs.utils import discord_shims
+from cogs.utils.allowed_guilds import interaction_is_allowed_admin
 from cogs.utils.components import (
     ERROR_COLOR,
     NEUTRAL_COLOR,
@@ -24,11 +25,10 @@ from cogs.utils.components import (
     error_view,
     fit_container_text,
     is_hidden,
-    is_member_timed_out,
     make_button,
     make_room,
 )
-from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.config import SUPPORT_EMAIL, SUPPORT_URL
 from cogs.utils.redact import redact_secrets
 from cogs.utils.resilience import DISCORD_REST_ERRORS, is_transient_error
 
@@ -96,7 +96,7 @@ class ErrorDisplayView(AuthorOnlyView):
         attached = {}
         if not await can_see_details(interaction):
             view = error_view(
-                "Only WordCounter's owner or an active administrator in an owner server can view tracebacks."
+                "Only WordCounter's owner or an active administrator in an allowed server can view tracebacks."
             )
         elif len(in_code_block(self.traceback_str)) <= INLINE_TRACEBACK_LIMIT:
             view = TracebackView(self.traceback_str)
@@ -115,11 +115,7 @@ OWNER_LOOKUP_SECONDS = 1.0
 
 async def can_see_details(interaction: discord.Interaction) -> bool:
     """Whether the person may see an error's exception text and traceback: an active administrator in one of the servers the owner commands exist in, or the bot's owner anywhere (as in Botzilla's Errors.py). A failed or slow owner lookup counts as no."""
-    if (
-        interaction.guild_id in ALLOWED_GUILD_IDS
-        and interaction.permissions.administrator
-        and not is_member_timed_out(interaction.user)
-    ):
+    if interaction_is_allowed_admin(interaction):
         return True
     if interaction.user is None:
         return False

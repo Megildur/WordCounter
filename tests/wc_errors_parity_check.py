@@ -20,7 +20,7 @@ from asyncmy import errors as mysql_errors  # noqa: E402
 from discord.ext import commands  # noqa: E402
 
 import Errors  # noqa: E402
-from cogs.utils import resilience  # noqa: E402
+from cogs.utils import config, resilience  # noqa: E402
 
 FAILS = []
 OWNER_GUILD = 555555555555555555
@@ -45,8 +45,8 @@ def press(*, guild_id=1, admin=False, owner=False, lookup=None):
 
     return types.SimpleNamespace(
         guild_id=guild_id,
-        user=types.SimpleNamespace(id=7, timed_out_until=None, is_timed_out=lambda: False),
-        permissions=types.SimpleNamespace(administrator=admin),
+        user=mock.MagicMock(spec=discord.Member, id=7, is_timed_out=lambda: False),
+        permissions=discord.Permissions(administrator=admin),
         client=types.SimpleNamespace(is_owner=is_owner),
         response=types.SimpleNamespace(send_message=send_message),
         sent=sent,
@@ -54,7 +54,7 @@ def press(*, guild_id=1, admin=False, owner=False, lookup=None):
 
 
 async def details():
-    with mock.patch.object(Errors, "ALLOWED_GUILD_IDS", [OWNER_GUILD]):
+    with mock.patch.object(config, "ALLOWED_GUILD_IDS", [OWNER_GUILD]):
         check(
             await Errors.can_see_details(press(guild_id=OWNER_GUILD, admin=True)),
             "an administrator of an owner server sees the details",

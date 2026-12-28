@@ -5,6 +5,7 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import contextlib
 import datetime
 import inspect
 import os
@@ -19,7 +20,7 @@ import discord  # noqa: E402
 
 import OwnerCommands as OC  # noqa: E402
 from cogs import help as H  # noqa: E402
-from cogs.utils import blacklist  # noqa: E402
+from cogs.utils import blacklist, config  # noqa: E402
 
 FAILS = []
 GUILD = 555555555555555555
@@ -52,7 +53,7 @@ class Interaction:
         timed_out=False,
         at=0.0,
     ):
-        self.user = types.SimpleNamespace(id=user_id, timed_out_until=None, is_timed_out=lambda: timed_out)
+        self.user = mock.MagicMock(spec=discord.Member, id=user_id, is_timed_out=lambda: timed_out)
         self.guild = types.SimpleNamespace(id=GUILD, name="Lab") if guild else None
         self.guild_id = GUILD if guild else None
         self.channel = channel
@@ -86,8 +87,13 @@ class Interaction:
         self.deleted += 1
 
 
+@contextlib.contextmanager
 def guilds(*ids):
-    return mock.patch.multiple(OC, ALLOWED_GUILD_IDS=list(ids), ALLOWED_GUILDS=[discord.Object(id=i) for i in ids])
+    with (
+        mock.patch.object(config, "ALLOWED_GUILD_IDS", list(ids)),
+        mock.patch.multiple(OC, ALLOWED_GUILD_IDS=list(ids), ALLOWED_GUILDS=[discord.Object(id=i) for i in ids]),
+    ):
+        yield
 
 
 class Tree:

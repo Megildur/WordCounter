@@ -15,6 +15,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.utils import blacklist, stored_data
+from cogs.utils.allowed_guilds import admin_or_refuse, interaction_is_allowed_admin
 from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
@@ -27,7 +28,6 @@ from cogs.utils.components import (
     create_v2_view,
     error_view,
     forget_name,
-    is_member_timed_out,
     private_followup,
     safe_name,
 )
@@ -197,24 +197,7 @@ class DataConfirmView(ConfirmPanel):
         self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not await super().interaction_check(interaction):
-            return False
-        guild, member = interaction.guild, interaction.user
-        if (
-            guild is not None
-            and guild.id in ALLOWED_GUILD_IDS
-            and isinstance(member, discord.Member)
-            and member.guild_permissions.administrator
-            and not is_member_timed_out(member)
-        ):
-            return True
-        await interaction.response.send_message(
-            view=error_view(
-                "Only active administrators in an allowed server can use this.", title="Administrators only"
-            ),
-            ephemeral=True,
-        )
-        return False
+        return await super().interaction_check(interaction) and await admin_or_refuse(interaction)
 
     async def confirmed(self, interaction: discord.Interaction) -> None:
         # Defer first: the delete searches every table, which can take longer than the 3 seconds Discord gives for a reply.
@@ -441,13 +424,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
 
     @ext.autocomplete("extension")
     async def ext_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        guild = interaction.guild
-        if (
-            guild is None
-            or guild.id not in ALLOWED_GUILD_IDS
-            or not interaction.permissions.administrator
-            or is_member_timed_out(interaction.user)
-        ):
+        if not interaction_is_allowed_admin(interaction):
             return []
         # Discord shows at most 25 autocomplete choices.
         return [
@@ -509,18 +486,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
 
     async def _admin_only(self, interaction: discord.Interaction) -> bool:
         """Returns True for an active administrator in an allowed server. Otherwise it answers with an "Administrators only" notice and returns False, so call it before anything else replies."""
-        guild = interaction.guild
-        if (
-            guild is not None
-            and guild.id in ALLOWED_GUILD_IDS
-            and interaction.permissions.administrator
-            and not is_member_timed_out(interaction.user)
-        ):
-            return True
-        await interaction.response.send_message(
-            view=error_view("Only server administrators can use this.", title="Administrators only"), ephemeral=True
-        )
-        return False
+        return await admin_or_refuse(interaction)
 
     async def _user_name(self, user_id: int) -> str | None:
         """Returns the user's name, None when no such user exists, or "" when Discord couldn't be asked, so None and "" mean different things."""
