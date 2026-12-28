@@ -1,22 +1,40 @@
 """The shared paged-menu helper, `ButtonPaginator`.
 
-Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows`, `get_page_kwargs` or `acknowledge_press` (for pages that take long to draw); /help, /stats user, /leaderboard, /keyword list and the owner blacklist list all use it.
+Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows` or `get_page_kwargs`, and one that can show other pages (the tabs of /leaderboard and /swearjar top) names what else it shows in `SHOWN` and changes it through `show_other`. /help, /stats user, /leaderboard, /swearjar top, /keyword list, the swear jar's word list and the owner blacklist list all use it.
 """
 
 from __future__ import annotations
 import asyncio
+import logging
 from typing import (
     Any,
+    ClassVar,
     Generic,
     TYPE_CHECKING,
     TypeVar,
 )
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 import discord
 from discord.abc import Messageable
 from discord.ext import commands
-from cogs.utils.components import BRAND_COLOR, SELECT_TYPES, AuthorOnlyView, make_button
+from cogs.utils.components import (
+    BRAND_COLOR,
+    ERROR_COLOR,
+    SELECT_TYPES,
+    AuthorOnlyView,
+    acknowledge,
+    create_v2_view,
+    edit_shown,
+    listen_before_edit,
+    make_button,
+    send_ephemeral,
+)
+from cogs.utils.expired import expired_view
+from cogs.utils.menus import UNKNOWN_MESSAGE
+from cogs.utils.resilience import DISCORD_REST_ERRORS
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     Interaction = discord.Interaction[Any]
@@ -31,7 +49,6 @@ Page = (
     | Sequence[discord.File]
     | discord.Attachment
     | Sequence[discord.Attachment]
-    | dict[str, Any]
 )
 
 PageT_co = TypeVar("PageT_co", bound=Page, covariant=True)
@@ -41,8 +58,11 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
     """A message that pages through `pages`, with `per_page` of them shown at a time.
 
     A page can be a container, a string, a file or attachment, or a list of those. `format_page` turns a page into what is shown, and `extra_rows` adds rows such as a select or link buttons under the navigation row. Build it, then call `start` with the interaction or channel to send to.
+
+    What the message shows is kept in the attributes `SHOWN` names. After `start` they change only through `show_other`, which puts them back if the new page couldn't be read, drawn or sent, so they always say what is on the screen.
     """
 
+    SHOWN: ClassVar[tuple[str, ...]] = ("pages", "current_page")
     message: discord.Message | discord.WebhookMessage | None = None
     previous_label = "Previous"
     next_label = "Next"
@@ -66,15 +86,27 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.per_page: int = per_page
         self.loop: bool = loop
         self.custom_buttons: list[discord.ui.Button] | None = custom_buttons
+        # Held while a page is read, drawn and sent, because drawing awaits (names, the podium) and reads the attributes in `SHOWN` as it goes.
         self._update_lock = asyncio.Lock()
-        self.set_pages(pages)
-
-    def set_pages(self, pages: Sequence[PageT_co]) -> None:
+        # Whether the page on the message came with files of its own, which the next page has to take off again. Files passed to `start` stay on every page.
+        self._page_has_files = False
+        # The last press that could still edit the message. A private message can only be edited for 15 minutes after the command or press it is edited through.
+        self._last_press: Interaction | None = None
         self.pages: Any = pages
-        total_pages, left_over = divmod(len(pages), self.per_page)
+
+    @property
+    def max_pages(self) -> int:
+        total_pages, left_over = divmod(len(self.pages), self.per_page)
         # There is always at least one page, so an empty list still shows a "Nothing to show" message.
-        self.max_pages: int = max(1, total_pages + bool(left_over))
-        self.current_page = min(self.current_page, self.max_pages - 1)
+        return max(1, total_pages + bool(left_over))
+
+    def _set_shown(self, shown: dict[str, Any]) -> None:
+        """Sets what the next page is drawn from. A page past either end becomes the first or last one."""
+        for name, value in shown.items():
+            if name not in self.SHOWN:
+                raise AttributeError(f"{type(self).__name__} shows nothing named {name!r}")
+            setattr(self, name, value)
+        self.current_page = max(0, min(self.max_pages - 1, self.current_page))
 
     def extra_rows(self) -> list[discord.ui.ActionRow]:
         if not self.custom_buttons:
@@ -84,9 +116,12 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
     def _navigation_row(self) -> discord.ui.ActionRow:
         at_start = not self.loop and self.current_page == 0
         at_end = not self.loop and self.current_page >= self.max_pages - 1
+        counter = make_button(f"{self.current_page + 1}/{self.max_pages}", disabled=True)
+        # Its label changes on every page, so the ID can't be made from it.
+        counter.custom_id = "page_counter"
         return discord.ui.ActionRow(
             make_button(self.previous_label, callback=self._previous_callback, disabled=at_start),
-            make_button(f"{self.current_page + 1}/{self.max_pages}", callback=self._indicator_callback, disabled=True),
+            counter,
             make_button(self.next_label, callback=self._next_callback, disabled=at_end),
         )
 
@@ -97,55 +132,97 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         await self._move(interaction, 1)
 
     async def _move(self, interaction: Interaction, step: int) -> None:
-        """Turns one page from the page shown, under the page lock: a page is drawn across awaits (names, the podium) and reads `current_page` as it goes, so a press that came in meanwhile waits and then turns from where the last one left off."""
-        await self.acknowledge_press(interaction)
-        async with self._update_lock:
-            if self.loop:
-                self.current_page = (self.current_page + step) % self.max_pages
-            else:
-                self.current_page = max(0, min(self.max_pages - 1, self.current_page + step))
-            await self._apply_page(interaction)
+        """Turns one page from the page shown when its turn comes, so two quick presses turn two pages."""
+
+        async def turned() -> dict[str, Any]:
+            page = self.current_page + step
+            return {"current_page": page % self.max_pages if self.loop else page}
+
+        await self.show_other(interaction, turned)
 
     async def go_to(self, interaction: Interaction, page: int) -> None:
-        """Shows `page` (a month picked in a select, for example) under the page lock, like the Previous and Next buttons."""
-        await self.acknowledge_press(interaction)
+        """Shows `page` (a month picked in a select, for example), like the Previous and Next buttons."""
+
+        async def picked() -> dict[str, Any]:
+            return {"current_page": page}
+
+        await self.show_other(interaction, picked)
+
+    async def show_other(self, interaction: Interaction, read: Callable[[], Awaitable[dict[str, Any] | None]]) -> bool:
+        """Shows what `read` returns: new values for attributes named in `SHOWN`, or None to leave the message as it is. Returns whether the message shows them now.
+
+        The press is answered first, because reading and drawing can take longer than the 3 seconds Discord gives, and then waits its turn. `read` changes nothing itself, so if it fails the message and the attributes still agree.
+        """
+        await acknowledge(interaction, f"a press in {type(self).__name__}")
         async with self._update_lock:
-            self.current_page = max(0, min(self.max_pages - 1, page))
-            await self._apply_page(interaction)
+            if self.is_finished():
+                await send_ephemeral(interaction, expired_view())
+                return False
+            found = await read()
+            return found is not None and await self._put_up(interaction, found)
 
-    async def acknowledge_press(self, interaction: Interaction) -> None:
-        """Answers a press before it waits for the page lock. Here it does nothing, because the edit itself answers the press; a paginator whose pages take longer than Discord's 3 seconds to draw defers here."""
-
-    async def _indicator_callback(self, interaction: Interaction) -> None:
-        await interaction.response.defer()
+    async def _put_up(self, interaction: Interaction, shown: dict[str, Any]) -> bool:
+        """Draws the page for `shown` and edits the message, or goes back to the page the message shows and tells the person. Called with the page lock held."""
+        if self.message is None:
+            self.message = interaction.message
+        before = {name: getattr(self, name) for name in self.SHOWN}
+        drawn = list(self.children)
+        try:
+            self._set_shown(shown)
+            kwargs = await self.get_page_kwargs(self.get_page(self.current_page))
+            self.reset_files(kwargs)
+            files = kwargs.get("files", [])
+            # An edit takes new files as `attachments`, and without it the message keeps the files it has.
+            changed_files = {"attachments": files} if files or self._page_has_files else {}
+            listen_before_edit(interaction, self, self.message)
+            await edit_shown(interaction, self, self.message, **changed_files)
+        except BaseException as error:
+            for name, value in before.items():
+                setattr(self, name, value)
+            self._put_items(drawn)
+            listen_before_edit(interaction, self, self.message)
+            if not isinstance(error, DISCORD_REST_ERRORS):
+                raise
+            if getattr(error, "code", None) == UNKNOWN_MESSAGE:
+                self.stop()
+                return False
+            log.warning("Couldn't change the page of %s: %r", type(self).__name__, error)
+            text = "Discord didn't accept the change. Try again in a moment."
+            await send_ephemeral(interaction, create_v2_view("Couldn't change the page", text, color=ERROR_COLOR))
+            return False
+        self._page_has_files = bool(files)
+        if not getattr(interaction, "extras", {}).get("answered_too_late"):
+            self._last_press = interaction
+        return True
 
     async def on_timeout(self) -> None:
-        message, self.message = self.message, None
-        if message is None:
-            return
-        changed = False
-        for item in self.walk_children():
-            if isinstance(item, discord.ui.Button) and item.style != discord.ButtonStyle.link and not item.disabled:
-                item.disabled = True
-                changed = True
-            elif isinstance(item, SELECT_TYPES) and not item.disabled:
-                item.disabled = True
-                changed = True
-        if not changed:
-            return
-        try:
-            await message.edit(view=self)
-        except discord.HTTPException:
-            pass
+        async with self._update_lock:
+            message, self.message = self.message, None
+            if message is None:
+                return
+            changed = False
+            for item in self.walk_children():
+                if isinstance(item, discord.ui.Button) and item.style != discord.ButtonStyle.link and not item.disabled:
+                    item.disabled = True
+                    changed = True
+                elif isinstance(item, SELECT_TYPES) and not item.disabled:
+                    item.disabled = True
+                    changed = True
+            if not changed:
+                return
+            try:
+                if self._last_press is not None:
+                    await self._last_press.edit_original_response(view=self)
+                else:
+                    await message.edit(view=self)
+            except DISCORD_REST_ERRORS as error:
+                log.debug("Could not grey out a paginator that timed out: %s", error)
 
     def stop(self) -> None:
         self.message = None
         super().stop()
 
     def get_page(self, page_number: int) -> PageT_co | Sequence[PageT_co]:
-        if page_number < 0 or page_number >= self.max_pages:
-            self.current_page = 0
-            page_number = 0
         if not self.pages:
             return []
         if self.per_page == 1:
@@ -187,13 +264,9 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
     ) -> dict[str, Any]:
         """Builds the keyword arguments to send or edit with: this view, rebuilt around the page, plus any files.
 
-        The navigation row and `extra_rows` go at the bottom of the last container. A page that formats to a dict is used as the arguments as they are.
+        The navigation row and `extra_rows` go at the bottom of the last container. The view's own items are swapped at the very end with no await in between, so the page on the message answers presses while the next one is drawn, and stays whole if drawing fails.
         """
         formatted_page = page if skip_formatting else await discord.utils.maybe_coroutine(self.format_page, page)
-        if isinstance(formatted_page, dict):
-            return formatted_page
-
-        self.clear_items()
         containers: list[discord.ui.Container] = []
         files: list[discord.File] = []
         await self._extract_containers_and_files(formatted_page, containers, files)
@@ -210,8 +283,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             for row in rows:
                 target_container.add_item(row)
 
-        for container in containers:
-            self.add_item(container)
+        self._put_items(containers)
         self._assign_steady_ids()
 
         kwargs: dict[str, Any] = {"view": self}
@@ -219,33 +291,10 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             kwargs["files"] = files
         return kwargs
 
-    async def _apply_page(self, interaction: Interaction) -> None:
-        if self.message is None:
-            self.message = interaction.message
-
-        kwargs = await self.get_page_kwargs(self.get_page(self.current_page))
-        self.reset_files(kwargs)
-        # An edit takes new files as `attachments`, where a send takes `files`.
-        if "files" in kwargs:
-            kwargs["attachments"] = kwargs.pop("files")
-        try:
-            if interaction.response.is_done():
-                await interaction.edit_original_response(**kwargs)
-            else:
-                await interaction.response.edit_message(**kwargs)
-        except discord.NotFound as error:
-            if error.code != 10062:
-                raise
-            if self.message is not None:
-                try:
-                    await self.message.edit(**kwargs)
-                except discord.HTTPException:
-                    pass
-
-    async def update_page(self, interaction: Interaction) -> None:
-        await self.acknowledge_press(interaction)
-        async with self._update_lock:
-            await self._apply_page(interaction)
+    def _put_items(self, items: Sequence[discord.ui.Item]) -> None:
+        self.clear_items()
+        for item in items:
+            self.add_item(item)
 
     def reset_files(self, page_kwargs: dict[str, Any]) -> None:
         """Rewinds the files in the arguments, because a discord.File is used up once it has been sent."""
@@ -261,6 +310,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             self.stop()
 
         self.reset_files(kwargs)
+        self._page_has_files = bool(kwargs.get("files"))
         if isinstance(obj, discord.Interaction):
             # A deferred or already answered interaction can only be followed up, and wait=True returns the message.
             if obj.response.is_done():

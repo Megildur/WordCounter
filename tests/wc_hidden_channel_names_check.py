@@ -114,7 +114,7 @@ async def places():
         (None, "in this server"),
     ):
         board = LeaderboardPaginator(client, guild, 1, guild.get_channel(channel_id) if channel_id else None)
-        board.set_pages([[]])
+        board.pages = [[]]
         text = shown(await board.format_page([]))
         check(words in text and MADE_UP not in text, f"the leaderboard says {words!r} ({text.splitlines()[:2]})")
 

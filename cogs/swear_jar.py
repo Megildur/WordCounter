@@ -24,7 +24,6 @@ from cogs.utils.components import (
     SUCCESS_COLOR,
     WARNING_COLOR,
     Callback,
-    acknowledge,
     can_attach,
     channel_name,
     create_v2_container,
@@ -229,6 +228,8 @@ class FormModal(discord.ui.Modal):
 
 
 class JarTopPaginator(ButtonPaginator):
+    SHOWN = (*ButtonPaginator.SHOWN, "kind", "entry_count")
+
     def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, settings: dict[str, Any]) -> None:
         super().__init__([], author_id=author_id)
         self.denied_message = "Only the person who ran /swearjar top can use these buttons."
@@ -239,11 +240,16 @@ class JarTopPaginator(ButtonPaginator):
         self.entry_count = 0
 
     async def load(self, kind: str) -> None:
-        self.kind = kind
-        self.current_page = 0
+        self._set_shown(await self.read(kind))
+
+    async def read(self, kind: str) -> dict[str, Any]:
         rows = await self.bot.db.jar_leaderboard(self.guild.id, kind)
-        self.entry_count = len(rows)
-        self.set_pages([rows[i : i + 10] for i in range(0, len(rows), 10)] or [[]])
+        return {
+            "kind": kind,
+            "current_page": 0,
+            "pages": [rows[i : i + 10] for i in range(0, len(rows), 10)] or [[]],
+            "entry_count": len(rows),
+        }
 
     def _value(self, value: int) -> str:
         if self.kind == "swears":
@@ -268,17 +274,9 @@ class JarTopPaginator(ButtonPaginator):
     def extra_rows(self) -> list[discord.ui.ActionRow]:
         return tab_rows(TOP_TABS, self.kind, self._switch_to)
 
-    async def acknowledge_press(self, interaction: discord.Interaction) -> None:
-        # Reading the ranking and the names can take longer than the 3 seconds Discord gives a press, so it is answered first and the message is edited afterwards.
-        if not interaction.response.is_done():
-            await acknowledge(interaction, "a swear jar leaderboard press")
-
     def _switch_to(self, kind: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await acknowledge(interaction, "a swear jar tab press")
-            async with self._update_lock:
-                await self.load(kind)
-                await self._apply_page(interaction)
+            await self.show_other(interaction, lambda: self.read(kind))
 
         return callback
 

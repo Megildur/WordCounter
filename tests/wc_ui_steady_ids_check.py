@@ -171,34 +171,32 @@ async def main() -> None:
         else:
             print("PASS SectionMenu falls back to message.edit on 10062")
 
-    # 5. ButtonPaginator.update_page handles an already-deferred interaction without InteractionResponded
+    # 5. ButtonPaginator turns a page for an interaction that is deferred already, without InteractionResponded
     pag2 = ButtonPaginator(pages, author_id=1)
     deferred_inter = _FakeInteraction(already_done=True)
     try:
-        await pag2.update_page(deferred_inter)
+        await pag2.go_to(deferred_inter, 1)
     except Exception as exc:
-        failures.append(f"ButtonPaginator.update_page raised on already-deferred interaction: {exc!r}")
+        failures.append(f"ButtonPaginator.go_to raised on already-deferred interaction: {exc!r}")
     else:
         if deferred_inter.edits != 1:
-            failures.append(
-                f"ButtonPaginator.update_page expected 1 edit_original_response, got {deferred_inter.edits}"
-            )
+            failures.append(f"ButtonPaginator.go_to expected 1 edit_original_response, got {deferred_inter.edits}")
         else:
-            print("PASS ButtonPaginator.update_page handles already-deferred interaction")
+            print("PASS ButtonPaginator.go_to handles already-deferred interaction")
 
-    # 6. ButtonPaginator.update_page handles 10062 gracefully without crashing
+    # 6. ButtonPaginator turns a page for an interaction that expired (10062) by editing the message itself
     pag3 = ButtonPaginator(pages, author_id=1)
     pag3.message = _FakeMessage()
     late_pag_inter = _FakeInteraction(fail_10062=True, already_done=True)
     try:
-        await pag3.update_page(late_pag_inter)
+        await pag3.go_to(late_pag_inter, 1)
     except Exception as exc:
-        failures.append(f"ButtonPaginator.update_page raised on 10062: {exc!r}")
+        failures.append(f"ButtonPaginator.go_to raised on 10062: {exc!r}")
     else:
         if pag3.message.edits != 1:
             failures.append(f"ButtonPaginator 10062 fallback expected 1 message.edit, got {pag3.message.edits}")
         else:
-            print("PASS ButtonPaginator.update_page falls back to message.edit on 10062")
+            print("PASS ButtonPaginator.go_to falls back to message.edit on 10062")
 
     if failures:
         for f in failures:

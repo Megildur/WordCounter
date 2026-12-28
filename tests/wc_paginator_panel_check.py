@@ -1,6 +1,6 @@
 """Checks that ButtonPaginator turns pages under its lock and that the stats panel keeps its row while the bot isn't connected.
 
-A page is drawn across awaits (names, the podium) and reads `current_page` as it goes, so two Next presses close together must each draw a page whose content and number agree: the second press waits and turns from where the first left off. The month select of /stats user goes through the same lock, a paginator that defers its presses still answers each one before it waits, and the old callbacks (the page moved before the lock) are run as a mutation that must fail. The stats panel forgets a server only when a connected bot can't find it.
+A page is drawn across awaits (names, the podium) and reads `current_page` as it goes, so two Next presses close together must each draw a page whose content and number agree: the second press waits and turns from where the first left off. The month select of /stats user goes through the same lock, every press is answered before it waits, and a Next that moves the page before it waits is run as a mutation that must fail. The stats panel forgets a server only when a connected bot can't find it.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_paginator_panel_check.py
@@ -55,17 +55,10 @@ class Interaction:
 class SlowPages(ButtonPaginator):
     """Pages whose drawing waits on `gate` before reading `current_page`, as the leaderboard's ranks and podium do."""
 
-    def __init__(self, pages, gate, defers=False):
+    def __init__(self, pages, gate):
         super().__init__(pages, author_id=1)
         self.gate = gate
-        self.defers = defers
         self.drawn = []
-        self.answered_before_lock = []
-
-    async def acknowledge_press(self, interaction):
-        if self.defers:
-            self.answered_before_lock.append(self._update_lock.locked())
-            await interaction.response.defer()
 
     async def format_page(self, page):
         await self.gate.wait()
@@ -73,16 +66,20 @@ class SlowPages(ButtonPaginator):
         return page
 
 
-async def old_next(self, interaction):
-    # The callbacks as they were: the page moved first, then update_page took the lock.
+async def unlocked_next(self, interaction):
+    # A mutation of the Next callback: it moves the page before it waits its turn.
     self.current_page = min(self.max_pages - 1, self.current_page + 1)
-    await self.update_page(interaction)
+
+    async def as_it_is():
+        return {}
+
+    await self.show_other(interaction, as_it_is)
 
 
 async def two_presses(mutate):
     gate = asyncio.Event()
     pager = SlowPages(["page 1", "page 2", "page 3"], gate)
-    press = (lambda i: old_next(pager, i)) if mutate else pager._next_callback
+    press = (lambda i: unlocked_next(pager, i)) if mutate else pager._next_callback
     first = asyncio.create_task(press(Interaction()))
     await asyncio.sleep(0.01)
     second = asyncio.create_task(press(Interaction()))
@@ -105,7 +102,7 @@ async def select_and_defer():
     )
 
     gate = asyncio.Event()
-    pager = SlowPages(["a", "b", "c"], gate, defers=True)
+    pager = SlowPages(["a", "b", "c"], gate)
     first = asyncio.create_task(pager._next_callback(Interaction()))
     await asyncio.sleep(0.01)
     waiting = Interaction()
@@ -115,8 +112,8 @@ async def select_and_defer():
     gate.set()
     await asyncio.wait_for(asyncio.gather(first, second), 2)
     check(
-        answered and pager.answered_before_lock == [False, True],
-        f"a press that waits behind a slow page is answered before it waits ({pager.answered_before_lock})",
+        answered and pager.drawn == [("b", 1), ("c", 2)],
+        f"a press that waits behind a slow page is answered before it waits ({pager.drawn})",
     )
 
     looped = ButtonPaginator(["x", "y"], author_id=1, loop=True)
