@@ -197,7 +197,10 @@ class DataConfirmView(ConfirmPanel):
         who = f"{target.label[0].upper()}{target.label[1:]}"
         if ban:
             title = f"Blacklist this {target.what}?"
-            if target.kind == blacklist.SERVER:
+            if target.kind == blacklist.SERVER and target.name is None:
+                # Only a server WordCounter is in has a name here (`_target`).
+                does = "WordCounter isn't in a server with that ID, so check it. If it's ever added there, it will ignore everything that happens there, and answer its commands and buttons with a notice that the server is banned."
+            elif target.kind == blacklist.SERVER:
                 does = "WordCounter stays in the server but ignores everything that happens there, and answers its commands and buttons with a notice that the server is banned."
             else:
                 does = "WordCounter stops counting their messages in every server, ignores everything they do, and answers their commands and buttons with a notice that they're banned. In servers where the swear jar removes swearing, it still removes theirs, without a fine."

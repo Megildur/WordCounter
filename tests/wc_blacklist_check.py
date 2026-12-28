@@ -281,6 +281,19 @@ async def two_at_once():
     check(not banned(conn, ALICE) and ALICE not in bot.blacklisted, "a ban read while it is lifted stays lifted")
 
 
+async def a_server_it_isn_t_in():
+    """The question before banning a server says whether WordCounter is in it, so a mistyped ID stands out."""
+    db, _ = make_db()
+    bot = make_bot(db, guilds=(G,))
+    known, _ = await ban(bot, "Server", G, press_it=False)
+    unknown, _ = await ban(bot, "Server", G2, press_it=False)
+    check("stays in the server" in known.text, f"one it is in ({known.text})")
+    check(
+        "isn't in a server with that ID" in unknown.text and "stays in the server" not in unknown.text,
+        f"one it isn't in ({unknown.text})",
+    )
+
+
 async def lifted_while_it_is_added():
     """A ban lifted, or looked up, while another press is still adding it leaves memory saying what the list says."""
     for name, held, first, second in (
@@ -733,6 +746,7 @@ async def main() -> int:
         a_deletion_that_breaks_off,
         two_at_once,
         lifted_while_it_is_added,
+        a_server_it_isn_t_in,
         what_was_under_way,
     ):
         try:
