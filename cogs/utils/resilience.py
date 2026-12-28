@@ -25,6 +25,7 @@ import aiohttp
 import discord
 from asyncmy import errors as mysql_errors
 from discord.ext import tasks
+from cogs.utils.redact import redact_secrets
 
 try:
     from aiodns.error import DNSError
@@ -174,8 +175,8 @@ def dependency_of(error: BaseException) -> str:
 
 
 def describe(error: BaseException) -> str:
-    """The error's type and text on one line, short enough for a log line."""
-    text = " ".join(str(error).split())
+    """The error's type and text on one line, short enough for a log line and with any secret in it hidden (before it is cut, or half of one could be left)."""
+    text = " ".join(redact_secrets(str(error)).split())
     summary = f"{type(error).__name__}: {text}" if text else type(error).__name__
     return summary if len(summary) <= 200 else summary[:197] + "..."
 

@@ -11,6 +11,7 @@ from cogs.utils import background, people
 from cogs.utils.components import NEUTRAL_COLOR, SUCCESS_COLOR, create_v2_view, safe_name
 from cogs.utils.config import WEBHOOK_URL, daily_log_handler
 from cogs.utils.http import get_session
+from cogs.utils.redact import RedactingFormatter
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 
@@ -43,7 +44,7 @@ class ServerJoinLogger(commands.Cog):
         self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
         self.file_handler = daily_log_handler("bot_server_joins.log")
-        self.file_handler.setFormatter(logging.Formatter("%(asctime)s - %(message)s"))
+        self.file_handler.setFormatter(RedactingFormatter("%(asctime)s - %(message)s"))
         self._log_queue: queue.SimpleQueue = queue.SimpleQueue()
         self.handler = logging.handlers.QueueHandler(self._log_queue)
         self.logger.addHandler(self.handler)

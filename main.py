@@ -37,13 +37,14 @@ from cogs.utils import (
 from cogs.utils.config import API_TOKEN, daily_log_handler
 from cogs.utils.database import WordCounterDatabase
 from cogs.utils.http import close_session, make_connector
+from cogs.utils.redact import RedactingFormatter
 
 # Print as UTF-8, so non-ASCII text in log lines, like emoji in server names, can't raise on a console with a legacy code page. UTF-8 can't hold half of an emoji, which prints as a question mark.
 for stream in (sys.stdout, sys.stderr):
     if hasattr(stream, "reconfigure"):
         stream.reconfigure(encoding="utf-8", errors="replace")
 
-formatter = logging.Formatter(fmt="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+formatter = RedactingFormatter(fmt="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
 file_handler = daily_log_handler("discord.log")
 file_handler.setFormatter(formatter)
 file_handler.setLevel(logging.INFO)
