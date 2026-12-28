@@ -121,7 +121,8 @@ def _fetch_semaphore() -> asyncio.Semaphore:
     return sem
 
 
-def _cached_name(user_id: int) -> str | None:
+def cached_name(user_id: int) -> str | None:
+    """The name kept from an earlier lookup of this person, or None when there is none or it is too old."""
     entry = _fetched_names.get(user_id)
     if entry is None:
         return None
@@ -203,7 +204,7 @@ async def display_names(client: discord.Client, guild: discord.Guild, user_ids: 
         if user is not None:
             names[user_id] = user.display_name
             continue
-        cached = _cached_name(user_id)
+        cached = cached_name(user_id)
         if cached is not None:
             names[user_id] = cached
         else:
@@ -224,7 +225,7 @@ async def display_names(client: discord.Client, guild: discord.Guild, user_ids: 
             lookups.append(task)
         await asyncio.wait(lookups, timeout=NAME_WAIT)
         for user_id in missing:
-            names[user_id] = _cached_name(user_id) or FORMER_MEMBER
+            names[user_id] = cached_name(user_id) or FORMER_MEMBER
     return names
 
 
@@ -858,7 +859,7 @@ def is_hidden(channel: Any) -> bool:
 
 
 def channel_name(guild: discord.Guild, channel_id: int) -> str:
-    """A channel's or category's name for a menu option, where a mention can't be used. One WordCounter can't see, or that is gone, is told by its ID."""
+    """A channel's or category's name for a menu option or a web page, where a mention can't be used. One WordCounter can't see, or that is gone, is told by its ID."""
     channel = guild.get_channel(channel_id)
     if channel is None:
         return f"Deleted channel {channel_id}"

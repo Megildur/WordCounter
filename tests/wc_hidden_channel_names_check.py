@@ -20,6 +20,7 @@ import Errors  # noqa: E402
 from cogs.counter_cmds import LeaderboardPaginator, SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils import components, discord_shims, lookup  # noqa: E402
+from web.dashboard import channel_label  # noqa: E402
 
 FAILS = []
 CATEGORY, HIDDEN, INSIDE, SEEN, SEEN_CATEGORY, GONE = 40, 41, 42, 43, 44, 49
@@ -96,6 +97,14 @@ def remove_menus():
         check(MADE_UP not in shown(container), f"the channels page in {what} never shows Discord's stand-in name")
 
 
+def on_the_website():
+    guild = world()[2]
+    for channel_id in (CATEGORY, HIDDEN, SEEN, SEEN_CATEGORY, GONE):
+        label, in_menus = channel_label(guild, channel_id), components.channel_name(guild, channel_id)
+        check(label == in_menus, f"the website names {channel_id} the way the menus do ({label!r}, {in_menus!r})")
+    check(channel_label(guild, 1) == "Entire server", "and a rule for the whole server says so")
+
+
 async def places():
     """The words /count, the website and the leaderboard use for where they counted."""
     client, _, guild = world()
@@ -163,6 +172,7 @@ async def main():
     discord_shims.install_channel_obfuscation_shim()
     named_in_text()
     remove_menus()
+    on_the_website()
     await places()
     await error_log()
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")

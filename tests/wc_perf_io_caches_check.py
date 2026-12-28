@@ -144,7 +144,7 @@ async def test_components_and_lru_caches() -> None:
         check(calls == 2, f"concurrent display_names deduplicates in-flight fetches (calls={calls})")
         check(r1 == {101: "User101", 102: "User102"} and r2 == r1, "concurrent callers both receive names")
         # Touch 101 so 102 is LRU, then add 103
-        check(components._cached_name(101) == "User101", "touching 101 keeps it MRU")
+        check(components.cached_name(101) == "User101", "touching 101 keeps it MRU")
         await components.display_names(client, guild, [103])
         check(
             list(components._fetched_names.keys()) == [101, 103],

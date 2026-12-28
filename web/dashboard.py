@@ -262,7 +262,7 @@ def person(guild: discord.Guild, user_id: int, bot: Any = None) -> dict[str, Any
             "name": user.display_name,
             "avatar_url": user.display_avatar.with_size(64).url,
         }
-    cached = components._cached_name(user_id)
+    cached = components.cached_name(user_id)
     return {
         "id": user_id,
         "name": cached if cached and cached != components.FORMER_MEMBER else "Former member",
@@ -272,14 +272,7 @@ def person(guild: discord.Guild, user_id: int, bot: Any = None) -> dict[str, Any
 
 def channel_label(guild: discord.Guild, channel_id: int) -> str:
     # Channel id 1 is stored in the channels table to mean the whole server.
-    if channel_id == 1:
-        return "Entire server"
-    channel = guild.get_channel(channel_id)
-    if channel is None:
-        return "Deleted channel"
-    if isinstance(channel, discord.CategoryChannel):
-        return f"{channel.name} (category)"
-    return f"#{channel.name}"
+    return "Entire server" if channel_id == 1 else components.channel_name(guild, channel_id)
 
 
 def channel_groups(

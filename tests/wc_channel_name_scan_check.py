@@ -20,7 +20,6 @@ WEBSITE = "the website doesn't ask yet"
 FINE = {
     ("cogs/counter_cmds.py", "LeaderboardPaginator.format_page"): "what the leaderboard counts, not a Discord category",
     ("cogs/utils/discord_shims.py", "is_obfuscated_channel"): "the question itself",
-    ("web/dashboard.py", "channel_label"): WEBSITE,
     ("web/dashboard.py", "channel_groups"): WEBSITE,
     ("web/pages.py", "command_reference"): "the command at the top of a group",
     ("web/rules_pages.py", "keyword_editor"): WEBSITE,

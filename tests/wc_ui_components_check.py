@@ -625,15 +625,15 @@ async def name_lookups(state):
 
         held.set()
         await components.display_names(client, guild, [7])
-        check(components._cached_name(7) == "User7", "a name can be looked up again after that")
+        check(components.cached_name(7) == "User7", "a name can be looked up again after that")
         components.forget_name(7)
-        check(components._cached_name(7) is None, "a deleted person's name isn't kept")
+        check(components.cached_name(7) is None, "a deleted person's name isn't kept")
         held.clear()
         await components.display_names(client, guild, [8])
         components.forget_name(8)
         held.set()
         await asyncio.sleep(0.02)
-        check(components._cached_name(8) is None, "nor does a lookup under way bring it back")
+        check(components.cached_name(8) is None, "nor does a lookup under way bring it back")
 
         with patch.object(background.log, "error") as logged:
             await components.display_names(
