@@ -67,6 +67,16 @@ class SlowPicture(discord.Attachment):
         return discord.File(io.BytesIO(b"x"), "picture.png")
 
 
+class LostPicture(discord.Attachment):
+    """An attachment whose download fails with `error`."""
+
+    def __init__(self, error):
+        self.error = error
+
+    async def to_file(self, **kwargs):
+        raise self.error
+
+
 class Tabs(TabbedPaginator):
     """Two tabs of pages, read from `self.shelf`."""
 
@@ -137,6 +147,20 @@ async def refused():
         check(
             words(on.on_screen).startswith("two") and pager.current_page == 1,
             f"Next answers after a page {name}, and shows page 2, not 3",
+        )
+
+    for name, error in (("is gone", http_error(404, 0)), ("doesn't arrive", TimeoutError())):
+        pager = ButtonPaginator(["one", ("two", LostPicture(error))], author_id=42)
+        on = await put_up(pager)
+        press = on.press("Next")
+        await press.done()
+        check(
+            pager.current_page == 0 and words(on.on_screen).startswith("one") and not on.edits,
+            f"a page whose picture {name} isn't turned to",
+        )
+        check(
+            any("Couldn't change the page" in told for told in press.told),
+            f"the person is told about a page whose picture {name}",
         )
 
     pager = Tabs({"a": ["a1", "a2"], "b": ["b1"]})
