@@ -8,6 +8,7 @@ import asyncio
 import io
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 ALLOWED_GUILDS = [discord.Object(id=guild_id) for guild_id in ALLOWED_GUILD_IDS]
 # Kept in sync with main.py's CORE_EXTENSIONS so unloaded core extensions remain discoverable to `/owner ext load`.
 CORE_EXTENSIONS = ("Quicksync", "Status", "Errors", "Server_log", "OwnerCommands", "web", "cogs.utils.timing")
+WEBSITE = "web"
 Kind = Literal["User", "Server"]
 NO_PINGS = discord.AllowedMentions.none()
 LISTED_TABLES = 40
@@ -293,6 +295,29 @@ def code_list(names: list[str], limit: int = 1500) -> str:
 class OwnerCog(commands.GroupCog, group_name="owner"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        # True while /owner sync, sync_clear, ext or cogs works (_one_at_a_time).
+        self.changing = False
+
+    async def _one_at_a_time(
+        self, interaction: discord.Interaction, work: Callable[..., Awaitable[None]], *args: str
+    ) -> None:
+        """Defers privately and runs `work(interaction, *args)`, unless a sync, clear or reload is still running: a sync during a reload would publish a command list with the reloading commands missing."""
+        await interaction.response.defer(ephemeral=True)
+        if self.changing:
+            await interaction.followup.send(
+                view=create_v2_view(
+                    "Nothing was changed",
+                    "A sync, clear or reload is still running. Try again when it has answered.",
+                    color=WARNING_COLOR,
+                ),
+                ephemeral=True,
+            )
+            return
+        self.changing = True
+        try:
+            await work(interaction, *args)
+        finally:
+            self.changing = False
 
     async def all_extensions(self, *, fresh: bool = False) -> list[str]:
         """Every extension /owner ext and /owner cogs may name: the cogs on disk (see cog_extensions), the core ones and whatever is loaded."""
@@ -303,64 +328,88 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def sync(self, interaction: discord.Interaction, sync_type: Literal["Global", "Guild"]) -> None:
         if not await self._admin_only(interaction):
             return
-        # Private, like every /owner command: the command list and any error stay with the person who ran it.
-        await interaction.response.defer(ephemeral=True)
+        await self._one_at_a_time(interaction, self._sync, sync_type)
+
+    async def _sync(self, interaction: discord.Interaction, sync_type: str) -> None:
         # After the defer this first follow-up becomes the original response, which is what edit_original_response changes below.
         await interaction.followup.send(
             view=create_v2_view(f"Syncing commands ({sync_type})", "This can take a few seconds.", color=WARNING_COLOR),
             ephemeral=True,
         )
-        try:
-            if sync_type == "Global":
-                synced = await self.bot.tree.sync()
-                target = "globally"
-            else:
-                # Each allowed server gets its own copy of the server commands, so the counts add up across them.
-                synced = []
-                for guild in ALLOWED_GUILDS:
-                    synced.extend(await self.bot.tree.sync(guild=guild))
-                target = f"to {len(ALLOWED_GUILDS)} allowed server(s)"
-        except discord.HTTPException as error:
-            log.warning("Command sync (%s) failed", sync_type, exc_info=error)
-            await interaction.edit_original_response(
-                view=create_v2_view(
-                    "Sync failed",
-                    f"Discord didn't accept the sync (HTTP {error.status}). The details are in the log.",
-                    color=ERROR_COLOR,
-                )
-            )
-            return
+        # Each allowed server gets its own copy of the server commands, so the counts add up across them, and one that fails leaves the others to be synced.
+        places = [None] if sync_type == "Global" else ALLOWED_GUILDS
+        synced, failed = [], []
+        for guild in places:
+            try:
+                synced.extend(await self.bot.tree.sync(guild=guild))
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Command sync (%s) failed", guild.id if guild else sync_type, exc_info=error)
+                failed.append((guild, error))
 
         names = sorted({c.name for c in synced})
-        log.info("Synced %s commands %s: %s", len(synced), target, ", ".join(names))
-        await interaction.edit_original_response(
-            view=create_v2_view(
-                "Commands synced",
-                f"Synced **{len(synced)}** command(s) {target}.\n\n{code_list(names) or 'No commands found.'}",
-                color=SUCCESS_COLOR,
+        if failed and len(failed) == len(places):
+            error = failed[-1][1]
+            problem = (
+                f"Discord didn't accept the sync (HTTP {error.status})."
+                if isinstance(error, discord.HTTPException)
+                else "Discord couldn't be reached."
             )
-        )
+            view = create_v2_view("Sync failed", f"{problem} The details are in the log.", color=ERROR_COLOR)
+        else:
+            if sync_type == "Global":
+                target = "globally"
+            elif failed:
+                target = f"to {len(places) - len(failed)} of {len(places)} allowed servers"
+            else:
+                target = f"to {len(places)} allowed server(s)"
+            log.info("Synced %s commands %s: %s", len(synced), target, ", ".join(names))
+            text = f"Synced **{len(synced)}** command(s) {target}.\n\n{code_list(names) or 'No commands found.'}"
+            if failed:
+                servers = ", ".join(self._server_label(guild.id) for guild, _ in failed)
+                text += f"\n\n**Failed:** {servers}. The details are in the log."
+            view = create_v2_view(
+                "Some servers failed" if failed else "Commands synced",
+                text,
+                color=WARNING_COLOR if failed else SUCCESS_COLOR,
+            )
+        try:
+            await interaction.edit_original_response(view=view)
+        except DISCORD_REST_ERRORS:
+            log.warning("Couldn't show the result of a command sync", exc_info=True)
+
+    def _server_label(self, guild_id: int) -> str:
+        guild = self.bot.get_guild(guild_id)
+        return f"**{safe_name(guild.name)}** (`{guild_id}`)" if guild is not None else f"`{guild_id}`"
 
     @app_commands.command(name="sync_clear", description="Remove every command from the tree")
     async def sync_clear(self, interaction: discord.Interaction, clear_type: Literal["Global", "Guild"]) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
+        await self._one_at_a_time(interaction, self._sync_clear, clear_type)
+
+    async def _sync_clear(self, interaction: discord.Interaction, clear_type: str) -> None:
         # clear_commands only empties the bot's local command tree. Discord keeps its copy until a sync is run.
         if clear_type == "Global":
             removed = len(self.bot.tree.get_commands())
             self.bot.tree.clear_commands(guild=None)
             target = "globally"
+            after = "Nothing changes on Discord until you sync, and a Global sync right now would push an empty tree."
+            footer = (
+                "To bring them back, reload the cogs with /owner cogs or restart the bot before running /owner sync."
+            )
         else:
+            # The /owner group is the only command registered to a server, so the bot no longer knows the one in this server. The other allowed servers keep theirs.
             removed = len(self.bot.tree.get_commands(guild=interaction.guild))
             self.bot.tree.clear_commands(guild=interaction.guild)
             target = f"from **{safe_name(interaction.guild.name)}**"
+            after = "`/owner` no longer works here, although Discord goes on showing it until a sync, and a Guild sync or `!wcquicksync` right now would push an empty tree to this server."
+            footer = "To bring it back, restart the bot, or run /owner ext reload OwnerCommands in another allowed server, before syncing."
         log.info("Cleared %s commands %s", removed, target.replace("**", ""))
         await interaction.followup.send(
             view=create_v2_view(
                 "Commands cleared",
-                f"Removed **{removed}** command(s) {target} from the local command tree. Nothing changes on Discord until you sync, and syncing right now would push an empty tree (including `/owner`).",
-                footer="Reload cogs (/owner ext reload) or restart the bot before running /owner sync or !wcquicksync",
+                f"Removed **{removed}** command(s) {target} from the local command tree. {after}",
+                footer=footer,
                 color=SUCCESS_COLOR,
             ),
             ephemeral=True,
@@ -372,7 +421,9 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     ) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
+        await self._one_at_a_time(interaction, self._ext, action, extension)
+
+    async def _ext(self, interaction: discord.Interaction, action: str, extension: str) -> None:
         if action == "unload" and extension.strip().lower() == __name__.lower():
             await interaction.followup.send(
                 view=create_v2_view(
@@ -407,8 +458,11 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             problem = "It isn't loaded."
         except commands.ExtensionNotFound:
             problem = "No extension with that name exists."
-        except commands.ExtensionFailed as error:
-            log.warning("Extension %s failed to %s: %s", extension, action, error)
+        except commands.NoEntryPointError:
+            problem = "It has no `setup` function, so it isn't an extension."
+        except commands.ExtensionError as error:
+            # ExtensionFailed keeps what went wrong in the extension as `original`, whose traceback names the line.
+            log.warning("Extension %s failed to %s", extension, action, exc_info=getattr(error, "original", error))
             problem = "It failed during setup. The error is in the log."
         else:
             problem = ""
@@ -434,13 +488,22 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             if current.lower() in name.lower()
         ][:25]
 
-    @app_commands.command(name="cogs", description="Reload every loaded extension and load any new cogs")
+    @app_commands.command(
+        name="cogs", description="Reload every loaded extension but the website, and load any new cogs"
+    )
     async def cogs(self, interaction: discord.Interaction) -> None:
         if not await self._admin_only(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
+        await self._one_at_a_time(interaction, self._cogs)
+
+    async def _cogs(self, interaction: discord.Interaction) -> None:
         results = {"Reloaded": [], "Loaded": [], "Failed": []}
         extensions = await self.all_extensions(fresh=True)
+        # Reloading the website closes it for its visitors and reads only the package's own file again, so a running one is left alone.
+        if website_left := WEBSITE in self.bot.extensions:
+            extensions.remove(WEBSITE)
+        # This module goes last: reloading it replaces this cog, and `changing` with it, so a sync could start beside the reloads after it.
+        extensions.sort(key=lambda name: name == __name__)
         for name in extensions:
             try:
                 if name in self.bot.extensions:
@@ -450,14 +513,16 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
                     await self.bot.load_extension(name)
                     results["Loaded"].append(name)
             except commands.ExtensionError as error:
-                log.warning("Extension %s failed: %s", name, error)
+                log.warning("Extension %s failed", name, exc_info=getattr(error, "original", error))
                 results["Failed"].append(name)
 
-        body = "\n\n".join(f"**{label}**\n{code_list(names)}" for label, names in results.items() if names)
+        parts = [f"**{label}**\n{code_list(names)}" for label, names in results.items() if names]
+        if website_left:
+            parts.append(f"`{WEBSITE}` keeps running as it is. `/owner ext` reloads it.")
         await interaction.followup.send(
             view=create_v2_view(
                 "Extensions",
-                body or "Nothing to do.",
+                "\n\n".join(parts) or "Nothing to do.",
                 footer=f"Processed {len(extensions)} extension(s)",
                 color=ERROR_COLOR if results["Failed"] else SUCCESS_COLOR,
             ),

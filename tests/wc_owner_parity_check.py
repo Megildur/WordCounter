@@ -1,4 +1,4 @@
-r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands and a failed sync shows no raw error; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel, where a refused or failed try doesn't count.
+r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands, one that fails leaves the others to be synced, and a failed sync shows no raw error; only one of the four runs at a time; cogs leaves a running website alone and reloads OwnerCommands last; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel, where a refused or failed try doesn't count.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_owner_parity_check.py
@@ -173,6 +173,209 @@ async def owner_commands_are_private():
         everything = Interaction()
         await OC.OwnerCog.cogs.callback(cog, everything)
         check(everything.deferred == [True] and everything.sent[-1].get("ephemeral"), "/owner cogs answers privately")
+
+
+def http_error(status):
+    return discord.HTTPException(types.SimpleNamespace(status=status, reason="Bad"), "secret raw text")
+
+
+class ServerTree(Tree):
+    """A tree where syncing some servers fails: `failing` maps a server id to its error."""
+
+    def __init__(self, failing):
+        super().__init__()
+        self.failing, self.asked = failing, []
+
+    async def sync(self, guild=None):
+        self.asked.append(guild.id if guild is not None else None)
+        if error := self.failing.get(self.asked[-1]):
+            raise error
+        return await super().sync(guild)
+
+
+async def one_server_failing_leaves_the_others():
+    named = {"get_guild": lambda guild_id: types.SimpleNamespace(id=guild_id, name=f"Server {guild_id - GUILD}")}
+    with guilds(GUILD, GUILD + 1, GUILD + 2):
+        for error in (http_error(500), TimeoutError(), ConnectionResetError()):
+            tree = ServerTree({GUILD + 1: error})
+            press = Interaction()
+            raised = None
+            try:
+                await OC.OwnerCog.sync.callback(OC.OwnerCog(bot(tree, **named)), press, "Guild")
+            except Exception as caught:
+                raised = caught
+            shown = texts(press.edits[-1]["view"]) if press.edits else ""
+            check(
+                raised is None and tree.asked == [GUILD, GUILD + 1, GUILD + 2],
+                f"a server that fails with {type(error).__name__} doesn't stop the servers after it ({tree.asked}, {raised!r})",
+            )
+            check(
+                "Some servers failed" in shown
+                and "**4** command(s) to 2 of 3 allowed servers" in shown
+                and "Server 1" in shown
+                and "Server 2" not in shown
+                and "secret" not in shown,
+                f"the card says how many servers were synced and which one failed ({shown[:160]})",
+            )
+
+        for kind in ("Global", "Guild"):
+            tree = ServerTree(dict.fromkeys((None, GUILD, GUILD + 1, GUILD + 2), TimeoutError()))
+            press = Interaction()
+            with contextlib.suppress(TimeoutError):
+                await OC.OwnerCog.sync.callback(OC.OwnerCog(bot(tree, **named)), press, kind)
+            shown = texts(press.edits[-1]["view"]) if press.edits else ""
+            check(
+                "Sync failed" in shown and "couldn't be reached" in shown,
+                f"a {kind} sync that never reaches Discord is answered, not left at 'Syncing' ({shown[:90]})",
+            )
+
+        press = Interaction()
+        press.edit_original_response = mock.AsyncMock(side_effect=http_error(404))
+        raised = None
+        try:
+            await OC.OwnerCog.sync.callback(OC.OwnerCog(bot(**named)), press, "Global")
+        except Exception as caught:
+            raised = caught
+        check(raised is None, f"a sync whose card can't be updated any more is not reported as an error ({raised!r})")
+
+
+class Extensions:
+    """A bot's extensions: what was reloaded and loaded, in order. `failing` maps a name to the error its reload raises, and `gate`, when given, holds every reload until it is set."""
+
+    def __init__(self, loaded, failing=None, gate=None):
+        self.extensions = dict.fromkeys(loaded)
+        self.failing, self.gate = failing or {}, gate
+        self.done, self.started = [], asyncio.Event()
+        self.tree = Tree()
+
+    async def _change(self, name):
+        self.started.set()
+        if self.gate is not None:
+            await self.gate.wait()
+        if error := self.failing.get(name):
+            raise error
+        self.done.append(name)
+
+    reload_extension = load_extension = unload_extension = _change
+
+
+@contextlib.contextmanager
+def logged():
+    """The log records OwnerCommands makes inside the block."""
+    records = []
+    handler = OC.logging.Handler()
+    handler.emit = records.append
+    OC.log.addHandler(handler)
+    try:
+        yield records
+    finally:
+        OC.log.removeHandler(handler)
+
+
+async def reloading_everything():
+    commands = OC.commands
+    with guilds(GUILD):
+        every = Extensions([*OC.CORE_EXTENSIONS, "cogs.help"])
+        press = Interaction()
+        await OC.OwnerCog.cogs.callback(OC.OwnerCog(every), press)
+        shown = texts(press.sent[-1]["view"])
+        check("web" not in every.done, f"/owner cogs leaves the running website alone ({len(every.done)} reloaded)")
+        check("/owner ext" in shown and "`web`" in shown, f"and says how to reload it ({shown[-160:]})")
+        check(
+            every.done[-1:] == ["OwnerCommands"] and every.done.count("OwnerCommands") == 1,
+            f"/owner cogs reloads its own module last ({every.done[-2:]})",
+        )
+
+        stopped = Extensions(["cogs.help"])
+        await OC.OwnerCog.cogs.callback(OC.OwnerCog(stopped), Interaction())
+        check("web" in stopped.done, "/owner cogs loads the website when it isn't loaded")
+
+        cause = RuntimeError("the cause")
+        broken = {"cogs.help": commands.ExtensionFailed("cogs.help", cause)}
+        for command, args in ((OC.OwnerCog.cogs, ()), (OC.OwnerCog.ext, ("reload", "cogs.help"))):
+            press = Interaction()
+            with logged() as records:
+                await command.callback(OC.OwnerCog(Extensions(["cogs.help"], broken)), press, *args)
+            check(
+                any(record.exc_info and record.exc_info[1] is cause for record in records),
+                f"/owner {command.name} logs a failing extension's own traceback",
+            )
+
+        press = Interaction()
+        raised = None
+        no_setup = Extensions(["cogs.help"], {"cogs.help": commands.NoEntryPointError("cogs.help")})
+        try:
+            await OC.OwnerCog.ext.callback(OC.OwnerCog(no_setup), press, "reload", "cogs.help")
+        except commands.ExtensionError as caught:
+            raised = caught
+        shown = texts(press.sent[-1]["view"]) if press.sent else ""
+        check(raised is None and "`setup`" in shown, f"an extension without a setup function is answered ({raised!r})")
+
+
+async def one_change_at_a_time():
+    every_command = {
+        "sync": (OC.OwnerCog.sync, ("Guild",)),
+        "sync_clear": (OC.OwnerCog.sync_clear, ("Guild",)),
+        "ext": (OC.OwnerCog.ext, ("reload", "cogs.help")),
+        "cogs": (OC.OwnerCog.cogs, ()),
+    }
+    with guilds(GUILD):
+        gate = asyncio.Event()
+        extensions = Extensions(["cogs.help"], gate=gate)
+        extensions.tree = ServerTree({})
+        extensions.tree.clear_commands = mock.Mock()
+        cog = OC.OwnerCog(extensions)
+        first = Interaction()
+        running = asyncio.create_task(OC.OwnerCog.ext.callback(cog, first, "reload", "cogs.help"))
+        await asyncio.wait_for(extensions.started.wait(), 10)
+        presses, waiting = {}, []
+        for name, (command, args) in every_command.items():
+            presses[name] = Interaction()
+            waiting.append(asyncio.create_task(command.callback(cog, presses[name], *args)))
+        # Those that are turned away end by themselves. One that runs beside the first is held at the gate and is still pending here.
+        _, held = await asyncio.wait(waiting, timeout=2)
+        for name, press in presses.items():
+            shown = texts(press.sent[-1]["view"]) if press.sent else ""
+            check(
+                "still running" in shown and press.sent[-1].get("ephemeral") is True,
+                f"/owner {name} during a reload is told that one is still running ({shown[:80]})",
+            )
+        check(
+            not held and not extensions.tree.asked and not extensions.tree.clear_commands.called,
+            f"and changes nothing ({len(held)} ran beside it, synced {extensions.tree.asked})",
+        )
+        gate.set()
+        await asyncio.wait_for(asyncio.gather(running, *waiting), 10)
+        again = Interaction()
+        await OC.OwnerCog.sync.callback(cog, again, "Guild")
+        check(
+            "Commands synced" in texts(again.edits[-1]["view"]) if again.edits else False,
+            "once it has ended the next one runs",
+        )
+
+        failing = OC.OwnerCog(Extensions(["cogs.help"], {"cogs.help": ValueError("unexpected")}))
+        with contextlib.suppress(ValueError):
+            await OC.OwnerCog.ext.callback(failing, Interaction(), "reload", "cogs.help")
+        after = Interaction()
+        await OC.OwnerCog.sync.callback(failing, after, "Guild")
+        check(bool(after.edits), "a change that ended in an error doesn't block the next one")
+
+
+async def clearing_says_what_brings_them_back():
+    with guilds(GUILD):
+        here, everywhere = Interaction(), Interaction()
+        await OC.OwnerCog.sync_clear.callback(OC.OwnerCog(bot()), here, "Guild")
+        await OC.OwnerCog.sync_clear.callback(OC.OwnerCog(bot()), everywhere, "Global")
+    shown = texts(here.sent[-1]["view"])
+    check(
+        "`/owner` no longer works here" in shown and "restart the bot" in shown and "another allowed server" in shown,
+        f"clearing this server says that /owner itself is gone here and how to get it back ({shown[-260:]})",
+    )
+    shown = texts(everywhere.sent[-1]["view"])
+    check(
+        "including `/owner`" not in shown and "/owner cogs" in shown,
+        f"clearing the global commands doesn't claim that /owner went with them ({shown[-260:]})",
+    )
 
 
 async def extensions_listed_off_the_loop():
@@ -661,6 +864,10 @@ async def help_without_attach_files():
 async def main():
     await help_without_attach_files()
     await owner_commands_are_private()
+    await one_server_failing_leaves_the_others()
+    await reloading_everything()
+    await one_change_at_a_time()
+    await clearing_says_what_brings_them_back()
     await extensions_listed_off_the_loop()
     await export_is_private_by_default()
     await blacklist_pages_fit()
