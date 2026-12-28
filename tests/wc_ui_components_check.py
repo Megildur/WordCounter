@@ -807,6 +807,8 @@ async def timeouts(state):
             is_grey(view) and (pressed.edits, sent.edits) == (1, 0),
             f"{name} is greyed out through its last press when nobody uses it ({pressed.edits}, {sent.edits})",
         )
+        colours = {item.accent_colour for item in view.walk_children() if isinstance(item, discord.ui.Container)}
+        check(colours <= {components.NEUTRAL_COLOR}, f"{name} loses its bright edge with that ({colours})")
         await view.on_timeout()
         check(pressed.edits == 1 and view.message is None, f"{name} is greyed out once")
     check(not link.disabled, "a link still opens after that")

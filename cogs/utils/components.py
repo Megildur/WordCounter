@@ -643,7 +643,7 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
             await self.grey_out(message, interaction)
 
     async def grey_out(self, message: Any, interaction: discord.Interaction | None) -> None:
-        """Disables every button and menu but the links, and shows that through `interaction`, or on `message` without one. Does nothing when there is neither, or nothing to disable."""
+        """Disables every button and menu but the links, takes the bright edge off the card, and shows that through `interaction`, or on `message` without one. Does nothing when there is neither, or nothing to disable."""
         if message is None and interaction is None:
             return
         able = [
@@ -657,6 +657,9 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
             return
         for item in able:
             item.disabled = True
+        for item in self.children:
+            if isinstance(item, discord.ui.Container) and item.accent_colour is not None:
+                item.accent_colour = NEUTRAL_COLOR
         try:
             if interaction is not None:
                 await interaction.edit_original_response(view=self)
