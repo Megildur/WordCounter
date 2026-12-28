@@ -652,6 +652,34 @@ async def memory_goes_without_rows():
     check("Not finished" in asked.text and "`Holds`" in asked.text, f"one that fails is named ({asked.text})")
 
 
+async def the_database_s_copies_go_without_rows():
+    """What the database layer keeps in memory (a login's look-up, server lists, who has seen the update note, the version of the totals) goes too when the rows it was read from are gone already."""
+    db, conn = make_db()
+    await db.create_web_session("login", ALICE, 3600)
+    conn.execute("INSERT INTO update_notice_seen (guild_id, user_id, seen_at) VALUES (?, ?, 1)", (G, ALICE))
+    conn.commit()
+    db.remember_web_servers(ALICE, [{"id": G}, {"id": G2}])
+    db.remember_web_servers(BOB, [{"id": G}, {"id": G2}])
+    check(
+        await db.web_session_user("login") == ALICE and await db.update_notice_seen(G, ALICE),
+        "the login and the note are looked up and kept",
+    )
+    conn.execute("DELETE FROM web_sessions")
+    conn.execute("DELETE FROM update_notice_seen")
+    conn.commit()
+    bot = make_bot(db, users={ALICE}, guilds={G})
+    version = db.counts_version(G)
+    asked, pressed = await delete(bot, "User", ALICE)
+    check(pressed is None and "held in memory" in asked.text, f"there is nothing to delete ({asked.text})")
+    check(await db.web_session_user("login") is None, "a kept login ends")
+    check(db.web_servers(ALICE) is None and db.web_servers(BOB) is not None, "their server list goes, and only theirs")
+    check(not await db.update_notice_seen(G, ALICE), "having seen the update note is forgotten")
+    check(db.counts_version(G) != version, "kept totals are read again")
+    asked, pressed = await delete(bot, "Server", G)
+    check(pressed is None, f"nor is there for the server ({asked.text})")
+    check(db.web_servers(BOB) == [{"id": G2}], f"a server leaves everyone's list ({db.web_servers(BOB)})")
+
+
 @contextlib.contextmanager
 def watched(db, before=None):
     """Lists every statement a block runs, as (its text, whether the flush lock was held). `before(text)` runs ahead of each one, and a task it starts gets to run up to its first wait, as it would while the real database answers."""
@@ -940,6 +968,7 @@ async def main() -> int:
         big_exports_stop_early,
         exports_that_fit_are_read,
         memory_goes_without_rows,
+        the_database_s_copies_go_without_rows,
         counting_goes_on_while_it_deletes,
         what_was_written_meanwhile_goes,
         breaking_off_partway,

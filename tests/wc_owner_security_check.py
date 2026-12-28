@@ -162,6 +162,7 @@ async def main():
     fake_db = types.SimpleNamespace(
         delete_by_id=slow_delete,
         forget_activity=lambda tid, kind: None,
+        forget_copies=lambda tid, kind: None,
         add_to_blacklist=mock.AsyncMock(),
     )
     fake_bot = types.SimpleNamespace(db=fake_db, blacklisted=set(), cogs={})

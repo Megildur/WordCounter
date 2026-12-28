@@ -217,9 +217,10 @@ class Deleted:
 
 
 async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
-    """Drops what the bot holds in memory for a user or a server and hasn't saved, which the database delete can't reach: the counts waiting for the next write, the name looked up for the leaderboards, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed (logged)."""
+    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed (logged)."""
     unstopped = []
     bot.db.forget_activity(target_id, kind)
+    bot.db.forget_copies(target_id, kind)
     forget_name(target_id)
     for name, cog in list(bot.cogs.items()):
         forget_target = getattr(cog, "forget_target", None)
@@ -614,23 +615,21 @@ class StoredDataQueries:
                         if left:
                             deleted.changing[entry.table] = left
         finally:
-            forget_kept = getattr(self, "forget_kept", None)
-            if forget_kept is not None:
-                forget_kept()
-            # A person's counts are in every server, so every kept running total is out of date.
-            note_counts_cleared = getattr(self, "note_counts_cleared", None)
-            if note_counts_cleared is not None:
-                note_counts_cleared()
-            # A website login whose rows were just deleted must stop working now, not when its look-up expires from memory, and a deleted server leaves everyone's server list too. This runs even when the deletion fails part-way, because a ban has already been recorded by then and the logins and lists of a banned person must not outlive it.
-            if kind == "user":
-                self.forget_web_sessions(target_id)
-            else:
-                self.drop_web_server(target_id)
-            # Who has seen the update note is kept in memory too, beside its rows in update_notice_seen, which the deletion removes.
-            forget_seen = getattr(self, "forget_update_notice_seen", None)
-            if forget_seen is not None:
-                forget_seen(target_id)
+            # Also when the deletion fails part-way, because a ban has already been recorded by then and the logins and lists of a banned person must not outlive it.
+            self.forget_copies(target_id, kind)
         return deleted
+
+    def forget_copies(self, target_id: int, kind: Kind) -> None:
+        """Drops what memory keeps of rows a deletion of this ID removes, so nothing goes on being answered from them: the servers' settings and rules, running totals, website logins and server lists, and who has seen the update note."""
+        self.forget_kept()
+        # A person's counts are in every server, so every kept running total is out of date.
+        self.note_counts_cleared()
+        # A website login whose rows are gone must stop working now, not when its look-up expires from memory, and a deleted server leaves everyone's server list too.
+        if kind == "user":
+            self.forget_web_sessions(target_id)
+        else:
+            self.drop_web_server(target_id)
+        self.forget_update_notice_seen(target_id)
 
     async def kept_entries(self, user_id: int) -> list[KeptEntry]:
         """Every kept exclusion that names the user (KEPT_ROWS), whether or not they asked for a deletion, sorted by server, for /kept_data."""

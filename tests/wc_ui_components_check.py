@@ -1145,7 +1145,11 @@ async def confirmations(state):
         await deleting.wait()
         deleted.removed["server"] = 1
 
-    db = SimpleNamespace(delete_by_id=delete_by_id, forget_activity=lambda target_id, kind: None)
+    db = SimpleNamespace(
+        delete_by_id=delete_by_id,
+        forget_activity=lambda target_id, kind: None,
+        forget_copies=lambda target_id, kind: None,
+    )
     bot = SimpleNamespace(db=db, blacklisted=set(), cogs={})
     target = OwnerCommands.Target(222222222222222222, blacklist.USER, "Alice")
     view = OwnerCommands.DataConfirmView(bot, OWNER_ID, target, stored_data.Found(target.id, []))
