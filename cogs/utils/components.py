@@ -171,7 +171,9 @@ _LINK_BREAK = ""
 
 
 # Characters that don't show but turn the direction of the text after them, or pad a name to look empty. The joiners that emojis and Persian are written with aren't among them.
-_HIDDEN_CHARACTERS = re.compile("[\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]")
+_HIDDEN_CHARACTERS = re.compile(
+    "[\u00ad\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\u2800\u3164\ufeff\uffa0]"
+)
 # The start of anything Discord reads between "<" and ">", apart from a custom emoji, which a server may use as the name of its swear jar tokens.
 _LIVE_BRACKET = re.compile(r"<(?!a?:\w{2,32}:\d{17,20}>)")
 

@@ -389,6 +389,7 @@ async def escaped_names(state):
         "right\u202eto left\u2066": "rightto left",
         "👩\u200d💻 می\u200cخواهم": "👩\u200d💻 می\u200cخواهم",
         "\u200b \u202e": "Unnamed",
+        "\u3164\u2800\u115f\u1160\uffa0\u00ad\u061c\u180e": "Unnamed",
     }
     for typed, expected in shown_as_typed.items():
         shown = safe_name(typed)
