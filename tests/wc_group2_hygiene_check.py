@@ -165,6 +165,7 @@ async def check_utilities() -> None:
     status_cog.bot = SimpleNamespace(
         db=SimpleNamespace(get_global_totals=AsyncMock(side_effect=RuntimeError("boom"))),
         guilds=[],
+        ws=None,
         change_presence=AsyncMock(),
     )
     status_cog.last = None

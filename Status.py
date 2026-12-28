@@ -19,7 +19,9 @@ class Status(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        # The line that is showing.
         self.last: str | None = None
+        self.logged_in = False
         self.cycle.start()
 
     async def cog_unload(self) -> None:
@@ -29,7 +31,7 @@ class Status(commands.Cog):
         servers = len(self.bot.guilds)
         # Many lines name real slash commands, so update them when a command is renamed or removed.
         lines = [
-            f"📊 Counting words in {servers:,} servers",
+            f"📊 Counting words in {servers:,} server{'' if servers == 1 else 's'}",
             "🏆 Who talks the most? Try /leaderboard",
             "📈 Anyone's totals, month by month. /stats user",
             "🔑 Count the words your server cares about. /keyword list",
@@ -88,15 +90,24 @@ class Status(commands.Cog):
             else:
                 log.warning("Could not read totals for the status: %s", error)
             messages, words = 0, 0
-        choice = random.choice([line for line in self.statuses(messages or 0, words or 0) if line != self.last])
-        self.last = choice
+        await self.show(random.choice([line for line in self.statuses(messages or 0, words or 0) if line != self.last]))
+
+    async def show(self, line: str) -> None:
+        """Sends one line as the status and remembers it once it is out. Without an open gateway connection it does nothing: discord.py is reconnecting, and the next turn tries again."""
+        ws = self.bot.ws
+        if ws is None or not ws.open:
+            return
         try:
-            await self.bot.change_presence(activity=discord.CustomActivity(name=choice), status=discord.Status.online)
-        except (discord.DiscordException, OSError) as error:
+            await self.bot.change_presence(activity=discord.CustomActivity(name=line), status=discord.Status.online)
+        except (discord.DiscordException, *resilience.NETWORK_ERRORS) as error:
             if resilience.is_transient_error(error):
                 resilience.tracker("discord").record_failure(error, "updating the status")
             else:
                 log.warning("Could not update presence: %s", error)
+            return
+        self.last = line
+        # Ends the outage a failed turn started. Only a new or resumed session would end it otherwise, and the connection can be fine again without one.
+        resilience.tracker("discord").record_recovery()
 
     @cycle.before_loop
     async def before_cycle(self) -> None:
@@ -105,7 +116,12 @@ class Status(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        log.info("Logged in as %s (ID: %s)", self.bot.user, self.bot.user.id)
+        # Runs again for every new gateway session, which starts without a status.
+        if not self.logged_in:
+            self.logged_in = True
+            log.info("Logged in as %s (ID: %s)", self.bot.user, self.bot.user.id)
+        if self.last is not None:
+            await self.show(self.last)
 
 
 async def setup(bot: commands.Bot) -> None:
