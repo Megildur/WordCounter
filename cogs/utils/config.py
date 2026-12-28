@@ -101,12 +101,21 @@ ACTIVITY_FLUSH_SECONDS = _parse_flush_seconds(_env("ACTIVITY_FLUSH_SECONDS", "2"
 ORIGIN_SECRET = _env("ORIGIN_SECRET")
 ORIGIN_SECRET_MODE = "log" if _env("ORIGIN_SECRET_MODE").lower() == "log" else "enforce"
 DISCORD_CLIENT_SECRET = _env("DISCORD_CLIENT_SECRET")
-# Signs login cookies, CSRF tokens and OAuth states via isolated HMAC subkeys (at least 32 random characters). SESSION_SECRET_PREVIOUS allows zero-downtime key rotation. Without SESSION_SECRET it falls back to a hash of API_TOKEN with a startup warning.
+
+
+def signing_secret(chosen: str, token: str, site: str) -> str:
+    """What login cookies, CSRF tokens and OAuth states are signed with: SESSION_SECRET when it is set. Without it a website on https has none, so logins are closed there, and a local http copy uses a hash of the bot token. Botzilla's oauth.get_secret_key does the same."""
+    if chosen:
+        return chosen
+    if site.startswith("https://") or not token:
+        return ""
+    return hashlib.sha256(f"wordcounter-session:{token}".encode()).hexdigest()
+
+
+# At least 32 random characters. SESSION_SECRET_PREVIOUS is the old value while a new one is brought in, so nobody is signed out by the change.
 SESSION_SECRET_RAW = _env("SESSION_SECRET")
 SESSION_SECRET_PREVIOUS = _env("SESSION_SECRET_PREVIOUS")
-SESSION_SECRET = SESSION_SECRET_RAW or (
-    hashlib.sha256(f"wordcounter-session:{API_TOKEN}".encode()).hexdigest() if API_TOKEN else ""
-)
+SESSION_SECRET = signing_secret(SESSION_SECRET_RAW, API_TOKEN, SITE_URL)
 
 DEFAULT_CLIENT_ID = 1551875701748277299
 INVITE_PERMISSIONS = 277295131712

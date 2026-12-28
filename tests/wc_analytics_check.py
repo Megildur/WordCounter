@@ -24,6 +24,7 @@ from asyncmy import errors as mysql_errors
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
+os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
 from cogs import analytics as cog_module  # noqa: E402

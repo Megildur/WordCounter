@@ -57,7 +57,7 @@ User = dict[str, Any]
 
 
 def secret_keys() -> tuple[str, ...]:
-    """(primary,) or (primary, previous) signing secrets for dual-key verification during rotation."""
+    """(primary,) or (primary, previous) signing secrets, the second accepted while a new one is brought in. Empty when there is none to sign with, which closes logins."""
     if not SESSION_SECRET:
         return ()
     if SESSION_SECRET_PREVIOUS and not _same(SESSION_SECRET_PREVIOUS, SESSION_SECRET):
@@ -68,7 +68,9 @@ def secret_keys() -> tuple[str, ...]:
 def secret_status() -> str | None:
     """Startup warning when SESSION_SECRET is unset or shorter than MIN_SECRET_LENGTH characters."""
     if not SESSION_SECRET_RAW:
-        return "SESSION_SECRET isn't set: cookie signing is derived from API_TOKEN. Set a dedicated SESSION_SECRET of at least 32 random characters."
+        if SECURE:
+            return f"SESSION_SECRET isn't set: website logins are closed on https until a dedicated secret of at least {MIN_SECRET_LENGTH} random characters is set."
+        return f"SESSION_SECRET isn't set: falling back to a hash of API_TOKEN on http. Set a dedicated SESSION_SECRET of at least {MIN_SECRET_LENGTH} random characters."
     if len(SESSION_SECRET_RAW) < MIN_SECRET_LENGTH:
         return f"SESSION_SECRET is only {len(SESSION_SECRET_RAW)} characters long; use at least {MIN_SECRET_LENGTH} random characters."
     return None

@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import sys
 import time
 import types
@@ -22,6 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
+os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
 from cogs.utils import config, http  # noqa: E402
@@ -339,12 +341,43 @@ async def main() -> None:
     await dead_and_banned()
     user = {"id": "42", "username": "u", "name": "U", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
 
-    # 1. SESSION_SECRET warnings
-    with mock.patch.object(auth, "SESSION_SECRET_RAW", ""):
-        check(
-            auth.secret_status() is not None and "derived from API_TOKEN" in auth.secret_status(),
-            "warns when SESSION_SECRET is unset",
+    # 1. Where the signing secret comes from, and the SESSION_SECRET warnings
+    chosen = "s" * 40
+    on_https = config.signing_secret("", "test-bot-token", "https://wordcounter.dev")
+    on_http = config.signing_secret("", "test-bot-token", "http://localhost:8080")
+    check(on_https == "", "https has no signing secret until SESSION_SECRET is set, whatever the bot token is")
+    check(
+        len(on_http) == 64 and "test-bot-token" not in on_http, "a local http copy signs with a hash of the bot token"
+    )
+    check(config.signing_secret("", "", "http://localhost:8080") == "", "a local copy with no bot token has no secret")
+    check(
+        {config.signing_secret(chosen, "t", site) for site in ("https://a.dev", "http://localhost")} == {chosen},
+        "a SESSION_SECRET that is set is used on https and http alike",
+    )
+    # The settings as a start reads them. SESSION_SECRET is set to nothing, not left out, so no .env file fills it in.
+    for site, signs in (
+        ("https://wordcounter.dev", False),
+        ("HTTPS://wordcounter.dev", False),
+        ("http://localhost", True),
+    ):
+        started = subprocess.run(
+            [sys.executable, "-c", "from web import auth; print(len(auth.secret_keys()))"],
+            env={**os.environ, "BASE_URL": site, "SESSION_SECRET": "", "SESSION_SECRET_PREVIOUS": chosen},
+            capture_output=True,
+            text=True,
         )
+        check(
+            started.stdout.strip() == ("2" if signs else "0"),
+            f"started for {site} with only a bot token, logins are {'open' if signs else 'closed'} {started.stderr[-200:]}",
+        )
+    with mock.patch.object(auth, "SESSION_SECRET_RAW", ""):
+        with mock.patch.object(auth, "SECURE", True):
+            check(
+                "logins are closed" in (auth.secret_status() or ""),
+                "https without SESSION_SECRET says logins are closed",
+            )
+        with mock.patch.object(auth, "SECURE", False):
+            check("hash of API_TOKEN" in (auth.secret_status() or ""), "http without SESSION_SECRET names the fallback")
     with mock.patch.object(auth, "SESSION_SECRET_RAW", "too-short"):
         check(
             auth.secret_status() is not None and "at least 32" in auth.secret_status(),
