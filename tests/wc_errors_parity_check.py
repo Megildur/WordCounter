@@ -261,6 +261,32 @@ async def in_public():
         )
 
 
+async def long_errors():
+    """A message holds 4,000 characters of text, and a database error can quote a statement of megabytes."""
+
+    def length(view):
+        return sum(len(item.content) for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+    with logged():
+        used = reported()
+        await Errors.handle_interaction_error(used, wrapped(RuntimeError("x" * 4500)))
+    [card] = used.shown
+    check(
+        length(card) <= 2500 and "Reference:" in texts(card) and buttons(card) == ["Show traceback"],
+        f"a long exception text is cut, and the reference and the button stay ({length(card)})",
+    )
+    refused = discord.HTTPException(types.SimpleNamespace(status=400, reason="bad"), "a `b`\n# c " + "x" * 4500)
+    _, said, _ = Errors.format_error_details(wrapped(refused), detailed=True)
+    check(
+        len(said) < 1600 and said.count("`") == 2 and said.count("\n") == 1,
+        f"so is Discord's own, on one line in one code span ({len(said)}, {said[:60]!r})",
+    )
+    check(
+        length(Errors.ErrorDisplayView("Title", "word " * 1000, reference="abc123")) <= 4000,
+        "and whatever a card is given fits",
+    )
+
+
 async def local_handlers():
     handled = []
 
@@ -290,6 +316,7 @@ async def main():
     await timing_out()
     await outages()
     await in_public()
+    await long_errors()
     await local_handlers()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0

@@ -19,7 +19,10 @@ from cogs.utils.components import (
     ERROR_COLOR,
     NEUTRAL_COLOR,
     AuthorOnlyView,
+    clip_text,
+    code_span,
     error_view,
+    fit_container_text,
     is_hidden,
     is_member_timed_out,
     make_button,
@@ -32,6 +35,8 @@ log = logging.getLogger("Errors")
 
 # Past this many characters the traceback is sent as a file, with only its end shown in the message, since a message holds 4000 characters of text.
 INLINE_TRACEBACK_LIMIT = 3500
+# How much of the exception text the error card shows. A database error can quote a whole statement; the traceback has all of it.
+DETAILS_LIMIT = 1500
 
 
 class TracebackView(LayoutView):
@@ -73,6 +78,7 @@ class ErrorDisplayView(AuthorOnlyView):
         container.add_item(Separator(spacing=discord.SeparatorSpacing.large))
         support = f"If this keeps happening, let the developer, Brandon, know in the [support server]({SUPPORT_URL}) or at {SUPPORT_EMAIL}."
         container.add_item(TextDisplay(f"{support}\n-# Reference: {reference}" if reference else support))
+        fit_container_text(container)
         if traceback_str:
             container.add_item(Separator())
             container.add_item(ActionRow(make_button("Show traceback", callback=self._on_show_traceback)))
@@ -121,7 +127,7 @@ async def can_see_details(interaction: discord.Interaction) -> bool:
 def format_error_details(error: BaseException, detailed: bool = False) -> tuple[str, str, str]:
     """Returns (title, description, full traceback) for an error.
 
-    discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and message, which can name file paths or the database host.
+    discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and the start of its message, which can name file paths or the database host.
     """
     original = getattr(error, "original", error)
     full_traceback = "".join(traceback.format_exception(type(original), original, original.__traceback__)).strip()
@@ -151,7 +157,8 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
         elif original.status >= 500:
             description = "Discord is having trouble right now. Try again later."
         elif detailed:
-            description = f"Discord returned an error:\n> `{original.text or original}`"
+            answer = clip_text(original.text or str(original), DETAILS_LIMIT)
+            description = f"Discord returned an error:\n> {code_span(answer)}"
         else:
             description = f"Discord returned an error ({original.status}). Try again in a moment."
         return "Discord API error", description, full_traceback
@@ -168,7 +175,7 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
             "That couldn't be finished. The details were saved so the developer can look into it.",
             full_traceback,
         )
-    details = str(original).strip() or "No details were given."
+    details = clip_text(str(original).strip(), DETAILS_LIMIT) or "No details were given."
     return "Something went wrong", f"`{type(original).__name__}`: {details}", full_traceback
 
 
