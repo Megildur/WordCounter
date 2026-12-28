@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 from discord.ui import ActionRow, Container, LayoutView, Separator, TextDisplay
 from cogs.utils import discord_shims
-from cogs.utils.allowed_guilds import interaction_is_allowed_admin
+from cogs.utils.allowed_guilds import REFUSED_TEXT, REFUSED_TITLE, AdministratorsOnly, interaction_is_allowed_admin
 from cogs.utils.components import (
     ERROR_COLOR,
     NEUTRAL_COLOR,
@@ -170,6 +170,8 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
         return "Bot is missing permissions", f"WordCounter needs these permissions here: `{missing}`", full_traceback
     if isinstance(original, app_commands.CommandOnCooldown):
         return "Slow down", f"Try again in {original.retry_after:.1f}s.", full_traceback
+    if isinstance(original, AdministratorsOnly):
+        return REFUSED_TITLE, REFUSED_TEXT, full_traceback
     if isinstance(original, app_commands.CheckFailure):
         return (
             "Can't use that here",

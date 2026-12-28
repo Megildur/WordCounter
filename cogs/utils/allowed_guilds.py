@@ -6,8 +6,12 @@ It is the Administrator permission in one of those servers, and never being the 
 from __future__ import annotations
 from typing import Any
 import discord
+from discord import app_commands
 from cogs.utils import config
 from cogs.utils.components import error_view, is_member_timed_out
+
+REFUSED_TITLE = "Administrators only"
+REFUSED_TEXT = "Only active administrators in an allowed server can use this."
 
 
 def is_allowed_admin(member: Any, guild_id: int | None, permissions: discord.Permissions | None = None) -> bool:
@@ -24,12 +28,13 @@ def interaction_is_allowed_admin(interaction: discord.Interaction) -> bool:
     return is_allowed_admin(interaction.user, interaction.guild_id, interaction.permissions)
 
 
+class AdministratorsOnly(app_commands.CheckFailure):
+    """What a cog's `interaction_check` raises for someone `interaction_is_allowed_admin` turns away. Errors.py answers it with REFUSED_TITLE and REFUSED_TEXT."""
+
+
 async def admin_or_refuse(interaction: discord.Interaction) -> bool:
-    """True for whom `interaction_is_allowed_admin` lets in. Everyone else gets a private notice and False, so call it before anything else replies."""
+    """For a panel: True for whom `interaction_is_allowed_admin` lets in. Everyone else gets a private notice and False, so call it before anything else replies."""
     if interaction_is_allowed_admin(interaction):
         return True
-    await interaction.response.send_message(
-        view=error_view("Only active administrators in an allowed server can use this.", title="Administrators only"),
-        ephemeral=True,
-    )
+    await interaction.response.send_message(view=error_view(REFUSED_TEXT, title=REFUSED_TITLE), ephemeral=True)
     return False

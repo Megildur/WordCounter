@@ -1,6 +1,6 @@
 """The /owner commands, registered only in the servers listed in `ALLOWED_GUILD_IDS`.
 
-Syncing or clearing the slash command tree, loading and reloading extensions (all four answer privately), the data commands (delete_data, export_data, kept_data, blacklist; export_data is private unless `public`), and the live stats panel (stats_panel, which hands its work to cogs/stats_panel.py). The data commands find everything stored about a Discord user or server through `cogs/utils/stored_data.py`, and ban through `cogs/utils/blacklist.py`. Every command checks for the Administrator permission itself, on top of the group's Administrator default, because only members of the servers in `ALLOWED_GUILDS` can see the group at all.
+Syncing or clearing the slash command tree, loading and reloading extensions (all four answer privately), the data commands (delete_data, export_data, kept_data, blacklist; export_data is private unless `public`), and the live stats panel (stats_panel, which hands its work to cogs/stats_panel.py). The data commands find everything stored about a Discord user or server through `cogs/utils/stored_data.py`, and ban through `cogs/utils/blacklist.py`. `OwnerCog.interaction_check` checks for the Administrator permission before every command, on top of the group's Administrator default, because only members of the servers in `ALLOWED_GUILDS` can see the group at all.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.utils import blacklist, stored_data
-from cogs.utils.allowed_guilds import admin_or_refuse, interaction_is_allowed_admin
+from cogs.utils.allowed_guilds import AdministratorsOnly, admin_or_refuse, interaction_is_allowed_admin
 from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
@@ -302,7 +302,7 @@ def blacklist_pages(lines: list[str]) -> list[list[str]]:
     return chunks
 
 
-# The group only exists in ALLOWED_GUILDS and defaults to Administrators. Every command also checks for the Administrator permission when it runs, because a server can change who sees a command in its Integrations settings.
+# The group only exists in ALLOWED_GUILDS and defaults to Administrators. The cog's interaction_check asks for the Administrator permission again when a command runs, because a server can change who sees a command in its Integrations settings.
 @app_commands.guilds(*ALLOWED_GUILDS)
 @app_commands.default_permissions(administrator=True)
 class OwnerCog(commands.GroupCog, group_name="owner"):
@@ -310,6 +310,12 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         self.bot = bot
         # True while /owner sync, sync_clear, ext or cogs works (_one_at_a_time).
         self.changing = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Runs before every /owner command. discord.py doesn't run it for autocomplete or for a panel's buttons, so `ext_autocomplete` and `DataConfirmView` ask for themselves."""
+        if not interaction_is_allowed_admin(interaction):
+            raise AdministratorsOnly
+        return True
 
     async def _one_at_a_time(
         self, interaction: discord.Interaction, work: Callable[..., Awaitable[None]], *args: str
@@ -339,8 +345,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
 
     @app_commands.command(name="sync", description="Sync slash commands")
     async def sync(self, interaction: discord.Interaction, sync_type: Literal["Global", "Guild"]) -> None:
-        if not await self._admin_only(interaction):
-            return
         await self._one_at_a_time(interaction, self._sync, sync_type)
 
     async def _sync(self, interaction: discord.Interaction, sync_type: str) -> None:
@@ -396,8 +400,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
 
     @app_commands.command(name="sync_clear", description="Remove every command from the tree")
     async def sync_clear(self, interaction: discord.Interaction, clear_type: Literal["Global", "Guild"]) -> None:
-        if not await self._admin_only(interaction):
-            return
         await self._one_at_a_time(interaction, self._sync_clear, clear_type)
 
     async def _sync_clear(self, interaction: discord.Interaction, clear_type: str) -> None:
@@ -432,8 +434,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def ext(
         self, interaction: discord.Interaction, action: Literal["load", "unload", "reload"], extension: str
     ) -> None:
-        if not await self._admin_only(interaction):
-            return
         await self._one_at_a_time(interaction, self._ext, action, extension)
 
     async def _ext(self, interaction: discord.Interaction, action: str, extension: str) -> None:
@@ -505,8 +505,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         name="cogs", description="Reload every loaded extension but the website, and load any new cogs"
     )
     async def cogs(self, interaction: discord.Interaction) -> None:
-        if not await self._admin_only(interaction):
-            return
         await self._one_at_a_time(interaction, self._cogs)
 
     async def _cogs(self, interaction: discord.Interaction) -> None:
@@ -552,8 +550,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def stats_panel(
         self, interaction: discord.Interaction, channel: discord.TextChannel | None = None, remove: bool = False
     ) -> None:
-        if not await self._admin_only(interaction):
-            return
         cog = self.bot.get_cog("StatsPanel")
         if cog is None:
             await interaction.response.send_message(
@@ -562,10 +558,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             )
             return
         await cog.owner_panel(interaction, channel, remove)
-
-    async def _admin_only(self, interaction: discord.Interaction) -> bool:
-        """Returns True for an active administrator in an allowed server. Otherwise it answers with an "Administrators only" notice and returns False, so call it before anything else replies."""
-        return await admin_or_refuse(interaction)
 
     async def _user_name(self, user_id: int) -> str | None:
         """Returns the user's name, None when no such user exists, or "" when Discord couldn't be asked, so None and "" mean different things."""
@@ -617,8 +609,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     @app_commands.describe(kind="Whether the ID is a user's or a server's", target_id="The user's or server's ID")
     @app_commands.rename(target_id="id")
     async def delete_data(self, interaction: discord.Interaction, kind: Kind, target_id: str) -> None:
-        if not await self._admin_only(interaction):
-            return
         # The lookups below ask Discord for the user and read every table, so defer first.
         await interaction.response.defer(ephemeral=True)
         target, problem = await self._target(kind, target_id)
@@ -655,8 +645,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def export_data(
         self, interaction: discord.Interaction, kind: Kind, target_id: str, public: bool = False
     ) -> None:
-        if not await self._admin_only(interaction):
-            return
         missing = error_view(
             "WordCounter needs **Attach Files** in this channel to post the export.", title="Missing permission"
         )
@@ -728,8 +716,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     @app_commands.describe(kind="Whether the ID is a user's or a server's", target_id="The user's or server's ID")
     @app_commands.rename(target_id="id")
     async def kept_data(self, interaction: discord.Interaction, kind: Kind, target_id: str) -> None:
-        if not await self._admin_only(interaction):
-            return
         # Looking the ID up can ask Discord for the user, and the check reads every table, so defer first. The post is public, so the problems go out privately with `private_followup`.
         await interaction.response.defer()
         target, problem = await self._target(kind, target_id)
@@ -767,8 +753,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         target_id: str | None = None,
         reason: app_commands.Range[str, 1, 500] | None = None,
     ) -> None:
-        if not await self._admin_only(interaction):
-            return
         if action == "List":
             await self._blacklist_list(interaction)
             return

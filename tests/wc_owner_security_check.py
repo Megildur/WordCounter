@@ -44,8 +44,10 @@ def press(user, guild_id, is_owner=False):
 
     return types.SimpleNamespace(
         user=user,
-        guild=None if guild_id is None else types.SimpleNamespace(id=guild_id),
+        guild=None if guild_id is None else types.SimpleNamespace(id=guild_id, name="Lab"),
         guild_id=guild_id,
+        channel=None,
+        channel_id=5,
         # Discord sends the member's permissions with the press.
         permissions=getattr(user, "guild_permissions", discord.Permissions.none()),
         client=types.SimpleNamespace(is_owner=mock.AsyncMock(return_value=is_owner)),
@@ -102,7 +104,6 @@ async def gates():
             got = {
                 "helper": allowed_guilds.is_allowed_admin(user, guild_id),
                 "confirm": await refusing(view.interaction_check, user, guild_id),
-                "command": await refusing(cog._admin_only, user, guild_id),
                 "autocomplete": bool(await cog.ext_autocomplete(press(user, guild_id, is_owner=True), "help")),
                 "quicksync": await quicksync_ran(user, guild_id),
                 "traceback": await Errors.can_see_details(press(user, guild_id)),
@@ -114,6 +115,33 @@ async def gates():
     check(
         len(refusals) == 1 and all(private for _, private in refusals), f"every refusal is one private text: {refusals}"
     )
+
+    # As discord.py runs a command: the cog's gate first, then the command's own code. A new /owner command is behind the gate without asking for it.
+    every = [command for command in cog.walk_app_commands() if isinstance(command, discord.app_commands.Command)]
+    check(len(every) >= 9, f"the /owner commands are found ({len(every)})")
+    with mock.patch.object(config, "ALLOWED_GUILD_IDS", [LAB]):
+        for command in every:
+            for who, user, guild_id, expected in cases:
+                ran = mock.AsyncMock()
+                asked = press(user, guild_id, is_owner=True)
+                with (
+                    mock.patch.object(command, "_do_call", ran),
+                    mock.patch.object(command, "_transform_arguments", mock.AsyncMock(return_value={})),
+                ):
+                    try:
+                        await command._invoke_with_namespace(asked, types.SimpleNamespace())
+                    except discord.app_commands.AppCommandError as error:
+                        asked.command = command
+                        await Errors.ErrorHandler(None).tree_on_error(asked, error)
+                cards = [
+                    (" | ".join(i.content for i in card.walk_children() if hasattr(i, "content")), private)
+                    for card, private in asked.cards
+                ]
+                check(not asked.client.is_owner.called, f"{command.qualified_name} never asks whether it is the owner")
+                check(
+                    ran.called == expected and cards == ([] if expected else list(refusals)),
+                    f"{command.qualified_name}: {who} is {'let in' if expected else 'refused once, with the same text'} ({cards})",
+                )
 
     with mock.patch.object(config, "ALLOWED_GUILD_IDS", []):
         check(not allowed_guilds.is_allowed_admin(member(), LAB), "with no allowed server nobody is let in")

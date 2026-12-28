@@ -248,7 +248,6 @@ async def deletion():
 async def owner_commands(db):
     cog = O.OwnerCog.__new__(O.OwnerCog)
     cog.bot = SimpleNamespace(db=db, cogs={})
-    cog._admin_only = AsyncMock(return_value=True)
     cog._target = AsyncMock(return_value=(O.Target(GONE, "user", None), ""))
     inter = interaction(G)
     await O.OwnerCog.delete_data.callback(cog, inter, "User", str(GONE))
