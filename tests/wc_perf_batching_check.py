@@ -4,12 +4,14 @@ import asyncio
 import decimal
 import os
 import sys
+import time
 import types
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 from cogs import swear_jar as J
 from cogs.utils import database as D
+from cogs.utils import web_sessions as W
 from cogs.utils.sql_batch import Outcome, plain
 
 FAILS = []
@@ -379,9 +381,20 @@ async def test_database_batching() -> None:
         f"create_web_session runs 1 RT per login and throttles expired cleanup ({len(b1)}, {len(b2)})",
     )
 
-    # Tidying is only tidying: when the batch fails (its block is rolled back), the session is saved by itself in a second block and the login stands; only a session that can't be saved raises.
-    from cogs.utils import web_sessions as W
+    # The session this one replaces goes in the same round trip and before the oldest ones are dropped, so someone at the limit who signs in again on one browser isn't signed out on another.
+    db, lock = make_db()
+    db._web_kept["old"] = (time.monotonic(), 41)
+    await db.create_web_session("hash6", 42, 3600, replace_hash="old")
+    batch = lock.sessions[-1].run_many_batches[0]
+    spots = [at for at, (sql, params) in enumerate(batch) if sql.startswith("DELETE") and tuple(params) == ("old",)]
+    limit = [at for at, (sql, _) in enumerate(batch) if sql == W.KEEP_NEWEST]
+    check(
+        lock.acquires == 1 and len(spots) == len(limit) == 1 and spots[0] < limit[0],
+        f"create_web_session ends the session it replaces in its own round trip, before the limit ({spots}, {limit})",
+    )
+    check("old" not in db._web_kept, "and memory no longer says the replaced session is alive")
 
+    # Tidying is only tidying: when the batch fails (its block is rolled back), the session is saved by itself in a second block and the login stands; only a session that can't be saved raises.
     KEEP_NEWEST = W.KEEP_NEWEST
     INSERT_SESSION = W.INSERT_SESSION
     INSERT_IF_MISSING = W.INSERT_SESSION_IF_MISSING

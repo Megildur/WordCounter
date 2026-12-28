@@ -423,7 +423,8 @@ async def main() -> None:
     sessions_db = {}
     revoked = []
 
-    async def create_web_session(th, uid, life):
+    async def create_web_session(th, uid, life, replace_hash=None):
+        sessions_db.pop(replace_hash, None)
         sessions_db[th] = uid
 
     async def revoke_web_session(th):
@@ -530,7 +531,7 @@ async def main() -> None:
             sessions_db.clear()
             revoked.clear()
 
-            async def create_then_ban(th, uid, life):
+            async def create_then_ban(th, uid, life, replace_hash=None):
                 sessions_db[th] = uid
                 bot.blacklisted.add(uid)
 
@@ -563,6 +564,8 @@ async def main() -> None:
             other_hash = auth.session_hash(other_sid)
             sessions_db[other_hash] = 99
             other_cookie = auth.sign_session({**user, "id": "99"}, other_sid)
+            revoked.clear()
+            db.forget_web_servers.reset_mock()
             with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), []))):
                 r = await client.get(
                     f"/callback?code=abc&state={st_val}",
@@ -573,6 +576,57 @@ async def main() -> None:
                 other_hash not in sessions_db and r.headers["Location"] == "/dashboard?msg=login_success",
                 "switching accounts revokes previous browser session",
             )
+            check(not revoked, "the session a login replaces is ended as the new one is saved, not after it")
+            check(
+                mock.call(99) in db.forget_web_servers.call_args_list,
+                "switching accounts drops the server list of the person who was signed in",
+            )
+
+            # The same person signing in again replaces their session and keeps the list that login just loaded.
+            again_sid = auth.new_session_id()
+            sessions_db[auth.session_hash(again_sid)] = 42
+            db.forget_web_servers.reset_mock()
+            with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), []))):
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={
+                        "Cookie": f"{auth.STATE_COOKIE}={sc_val}; {auth.SESSION_COOKIE}={auth.sign_session(user, again_sid)}"
+                    },
+                    allow_redirects=False,
+                )
+            check(
+                auth.session_hash(again_sid) not in sessions_db
+                and r.headers["Location"] == "/dashboard?msg=login_success"
+                and mock.call(42) not in db.forget_web_servers.call_args_list,
+                "signing in again replaces the session and keeps the server list",
+            )
+
+            # Before the blacklist has loaded nobody can be let in, so the one-time code isn't spent and the cookie stays: a refresh finishes the login.
+            db.waiting_at_start = True
+            asked = mock.AsyncMock(return_value=(dict(user), []))
+            with mock.patch.object(auth, "fetch_login", asked):
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
+                check(
+                    r.status == 503 and "still starting up" in await r.text() and not asked.await_count,
+                    f"a callback during the start-up is a 503 that leaves the code unspent ({r.status}, {asked.await_count})",
+                )
+                check(not drops_cookie(r, auth.STATE_COOKIE), "that 503 keeps STATE_COOKIE for the refresh")
+                r = await client.get("/login", allow_redirects=False)
+                check(
+                    r.status == 503 and not r.headers.getall("Set-Cookie", []),
+                    f"/login during the start-up is a 503 ({r.status})",
+                )
+                db.waiting_at_start = False
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
+            check(r.headers.get("Location") == "/dashboard?msg=login_success", "the refresh after it signs in")
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

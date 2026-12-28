@@ -29,6 +29,7 @@ INSERT_SESSION = "INSERT INTO web_sessions (token_hash, user_id, created, expire
 INSERT_SESSION_IF_MISSING = (
     "INSERT IGNORE INTO web_sessions (token_hash, user_id, created, expires) VALUES (?, ?, ?, ?)"
 )
+END_SESSION = "DELETE FROM web_sessions WHERE token_hash = ?"
 
 # How long a session found in the table is trusted without asking again, and how long one found missing is remembered. A session can't come back, so a missing one is remembered longer.
 ALIVE_SECONDS = 30.0
@@ -47,14 +48,19 @@ SERVERS_LIMIT = 2000
 class WebSessionQueries:
     """Mixed into WordCounterDatabase. Public methods open their own database block. `_web_kept`, `_web_epoch` and `_web_servers` are set up in its __init__: {token hash: (when it was looked up, the user ID, or None when the session doesn't exist)}, a number that goes up whenever something is forgotten, and {user ID: (when it was kept, their servers, the timer that drops them)}."""
 
-    async def create_web_session(self, token_hash: str, user_id: int, lifetime: int) -> None:
-        """Records a new session that ends `lifetime` seconds from now, clears out up to EXPIRED_BATCH ended sessions at most once per EXPIRED_PRUNE_SECONDS, and drops someone's oldest sessions beyond SESSIONS_PER_USER, all in one round trip. Raises only when the session couldn't be saved: clearing and dropping are tidying, and if they fail the login still stands."""
+    async def create_web_session(
+        self, token_hash: str, user_id: int, lifetime: int, replace_hash: str | None = None
+    ) -> None:
+        """Records a new session that ends `lifetime` seconds from now, ends the one it replaces (`replace_hash`, the session the same browser came with, whoever's it was), clears out up to EXPIRED_BATCH ended sessions at most once per EXPIRED_PRUNE_SECONDS, and drops someone's oldest sessions beyond SESSIONS_PER_USER, all in one round trip. Raises only when the session couldn't be saved: the rest is tidying, and if it fails the login still stands."""
         now = int(time.time())
         last_prune = getattr(self, "_last_expired_prune", 0.0)
         should_prune = now - last_prune >= EXPIRED_PRUNE_SECONDS
         statements: list[tuple[str, tuple[Any, ...]]] = []
         if should_prune:
             statements.append(("DELETE FROM web_sessions WHERE expires < ? LIMIT ?", (now, EXPIRED_BATCH)))
+        if replace_hash is not None:
+            # Before the limit is applied, so signing in again on one of SESSIONS_PER_USER browsers doesn't sign out another.
+            statements.append((END_SESSION, (replace_hash,)))
         row = (token_hash, user_id, now, now + lifetime)
         statements.extend([(INSERT_SESSION, row), (KEEP_NEWEST, (user_id, user_id, SESSIONS_PER_USER))])
         await self.ensure_connected()
@@ -70,11 +76,18 @@ class WebSessionQueries:
                 await self.db.execute(INSERT_SESSION_IF_MISSING, row)
                 await self.db.commit()
             log.warning("Saved a login session but couldn't tidy the old ones: %s", error)
+            if replace_hash is not None:
+                try:
+                    await self.revoke_web_session(replace_hash)
+                except Exception as still:
+                    log.warning("Couldn't end the login session a new one replaces: %s", still)
         else:
             if should_prune:
                 self._last_expired_prune = now
         # A session that was dropped by the last statement is no longer alive, so nothing in memory may still say it is.
         self.forget_web_sessions(user_id)
+        if replace_hash is not None:
+            self._web_kept.pop(replace_hash, None)
 
     async def web_session_user(self, token_hash: str) -> int | None:
         """Returns the user ID a session belongs to, or None when it doesn't exist or has ended. Raises when the database can't be read, and the caller decides what that means."""
@@ -106,7 +119,7 @@ class WebSessionQueries:
         """Ends one session. Memory is told first, so it is never kept longer than the row."""
         self._web_epoch += 1
         self._web_kept.pop(token_hash, None)
-        await self._write([("DELETE FROM web_sessions WHERE token_hash = ?", [(token_hash,)])])
+        await self._write([(END_SESSION, [(token_hash,)])])
         self._web_epoch += 1
         self._web_kept.pop(token_hash, None)
 

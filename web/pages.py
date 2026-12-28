@@ -17,6 +17,7 @@ from web import auth, link_preview
 from web.core import (
     SECURE_COOKIES,
     Refused,
+    TryAgain,
     client_id,
     current_user,
     end_banned_logins,
@@ -268,6 +269,12 @@ async def sitemap(request: web.Request) -> web.Response:
     return web.Response(text=body, content_type="application/xml")
 
 
+def refuse_while_starting(bot: Any) -> None:
+    """Raises a 503 while the database isn't connected and the blacklist isn't loaded, when nobody can be signed in yet."""
+    if getattr(bot.db, "waiting_at_start", False):
+        raise TryAgain(text="WordCounter is still starting up. Try again in a moment.")
+
+
 @routes.get("/login")
 async def login(request: web.Request) -> web.Response:
     if not DISCORD_CLIENT_SECRET or not auth.secret_keys():
@@ -276,6 +283,7 @@ async def login(request: web.Request) -> web.Response:
     # Someone already signed in goes straight on, unless ?force=1 asks to sign in again.
     if current_user(request) and request.query.get("force") != "1":
         return redirect(next_url)
+    refuse_while_starting(request.app["bot"])
     cookie_val, state = auth.new_state(next_url)
     verifier = auth.state_verifier(cookie_val)
     challenge = auth.pkce_challenge(verifier) if verifier else None
@@ -329,6 +337,8 @@ async def callback(request: web.Request) -> web.Response:
         return _done(redirect("/?msg=oauth_failed"))
 
     bot = request.app["bot"]
+    # Before the code is exchanged, which works only once, and with STATE_COOKIE kept, so a refresh in a moment finishes this login.
+    refuse_while_starting(bot)
     user, servers = await auth.fetch_login(code, client_id(bot), bot.blacklisted, code_verifier=verifier)
     if user is None:
         return _done(redirect("/?msg=oauth_failed"))
@@ -340,23 +350,26 @@ async def callback(request: web.Request) -> web.Response:
     # A new session id for every login, so an old cookie can't carry over. Its hash is saved first: a cookie is only given out once the session exists.
     session_id = auth.new_session_id()
     token_hash = auth.session_hash(session_id)
+    # Signing in again (or switching Discord accounts) from a browser that already holds a session cookie ends that browser's old session.
+    previous = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
     try:
-        await bot.db.create_web_session(token_hash, user_id, auth.SESSION_MAX_AGE)
+        await bot.db.create_web_session(
+            token_hash,
+            user_id,
+            auth.SESSION_MAX_AGE,
+            replace_hash=auth.session_hash(previous["sid"]) if previous is not None else None,
+        )
     except Exception as error:
         log.warning("Couldn't save a login session: %s", error)
         return _done(redirect("/?msg=oauth_failed"))
+    if previous is not None and int(previous["id"]) != user_id:
+        # Someone else was signed in here, and this signed them out, which drops their server list like logging out does.
+        bot.db.forget_web_servers(int(previous["id"]))
     # Re-check the blacklist after awaiting session creation so a ban added mid-login revokes the new row and issues no cookie.
     if user_id in bot.blacklisted:
         return await _refuse_banned(user_id)
     if servers is not None:
         bot.db.remember_web_servers(user_id, servers)
-    # Signing in again (or switching Discord accounts) from a browser that already holds a session cookie ends that browser's old session row.
-    previous = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
-    if previous is not None:
-        try:
-            await bot.db.revoke_web_session(auth.session_hash(previous["sid"]))
-        except Exception as error:
-            log.warning("Couldn't end the login session this browser came with: %s", error)
 
     base_next, hash_sep, fragment = next_url.partition("#")
     if "msg" in parse_qs(base_next.partition("?")[2], keep_blank_values=True):
