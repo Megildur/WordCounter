@@ -29,14 +29,20 @@ from cogs.utils.components import (
     make_room,
 )
 from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.redact import redact_secrets
 from cogs.utils.resilience import DISCORD_REST_ERRORS, is_transient_error
 
 log = logging.getLogger("Errors")
 
-# Past this many characters the traceback is sent as a file, with only its end shown in the message, since a message holds 4000 characters of text.
+# Past this many characters, as a code block shows it, the traceback is sent as a file, with only its end shown in the message, since a message holds 4000 characters of text.
 INLINE_TRACEBACK_LIMIT = 3500
 # How much of the exception text the error card shows. A database error can quote a whole statement; the traceback has all of it.
 DETAILS_LIMIT = 1500
+
+
+def in_code_block(text: str) -> str:
+    """The text with an invisible space between backticks, so none of its own can end the code block it is shown in."""
+    return text.replace("``", "`\u200b`")
 
 
 class TracebackView(LayoutView):
@@ -44,11 +50,11 @@ class TracebackView(LayoutView):
         super().__init__(timeout=None)
         container = Container(accent_colour=NEUTRAL_COLOR)
         if file is None:
-            container.add_item(TextDisplay(f"### Full traceback\n```py\n{traceback_str}\n```"))
+            container.add_item(TextDisplay(f"### Full traceback\n```py\n{in_code_block(traceback_str)}\n```"))
         else:
             container.add_item(
                 TextDisplay(
-                    f"### Full traceback\nThe end of it is below. The whole thing is attached.\n```py\n{traceback_str[-1800:]}\n```"
+                    f"### Full traceback\nThe end of it is below. The whole thing is attached.\n```py\n{in_code_block(traceback_str[-1800:])}\n```"
                 )
             )
             container.add_item(discord.ui.File(file))
@@ -87,20 +93,20 @@ class ErrorDisplayView(AuthorOnlyView):
             self.stop()
 
     async def _on_show_traceback(self, interaction: discord.Interaction) -> None:
+        attached = {}
         if not await can_see_details(interaction):
-            await interaction.response.send_message(
-                view=error_view(
-                    "Only WordCounter's owner or an active administrator in an owner server can view tracebacks."
-                ),
-                ephemeral=True,
+            view = error_view(
+                "Only WordCounter's owner or an active administrator in an owner server can view tracebacks."
             )
-            return
-        if len(self.traceback_str) <= INLINE_TRACEBACK_LIMIT:
-            await interaction.response.send_message(view=TracebackView(self.traceback_str), ephemeral=True)
-            return
-
-        file = discord.File(io.BytesIO(self.traceback_str.encode("utf-8")), filename="traceback.txt")
-        await interaction.response.send_message(view=TracebackView(self.traceback_str, file), file=file, ephemeral=True)
+        elif len(in_code_block(self.traceback_str)) <= INLINE_TRACEBACK_LIMIT:
+            view = TracebackView(self.traceback_str)
+        else:
+            file = discord.File(io.BytesIO(self.traceback_str.encode("utf-8")), filename="traceback.txt")
+            view, attached = TracebackView(self.traceback_str, file), {"file": file}
+        try:
+            await interaction.response.send_message(view=view, ephemeral=True, **attached)
+        except DISCORD_REST_ERRORS:
+            log.warning("Could not show a traceback", exc_info=True)
 
 
 # How long the owner check may wait when discord.py hasn't fetched the owner yet (a cold start), so the error reply still goes out inside Discord's 3 seconds.
@@ -125,7 +131,7 @@ async def can_see_details(interaction: discord.Interaction) -> bool:
 
 
 def format_error_details(error: BaseException, detailed: bool = False) -> tuple[str, str, str]:
-    """Returns (title, description, full traceback) for an error.
+    """Returns (title, description, full traceback) for an error, with the secrets in them hidden (`redact_secrets`).
 
     discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and the start of its message, which can name file paths or the database host.
     """
@@ -133,6 +139,7 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
     full_traceback = "".join(traceback.format_exception(type(original), original, original.__traceback__)).strip()
     if not full_traceback:
         full_traceback = f"{type(original).__name__}: {original}"
+    full_traceback = redact_secrets(full_traceback)
 
     if isinstance(error, (app_commands.MissingPermissions, app_commands.BotMissingPermissions)):
         missing = ", ".join(perm.replace("_", " ").title() for perm in error.missing_permissions)
@@ -157,7 +164,7 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
         elif original.status >= 500:
             description = "Discord is having trouble right now. Try again later."
         elif detailed:
-            answer = clip_text(original.text or str(original), DETAILS_LIMIT)
+            answer = clip_text(redact_secrets(original.text or str(original)), DETAILS_LIMIT)
             description = f"Discord returned an error:\n> {code_span(answer)}"
         else:
             description = f"Discord returned an error ({original.status}). Try again in a moment."
@@ -175,7 +182,7 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
             "That couldn't be finished. The details were saved so the developer can look into it.",
             full_traceback,
         )
-    details = clip_text(str(original).strip(), DETAILS_LIMIT) or "No details were given."
+    details = clip_text(redact_secrets(str(original)).strip(), DETAILS_LIMIT) or "No details were given."
     return "Something went wrong", f"`{type(original).__name__}`: {details}", full_traceback
 
 

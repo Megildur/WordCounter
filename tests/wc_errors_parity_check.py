@@ -287,6 +287,55 @@ async def long_errors():
     )
 
 
+async def tracebacks():
+    """What Show traceback sends: nothing secret in it, a code block its text can't end, a file when it is long, and no second error report when Discord doesn't take it."""
+    hook = "https://discord.com/api/webhooks/123456789012345678/made-up-token-for-this-check"
+    with logged():
+        used = reported()
+        await Errors.handle_interaction_error(used, wrapped(RuntimeError(f"no answer from {hook}")))
+    [card] = used.shown
+    check(
+        "made-up-token" not in texts(card) + card.traceback_str and "[hidden]" in texts(card),
+        "the card and the traceback behind it hide a webhook's token",
+    )
+    refused = discord.HTTPException(types.SimpleNamespace(status=400, reason="bad"), f"bad address {hook}")
+    check(
+        "made-up-token" not in "".join(Errors.format_error_details(wrapped(refused), detailed=True)),
+        "and so does an answer of Discord's",
+    )
+
+    short, long = "before ``` after", "start " + "x" * 5000 + " ``` the end"
+    for text in (short, long):
+        view = Errors.ErrorDisplayView("Title", "Desc", traceback_str=text, author_id=7)
+        owner = press(owner=True)
+        await view._on_show_traceback(owner)
+        [sent] = owner.sent
+        said, file = texts(sent["view"]), sent.get("file")
+        check(
+            said.count("```") == 2 and said.endswith("\n```"),
+            f"backticks in a traceback of {len(text)} characters don't end its code block ({said.count('```')})",
+        )
+        check(
+            (file is None) if text is short else (file.fp.read().decode() == text and "the end" in said),
+            "a short one comes without a file, a long one whole in a file with its end shown",
+        )
+        check(len(said) <= 4000, f"and fits the message ({len(said)})")
+    view = Errors.ErrorDisplayView("Title", "Desc", traceback_str="`" * 3400, author_id=7)
+    owner = press(owner=True)
+    await view._on_show_traceback(owner)
+    check(len(texts(owner.sent[0]["view"])) <= 4000, "one of nothing but backticks fits too")
+
+    for who, error in ((press(owner=True), TimeoutError("slow")), (press(), raised(OSError("gone")))):
+        who.response.send_message = mock.AsyncMock(side_effect=error)
+        with logged():
+            try:
+                await view._on_show_traceback(who)
+                escaped = None
+            except Exception as caught:
+                escaped = caught
+        check(escaped is None, f"a send Discord doesn't take isn't an error of its own ({escaped!r})")
+
+
 async def local_handlers():
     handled = []
 
@@ -317,6 +366,7 @@ async def main():
     await outages()
     await in_public()
     await long_errors()
+    await tracebacks()
     await local_handlers()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0

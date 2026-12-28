@@ -185,7 +185,7 @@ async def join_notice():
 
 def widened():
     expected = {
-        "Errors.py": 1,
+        "Errors.py": 2,
         "Server_log.py": 2,
         "cogs/utils/components.py": 2,
         "cogs/utils/blacklist.py": 1,
