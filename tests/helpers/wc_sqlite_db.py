@@ -40,13 +40,13 @@ class _Answer:
         return self.rows
 
 
-def schema_columns(conn):
-    """What stored_data's information_schema.COLUMNS read returns on MySQL, (table, column, data type) in table and column order, from SQLite's own list of tables and columns."""
+def schema_columns(conn, views=False):
+    """What stored_data's information_schema.COLUMNS read returns on MySQL, (table, column, data type) in table and column order, from SQLite's own list of tables and columns. MySQL lists a view's columns there too, which `views` asks for."""
     rows = []
     for (table,) in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        f"SELECT name FROM sqlite_master WHERE type IN ('table'{", 'view'" if views else ''}) AND name NOT LIKE 'sqlite_%' ORDER BY name"
     ).fetchall():
-        for _, column, kind, *_ in conn.execute(f"PRAGMA table_info(`{table}`)").fetchall():
+        for _, column, kind, *_ in conn.execute(f"PRAGMA table_info(`{table.replace('`', '``')}`)").fetchall():
             rows.append((table, column, kind.split("(")[0].lower()))
     return rows
 
@@ -61,7 +61,7 @@ class SqliteSession:
 
     async def execute(self, sql, args=()):
         if "FROM information_schema.COLUMNS" in sql and "TABLE_SCHEMA = DATABASE()" in sql:
-            return Cursor(_Answer(schema_columns(self.conn)))
+            return Cursor(_Answer(schema_columns(self.conn, views="'BASE TABLE'" not in sql)))
         cleaned = M._LEADING_COMMENTS.sub("", sql)
         if M._WRITES.match(cleaned) and M._KEPT_TABLE.search(cleaned):
             self.touches_kept = True

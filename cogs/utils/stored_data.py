@@ -7,12 +7,16 @@ from __future__ import annotations
 import datetime
 import io
 import json
+import logging
+import re
 import time
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from cogs.utils.analytics_store import member_hours_delete
 from cogs.utils.mysql import TABLE_OPTIONS
+
+log = logging.getLogger(__name__)
 
 BLACKLIST_TABLE = "blacklist"
 META_TABLE = "db_meta"
@@ -32,6 +36,10 @@ Kind = Literal["user", "server"]
 # The column that holds each kind of ID, in every table that names one. A table with another name for a person or a server isn't searched.
 ID_COLUMNS: dict[str, str] = {"user": "user_id", "server": "guild_id"}
 UPLOAD_LIMIT = 8 * 1024 * 1024
+# How often a deletion takes an ID out of a list that keeps changing under it before it gives up and says so.
+TAKE_OUT_TRIES = 3
+# A name that can stand between backticks in SQL as it is.
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9_]+")
 # What a deletion keeps, as paragraphs. The privacy page shows them under "What we keep after a deletion request", and /owner kept_data and /kept_data quote them, so the wording is changed here and nowhere else. Drafted without a lawyer, like the rest of the policy.
 KEPT_POLICY = (
     "When you ask us to delete your data, we delete everything WordCounter stores under your Discord ID, with two exceptions: a ban from using WordCounter, and a server's choice not to count your messages. They will not be deleted on request.",
@@ -168,11 +176,17 @@ class Found:
 
 @dataclass
 class Deleted:
-    """What `delete_by_id` did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS)."""
+    """What `delete_by_id` did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS), and `changing` are rows that still list the id, because something else changed them each time it was taken out."""
 
     removed: dict[str, int] = field(default_factory=dict)
     cleared: dict[str, int] = field(default_factory=dict)
     kept: dict[str, int] = field(default_factory=dict)
+    changing: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def unfinished(self) -> bool:
+        """Whether the deletion left something it should have removed."""
+        return bool(self.changing)
 
 
 def kept_text(kept: dict[str, int]) -> str:
@@ -286,20 +300,29 @@ def _holding(raw: Any, entry: IdList, target_id: int) -> list[str]:
 
 class StoredDataQueries:
     async def _schema_columns(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-        """Returns ({table: integer _id columns}, {table: all columns in ordinal order}) for the database. The caller must have a block open."""
+        """Returns ({table: integer _id columns}, {table: all columns in ordinal order}) for the database's real tables: a view only shows other tables' rows. One whose name isn't plain letters, digits and underscores is none of WordCounter's, and is logged and left out, because the names go into the SQL. The caller must have a block open."""
         cursor = await self.db.execute(
             """SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"""
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (SELECT TABLE_NAME FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE') ORDER BY TABLE_NAME, ORDINAL_POSITION"""
         )
         id_cols: dict[str, list[str]] = {}
         all_cols: dict[str, list[str]] = {}
-        for table, column, kind in await cursor.fetchall():
+        odd: set[str] = set()
+        for row in await cursor.fetchall():
+            # information_schema can answer with bytes, depending on the server's version and the connection's character set.
+            table, column, kind = (_text(value) for value in row)
             # The blacklist is kept on purpose (see KEPT_POLICY), and db_meta is internal bookkeeping.
             if table in (BLACKLIST_TABLE, META_TABLE):
                 continue
+            if not _PLAIN_NAME.fullmatch(table):
+                odd.add(table)
+                continue
             all_cols.setdefault(table, []).append(column)
-            if column.endswith("_id") and str(kind).lower() in INTEGER_TYPES:
+            if column.endswith("_id") and kind.lower() in INTEGER_TYPES:
                 id_cols.setdefault(table, []).append(column)
+        if odd:
+            log.warning("Not searched for stored data, because of their names: %s", ", ".join(map(repr, sorted(odd))))
         return id_cols, all_cols
 
     async def _id_columns(self) -> dict[str, list[str]]:
@@ -339,6 +362,10 @@ class StoredDataQueries:
                 for table, outcome in zip(tables, row_outcomes):
                     table.columns = list(all_columns.get(table.name, ()))
                     table.rows = [tuple(row) for row in outcome.rows]
+                    # Rows can come and go between the two reads, and the file must say how many it holds.
+                    table.kept = min(table.kept, len(table.rows))
+                    table.count = len(table.rows)
+                tables = [table for table in tables if table.count]
             for entry in ID_LISTS if kind == "user" else ():
                 if entry.table not in id_columns:
                     continue
@@ -369,21 +396,35 @@ class StoredDataQueries:
                 tables.append(table)
         return Found(target_id, tables, has_rows=rows)
 
-    async def _take_out(self, entry: IdList, target_id: int) -> int:
-        """Takes a user's id out of every list of an ID_LISTS table that holds it and keeps the rows, which belong to a server. Everything else in the JSON stays as it was. Returns how many rows changed. The write names the JSON as it was read, so a row another connection changed in between isn't overwritten (it is then left as it is and not counted). The caller must have a block open."""
-        changed = 0
+    async def _take_out(self, entry: IdList, target_id: int) -> tuple[int, int]:
+        """Takes a user's id out of every list of an ID_LISTS table that holds it and keeps the rows, which belong to a server. Everything else in the JSON stays as it was. Returns (how many rows changed, how many still list the id). The write names the JSON as it was read, so a row another connection changed in between isn't overwritten: it is read again, up to TAKE_OUT_TRIES times. Commits what the block has written so far. The caller must have a block open."""
+        changed = left = 0
         where = " AND ".join(f"`{key}` = ?" for key in entry.keys)
         for *keys, raw in await self._listing_rows(entry, target_id):
-            data = _object(raw)
-            for name in _holding(raw, entry, target_id):
-                data[name] = [item for item in data[name] if str(item) != str(target_id)]
-            cursor = await self.db.execute(
-                f"UPDATE `{entry.table}` SET `{entry.column}` = ? WHERE {where} AND `{entry.column}` = ?",
-                (json.dumps(data), *keys, raw),
-            )
-            if cursor.rowcount and cursor.rowcount > 0:
-                changed += 1
-        return changed
+            for _ in range(TAKE_OUT_TRIES):
+                holding = _holding(raw, entry, target_id)
+                if not holding:
+                    break
+                data = _object(raw)
+                for name in holding:
+                    data[name] = [item for item in data[name] if str(item) != str(target_id)]
+                cursor = await self.db.execute(
+                    f"UPDATE `{entry.table}` SET `{entry.column}` = ? WHERE {where} AND `{entry.column}` = ?",
+                    (json.dumps(data), *keys, raw),
+                )
+                # Inside the transaction the next read would show the row as it was at the first one, so it ends here.
+                await self.db.commit()
+                if cursor.rowcount and cursor.rowcount > 0:
+                    changed += 1
+                    break
+                cursor = await self.db.execute(
+                    f"SELECT `{entry.column}` FROM `{entry.table}` WHERE {where}", tuple(keys)
+                )
+                row = await cursor.fetchone()
+                raw = row[0] if row else None
+            else:
+                left += bool(_holding(raw, entry, target_id))
+        return changed, left
 
     async def delete_by_id(self, target_id: int, kind: Kind) -> Deleted:
         """Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS, which stay whole (counted in `kept`). The blacklist table is not touched.
@@ -424,9 +465,11 @@ class StoredDataQueries:
                 # An interrupted run isn't running in memory for `AnalyzeChat.forget` to clean, and a resume reads its members back from this row.
                 for entry in ID_LISTS if kind == "user" else ():
                     if entry.table in id_columns:
-                        changed = await self._take_out(entry, target_id)
+                        changed, left = await self._take_out(entry, target_id)
                         if changed:
                             deleted.cleared[entry.table] = changed
+                        if left:
+                            deleted.changing[entry.table] = left
                 await self.db.commit()
         finally:
             forget_kept = getattr(self, "forget_kept", None)

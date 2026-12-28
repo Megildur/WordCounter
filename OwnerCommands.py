@@ -120,6 +120,8 @@ def deleted_text(deleted: stored_data.Deleted) -> str:
             text += f"{' ' if text else ''}Took the ID out of the lists in {plural(cleared, 'row')} that belong to a server, which stay."
     if deleted.kept:
         text += f"\nKept under {KEPT_SECTION}: {stored_data.kept_text(deleted.kept)}, so the servers that chose not to count them still don't. Their counts and stats in those servers were deleted with the rest."
+    if left := sum(deleted.changing.values()):
+        text += f"\n**Not finished:** {plural(left, 'row')} kept changing and still {'lists' if left == 1 else 'list'} the ID. Run `/owner delete_data` again to clear {'it' if left == 1 else 'them'}."
     return text
 
 

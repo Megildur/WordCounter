@@ -5,10 +5,11 @@ Each case calls the command as Discord does and presses the button it was answer
 """
 
 import asyncio
+import json
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -17,7 +18,8 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 os.environ["ALLOWED_GUILDS"] = "111111111111111111"
 
 import discord  # noqa: E402
-from wc_sqlite_db import make_db  # noqa: E402
+import wc_sqlite_db  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 import OwnerCommands as O  # noqa: E402
 
 FAILS = []
@@ -226,8 +228,107 @@ async def wrong_ids_are_named():
     check(O.snowflake(str(2**63)) is None and O.snowflake("1" * 20) is None, "an ID no column can hold is refused")
 
 
+async def views_and_odd_names():
+    """Only real tables with plain names are searched, whatever type the driver gives their names in."""
+    db, conn = make_db()
+    fill(conn)
+    conn.execute("CREATE VIEW everyone AS SELECT * FROM server")
+    conn.execute('CREATE TABLE "odd`name" (guild_id BIGINT, user_id BIGINT)')
+    conn.execute('INSERT INTO "odd`name" VALUES (?, ?)', (G, ALICE))
+    conn.commit()
+    found = await db.find_by_id(ALICE, "user")
+    names = [table.name for table in found.tables]
+    check("server" in names and "everyone" not in names, f"a view's rows aren't counted a second time ({names})")
+    deleted = await db.delete_by_id(ALICE, "user")
+    check(deleted.removed.get("server") == 2, f"and a deletion doesn't try to delete from it ({deleted.removed})")
+
+    db, conn = make_db()
+    fill(conn)
+    conn.execute("INSERT INTO blacklist VALUES (?, 'user', NULL, ?, 0)", (ALICE, ADMIN))
+    conn.commit()
+    plain = wc_sqlite_db.schema_columns
+
+    def as_bytes(*args, **kwargs):
+        return [tuple(value.encode() for value in row) for row in plain(*args, **kwargs)]
+
+    with patch.object(wc_sqlite_db, "schema_columns", as_bytes):
+        deleted = await db.delete_by_id(ALICE, "user")
+    banned = conn.execute("SELECT COUNT(*) FROM blacklist").fetchone()[0]
+    check(deleted.removed.get("server") == 2 and banned == 1, "names that arrive as bytes are read the same way")
+
+
+async def rows_that_come_and_go():
+    """An export's counts are those of the rows in it, when rows are deleted or added between its two reads."""
+    db, conn = make_db()
+    fill(conn)
+    real, batches = SqliteSession.run_many, []
+
+    async def moving(self, statements):
+        batches.append(statements)
+        if len(batches) == 2:
+            conn.execute("DELETE FROM server WHERE user_id = ?", (ALICE,))
+            conn.execute("DELETE FROM daily_counts WHERE user_id = ? AND guild_id = ?", (ALICE, G))
+        return await real(self, statements)
+
+    with patch.object(SqliteSession, "run_many", moving):
+        found = await db.find_by_id(ALICE, "user", rows=True)
+    counts = {table.name: (table.count, len(table.rows)) for table in found.tables}
+    check(
+        counts == {"daily_counts": (1, 1)}, f"each table's count is its rows', and an empty one is left out ({counts})"
+    )
+
+
+async def lists_that_change_meanwhile():
+    """Taking an ID out of a saved analysis tries again when the row changes under it, and says so when it can't."""
+    db, conn = make_db()
+
+    def save(words):
+        totals = json.dumps({"credited": [ALICE, BOB], "swear_members": [], "words": words})
+        conn.execute(
+            "INSERT OR REPLACE INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, 'server', 1, 0, ?)",
+            (G, totals),
+        )
+        conn.commit()
+
+    real, tries = SqliteSession.execute, []
+    changes = 1
+
+    async def raced(self, sql, args=()):
+        if sql.startswith("UPDATE `analysis_runs`"):
+            tries.append(1)
+            if len(tries) <= changes:
+                save(len(tries))
+        return await real(self, sql, args)
+
+    save(0)
+    with patch.object(SqliteSession, "execute", raced):
+        deleted = await db.delete_by_id(ALICE, "user")
+    saved = json.loads(conn.execute("SELECT totals FROM analysis_runs").fetchone()[0])
+    check(
+        saved == {"credited": [BOB], "swear_members": [], "words": 1} and deleted.cleared == {"analysis_runs": 1},
+        f"a list that changed once is read again, keeps the change and loses the ID ({saved}, {deleted.cleared})",
+    )
+    tries.clear()
+    changes = 100
+    save(0)
+    with patch.object(SqliteSession, "execute", raced):
+        deleted = await asyncio.wait_for(db.delete_by_id(ALICE, "user"), 5)
+    said = O.deleted_text(deleted)
+    check(
+        not deleted.cleared and "Not finished" in said and "/owner delete_data" in said,
+        f"one that never stops changing is left and named after {len(tries)} tries ({said})",
+    )
+
+
 async def main() -> int:
-    for case in (only_the_right_kind, waiting_counts_go_by_kind, wrong_ids_are_named):
+    for case in (
+        only_the_right_kind,
+        waiting_counts_go_by_kind,
+        wrong_ids_are_named,
+        views_and_odd_names,
+        rows_that_come_and_go,
+        lists_that_change_meanwhile,
+    ):
         try:
             await case()
         except Exception as error:
