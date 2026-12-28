@@ -23,7 +23,7 @@ from cogs.utils.config import (
     SESSION_SECRET_RAW,
     SITE_URL,
 )
-from cogs.utils.http import get_session
+from cogs.utils.http import get_session, json_answer
 
 log = logging.getLogger("web.auth")
 
@@ -38,6 +38,14 @@ STATE_CLOCK_SKEW = 30
 MIN_SECRET_LENGTH = 32
 API = "https://discord.com/api/v10"
 REDIRECT_URI = f"{SITE_URL}/callback"
+LOGIN_SCOPE = "identify guilds"
+# The part of it the website can't do without: a login Discord granted less than this is refused.
+NEEDED_SCOPES = {"identify", "guilds"}
+# The biggest answers read from Discord during a login. A person can be in 200 servers, so their list gets more room than a token or a profile.
+MAX_ANSWER_BYTES = 256 * 1024
+MAX_SERVERS_BYTES = 4 * 1024 * 1024
+# A name goes into the login cookie, and browsers drop a cookie over 4 KB. Discord's own limit is 32.
+MAX_NAME_LENGTH = 64
 CONSENT_ERRORS = ("consent_required", "interaction_required", "login_required")
 # Discord's permission bits for Manage Server and Administrator.
 MANAGE_GUILD = 0x20
@@ -235,7 +243,7 @@ def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: 
         "client_id": client_id,
         "response_type": "code",
         "redirect_uri": REDIRECT_URI,
-        "scope": "identify guilds",
+        "scope": LOGIN_SCOPE,
         "prompt": prompt,
         "state": state,
     }
@@ -288,12 +296,37 @@ def managed_servers(raw: Any) -> list[dict[str, Any]] | None:
     return servers
 
 
+async def _ask_discord(method: str, path: str, max_bytes: int, **request: Any) -> Any:
+    """The JSON Discord answers a login's call with, or None (and a line in the log) when it refuses, can't be reached, or sends something that isn't JSON or is over `max_bytes`."""
+    try:
+        async with get_session().request(method, f"{API}{path}", **request) as resp:
+            if resp.status == 429:
+                wait, scope = resp.headers.get("Retry-After"), resp.headers.get("X-RateLimit-Scope")
+                log.warning("Discord %s is rate limited (429): retry after %s s, scope %s", path, wait, scope)
+                return None
+            if resp.status != 200:
+                log.warning("Discord %s failed with status %s", path, resp.status)
+                return None
+            _, answer = await json_answer(resp, max_bytes, True)
+    except (TimeoutError, aiohttp.ClientError, ValueError) as error:
+        log.warning("Discord %s failed: %s", path, error)
+        return None
+    if answer is None:
+        log.warning("Discord %s sent no JSON, or more than %s bytes", path, max_bytes)
+    return answer
+
+
+def _clean_name(value: Any) -> str:
+    """A name from Discord without spaces around it, cut to MAX_NAME_LENGTH; "" when it isn't text."""
+    return value.strip()[:MAX_NAME_LENGTH].rstrip() if isinstance(value, str) else ""
+
+
 async def fetch_login(
     code: str, client_id: int, banned: Collection[int] = (), code_verifier: str | None = None
 ) -> tuple[User | None, list[dict[str, Any]] | None]:
     """Trades the OAuth `code` for a token, reads the Discord user and the servers they manage, and returns (user, servers).
 
-    The user is {id, username, name, avatar_url}, or None when the login failed. The servers are `managed_servers` of the list, or None when Discord didn't give a list (an error, a timeout or an answer that isn't a list), which doesn't fail the login: the dashboard just offers to load it again. A person in `banned` gets None for the servers without asking Discord, since nothing is kept for them.
+    The user is {id, username, name, avatar_url}, or None when the login failed or wasn't granted NEEDED_SCOPES. The servers are `managed_servers` of the list, or None when Discord didn't give a list (an error, a timeout or an answer that isn't a list), which doesn't fail the login: the dashboard just offers to load it again. A person in `banned` gets None for the servers without asking Discord, since nothing is kept for them.
 
     The token is used for these two requests and then dropped, never stored. The id is kept as a string.
     """
@@ -308,48 +341,33 @@ async def fetch_login(
     }
     if code_verifier:
         form["code_verifier"] = code_verifier
-    headers: dict[str, str] = {}
-    try:
-        session = get_session()
-        async with session.post(f"{API}/oauth2/token", data=form) as resp:
-            if resp.status != 200:
-                log.warning("Discord token exchange failed with status %s", resp.status)
-                return None, None
-            token_data = await resp.json()
-            token = token_data.get("access_token") if isinstance(token_data, dict) else None
-            if not isinstance(token, str) or not token:
-                log.warning("Discord token exchange returned no access token")
-                return None, None
-            headers = {"Authorization": f"Bearer {token}"}
-        async with session.get(f"{API}/users/@me", headers=headers) as resp:
-            if resp.status != 200:
-                log.warning("Discord /users/@me failed with status %s", resp.status)
-                return None, None
-            raw = await resp.json()
-    except (TimeoutError, aiohttp.ClientError, ValueError) as error:
-        log.warning("Discord login failed: %s", error)
+    granted = await _ask_discord("POST", "/oauth2/token", MAX_ANSWER_BYTES, data=form)
+    if not isinstance(granted, dict):
+        return None, None
+    # An answer that names no scope granted all that was asked for (RFC 6749, section 5.1).
+    scope = granted.get("scope", LOGIN_SCOPE)
+    if not isinstance(scope, str) or not NEEDED_SCOPES.issubset(scope.split()):
+        log.warning("A Discord login wasn't granted every scope the website needs, so it is refused")
+        return None, None
+    token = granted.get("access_token")
+    if not isinstance(token, str) or not token:
+        log.warning("Discord token exchange returned no access token")
+        return None, None
+    headers = {"Authorization": f"Bearer {token}"}
+    raw = await _ask_discord("GET", "/users/@me", MAX_ANSWER_BYTES, headers=headers)
+    if raw is None:
         return None, None
     user_id = _whole(raw.get("id"), 2**63) if isinstance(raw, dict) else None
     if not user_id:
         log.warning("Discord /users/@me returned an invalid user id")
         return None, None
-    username = raw.get("username") if isinstance(raw.get("username"), str) else ""
-    global_name = raw.get("global_name")
+    username = _clean_name(raw.get("username"))
     user = {
         "id": str(user_id),
         "username": username,
-        "name": global_name if isinstance(global_name, str) and global_name else username,
+        "name": _clean_name(raw.get("global_name")) or username,
         "avatar_url": avatar_url(raw),
     }
-    if int(user["id"]) in banned:
+    if user_id in banned:
         return user, None
-    servers: list[dict[str, Any]] | None = None
-    try:
-        async with session.get(f"{API}/users/@me/guilds", headers=headers) as resp:
-            if resp.status == 200:
-                servers = managed_servers(await resp.json())
-            else:
-                log.warning("Discord /users/@me/guilds failed with status %s", resp.status)
-    except (TimeoutError, aiohttp.ClientError, ValueError) as error:
-        log.warning("Discord /users/@me/guilds failed: %s", error)
-    return user, servers
+    return user, managed_servers(await _ask_discord("GET", "/users/@me/guilds", MAX_SERVERS_BYTES, headers=headers))

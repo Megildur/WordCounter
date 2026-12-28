@@ -7,6 +7,8 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import sys
 import types
@@ -14,12 +16,14 @@ from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
+import aiohttp.web
 from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import web as wc_web  # noqa: E402
+from cogs.utils import config, http  # noqa: E402
 from web import auth, pages  # noqa: E402
 
 FAILS = []
@@ -38,7 +42,137 @@ def drops_cookie(resp, name: str) -> bool:
     )
 
 
+class Lines(logging.Handler):
+    """Everything logged while it is attached, as text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.text = ""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.text += record.getMessage() + "\n"
+
+
+async def discord_answers() -> None:
+    """The three calls a login makes, against a stand-in for Discord's API on this machine, so the real reading of an answer runs. Botzilla's test_web_oauth_hardening.py asks the same."""
+    full = "guilds identify"
+    server_row = {"id": "10", "name": "A", "owner": True, "permissions": "0"}
+    good = {
+        "/oauth2/token": (200, {"access_token": "tok", "scope": full}, None),
+        "/users/@me": (200, {"id": "42", "username": "u"}, None),
+        "/users/@me/guilds": (200, [server_row], None),
+    }
+    answers = {}
+
+    async def answer(request):
+        status, body, headers = answers[request.path]
+        text = body if isinstance(body, str) else json.dumps(body)
+        # Compressed, so no size is announced and only what comes out of it can be counted.
+        response = aiohttp.web.Response(status=status, text=text, content_type="application/json", headers=headers)
+        response.enable_compression()
+        return response
+
+    app = aiohttp.web.Application()
+    app.router.add_post("/oauth2/token", answer)
+    app.router.add_get("/users/@me", answer)
+    app.router.add_get("/users/@me/guilds", answer)
+
+    async def login(path, body, status=200, headers=None):
+        answers.clear()
+        answers.update(good)
+        answers[path] = (status, body, headers)
+        try:
+            return await auth.fetch_login("the-code", 1)
+        except Exception as error:
+            return repr(error), repr(error)
+
+    async def token(body, status=200, headers=None):
+        return (await login("/oauth2/token", body, status, headers))[0]
+
+    async def person(body, status=200, headers=None):
+        return (await login("/users/@me", body, status, headers))[0]
+
+    async def servers(body, status=200, headers=None):
+        user, found = await login("/users/@me/guilds", body, status, headers)
+        if not found:
+            check(isinstance(user, dict), "a server list that can't be read doesn't fail the login")
+        return found
+
+    lines = Lines()
+    auth.log.addHandler(lines)
+    try:
+        async with TestServer(app) as site:
+            with (
+                mock.patch.object(auth, "API", str(site.make_url("")).rstrip("/")),
+                mock.patch.object(auth, "DISCORD_CLIENT_SECRET", "cs"),
+            ):
+                check(isinstance(await token({"access_token": "tok", "scope": full}), dict), "every scope granted")
+                check(isinstance(await token({"access_token": "tok"}), dict), "no scope named means all of them")
+                for scope in ("identify", "guilds applications.commands", "", "identify guilds.join", ["identify", 1]):
+                    lines.text = ""
+                    got = await token({"access_token": "tok", "scope": scope})
+                    check(got is None and "scope" in lines.text, f"granted scope {scope!r} refuses the login, logged")
+
+                pad = "x" * (300 * 1024)
+                check(
+                    await token({"access_token": "tok", "scope": full, "pad": pad}) is None,
+                    "a token answer over 256 KB is dropped",
+                )
+                check(await person({"id": "42", "username": "u", "pad": pad}) is None, "a user over 256 KB is dropped")
+                check(
+                    len(await servers([{**server_row, "pad": pad}]) or ()) == 1, "a server list of 300 KB is read whole"
+                )
+                check(
+                    await servers([{**server_row, "pad": "x" * (5 * 1024 * 1024)}]) is None,
+                    "a server list over 4 MB is dropped",
+                )
+                for what, ask in (("token", token), ("user", person), ("servers", servers)):
+                    check(await ask("[" * 200_000) is None, f"{what}: JSON nested too deep is no answer")
+                    check(await ask("<html>") is None, f"{what}: a page that isn't JSON is no answer")
+                    lines.text = ""
+                    got = await ask({"message": "slow down"}, 429, {"Retry-After": "7", "X-RateLimit-Scope": "global"})
+                    check(
+                        got is None and "429" in lines.text and "7" in lines.text and "global" in lines.text,
+                        f"{what}: a rate limit's wait and scope are logged",
+                    )
+
+                got = await person({"id": "42", "username": " bob ", "global_name": "  "})
+                check(
+                    isinstance(got, dict) and (got["username"], got["name"]) == ("bob", "bob"),
+                    "a display name of spaces falls back to the username, which is stripped",
+                )
+                long = "\U0001f600" * 500
+                got = await person({"id": "42", "username": long, "global_name": f" {long}"})
+                check(
+                    isinstance(got, dict) and len(got["username"]) == len(got["name"]) == 64,
+                    "names are clipped to 64 characters",
+                )
+                check(
+                    len(auth.sign_session(got, auth.new_session_id())) < 3800,
+                    "the longest names still fit a login cookie",
+                )
+    finally:
+        auth.log.removeHandler(lines)
+        await http.close_session()
+
+
+def settings() -> None:
+    """The website's address as people write it in .env."""
+    for raw, expected in (
+        (" HTTPS://Example.test/ ", "https://Example.test"),
+        ("example.test", "https://example.test"),
+        ("HTTP://localhost:9000", "http://localhost:9000"),
+        ("https://b.test", "https://b.test"),
+        ("   ", "https://wordcounter.dev"),
+    ):
+        with mock.patch.dict(os.environ, {"BASE_URL": raw}):
+            got = config.site_url()
+        check(got == expected, f"BASE_URL {raw!r} gives {expected} (got {got})")
+
+
 async def main() -> None:
+    await discord_answers()
+    settings()
     user = {"id": "42", "username": "u", "name": "U", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
 
     # 1. SESSION_SECRET warnings

@@ -146,7 +146,7 @@ Right-click menus:
    - `SUPPORT_EMAIL`: optional, the support address shown next to it on the website, in help and in error messages. It is `support@wordcounter.dev` if it isn't set.
    - `BOT_WEBHOOK_URL`: optional webhook that gets a message when the bot joins or leaves a server.
    - `ALLOWED_GUILDS`: servers where the `/owner` commands (administrators only) are available, as server IDs separated by commas. Anything else in the list is skipped.
-   - `BASE_URL`: the public address of the website, without a trailing slash.
+   - `BASE_URL`: the public address of the website, without a trailing slash. One that names no `https://` or `http://` counts as `https://`.
    - `WEB_PORT`: the port the website listens on. If it isn't set, or isn't a number from 1 to 65535, `SERVER_PORT` is used, then `8080`. `WEB_HOST` defaults to `0.0.0.0`.
    - `DISCORD_CLIENT_SECRET`: from **OAuth2** in the Developer Portal. Without it the website still runs, but logging in is turned off.
    - `SESSION_SECRET` and `SESSION_SECRET_PREVIOUS`: `SESSION_SECRET` (at least 32 random characters) signs login cookies, CSRF tokens and OAuth states via isolated HMAC subkeys. Set `SESSION_SECRET_PREVIOUS` to the old value while rotating keys so active sessions stay valid without logging people out.

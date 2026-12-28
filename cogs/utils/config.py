@@ -45,7 +45,19 @@ WEBHOOK_URL = _env("BOT_WEBHOOK_URL")
 # The servers where the owner commands exist, from a comma-separated list. Parts that aren't server IDs are ignored.
 ALLOWED_GUILD_IDS: list[int] = _parse_ids(_env("ALLOWED_GUILDS"))
 
-SITE_URL = _env("BASE_URL", "https://wordcounter.dev").rstrip("/")
+
+def full_address(raw: str) -> str:
+    """A domain or URL with its scheme in front, https when it names none. The scheme is always in small letters, because whether the site is on https is told from how its address starts. Botzilla's Links.full_address does the same."""
+    scheme, separator, rest = raw.partition("://")
+    return f"{scheme.lower()}://{rest}" if separator and scheme.lower() in ("http", "https") else f"https://{raw}"
+
+
+def site_url() -> str:
+    """The website's public address from BASE_URL, without a slash at the end."""
+    return full_address(_env("BASE_URL", "https://wordcounter.dev")).rstrip("/")
+
+
+SITE_URL = site_url()
 # Turns on limiting the website's requests by visitor address, and says where the address is: `cloudflare` reads CF-Connecting-IP on connections from Cloudflare's ranges or with a verified enforcing X-Origin-Secret (for NATted origins), and limits nothing by address on any other connection, whose address may be a proxy's; a custom header name trusts that header only from TRUSTED_PROXY_CIDRS; `peer` uses the public connecting address directly. Unset, nothing is limited by address.
 CLIENT_IP_HEADER = _env("CLIENT_IP_HEADER")
 TRUSTED_PROXY_CIDRS = _env("TRUSTED_PROXY_CIDRS")

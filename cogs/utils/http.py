@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 import asyncio
+import json
 import logging
 import os
 import weakref
+from typing import Any
 import aiohttp
 
 log = logging.getLogger(__name__)
@@ -46,6 +48,36 @@ def get_session() -> aiohttp.ClientSession:
         )
         _session_loop = asyncio.get_running_loop()
     return _session
+
+
+async def _read_within(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes | None:
+    """An answer's body, or None when it is bigger than `max_bytes`: a size announced up front over the limit is refused without reading it, and a body that grows past it is dropped as soon as it does."""
+    if resp.content_length is not None and resp.content_length > max_bytes:
+        return None
+    body = bytearray()
+    async for chunk in resp.content.iter_chunked(64 * 1024):
+        body += chunk
+        if len(body) > max_bytes:
+            return None
+    return bytes(body)
+
+
+async def json_answer(resp: aiohttp.ClientResponse, max_bytes: int, keep_status: bool) -> tuple[int, Any]:
+    """(status, parsed JSON) of an answer whatever content type it names. One that isn't JSON, is nested too deep to read or is over the limit has None for the JSON, and status 0 unless `keep_status`. Botzilla's Http.json_answer is the same."""
+    body = await _read_within(resp, max_bytes)
+    if body is not None:
+        try:
+            if not body.strip():
+                return resp.status, None
+            try:
+                text = body.decode(resp.charset) if resp.charset else body
+            except LookupError:
+                # A character set Python has no name for, such as utf8mb4. JSON is UTF-8 unless its first bytes say otherwise.
+                text = body
+            return resp.status, json.loads(text)
+        except ValueError, RecursionError:
+            pass
+    return (resp.status if keep_status else 0), None
 
 
 async def close_session(*, for_good: bool = False) -> None:
