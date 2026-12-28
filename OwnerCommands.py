@@ -707,6 +707,12 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         except discord.Forbidden:
             await private_followup(interaction, missing, public_defer=public)
             return
+        except discord.HTTPException as error:
+            # Discord's own limit, should it ever be under UPLOAD_LIMIT.
+            if error.status != 413:
+                raise
+            await private_followup(interaction, too_big, public_defer=public)
+            return
         log.info("Exported the data of a %s: %s", target.what, summary)
 
     @app_commands.command(

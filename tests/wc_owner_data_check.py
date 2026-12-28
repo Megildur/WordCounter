@@ -343,16 +343,21 @@ async def a_result_that_cant_be_shown():
 
 
 async def an_upload_discord_refuses():
-    """An export Discord won't let WordCounter attach is explained, privately also when it was to be public."""
-    for public in (False, True):
+    """An export Discord won't let WordCounter attach, or finds too large, is explained, privately also when it was to be public."""
+    for public, failure, says in (
+        (False, refusal(403, 50013), "Attach Files"),
+        (True, refusal(403, 50013), "Attach Files"),
+        (False, refusal(413, 40005), "Too big to upload"),
+        (True, refusal(413, 40005), "Too big to upload"),
+    ):
         db, conn = make_db()
         fill(conn)
         asked = Press()
         send, private = asked.followup.send, []
 
-        async def refuse_files(*, file=None, ephemeral=False, send=send, private=private, **kwargs):
+        async def refuse_files(*, file=None, ephemeral=False, send=send, private=private, failure=failure, **kwargs):
             if file is not None:
-                raise refusal(403, 50013)
+                raise failure
             private.append(ephemeral)
             await send(**kwargs)
 
@@ -364,8 +369,8 @@ async def an_upload_discord_refuses():
         except Exception as error:
             escaped = error
         check(
-            escaped is None and "Attach Files" in asked.text and private == [True],
-            f"an export with public={public} that Discord refuses says what is missing ({escaped!r}, {private})",
+            escaped is None and says in asked.text and private == [True],
+            f"an export with public={public} that Discord refuses with {failure.status} says why ({escaped!r}, {private})",
         )
 
 
