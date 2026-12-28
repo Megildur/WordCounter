@@ -331,6 +331,35 @@ async def too_late(state):
     await press.done()
     check(not press.told, f"closing a menu someone already deleted says nothing ({press.told})")
 
+    saved, menu, message = await shop(state, 513)
+    message.fail = http_error(404, 10008, "Unknown Message")
+    press = message.press("Shut")
+    await press.done()
+    check(saved["writes"] == [False] and "Open: False" in "".join(press.told), "a change to a deleted menu is told")
+    check(menu.current.is_finished() and len(deaf(message)) == len(controls(message.on_screen)), "and ends the menu")
+
+
+async def through_the_last_press(state):
+    """A private menu can only be edited through a press, so it is greyed out through the last one that changed it."""
+    _, menu, message = await shop(state, 514)
+
+    async def refuse(*, view, **kwargs):
+        raise http_error(404, 10008, "Unknown Message")
+
+    menu.message.edit = refuse
+    new_guild = SimpleNamespace(id=1, icon=None)
+    someone = SimpleNamespace(id=42, guild=new_guild, guild_permissions=discord.Permissions.all())
+    await message.press(values=("prices",), custom_id=section_select(message), user=someone).done()
+    check(message.on_screen.guild is new_guild, "a redraw goes on with the server as the press knew it")
+    edits = len(message.edits)
+    message.expire(message.on_screen)
+    await turn(message)
+    # Counted, because greying out changes the very view that is on the screen, whether or not the edit gets there.
+    check(
+        len(message.edits) == edits + 1 and all(c.disabled for c in controls(message.on_screen)),
+        "a private menu is greyed out through its last press",
+    )
+
 
 async def fresh_panels(state):
     _, menu, message = await shop(state, 512)
@@ -379,6 +408,7 @@ async def main():
         closing,
         running_out,
         too_late,
+        through_the_last_press,
         fresh_panels,
     ):
         try:

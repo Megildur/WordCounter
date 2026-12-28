@@ -373,6 +373,7 @@ async def clipped_text(state):
         cut = [clip_text(name * 6, limit) for limit in range(20, 100)]
         broken = [text for text in cut if "<" in text.replace(name, "")]
         check(not broken, f"{kind} are never cut in half {broken[:1]}")
+    check("`" not in clip_text("a `b" + " c" * 50, 30), "a code span with no end is left out of a cut text")
 
 
 async def escaped_names(state):
