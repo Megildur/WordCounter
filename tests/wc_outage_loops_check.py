@@ -424,7 +424,7 @@ def compaction():
         not buffer.make_room(100) and buffer.compacted_at == 100,
         "100 distinct rows fill the buffer and record compacted_at",
     )
-    buffer.forget(1)
+    buffer.forget("guild_id", 1)
     for _ in range(50):
         buffer.add(("counters", (2, 10, 50)), 1)
     check(

@@ -241,7 +241,7 @@ async def saving_checks() -> None:
     db.flush_into = slow
     saving = asyncio.create_task(db.flush_activity())
     await entered.wait()
-    deleting = asyncio.create_task(db.delete_by_id(GID))
+    deleting = asyncio.create_task(db.delete_by_id(GID, "server"))
     for _ in range(5):
         await asyncio.sleep(0)
     check(not deleting.done(), "a server's deletion waits for the save that is under way")
@@ -307,11 +307,11 @@ async def deletion_checks() -> None:
     )
 
     db, conn = await seeded()
-    deleted = await db.delete_by_id(7)
+    deleted = await db.delete_by_id(7, "user")
     check(hours(conn) == left, f"deleting a person removes the hours they are part of, in every server ({hours(conn)})")
     check(deleted.removed.get("hourly_counts") == 4, f"and says how many rows that was ({deleted.removed})")
     db, conn = await seeded()
-    deleted = await db.delete_by_id(GID)
+    deleted = await db.delete_by_id(GID, "server")
     check(
         hours(conn) == other and [row[0] for row in rows(conn, "analytics_daily_guild")] == [OTHER],
         "deleting a server removes its hours and command counts",
@@ -324,7 +324,7 @@ async def deletion_checks() -> None:
     await say(db, 8, 5, n=2, hour=9)
     await say(db, 8, 6, n=2, hour=9)
     db._flusher.cancel()
-    await db.delete_by_id(7)
+    await db.delete_by_id(7, "user")
     await settle(db)
     check(hours(conn) == {(GID, 6, TODAY, 9): 2}, "a deleted person's waiting hours are dropped, not saved afterwards")
 

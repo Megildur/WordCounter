@@ -60,7 +60,7 @@ from cogs.utils.mysql import (
     roll_back,
     running_task,
 )
-from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, StoredDataQueries
+from cogs.utils.stored_data import BLACKLIST_SCHEMA, META_SCHEMA, Kind, StoredDataQueries, id_column
 from cogs.utils.stats_panel_store import STATS_PANEL_SCHEMA, StatsPanelQueries
 from cogs.utils.banner_store import BANNER_SCHEMA, BannerQueries
 from cogs.utils.swear_store import (
@@ -1640,8 +1640,11 @@ class WordCounterDatabase(
             for change in changes:
                 await self._apply_change(session, table, key, change)
 
-    def forget_activity(self, target_id: int) -> int:
-        """Drops the waiting counts of a user, a server or a channel, for `/owner delete_data` and `/owner blacklist`: what is only in memory can't be reached by the database delete. A member's waiting messages are part of hourly counts that don't name them, so those days of their channels are dropped too, as `member_hours_delete` does in the database. Returns how many were dropped."""
+    def forget_activity(self, target_id: int, kind: Kind) -> int:
+        """Drops the waiting counts of a user or a server, for `/owner delete_data` and `/owner blacklist`: what is only in memory can't be reached by the database delete. A member's waiting messages are part of hourly counts that don't name them, so those days of their channels are dropped too, as `member_hours_delete` does in the database. Returns how many were dropped."""
+        column = id_column(target_id, kind)
+        if kind != "user":
+            return self._activity.forget(column, target_id)
         cells = {
             (guild_id, channel_id, day)
             for table, key in self._activity.ops
@@ -1650,7 +1653,7 @@ class WordCounterDatabase(
             if user_id == target_id and metric == "messages"
         }
         hours = self._activity.drop(lambda table, key: table == "hourly_counts" and key[:3] in cells) if cells else 0
-        return hours + self._activity.forget(target_id)
+        return hours + self._activity.forget(column, target_id)
 
     async def _write_results(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
         """Adds analysis results, a `UserActivity` per user, to the counter tables, the daily ones included when it has them. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""

@@ -84,11 +84,11 @@ class ActivityBuffer:
             if name == table and all(values[names.index(column)] == value for column, value in wanted.items())
         )
 
-    def forget(self, target_id: int) -> int:
-        """Drops every waiting change that has `target_id` in any of its `_id` key columns, the same rows `delete_by_id` removes from the database. Returns how many changes were dropped."""
+    def forget(self, column: str, target_id: int) -> int:
+        """Drops every waiting change that has `target_id` in the key column `column`, the same rows `delete_by_id` removes from the database. Returns how many changes were dropped."""
         return self.drop(
             lambda table, values: any(
-                name.endswith("_id") and value == target_id for name, value in zip(self.key_names[table], values)
+                name == column and value == target_id for name, value in zip(self.key_names[table], values)
             )
         )
 

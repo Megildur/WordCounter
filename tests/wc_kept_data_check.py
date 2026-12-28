@@ -117,33 +117,30 @@ async def setup():
 
 def statics():
     check(
-        S.deleted_rows("count_ignored_users", ["guild_id", "user_id"]) == ("`guild_id` = ?", 1),
+        S.deleted_rows("count_ignored_users", "server") == "`guild_id` = ?"
+        and S.deleted_rows("count_ignored_users", "user") is None,
         "a server's \"don't count this member\" rows go only with the server's own ID",
     )
-    where, marks = S.deleted_rows("keyword_users", ["guild_id", "user_id"])
+    where = S.deleted_rows("keyword_users", "user")
     check(
-        marks == 2
-        and where.startswith("`guild_id` = ? OR (`user_id` = ? AND NOT EXISTS")
+        S.deleted_rows("keyword_users", "server") == "`guild_id` = ?"
+        and where.startswith("`user_id` = ? AND NOT EXISTS")
         and "people_mode = 'ignore'" in where,
         f"a keyword's member rows go with the server's ID, or with the member's unless the keyword leaves its members out ({where[:60]}…)",
     )
     check(
-        S.deleted_rows("server", ["guild_id", "user_id"]) == ("`guild_id` = ? OR `user_id` = ?", 2),
-        "every other table deletes every row with the ID, as before",
+        S.deleted_rows("server", "user") == "`user_id` = ?" and S.deleted_rows("server", "server") == "`guild_id` = ?",
+        "every other table deletes every row with the ID in the column for its kind",
     )
     check(
         all("?" not in kept.keeps for kept in S.KEPT_ROWS.values()),
-        "a kept condition takes no `?`, so the count of IDs stays right",
-    )
-    check(
-        S.deleted_rows("count_ignored_users", ["user_id"]) == ("1 = 0", 0),
-        "a table named only by the kept column keeps every row",
+        "a kept condition takes no `?`, so each statement keeps its one ID",
     )
 
 
 async def deletion():
     db, conn = await setup()
-    found = await db.find_by_id(GONE)
+    found = await db.find_by_id(GONE, "user")
     check(
         found.kept() == {"count_ignored_users": 2, "keyword_users": 2},
         f"find_by_id counts what a deletion keeps: two ignore lists and `skip` in two servers ({found.kept()})",
@@ -170,7 +167,7 @@ async def deletion():
 
     await db.get_rules(G)
     check(G in db._rules_kept, "the server's rules are cached before the deletion")
-    deleted = await db.delete_by_id(GONE)
+    deleted = await db.delete_by_id(GONE, "user")
     check(
         deleted.kept == {"count_ignored_users": 2, "keyword_users": 2},
         f"the deletion reports what it kept ({deleted.kept})",
@@ -230,14 +227,14 @@ async def deletion():
         "the rules read again still leave the member out",
     )
 
-    again = await db.find_by_id(GONE)
+    again = await db.find_by_id(GONE, "user")
     check(
         not again.left_to_delete and again.kept() == deleted.kept,
         "afterwards nothing is left to delete but the kept rows",
     )
-    report = S.report(await db.find_by_id(GONE, rows=True), "Everything")
+    report = S.report(await db.find_by_id(GONE, "user", rows=True), "Everything")
     check("2 rows of these stay after a deletion request" in report, "the export marks the rows a deletion keeps")
-    second = await db.delete_by_id(GONE)
+    second = await db.delete_by_id(GONE, "user")
     check(not second.removed and second.kept == deleted.kept, "a second deletion removes nothing and keeps the same")
     said = O.deleted_text(second)
     check(
@@ -431,7 +428,7 @@ async def mode_switches(db, conn):
 
 
 async def server_deletion(db, conn):
-    deleted = await db.delete_by_id(G)
+    deleted = await db.delete_by_id(G, "server")
     check(
         not deleted.kept
         and not rows(conn, "SELECT 1 FROM count_ignored_users WHERE guild_id = ?", G)

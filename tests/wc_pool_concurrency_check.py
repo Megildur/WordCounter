@@ -236,7 +236,7 @@ async def jar_writes_against_deletion(which, mutate):
 
     db._id_columns = id_columns
     hold = wire.gate("SELECT COUNT(*) FROM `jar_members`")
-    deleting = asyncio.create_task(db.delete_by_id(2))
+    deleting = asyncio.create_task(db.delete_by_id(2, "user"))
     await asyncio.wait_for(wire.arrived["SELECT COUNT(*) FROM `jar_members`"].wait(), 2)
     if mutate:
         # The mutation: the jar write takes a flush lock of its own, as it did before it shared the deletion's.

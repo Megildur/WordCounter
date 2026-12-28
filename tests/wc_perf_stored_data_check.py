@@ -102,13 +102,13 @@ async def main() -> int:
     db.db_session = FakeLock(db, session)
     db.ensure_connected = lambda: _ret(None)
 
-    found = await db.find_by_id(42, rows=True)
+    found = await db.find_by_id(42, "user", rows=True)
     check(
         len(session.batches) == 2,
-        f"find_by_id(rows=True) uses 2 run_many batches across 26 tables ({len(session.batches)})",
+        f"find_by_id(rows=True) uses 2 run_many batches across 25 tables ({len(session.batches)})",
     )
     check(
-        len(session.batches[0]) == 26 and len(session.batches[1]) == 2,
+        len(session.batches[0]) == 25 and len(session.batches[1]) == 2,
         f"second batch fetches SELECT * only for the 2 matching tables ({len(session.batches[1])})",
     )
     check(
@@ -123,7 +123,7 @@ async def main() -> int:
     # Empty ID export skips the second batch completely.
     session2 = FakeSession(make_tables())
     db.db_session = FakeLock(db, session2)
-    empty_found = await db.find_by_id(12345, rows=True)
+    empty_found = await db.find_by_id(12345, "user", rows=True)
     check(
         empty_found.empty and len(session2.batches) == 1,
         f"find_by_id(rows=True) with 0 hits uses only 1 run_many batch ({len(session2.batches)})",
@@ -132,9 +132,9 @@ async def main() -> int:
     # delete_by_id counts in 1 batch and deletes only matching tables in 1 batch.
     session3 = FakeSession(make_tables())
     db.db_session = FakeLock(db, session3)
-    deleted = await db.delete_by_id(42)
+    deleted = await db.delete_by_id(42, "user")
     check(
-        len(session3.batches) == 2 and len(session3.batches[0]) == 26 and len(session3.batches[1]) == 2,
+        len(session3.batches) == 2 and len(session3.batches[0]) == 25 and len(session3.batches[1]) == 2,
         f"delete_by_id uses 2 batches and deletes only the 2 matching tables ({len(session3.batches[1])})",
     )
     check(deleted.removed == {"t_02": 1, "t_17": 1}, f"delete_by_id removed counts accurate ({deleted.removed})")

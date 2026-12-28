@@ -1,0 +1,240 @@
+"""The owner's data commands on the real tables: what a user's or a server's ID finds, exports and deletes, and what the commands say about it.
+
+Each case calls the command as Discord does and presses the button it was answered with. Runs the real code on SQLite. Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_owner_data_check.py
+"""
+
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+os.environ.setdefault("API_TOKEN", "test-bot-token")
+# /owner registers only in the servers listed here, and refuses to load without one.
+os.environ["ALLOWED_GUILDS"] = "111111111111111111"
+
+import discord  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
+import OwnerCommands as O  # noqa: E402
+
+FAILS = []
+HOME = 111111111111111111
+ADMIN = 100000000000000001
+BOT = 100000000000000002
+G, G2 = 210000000000000001, 220000000000000002
+CHANNEL, ROLE = 310000000000000001, 320000000000000002
+ALICE, BOB = 710000000000000007, 810000000000000008
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def text_of(item):
+    if isinstance(item, discord.ui.TextDisplay):
+        return item.content + "\n"
+    return "".join(text_of(child) for child in getattr(item, "children", []))
+
+
+class Press:
+    """An interaction by an administrator of the owner's server, which keeps every card it is answered with, the newest last."""
+
+    def __init__(self):
+        self.shown = []
+        self.files = []
+        self.done = False
+        self.user = MagicMock(
+            spec=discord.Member,
+            id=ADMIN,
+            guild_permissions=discord.Permissions(administrator=True),
+            is_timed_out=lambda: False,
+        )
+        self.guild = SimpleNamespace(id=HOME, name="Home")
+        self.guild_id = HOME
+        self.permissions = discord.Permissions(administrator=True)
+        self.app_permissions = discord.Permissions.all()
+        self.extras = {}
+        self.client = SimpleNamespace(is_owner=AsyncMock(return_value=False))
+        self.response = SimpleNamespace(defer=self._defer, send_message=self._send, is_done=lambda: self.done)
+        self.followup = SimpleNamespace(send=self._send)
+
+    async def _defer(self, **_):
+        self.done = True
+
+    async def _send(self, *, view, file=None, **_):
+        self.done = True
+        self.shown.append(view)
+        if file is not None:
+            self.files.append(file)
+
+    async def edit_original_response(self, *, view, **_):
+        self.shown.append(view)
+
+    async def delete_original_response(self):
+        pass
+
+    @property
+    def text(self):
+        return text_of(self.shown[-1]) if self.shown else ""
+
+
+def make_bot(db, *, users=(), guilds=(), channels=(), roles=(), cogs=None):
+    """A bot that knows these users, servers, channels and roles, and no others: Discord answers 404 for a user it isn't given."""
+
+    async def fetch_user(user_id):
+        if user_id in users:
+            return SimpleNamespace(id=user_id, name=f"user{user_id}")
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown User")
+
+    servers = {
+        guild_id: SimpleNamespace(
+            id=guild_id, name=f"server{guild_id}", get_role=lambda role_id: object() if role_id in roles else None
+        )
+        for guild_id in guilds
+    }
+    cogs = cogs or {}
+    return SimpleNamespace(
+        db=db,
+        user=SimpleNamespace(id=BOT),
+        guilds=list(servers.values()),
+        blacklisted=set(),
+        cogs=cogs,
+        get_cog=cogs.get,
+        get_user=lambda user_id: None,
+        fetch_user=fetch_user,
+        get_guild=servers.get,
+        get_channel=lambda channel_id: SimpleNamespace(id=channel_id) if channel_id in channels else None,
+        is_owner=AsyncMock(return_value=False),
+        extensions={},
+    )
+
+
+def snapshot(conn):
+    """Every row of every table, to compare before and after."""
+    tables = [name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+    return {name: sorted(map(repr, conn.execute(f"SELECT * FROM `{name}`").fetchall())) for name in tables}
+
+
+def fill(conn):
+    """ALICE and BOB have counts in both servers, all in CHANNEL, and G posts to CHANNEL and pays ROLE."""
+    for guild_id in (G, G2):
+        conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, ?)", (guild_id, CHANNEL))
+        for user_id in (ALICE, BOB):
+            conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, 5)", (guild_id, user_id))
+            conn.execute(
+                "INSERT INTO daily_counts (guild_id, user_id, channel_id, day, metric, count) VALUES (?, ?, ?, 20261208, 'words', 5)",
+                (guild_id, user_id, CHANNEL),
+            )
+    conn.commit()
+
+
+async def delete(bot, kind, target_id, *, press_it=True):
+    """/owner delete_data, and its button when it offers one. Returns what the command answered and the press on its button, or None when there was no button to press."""
+    asked = Press()
+    await O.OwnerCog.delete_data.callback(O.OwnerCog(bot), asked, kind, str(target_id))
+    panel = asked.shown[-1]
+    if not isinstance(panel, O.DataConfirmView) or not press_it:
+        return asked, None
+    pressed = Press()
+    await panel.confirmed(pressed)
+    return asked, pressed
+
+
+async def only_the_right_kind():
+    """An ID is looked for only where its kind is stored: a channel's, a role's or the other kind's ID deletes nothing."""
+    for kind, wrong, name in (
+        ("Server", CHANNEL, "a channel's ID given as a server's"),
+        ("User", CHANNEL, "a channel's ID given as a user's"),
+        ("Server", ALICE, "a user's ID given as a server's"),
+        ("User", G, "a server's ID given as a user's"),
+    ):
+        db, conn = make_db()
+        fill(conn)
+        before = snapshot(conn)
+        # Discord knows the ID as whatever was asked, so nothing but the search itself stands between it and the rows.
+        bot = make_bot(db, users={wrong} if kind == "User" else ())
+        asked, pressed = await delete(bot, kind, wrong)
+        check(
+            pressed is None and "Nothing stored" in asked.text and snapshot(conn) == before,
+            f"{name} finds nothing and deletes nothing ({asked.text.splitlines()[:1]})",
+        )
+    db, conn = make_db()
+    fill(conn)
+    _, pressed = await delete(make_bot(db, users={ALICE}), "User", ALICE)
+    left = conn.execute("SELECT DISTINCT user_id FROM daily_counts UNION SELECT user_id FROM server").fetchall()
+    check(pressed is not None and left == [(BOB,)], f"a user's own ID still deletes only their rows ({left})")
+    _, pressed = await delete(make_bot(db), "Server", G)
+    left = conn.execute(
+        "SELECT DISTINCT guild_id FROM daily_counts UNION SELECT guild_id FROM server UNION SELECT guild_id FROM channels"
+    ).fetchall()
+    check(pressed is not None and left == [(G2,)], f"and a server's own ID only that server's ({left})")
+
+
+async def waiting_counts_go_by_kind():
+    """The counts still in memory are dropped by the same rule as the rows."""
+    db, _ = make_db()
+    key = (G, ALICE, CHANNEL, 20261208, "words")
+    for wrong, kind in ((CHANNEL, "server"), (ALICE, "server"), (G, "user"), (CHANNEL, "user")):
+        db._activity.add(("daily_counts", key), 5)
+        kept = db._activity.count
+        dropped = db.forget_activity(wrong, kind)
+        check(not dropped and db._activity.count == kept, f"waiting counts stay for {wrong} as a {kind}")
+    db._activity.add(("daily_counts", (G2, BOB, CHANNEL, 20261208, "words")), 5)
+    db.forget_activity(ALICE, "user")
+    check({values[1] for _, values in db._activity.ops} == {BOB}, "a user's own go")
+    db.forget_activity(G2, "server")
+    check(not db._activity.ops, "and a server's own")
+
+
+async def wrong_ids_are_named():
+    """An ID the bot can see belongs to something else is refused with what it is, before Discord is asked about it."""
+    db, _ = make_db()
+    bot = make_bot(db, users={ALICE}, guilds={G}, channels={CHANNEL}, roles={ROLE})
+    asked = []
+    fetch = bot.fetch_user
+
+    async def counted(user_id):
+        asked.append(user_id)
+        return await fetch(user_id)
+
+    bot.fetch_user = counted
+    cog = O.OwnerCog(bot)
+    for kind, wrong, word in (
+        ("Server", CHANNEL, "channel's"),
+        ("Server", ROLE, "role's"),
+        ("User", CHANNEL, "channel's"),
+        ("User", ROLE, "role's"),
+        ("User", G, "server's"),
+    ):
+        target, problem = await cog._target(kind, str(wrong))
+        check(target is None and word in problem, f"a {word} ID as a {kind} is refused ({problem})")
+    check(not asked, f"without asking Discord ({len(asked)} asked)")
+    target, problem = await cog._target("Server", str(ALICE))
+    check(target is None and "user's" in problem, "a user's ID as a server is still refused")
+    # The first channel of a server from Discord's early days has the server's own ID.
+    bot.get_channel = lambda channel_id: SimpleNamespace(id=channel_id)
+    target, _ = await cog._target("Server", str(G))
+    check(target is not None and target.id == G, "a server the bot is in is taken even if a channel has the same ID")
+    for raw in (f"<#{ALICE}>", f"<@&{ALICE}>"):
+        check(O.snowflake(raw) is None, f"a channel or role mention isn't an ID of a user or server ({raw})")
+    check(O.snowflake(f"<@{ALICE}>") == ALICE and O.snowflake(f"<@!{ALICE}>") == ALICE, "a user mention still is")
+    check(O.snowflake(str(2**63)) is None and O.snowflake("1" * 20) is None, "an ID no column can hold is refused")
+
+
+async def main() -> int:
+    for case in (only_the_right_kind, waiting_counts_go_by_kind, wrong_ids_are_named):
+        try:
+            await case()
+        except Exception as error:
+            check(False, f"{case.__name__} raised {type(error).__name__}: {error}")
+    print(f"\nFAILED: {len(FAILS)} checks" if FAILS else "\nALL PASSED")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))

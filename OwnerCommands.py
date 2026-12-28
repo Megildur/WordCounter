@@ -54,12 +54,14 @@ BAD_ID = "That isn't a Discord ID. Turn on Developer Mode in Discord's settings,
 
 
 def snowflake(raw: str) -> int | None:
-    """Returns the Discord ID in `raw` as an int, or None if it isn't one. A pasted mention such as <@123> is accepted, and the ID must be 15 to 20 digits that fit in 64 bits."""
-    digits = raw.strip().strip("<@!#&>")
-    if not (digits.isascii() and digits.isdigit()) or not 15 <= len(digits) <= 20:
+    """Returns the user's or server's ID in `raw` as an int, or None if it isn't one. A pasted user mention (<@123>) is accepted, a channel's or a role's isn't, and the ID must be at least 15 digits and fit in the database's BIGINT columns."""
+    digits = raw.strip()
+    if digits.startswith("<@") and digits.endswith(">"):
+        digits = digits[2:-1].removeprefix("!")
+    if not (digits.isascii() and digits.isdigit()) or not 15 <= len(digits) <= 19:
         return None
     value = int(digits)
-    return value if value < 2**64 else None
+    return value if 0 < value < 2**63 else None
 
 
 def plural(count: int, word: str) -> str:
@@ -207,7 +209,7 @@ class DataConfirmView(ConfirmPanel):
             await self.bot.db.add_to_blacklist(self.target.id, self.target.kind, self.reason, interaction.user.id)
             self.bot.blacklisted.add(self.target.id)
         # Counts that are only in memory, waiting for the next batch, can't be reached by the database delete, so they are dropped first.
-        self.bot.db.forget_activity(self.target.id)
+        self.bot.db.forget_activity(self.target.id, self.target.kind)
         # Voice time keeps each call's open stretch in memory until it is settled, so the stretches of this ID are dropped unsaved, before the delete and again after it, like the jar's counts.
         voice = self.bot.get_cog("VoiceTime")
         if voice is not None:
@@ -220,7 +222,7 @@ class DataConfirmView(ConfirmPanel):
         analysis = self.bot.get_cog("AnalyzeChat")
         if analysis is not None:
             analysis.forget(self.target.id)
-        deleted = await self.bot.db.delete_by_id(self.target.id)
+        deleted = await self.bot.db.delete_by_id(self.target.id, self.target.kind)
         if jar is not None:
             jar.forget(self.target.id)
         if analysis is not None:
@@ -503,19 +505,29 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def _target(self, kind: str, raw: str) -> tuple[Target | None, str]:
         """Checks an ID and returns (Target, "") or (None, the reason it was refused).
 
-        WordCounter's own ID is refused. An ID of the wrong kind is refused when it can be told apart: a Server ID that is really a user's, or a User ID that no user has. A server the bot isn't in is accepted without a name.
+        WordCounter's own ID is refused. An ID of the wrong kind is refused when it can be told apart: one the bot can see is a channel's, a role's or (for a user) a server's, a Server ID that is really a user's, or a User ID that no user has. A server the bot isn't in is accepted without a name.
         """
         target_id = snowflake(raw)
         if target_id is None:
             return None, BAD_ID
         if self.bot.user is not None and target_id == self.bot.user.id:
             return None, "That's WordCounter's own ID."
-        if kind == "Server":
-            guild = self.bot.get_guild(target_id)
-            if guild is None and await self._user_name(target_id):
-                return None, "That ID is a user's. Pick **User** instead."
-            return Target(target_id, blacklist.SERVER, guild.name if guild else None), ""
+        guild = self.bot.get_guild(target_id)
+        if kind == "Server" and guild is not None:
+            return Target(target_id, blacklist.SERVER, guild.name), ""
+        if kind == "User" and guild is not None:
+            return None, "That ID is a server's. Pick **Server** instead."
+        # Copy ID sits in the same menu for a channel, a role, a user and a server.
+        where = "the server's name or icon" if kind == "Server" else "the user"
+        if self.bot.get_channel(target_id) is not None:
+            return None, f"That ID is a channel's. Right-click {where} and copy its ID instead."
+        if any(server.get_role(target_id) is not None for server in self.bot.guilds):
+            return None, f"That ID is a role's. Right-click {where} and copy its ID instead."
         name = await self._user_name(target_id)
+        if kind == "Server":
+            if name:
+                return None, "That ID is a user's. Pick **User** instead."
+            return Target(target_id, blacklist.SERVER, None), ""
         if name is None:
             return None, "No Discord user has that ID. If it's a server's, pick **Server** instead."
         return Target(target_id, blacklist.USER, name or None), ""
@@ -532,7 +544,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target is None:
             await interaction.followup.send(view=error_view(problem, title="Can't use that ID"), ephemeral=True)
             return
-        found = await self.bot.db.find_by_id(target.id)
+        found = await self.bot.db.find_by_id(target.id, target.kind)
         if found.empty:
             view = create_v2_view(
                 "Nothing stored", f"WordCounter has nothing stored about {target.label}.", color=NEUTRAL_COLOR
@@ -581,7 +593,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target is None:
             await private_followup(interaction, error_view(problem, title="Can't use that ID"), public_defer=public)
             return
-        found = await self.bot.db.find_by_id(target.id, rows=True)
+        found = await self.bot.db.find_by_id(target.id, target.kind, rows=True)
         if found.empty:
             view = create_v2_view(
                 "Nothing stored", f"WordCounter has nothing stored about {target.label}.", color=NEUTRAL_COLOR
@@ -638,7 +650,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target is None:
             await private_followup(interaction, error_view(problem, title="Can't use that ID"))
             return
-        found = await self.bot.db.find_by_id(target.id)
+        found = await self.bot.db.find_by_id(target.id, target.kind)
         if found.left_to_delete:
             await private_followup(
                 interaction,
@@ -708,7 +720,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             )
             await interaction.followup.send(view=view, ephemeral=True)
             return
-        found = await self.bot.db.find_by_id(target.id)
+        found = await self.bot.db.find_by_id(target.id, target.kind)
         view = DataConfirmView(self.bot, interaction.user.id, target, found, ban=True, reason=reason)
         await interaction.followup.send(view=view, ephemeral=True)
         view.interaction = interaction

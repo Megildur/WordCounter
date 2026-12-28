@@ -123,7 +123,7 @@ async def gates():
 async def main():
     deletes = []
 
-    async def slow_delete(target_id):
+    async def slow_delete(target_id, kind):
         deletes.append(target_id)
         await asyncio.sleep(0.02)
         return stored_data.Deleted(removed={"server": 1}, cleared={})
@@ -133,7 +133,7 @@ async def main():
 
     fake_db = types.SimpleNamespace(
         delete_by_id=slow_delete,
-        forget_activity=lambda tid: None,
+        forget_activity=lambda tid, kind: None,
         add_to_blacklist=mock.AsyncMock(),
     )
     fake_bot = types.SimpleNamespace(db=fake_db, blacklisted=set(), get_cog=lambda name: None)
