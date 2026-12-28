@@ -281,6 +281,40 @@ async def two_at_once():
     check(not banned(conn, ALICE) and ALICE not in bot.blacklisted, "a ban read while it is lifted stays lifted")
 
 
+async def lifted_while_it_is_added():
+    """A ban lifted, or looked up, while another press is still adding it leaves memory saying what the list says."""
+    for name, held, first, second in (
+        ("lifted while it is added", "add_to_blacklist", "add", "remove"),
+        ("added while it is looked up", "blacklist_entry", "entry", "add"),
+    ):
+        db, conn = make_db()
+        bot = make_bot(db)
+        reached, go_on = asyncio.Event(), asyncio.Event()
+        real = getattr(db, held)
+
+        async def slow(*args, real=real, reached=reached, go_on=go_on):
+            answer = await real(*args)
+            reached.set()
+            await go_on.wait()
+            return answer
+
+        calls = {
+            "add": lambda bot=bot: blacklist.add(bot, ALICE, "user", None, ADMIN),
+            "remove": lambda bot=bot: blacklist.remove(bot, ALICE),
+            "entry": lambda bot=bot: blacklist.entry(bot, ALICE),
+        }
+        with patch.object(db, held, slow):
+            one = asyncio.create_task(calls[first]())
+            await asyncio.wait_for(reached.wait(), 5)
+            other = asyncio.create_task(calls[second]())
+            # Time enough for the second to finish, if nothing made it wait for the first.
+            await asyncio.wait({other}, timeout=0.2)
+            go_on.set()
+            await asyncio.wait_for(asyncio.gather(one, other), 5)
+        listed, blocked = banned(conn, ALICE), ALICE in bot.blacklisted
+        check(bool(listed) == blocked == (second == "add"), f"a ban {name}: listed {listed}, in force {blocked}")
+
+
 async def what_was_under_way():
     """Work that had already begun when its author or server was banned saves nothing about them, although it was let through when it started."""
     guild = server_of(G)
@@ -698,6 +732,7 @@ async def main() -> int:
         banning_again,
         a_deletion_that_breaks_off,
         two_at_once,
+        lifted_while_it_is_added,
         what_was_under_way,
     ):
         try:
