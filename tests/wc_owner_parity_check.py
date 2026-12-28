@@ -311,6 +311,16 @@ async def reloading_everything():
         shown = texts(press.sent[-1]["view"]) if press.sent else ""
         check(raised is None and "`setup`" in shown, f"an extension without a setup function is answered ({raised!r})")
 
+        # The name is typed by hand, so any module of the bot or of Python can be asked for: only an extension may run.
+        for name in ("os", "cogs.utils.mysql", "..\\main", "cogs.no_such_cog"):
+            press, asked = Interaction(), Extensions(["cogs.help"])
+            await OC.OwnerCog.ext.callback(OC.OwnerCog(asked), press, "load", name)
+            shown = texts(press.sent[-1]["view"]) if press.sent else ""
+            check(
+                not asked.done and "No extension is named" in shown,
+                f"/owner ext loads nothing for {name!r}, which is no extension ({asked.done}, {shown[:120]!r})",
+            )
+
 
 async def one_change_at_a_time():
     every_command = {

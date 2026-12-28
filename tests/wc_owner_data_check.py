@@ -6,10 +6,12 @@ Each case calls the command as Discord does and presses the button it was answer
 
 import asyncio
 import contextlib
+import importlib
 import inspect
 import io
 import json
 import os
+import pkgutil
 import sys
 import zipfile
 from types import SimpleNamespace
@@ -29,7 +31,8 @@ from cogs.analyze_chat import AnalyzeChat  # noqa: E402
 from cogs.server_banner import ServerBanner  # noqa: E402
 from cogs.stats_panel import StatsPanel  # noqa: E402
 from cogs.swear_jar import SwearJar  # noqa: E402
-from cogs.utils import components, stored_data as S  # noqa: E402
+import cogs.utils  # noqa: E402
+from cogs.utils import components, database as D, stored_data as S  # noqa: E402
 from cogs.voice import VoiceTime  # noqa: E402
 
 FAILS = []
@@ -733,8 +736,171 @@ async def breaking_off_partway():
     check(not deleted.broke_off and deleted.removed.get("server") == 2, "running it again finishes it")
 
 
+# The tables that are about nobody in particular, or that the owner's commands read by name (the bans).
+ABOUT_NOBODY = {"analytics_daily_global", "blacklist", "db_meta"}
+# The columns that hold an ID the search leaves alone: a channel's, a role's or a message's, and the bans' own two.
+OTHER_IDS = {
+    "channel_id",
+    "alert_channel_id",
+    "status_channel_id",
+    "role_id",
+    "clean_role_id",
+    "potty_role_id",
+    "message_id",
+    "status_message_id",
+    "before_id",
+    "target_id",
+    "added_by",
+}
+
+
+async def a_new_table_is_searched_too():
+    """The search goes by `user_id` and `guild_id` alone, so a table that names a person or a server under another name, or as text, would be left out of every export and deletion."""
+    _, conn = make_db()
+    columns = wc_sqlite_db.schema_columns(conn)
+    tables = {table for table, _, _ in columns}
+    searched = {table for table, column, kind in columns if column in ("user_id", "guild_id") and kind == "bigint"}
+    check(
+        tables - searched == ABOUT_NOBODY,
+        f"every table has a BIGINT `user_id` or `guild_id` ({len(tables)} tables, without: {sorted(tables - searched)})",
+    )
+    odd = {
+        f"{table}.{column}"
+        for table, column, kind in columns
+        if column.endswith(("_id", "_by"))
+        and column not in OTHER_IDS
+        and (column not in ("user_id", "guild_id") or kind != "bigint")
+    }
+    check(not odd, f"and no column holds an ID under a name the search doesn't know ({sorted(odd)})")
+    defined = {
+        D.CREATED_TABLE.match(statement.strip()).group(1)
+        for module in pkgutil.iter_modules(cogs.utils.__path__)
+        for name, value in vars(importlib.import_module(f"cogs.utils.{module.name}")).items()
+        if name.endswith("SCHEMA") and isinstance(value, tuple)
+        for statement in value
+    }
+    check(
+        defined == tables,
+        f"every table a schema defines is made at the start, and so searched here ({len(defined)}, differing: {sorted(defined ^ tables)})",
+    )
+
+
+def fill_every_table(conn, user_id, guild_id):
+    """One row in every table that is about someone or a server, for this user in this server. Returns the tables it wrote to."""
+    filled = set()
+    for table in {table for table, _, _ in wc_sqlite_db.schema_columns(conn)} - ABOUT_NOBODY:
+        row = {}
+        for _, column, kind, needed, default, key in conn.execute(f"PRAGMA table_info(`{table}`)").fetchall():
+            if column in ("user_id", "guild_id"):
+                row[column] = user_id if column == "user_id" else guild_id
+            elif (needed or key) and default is None:
+                # Different for each server, for the tables whose key is a message or a token.
+                row[column] = guild_id % 1000 if "INT" in kind.upper() else f"x{guild_id}"
+        names = ", ".join(f"`{name}`" for name in row)
+        conn.execute(f"INSERT INTO `{table}` ({names}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+        filled.add(table)
+    conn.commit()
+    return filled
+
+
+def about(conn, column, target_id):
+    """The tables with a row whose `column` is this ID."""
+    return {
+        table
+        for table, name, _ in wc_sqlite_db.schema_columns(conn)
+        if name == column
+        and conn.execute(f"SELECT 1 FROM `{table}` WHERE `{column}` = ?", (target_id,)).fetchone() is not None
+    }
+
+
+async def every_table_is_emptied():
+    """With a row in every table the bot has, a deletion leaves nothing of the user or the server but the kept lists, and everyone else's rows."""
+    kept = {kept.table for kept in S.KEPT_ROWS.values()}
+    reached = set()
+    for kind, column, target_id, may_stay in (("User", "user_id", ALICE, kept), ("Server", "guild_id", G, set())):
+        db, conn = make_db()
+        filled = fill_every_table(conn, ALICE, G) | fill_every_table(conn, BOB, G2)
+        theirs = about(conn, column, target_id)
+        reached |= theirs
+        others = about(conn, "user_id", BOB), about(conn, "guild_id", G2)
+        found = await db.find_by_id(target_id, kind.lower())
+        check(
+            {table.name for table in found.tables} == theirs,
+            f"a {kind.lower()} is found in all {len(theirs)} tables that name one",
+        )
+        await delete(make_bot(db, users={ALICE, BOB}, guilds={G, G2}), kind, target_id)
+        left = about(conn, column, target_id)
+        check(theirs and left <= may_stay, f"and deleted from all of them that aren't kept (left in {sorted(left)})")
+        check((about(conn, "user_id", BOB), about(conn, "guild_id", G2)) == others, "and nobody else lost a row")
+    check(filled == reached, f"between them they reach every table there is a row in ({len(filled)})")
+
+
+async def the_stats_panel_command():
+    """/owner stats_panel from the first post to the removal: what it answers each time, what the table then says and which messages are still in Discord."""
+    db, conn = make_db()
+    bot = make_bot(db)
+    there, posted = set(), []
+
+    class Place:
+        """A text channel that knows which of its messages are still there."""
+
+        def __init__(self, channel_id, **lacking):
+            self.id, self.mention = channel_id, f"<#{channel_id}>"
+            self.guild = SimpleNamespace(id=HOME, me=object())
+            self.permissions = discord.Permissions.all()
+            self.permissions.update(**lacking)
+
+        def permissions_for(self, member):
+            return self.permissions
+
+    first, second, closed = Place(CHANNEL), Place(CHANNEL + 1), Place(CHANNEL + 2, attach_files=False)
+    bot.get_channel = {place.id: place for place in (first, second, closed)}.get
+
+    async def send(channel, now, picture):
+        posted.append(900000000000000000 + len(posted))
+        there.add((channel.id, posted[-1]))
+        return SimpleNamespace(id=posted[-1])
+
+    async def take_down(channel, message_id):
+        there.discard((channel.id, message_id))
+
+    async def ask(channel=None, remove=False):
+        asked = Press()
+        await O.OwnerCog.stats_panel.callback(O.OwnerCog(bot), asked, channel, remove)
+        return asked
+
+    asked = await ask(first)
+    check(len(asked.shown) == 1 and "isn't loaded" in asked.text, "without its module the command says so")
+    cog = StatsPanel(bot)
+    bot.get_cog = {"StatsPanel": cog}.get
+    cog._draw, cog._send, cog._delete_message = AsyncMock(return_value=(None, None)), send, take_down
+    for what, options, says, place in (
+        ("nothing posted yet", {}, "No stats panel here", None),
+        ("nothing to remove", {"remove": True}, "Nothing to remove", None),
+        ("a channel it can't post in", {"channel": closed}, "Can't post there", None),
+        ("the first post", {"channel": first}, "Posted in", first),
+        ("where it is", {}, f"It's in <#{first.id}>", first),
+        ("a channel and remove at once", {"channel": second, "remove": True}, "not both", first),
+        ("a move", {"channel": second}, "Moved to", second),
+        ("the removal", {"remove": True}, "Stats panel removed", None),
+    ):
+        asked = await ask(**options)
+        saved = conn.execute("SELECT guild_id, channel_id, message_id FROM stats_panels").fetchall()
+        want = [(HOME, place.id, posted[-1])] if place else []
+        check(
+            says in asked.text and saved == want and there == {row[1:] for row in want},
+            f"{what}: {asked.text.splitlines()[-1][:70]!r}, saved {saved}, in Discord {sorted(there)}",
+        )
+    with patch.object(db, "stats_panel", AsyncMock(side_effect=OSError("gone"))):
+        asked = await ask()
+    check("The database didn't answer" in asked.text, f"with the database out of reach it says so ({asked.text!r})")
+
+
 async def main() -> int:
     for case in (
+        the_stats_panel_command,
+        a_new_table_is_searched_too,
+        every_table_is_emptied,
         only_the_right_kind,
         waiting_counts_go_by_kind,
         wrong_ids_are_named,

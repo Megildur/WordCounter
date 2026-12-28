@@ -365,7 +365,9 @@ async def kept_data_command(db):
     )
     check(inter.followup.send.call_args.kwargs["view"].is_finished(), "a reply with nothing to press")
 
-    shown = text_of(K.kept_data_view(entries, None))
+    inter = interaction(None, GONE)
+    await K.KeptData.kept_data.callback(cog, inter)
+    shown = text_of(inter.followup.send.call_args.kwargs["view"])
     check(
         "This server" not in shown
         and '**3 servers:** 2 "don\'t count this member" lists and 2 keywords that leave you out.' in shown,

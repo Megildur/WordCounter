@@ -15,10 +15,12 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import discord  # noqa: E402
+from discord.ext import commands  # noqa: E402
 from wc_owner_data_check import (  # noqa: E402
     ADMIN,
     ALICE,
     BOB,
+    BOT,
     CAROL,
     FAILS,
     G,
@@ -37,7 +39,7 @@ import Server_log  # noqa: E402
 from main import MyBot  # noqa: E402
 from cogs import stats_panel as P, swear_jar as J  # noqa: E402
 from cogs.analytics import Analytics  # noqa: E402
-from cogs.utils import blacklist, mysql  # noqa: E402
+from cogs.utils import blacklist, config, mysql  # noqa: E402
 
 BAN_WRITES = ("INSERT INTO blacklist", "DELETE FROM blacklist")
 
@@ -371,6 +373,156 @@ async def a_payload_that_makes_no_sense():
         check(found == kind, f"a proper interaction is still checked ({found} for {kind})")
 
 
+def member_of(guild, user_id):
+    return MagicMock(spec=discord.Member, id=user_id, guild=guild)
+
+
+def message_in(guild, user_id):
+    author = member_of(guild, user_id) if guild else MagicMock(spec=discord.User, id=user_id)
+    return MagicMock(spec=discord.Message, author=author, guild=guild)
+
+
+async def who_an_event_is_about():
+    """A banned person or server is found wherever an event names them, and a banned server wins over a banned person."""
+    fine, off = server_of(G2), server_of(G)
+    bot = SimpleNamespace(blacklisted={ALICE, G})
+    channel = MagicMock(spec=discord.TextChannel, id=BOB, guild=off)
+    for what, args, kind in (
+        ("a message of a banned person", (message_in(fine, ALICE),), "user"),
+        ("one in a DM", (message_in(None, ALICE),), "user"),
+        ("a message in a banned server", (message_in(off, BOB),), "server"),
+        ("a banned person in a banned server", (message_in(off, ALICE),), "server"),
+        ("a banned server itself", (off,), "server"),
+        ("a channel of a banned server", (channel,), "server"),
+        ("a banned member's voice change", (member_of(fine, ALICE), object(), object()), "user"),
+        ("a member of a banned server", (member_of(off, BOB),), "server"),
+        ("a banned person's raw reaction", (SimpleNamespace(guild_id=G2, user_id=ALICE),), "user"),
+        ("a raw deletion in a banned server", (SimpleNamespace(guild_id=G, user_id=None),), "server"),
+        ("a command used by a banned person", (SimpleNamespace(user=member_of(fine, ALICE), guild=fine),), "user"),
+        ("a reply that carries a banned person's message", (SimpleNamespace(message=message_in(fine, ALICE)),), "user"),
+        ("a second argument in a banned server", (message_in(fine, BOB), message_in(off, BOB)), "server"),
+        ("anyone else's message", (message_in(fine, BOB),), None),
+        ("an event with nothing in it", (), None),
+    ):
+        found = blacklist.blocked_by(bot, args)
+        check(found == kind, f"{what}: banned is {found}, want {kind}")
+    check(
+        blacklist.blocked_by(SimpleNamespace(blacklisted=set()), (message_in(off, ALICE),)) is None,
+        "with nobody banned everything goes on",
+    )
+
+
+async def who_still_hears_of_it():
+    """Of a banned person's events only the cogs that police a server hear; of a banned server's, none. Both go through the bot's own dispatch."""
+    heard = []
+
+    class Policing(commands.Cog):
+        acts_on_blacklisted = True
+
+        @commands.Cog.listener()
+        async def on_message(self, message):
+            heard.append(("policing", message.author.id))
+
+    class Counting(commands.Cog):
+        @commands.Cog.listener()
+        async def on_message(self, message):
+            heard.append(("counting", message.author.id))
+
+    bot = MyBot()
+    bot.loop = asyncio.get_running_loop()
+    # The bot's own handler runs the prefix commands, which nobody here has typed.
+    bot.on_message = AsyncMock()
+    await bot.add_cog(Policing())
+    await bot.add_cog(Counting())
+    bot.blacklisted.update({ALICE, G})
+    for guild_id, user_id, want, own in (
+        (G2, ALICE, ["policing"], 0),
+        (G, ALICE, [], 0),
+        (G, BOB, [], 0),
+        (G2, BOB, ["counting", "policing"], 1),
+    ):
+        heard.clear()
+        bot.on_message.reset_mock()
+        bot.dispatch("message", message_in(server_of(guild_id), user_id))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        found = sorted(name for name, _ in heard)
+        check(
+            found == want and bot.on_message.await_count == own,
+            f"user {user_id} in server {guild_id}: heard by {found}, want {want} (the bot's own handler {bot.on_message.await_count})",
+        )
+
+
+def press_by(user_id, guild_id=None, *, kind=2):
+    """A slash command (2), or its autocomplete (4), as the gateway sends it."""
+    person = {"id": str(user_id), "username": "someone", "discriminator": "0", "avatar": None}
+    where = {"user": person}
+    if guild_id is not None:
+        member = {"user": person, "roles": [], "joined_at": None, "permissions": "0", "flags": 0, "deaf": False}
+        where = {"member": member | {"mute": False}, "guild_id": str(guild_id)}
+    return {
+        "id": "4242",
+        "application_id": "1",
+        "type": kind,
+        "token": "t",
+        "version": 1,
+        "entitlements": [],
+        "authorizing_integration_owners": {},
+        "attachment_size_limit": 1,
+        "channel": {"id": "5", "type": 1, "recipients": []},
+        "data": {"id": "9", "name": "stats", "type": 1, "options": []},
+    } | where
+
+
+async def what_the_banned_are_told():
+    """Someone banned gets one private notice for a command and no choices for an autocomplete, and discord.py never sees either. Installing the gate twice changes nothing, and once it is out everyone gets through."""
+    client = discord.Client(intents=discord.Intents.none())
+    client.blacklisted = {ALICE, G}
+    # discord.py looks for the bot among the server's members, so it has to be logged in as someone.
+    client._connection.user = MagicMock(spec=discord.ClientUser, id=BOT)
+    went_on, notices, choices = [], [], []
+    parsers = client._connection.parsers
+    parsers["INTERACTION_CREATE"] = went_on.append
+
+    async def notice(self, *, view, ephemeral):
+        notices.append((" ".join(item.content for item in view.walk_children() if hasattr(item, "content")), ephemeral))
+
+    async def suggest(self, found):
+        choices.append(found)
+
+    blacklist.install(client)
+    blacklist.install(client)
+    with (
+        patch.object(discord.InteractionResponse, "send_message", notice),
+        patch.object(discord.InteractionResponse, "autocomplete", suggest),
+    ):
+        for what, payload, title in (
+            ("a banned person", press_by(ALICE, G2), "You can't use WordCounter"),
+            ("a banned person in a DM", press_by(ALICE), "You can't use WordCounter"),
+            ("someone in a banned server", press_by(BOB, G), "WordCounter is off in this server"),
+        ):
+            notices.clear()
+            parsers["INTERACTION_CREATE"](payload)
+            await blacklist._background.let_finish(5)
+            check(
+                len(notices) == 1 and title in notices[0][0] and notices[0][1] is True and not went_on,
+                f"{what} is told once, privately ({[text[:40] for text, _ in notices]})",
+            )
+            check(
+                all(word in notices[0][0] for word in (config.SUPPORT_URL, config.SUPPORT_EMAIL)),
+                "with where to ask about it",
+            )
+        notices.clear()
+        parsers["INTERACTION_CREATE"](press_by(ALICE, G2, kind=4))
+        await blacklist._background.let_finish(5)
+        check(choices == [[]] and not notices and not went_on, f"an autocomplete gets no choices ({choices})")
+        parsers["INTERACTION_CREATE"](press_by(BOB, G2))
+        check(len(went_on) == 1 and not notices, "anyone else's command goes on to discord.py")
+        blacklist.uninstall(client)
+        parsers["INTERACTION_CREATE"](press_by(ALICE, G2))
+        check(len(went_on) == 2, "and with the gate taken out, everyone's does")
+
+
 async def the_jars_daily_pass():
     """A row that is still there for someone banned gives them no role, and a banned server gets no pass at all."""
     given, taken, passed = [], [], []
@@ -454,6 +606,9 @@ async def main() -> int:
         leaving_a_banned_server,
         a_banned_server_left_quietly,
         a_payload_that_makes_no_sense,
+        who_an_event_is_about,
+        who_still_hears_of_it,
+        what_the_banned_are_told,
         the_jars_daily_pass,
         a_banned_servers_panel,
         a_start_that_is_repeated,
