@@ -1,4 +1,4 @@
-r"""Checks Errors.py against Botzilla's: the exception text and traceback go to an active administrator of an owner server or to the bot's owner (a slow or failing owner lookup is a no), the "Show traceback" button asks the same, and the tree's error handler leaves a command with its own error handler alone.
+r"""Checks Errors.py against Botzilla's: the exception text and traceback go to an active administrator of an owner server or to the bot's owner (a slow or failing owner lookup is a no), the "Show traceback" button asks the same and is greyed out when its time is up, and the tree's error handler leaves a command with its own error handler alone.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_errors_parity_check.py
@@ -86,6 +86,40 @@ async def details():
         )
 
 
+async def timing_out():
+    """The card on a command that has or hasn't answered yet, when nobody uses it until its time is up."""
+    for answered in (False, True):
+        sent, edited = [], []
+
+        async def show(*, view, ephemeral, wait=False, answered=answered, sent=sent, edited=edited):
+            async def edit(*, view):
+                edited.append("the card")
+
+            sent.append((view, ephemeral))
+            # discord.py returns the message of a follow-up only with `wait`.
+            return types.SimpleNamespace(edit=edit) if wait else None
+
+        async def edit_answer(*, view, edited=edited):
+            edited.append("the command's answer")
+
+        used = press(owner=True)
+        used.guild = used.channel = used.command = None
+        used.channel_id, used.data, used.type = 5, {"name": "x"}, Errors.discord.InteractionType.application_command
+        used.response = types.SimpleNamespace(is_done=lambda answered=answered: answered, send_message=show)
+        used.followup = types.SimpleNamespace(send=show)
+        used.edit_original_response = edit_answer
+        with mock.patch.object(Errors.log, "error"):
+            await Errors.handle_interaction_error(used, RuntimeError("boom"))
+        [(card, private)] = sent
+        await card.on_timeout()
+        [button] = [item for item in card.walk_children() if getattr(item, "label", None) == "Show traceback"]
+        when = "after the command answered" if answered else "as the command's answer"
+        check(
+            private and button.disabled and edited == ["the card" if answered else "the command's answer"],
+            f"an error card sent {when} greys out Show traceback, on the card itself ({button.disabled}, {edited})",
+        )
+
+
 async def local_handlers():
     handled = []
 
@@ -112,6 +146,7 @@ async def local_handlers():
 
 async def main():
     await details()
+    await timing_out()
     await local_handlers()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0

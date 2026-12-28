@@ -241,9 +241,11 @@ async def handle_interaction_error(
         # If the command already answered or deferred, the error goes out as a follow-up, privately even after a public defer.
         if interaction.response.is_done():
             await drop_thinking_message(interaction)
-            await interaction.followup.send(view=view, ephemeral=True)
+            # The card is a message of its own here, so the interaction's first answer isn't what to grey out when its time is up.
+            view.message = await interaction.followup.send(view=view, ephemeral=True, wait=True)
         else:
             await interaction.response.send_message(view=view, ephemeral=True)
+            view.interaction = interaction
     except DISCORD_REST_ERRORS as send_error:
         log.warning("Could not show the error to the user: %s", send_error)
 
