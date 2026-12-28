@@ -280,6 +280,91 @@ async def discord_out_of_reach():
         )
 
 
+def refusal(status, code=0):
+    kind = {403: discord.Forbidden, 404: discord.NotFound}.get(status, discord.HTTPException)
+    return kind(MagicMock(status=status), {"code": code, "message": "refused"})
+
+
+async def a_press_discord_never_took():
+    """When Discord doesn't take the answer to a press on Delete or Blacklist, the administrator sees that the press failed. So nothing is written, and the button still works."""
+    for failure in (refusal(404, 10062), refusal(503), TimeoutError(), ConnectionResetError()):
+        name = getattr(failure, "code", None) or type(failure).__name__
+        for command, action in (("delete_data", ()), ("blacklist", ("Add",))):
+            db, conn = make_db()
+            fill(conn)
+            bot = make_bot(db, users=(ALICE,))
+            before = snapshot(conn)
+            asked = Press()
+            await getattr(O.OwnerCog, command).callback(O.OwnerCog(bot), asked, *action, "User", str(ALICE))
+            panel = asked.shown[-1]
+            lost = Press()
+            lost.response.defer = AsyncMock(side_effect=failure)
+            escaped = None
+            try:
+                await panel._confirm(lost)
+            except Exception as error:
+                escaped = error
+            check(
+                escaped is None and snapshot(conn) == before and not bot.blacklisted,
+                f"/owner {command}: a press that ended in {name} changes nothing ({escaped!r})",
+            )
+            check(not panel.is_finished(), f"and the question stays open ({name})")
+            again = Press()
+            await panel._confirm(again)
+            left = conn.execute("SELECT COUNT(*) FROM server WHERE user_id = ?", (ALICE,)).fetchone()[0]
+            check(left == 0 and panel.is_finished(), f"so pressing it again does it ({left} rows left)")
+
+
+async def a_result_that_cant_be_shown():
+    """A deletion or a ban that is done stays done, and isn't called an error, when its result can't be shown any more."""
+    for failure in (refusal(404, 10015), refusal(503), TimeoutError()):
+        for command, action in (("delete_data", ()), ("blacklist", ("Add",))):
+            db, conn = make_db()
+            fill(conn)
+            bot = make_bot(db, users=(ALICE,))
+            asked = Press()
+            await getattr(O.OwnerCog, command).callback(O.OwnerCog(bot), asked, *action, "User", str(ALICE))
+            pressed = Press()
+            pressed.edit_original_response = AsyncMock(side_effect=failure)
+            escaped = None
+            try:
+                await asked.shown[-1]._confirm(pressed)
+            except Exception as error:
+                escaped = error
+            left = conn.execute("SELECT COUNT(*) FROM server WHERE user_id = ?", (ALICE,)).fetchone()[0]
+            check(
+                escaped is None and left == 0,
+                f"/owner {command}: {type(failure).__name__} on the result isn't an error ({escaped!r}, {left} left)",
+            )
+
+
+async def an_upload_discord_refuses():
+    """An export Discord won't let WordCounter attach is explained, privately also when it was to be public."""
+    for public in (False, True):
+        db, conn = make_db()
+        fill(conn)
+        asked = Press()
+        send, private = asked.followup.send, []
+
+        async def refuse_files(*, file=None, ephemeral=False, send=send, private=private, **kwargs):
+            if file is not None:
+                raise refusal(403, 50013)
+            private.append(ephemeral)
+            await send(**kwargs)
+
+        asked.followup.send = refuse_files
+        escaped = None
+        try:
+            bot = make_bot(db, users=(ALICE,))
+            await O.OwnerCog.export_data.callback(O.OwnerCog(bot), asked, "User", str(ALICE), public)
+        except Exception as error:
+            escaped = error
+        check(
+            escaped is None and "Attach Files" in asked.text and private == [True],
+            f"an export with public={public} that Discord refuses says what is missing ({escaped!r}, {private})",
+        )
+
+
 async def views_and_odd_names():
     """Only real tables with plain names are searched, whatever type the driver gives their names in."""
     db, conn = make_db()
@@ -655,6 +740,9 @@ async def main() -> int:
         wrong_ids_are_named,
         deleted_accounts,
         discord_out_of_reach,
+        a_press_discord_never_took,
+        a_result_that_cant_be_shown,
+        an_upload_discord_refuses,
         views_and_odd_names,
         rows_that_come_and_go,
         lists_that_change_meanwhile,

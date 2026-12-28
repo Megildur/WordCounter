@@ -739,7 +739,23 @@ class ConfirmPanel(AuthorOnlyView):
         try:
             await self.confirmed(interaction)
         finally:
-            self.stop()
+            if self._answered:
+                self.stop()
+
+    async def _took_press(self, interaction: discord.Interaction) -> bool:
+        """For a `confirmed` that writes something the person must hear about: defers, and returns whether Discord took it. When it didn't, they see that the press failed and couldn't be shown a result, so nothing may be written: the question is open again and its buttons go on working."""
+        try:
+            await acknowledge(interaction, "a press on a question")
+        except DISCORD_REST_ERRORS as error:
+            log.warning("Discord refused the answer to a press on %s: %r", type(self).__name__, error)
+        else:
+            if not interaction.extras.get("answered_too_late"):
+                return True
+        self._answered = False
+        await send_ephemeral(
+            interaction, error_view("Discord didn't accept that. Nothing was changed. Press the button again.")
+        )
+        return False
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
         if self._answered:

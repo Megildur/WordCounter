@@ -1,6 +1,6 @@
 """Checks that a dropped connection or a timeout from Discord's REST API is handled where a refusal is (C-WC-3).
 
-discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrapping it in HTTPException, so a catch of HTTPException alone lets those escape. These handle them as a refusal: the error reporter itself (no nested traceback on top of the one it reports), the replies that turn away a banned user, an expired menu or a press during start-up, the stats panel (which stops its pass, as for a 429), the join and leave notices, and the dashboard's member lookup (which answers the same "try again" 503). Every widened catch uses resilience.DISCORD_REST_ERRORS or NETWORK_ERRORS.
+discord.py raises a raw OSError, aiohttp error or timeout as it is, without wrapping it in HTTPException, so a catch of HTTPException alone lets those escape. These handle them as a refusal: the error reporter itself (no nested traceback on top of the one it reports), the replies that turn away a banned user, an expired menu or a press during start-up, the stats panel (which stops its pass, as for a 429), the join and leave notices, the dashboard's member lookup (which answers the same "try again" 503), and the /owner commands' look-ups and results (tests/wc_owner_data_check.py and tests/wc_owner_parity_check.py run those). Every widened catch uses resilience.DISCORD_REST_ERRORS or NETWORK_ERRORS.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rest_errors_check.py
@@ -186,6 +186,7 @@ async def join_notice():
 def widened():
     expected = {
         "Errors.py": 2,
+        "OwnerCommands.py": 5,
         "Server_log.py": 2,
         "cogs/utils/components.py": 2,
         "cogs/utils/blacklist.py": 1,

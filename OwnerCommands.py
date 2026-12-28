@@ -218,7 +218,8 @@ class DataConfirmView(ConfirmPanel):
 
     async def confirmed(self, interaction: discord.Interaction) -> None:
         # Defer first: the delete searches every table, which can take longer than the 3 seconds Discord gives for a reply.
-        await interaction.response.defer()
+        if not await self._took_press(interaction):
+            return
         if self.ban:
             # The ban goes in first, saved and in `bot.blacklisted`. From then on this ID's events are screened (`blacklist.screen`), so the live counter stops saving anything new for it. The delete never touches the blacklist table.
             try:
@@ -226,9 +227,7 @@ class DataConfirmView(ConfirmPanel):
             except Exception:
                 log.exception("Couldn't save a ban")
                 text = "The database didn't confirm the ban, so it may not have been saved. Nothing was deleted. Run `/owner blacklist` again in a moment."
-                await interaction.edit_original_response(
-                    view=create_v2_view("Not blacklisted", text, color=ERROR_COLOR)
-                )
+                await self._show(interaction, create_v2_view("Not blacklisted", text, color=ERROR_COLOR))
                 return
         deleted = stored_data.Deleted()
         try:
@@ -253,7 +252,14 @@ class DataConfirmView(ConfirmPanel):
         else:
             title = "Deletion not finished" if deleted.unfinished else "Data deleted"
             view = create_v2_view(title, f"For {self.target.label}: {deleted_text(deleted)}", color=color)
-        await interaction.edit_original_response(view=view)
+        await self._show(interaction, view)
+
+    async def _show(self, interaction: discord.Interaction, view: discord.ui.LayoutView) -> None:
+        """Shows how it ended. A press can only be answered for 15 minutes, which a big deletion can outlast, and what was done stands whether or not Discord shows it, so a refusal is logged and not raised."""
+        try:
+            await interaction.edit_original_response(view=view)
+        except DISCORD_REST_ERRORS:
+            log.warning("Couldn't show the result of a deletion or a ban", exc_info=True)
 
 
 def _cog_files() -> list[str]:
@@ -644,14 +650,12 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     ) -> None:
         if not await self._admin_only(interaction):
             return
-        # Only a public post needs the channel's Attach Files; a private reply carries its file either way.
+        missing = error_view(
+            "WordCounter needs **Attach Files** in this channel to post the export.", title="Missing permission"
+        )
+        # A public post always needs the channel's Attach Files. A private reply often carries its file without it, so that one is tried, and explained when Discord refuses it.
         if public and not interaction.app_permissions.attach_files:
-            await interaction.response.send_message(
-                view=error_view(
-                    "WordCounter needs **Attach Files** in this channel to post the export.", title="Missing permission"
-                ),
-                ephemeral=True,
-            )
+            await interaction.response.send_message(view=missing, ephemeral=True)
             return
         # Looking the ID up can ask Discord for the user, so defer first; after a public defer the problems still go out privately with `private_followup`.
         ephemeral = not public
@@ -698,12 +702,16 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             )
         )
         view.stop()
-        await interaction.followup.send(
-            view=view,
-            file=discord.File(io.BytesIO(data), filename=filename),
-            allowed_mentions=NO_PINGS,
-            ephemeral=ephemeral,
-        )
+        try:
+            await interaction.followup.send(
+                view=view,
+                file=discord.File(io.BytesIO(data), filename=filename),
+                allowed_mentions=NO_PINGS,
+                ephemeral=ephemeral,
+            )
+        except discord.Forbidden:
+            await private_followup(interaction, missing, public_defer=public)
+            return
         log.info("Exported the data of a %s: %s", target.what, summary)
 
     @app_commands.command(
