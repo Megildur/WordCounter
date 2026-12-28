@@ -748,8 +748,17 @@ class ConfirmPanel(AuthorOnlyView):
             await interaction.response.edit_message(
                 view=create_v2_view(self.cancelled, "Nothing was changed.", color=NEUTRAL_COLOR)
             )
+        except DISCORD_REST_ERRORS as error:
+            if getattr(error, "code", None) != ALREADY_ANSWERED:
+                # The question is still on the screen, so its buttons go on working.
+                self._answered = False
+                log.warning("Discord refused the Cancel of %s: %s", type(self).__name__, error)
+                await send_ephemeral(
+                    interaction, error_view("Discord didn't accept that. Nothing was changed. Press Cancel again.")
+                )
         finally:
-            self.stop()
+            if self._answered:
+                self.stop()
 
     async def on_timeout(self) -> None:
         if not self._answered:
