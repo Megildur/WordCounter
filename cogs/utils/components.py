@@ -37,6 +37,8 @@ MAX_CUSTOM_ID = 100
 STEADY_COUNT_ROOM = 3
 TRACKING_OFF_MESSAGE = "Tracking is off in this server. An admin can turn it on in `/settings`."
 SERVER_ONLY_MESSAGE = "This command only works in a server."
+# How long a panel or a form waits for someone, in seconds. Discord takes changes to a private message for only 15 minutes after the press that made it, so a panel has to grey its buttons out before that.
+PANEL_TIMEOUT = 840.0
 # Discord's code for an interaction that has an answer already.
 ALREADY_ANSWERED = 40060
 # How long a lookup waits for the server's rules before it answers without them. It hasn't been deferred yet, and Discord drops a command that isn't answered within 3 seconds.
@@ -615,6 +617,30 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
                 await send_ephemeral(interaction, error_view(reason))
                 return False
         return True
+
+
+class TimedModal(discord.ui.Modal):
+    """A form that is forgotten after a while. Discord doesn't say when someone closes one without sending it, and discord.py keeps a form with no timeout, with everything it holds on to, until the bot restarts. A title longer than Discord takes is cut."""
+
+    def __init__(self, title: str | None = None, *, timeout: float = PANEL_TIMEOUT) -> None:
+        super().__init__(title=(title or self.title)[:45], timeout=timeout)
+
+
+class ManagerModal(TimedModal):
+    """A form that changes a server's settings. It can stay open long after the button that opened it was pressed, so Manage Server is checked again when it is sent. Subclasses save in `handle_submit`, which runs after the form was answered, because the database can take longer than the 3 seconds Discord gives."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        reason = manager_check_error(interaction)
+        if reason:
+            await send_ephemeral(interaction, error_view(reason))
+        return reason is None
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await acknowledge(interaction, f"the form {self.title!r}")
+        await self.handle_submit(interaction)
+
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
+        raise NotImplementedError
 
 
 def tab_rows(tabs: dict[str, str], current: str, switch_to: Callable[[str], Callback]) -> list[discord.ui.ActionRow]:

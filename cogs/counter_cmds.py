@@ -19,6 +19,7 @@ from cogs.utils.components import (
     TRACKING_OFF_MESSAGE,
     WARNING_COLOR,
     Callback,
+    ManagerModal,
     activity_line,
     channel_name,
     create_v2_container,
@@ -72,7 +73,7 @@ SECTIONS = (
 )
 
 
-class AddKeywordModal(discord.ui.Modal, title="Add keywords"):
+class AddKeywordModal(ManagerModal, title="Add keywords"):
     keywords_input = discord.ui.TextInput(
         label="Keywords",
         placeholder="One keyword, or several separated by commas (hello, gg, nice)",
@@ -85,21 +86,7 @@ class AddKeywordModal(discord.ui.Modal, title="Add keywords"):
         super().__init__()
         self.menu_view = menu_view
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return False
-        return True
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        # A modal stays open for a while after the button that opened it was pressed, so Manage Server is checked again when it is sent.
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        # Defer first: a modal must be answered within 3 seconds too, and the database work below can take longer.
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value)
         if not keywords:
             await self.menu_view.refresh_and_edit(
@@ -118,7 +105,7 @@ class AddKeywordModal(discord.ui.Modal, title="Add keywords"):
         )
 
 
-class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
+class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
     keywords_input = discord.ui.TextInput(
         label="All tracked keywords, separated by commas",
         placeholder="Leave empty to remove every keyword",
@@ -133,19 +120,7 @@ class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
         # Cut to the input's 2000 character limit. Saving a list longer than that loses the keywords that were cut off, and a keyword cut in half is saved as a new one.
         self.keywords_input.default = ", ".join(current_keywords)[:2000]
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return False
-        return True
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value or "")
         await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
         await self.menu_view.refresh_and_edit(

@@ -991,7 +991,8 @@ async def manager_rechecks():
 
     modal = P.TextModal("T", "L", "", "", took_value)
     inter = member_inter()
-    await modal.on_submit(inter)
+    if await modal.interaction_check(inter):
+        await modal.on_submit(inter)
     check(
         not took and inter.response.send_message.called,
         "a settings text box refuses a member who lost Manage Server while it was open",

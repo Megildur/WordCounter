@@ -24,6 +24,7 @@ from cogs.utils.components import (
     SUCCESS_COLOR,
     WARNING_COLOR,
     Callback,
+    ManagerModal,
     can_attach,
     channel_name,
     create_v2_container,
@@ -187,8 +188,8 @@ def earning_footer(settings: dict[str, Any]) -> str:
     return f"A clean active day ({ACTIVE_DAY_MESSAGES}+ messages, no swears) pays back {safe_name(unit_label(settings))}. Streak bonuses at 7 and 30 days."
 
 
-class FormModal(discord.ui.Modal):
-    """A modal built from (label, default, placeholder, max length) tuples. On submit it hands the stripped answers to `handler` in order. Fields that allow more than 200 characters become paragraph boxes."""
+class FormModal(ManagerModal):
+    """A settings form built from (label, default, placeholder, max length) tuples. On submit it hands the stripped answers to `handler` in order. Fields that allow more than 200 characters become paragraph boxes."""
 
     def __init__(
         self,
@@ -196,7 +197,7 @@ class FormModal(discord.ui.Modal):
         fields: Sequence[tuple[str, str, str, int]],
         handler: Callable[[discord.Interaction, list[str]], Awaitable[None]],
     ) -> None:
-        super().__init__(title=title)
+        super().__init__(title)
         self.inputs: list[discord.ui.TextInput] = []
         for label, default, placeholder, max_length in fields:
             item = discord.ui.TextInput(
@@ -210,21 +211,7 @@ class FormModal(discord.ui.Modal):
             self.inputs.append(item)
         self.handler = handler
 
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return False
-        return True
-
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        # Every form here belongs to the settings menu, and a modal stays open for a while after the button that opened it, so Manage Server is checked again when it is sent.
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
-        # Defer first: a modal submit must be answered within 3 seconds, and the handler goes on to the database.
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         await self.handler(interaction, [item.value.strip() for item in self.inputs])
 
 

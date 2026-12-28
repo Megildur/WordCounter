@@ -15,10 +15,10 @@ from cogs.utils.components import (
     SUCCESS_COLOR,
     WARNING_COLOR,
     Callback,
+    ManagerModal,
     code_span,
     error_view,
     make_button,
-    manager_check_error,
     toggle_button,
 )
 from cogs.utils.rules import (
@@ -74,33 +74,22 @@ def on_off(value: bool) -> str:
     return "On" if value else "Off"
 
 
-async def _manager_ok(interaction: discord.Interaction) -> bool:
-    reason = manager_check_error(interaction)
-    if reason:
-        await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-        return False
-    return True
-
-
-class TextModal(discord.ui.Modal):
-    """A one-field modal that hands what was typed to `on_value(interaction, text)`. Manage Server is checked again when it is sent, since a modal can stay open a while."""
+class TextModal(ManagerModal):
+    """A one-field modal that hands what was typed to `on_value(interaction, text)`."""
 
     def __init__(self, title: str, label: str, default: str, placeholder: str, on_value, max_length: int = 100) -> None:
-        super().__init__(title=title)
+        super().__init__(title)
         self.on_value = on_value
         self.field = discord.ui.TextInput(
             label=label, default=default, placeholder=placeholder, required=False, max_length=max_length
         )
         self.add_item(self.field)
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await _manager_ok(interaction):
-            return
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         await self.on_value(interaction, self.field.value or "")
 
 
-class AlertModal(discord.ui.Modal, title="Alert details"):
+class AlertModal(ManagerModal, title="Alert details"):
     def __init__(self, menu: RulesPages, rule: KeywordRule) -> None:
         super().__init__()
         self.menu, self.rule = menu, rule
@@ -116,10 +105,7 @@ class AlertModal(discord.ui.Modal, title="Alert details"):
         for item in (self.step, self.cooldown, self.reaction):
             self.add_item(item)
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        if not await _manager_ok(interaction):
-            return
-        await interaction.response.defer()
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         try:
             changes = {
                 "alert_step": int(self.step.value.replace(",", "").strip()),

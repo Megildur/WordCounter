@@ -320,24 +320,19 @@ async def handlers(db):
     await find(menu, discord.ui.Button, "Milestone, cooldown").callback(opener)
     modal = opener.response.send_modal.await_args.args[0]
     modal.step._value, modal.cooldown._value, modal.reaction._value = "1,000", "30", "🎉"
-    original = P._manager_ok
-    P._manager_ok = AsyncMock(return_value=True)
-    try:
-        await modal.on_submit(interaction())
-        gg = (await rules()).keyword("gg")
-        check(
-            (gg.alert_mode, gg.alert_channel_id, gg.alert_step, gg.alert_cooldown, gg.alert_reaction)
-            == ("milestone", 9, 1000, 30, "🎉"),
-            "alert mode, channel, step, cooldown and reaction save",
-        )
-        modal.step._value = "lots"
-        await modal.on_submit(interaction())
-        check(
-            "whole numbers" in menu.status_banner[0] and (await rules()).keyword("gg").alert_step == 1000,
-            "a bad milestone is refused",
-        )
-    finally:
-        P._manager_ok = original
+    await modal.on_submit(interaction())
+    gg = (await rules()).keyword("gg")
+    check(
+        (gg.alert_mode, gg.alert_channel_id, gg.alert_step, gg.alert_cooldown, gg.alert_reaction)
+        == ("milestone", 9, 1000, 30, "🎉"),
+        "alert mode, channel, step, cooldown and reaction save",
+    )
+    modal.step._value = "lots"
+    await modal.on_submit(interaction())
+    check(
+        "whole numbers" in menu.status_banner[0] and (await rules()).keyword("gg").alert_step == 1000,
+        "a bad milestone is refused",
+    )
 
     await db.remove_keywords(GUILD_ID, ["gg"])
     await menu.refresh_and_edit(interaction())

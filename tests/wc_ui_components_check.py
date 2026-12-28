@@ -6,10 +6,12 @@ Run from the WordCounter repo root:
     python tests/wc_ui_components_check.py
 """
 
+import ast
 import asyncio
 import os
 import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -18,12 +20,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import discord  # noqa: E402
-from live_message import Message, controls, http_error, words  # noqa: E402
+from live_message import Message, Press, controls, http_error, words  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
-from cogs.counter_cmds import SettingsMenuView  # noqa: E402
-from cogs.swear_jar import JarSettingsView  # noqa: E402
-from cogs.utils import components, lookup  # noqa: E402
+from cogs import server_banner  # noqa: E402
+from cogs.counter_cmds import AddKeywordModal, BulkEditKeywordsModal, SettingsMenuView  # noqa: E402
+from cogs.swear_jar import FormModal, JarSettingsView  # noqa: E402
+from cogs.utils import components, lookup, settings_pages  # noqa: E402
+from cogs.utils.rules import KeywordRule  # noqa: E402
+from cogs.utils.server_banner import BannerSettings  # noqa: E402
 from cogs.utils.components import (  # noqa: E402
     TEXT_BUDGET,
     AuthorOnlyView,
@@ -39,6 +44,7 @@ from cogs.utils.settings_pages import KEYWORD_PAGES  # noqa: E402
 from paginator import ButtonPaginator  # noqa: E402
 
 FAILS = []
+ROOT = Path(__file__).resolve().parent.parent
 GUILD_ID = 999
 OWNER_ID = 42
 
@@ -506,6 +512,75 @@ async def public_or_private(state):
     check(waited < 2, f"or holds it past the 3 seconds Discord gives ({waited:.1f} s)")
 
 
+def banner_panel(saved, guild):
+    async def save_banner_settings(guild_id, settings):
+        saved.append(settings.title)
+        return settings
+
+    db = SimpleNamespace(save_banner_settings=save_banner_settings)
+    cog = SimpleNamespace(bot=SimpleNamespace(db=db), refresh_soon=lambda guild_id: None)
+    guild.features = ["BANNER"]
+    return server_banner.BannerPanel(cog, guild, OWNER_ID, BannerSettings(enabled=True, title="Before"), None)
+
+
+async def forms(state):
+    async def handed(*args):
+        taken.append(args)
+
+    db, _ = make_db()
+    menu, taken, saved = await settings_menu(db), [], []
+    panel = banner_panel(saved, menu.guild)
+    long_title = "The title of a form that goes on past what Discord takes"
+    every = [
+        AddKeywordModal(menu),
+        BulkEditKeywordsModal(menu, ["gg"]),
+        FormModal(long_title, [("Goal", "", "", 10)], handed),
+        settings_pages.TextModal(long_title, "Name", "", "", handed),
+        settings_pages.AlertModal(menu, KeywordRule("gg")),
+        server_banner.TitleModal(panel),
+    ]
+    waiting = state._view_store._modals
+    plain = SimpleNamespace(id=OWNER_ID, guild=menu.guild, guild_permissions=discord.Permissions.none())
+    message = Message(state, panel, message_id=701)
+    for form in every:
+        name = type(form).__name__
+        check(form.timeout is not None and len(form.title) <= 45, f"{name} has an end and a title Discord takes")
+        state.store_view(form)
+        press = Press(message, {}, plain)
+        press.type = discord.InteractionType.modal_submit
+        state._view_store.dispatch_modal(form.custom_id, press, [], {})
+        await press.done()
+        check("Manage Server" in " ".join(press.told), f"{name} is refused from someone who lost Manage Server")
+        state.store_view(form)
+        form._dispatch_timeout()
+        check(form.custom_id not in waiting, f"{name} is forgotten when nobody sends it")
+    check(not taken and not saved, "and a refused form changes nothing")
+
+    # The same check holds for a form written later.
+    for path in [*ROOT.glob("*.py"), *ROOT.glob("cogs/**/*.py")]:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ClassDef) and any(ast.unparse(base).endswith("ui.Modal") for base in node.bases):
+                check(node.name == "TimedModal", f"{path.name}: {node.name} is built on the shared form")
+
+    menu_form = settings_pages.TextModal("Name", "Name", "", "", handed)
+    sent = Answer(defer=http_error(400, 40060, "Interaction has already been acknowledged."))
+    await outcome(menu_form.on_submit(sent))
+    check(len(taken) == 1, "a form whose answer arrived unheard is still taken")
+
+    panel = banner_panel(saved, menu.guild)
+    owner = SimpleNamespace(id=OWNER_ID, guild=menu.guild, guild_permissions=discord.Permissions.all())
+    message = Message(state, panel, user=owner, message_id=702)
+    opened = message.press("Title")
+    await opened.done()
+    opened.response.modal.text._value = "After"
+    panel.stop()
+    late = message.submit(opened)
+    await late.done()
+    check(saved == ["After"], f"a banner title sent after the panel ended is saved ({saved})")
+    check(late.told and "Title saved." in late.told[0], "and the person is told so privately")
+    check(not message.edits, "without putting buttons back that nobody listens to")
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -516,6 +591,7 @@ async def main():
         private_answers,
         late_and_double_answers,
         public_or_private,
+        forms,
         long_names,
         handed_over,
         every_page,

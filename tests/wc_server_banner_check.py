@@ -382,7 +382,8 @@ async def title_modal_checks():
         interaction.response.is_done = mock.Mock(return_value=False)
         interaction.edit_original_response = mock.AsyncMock()
         interaction.created_at = discord.utils.utcnow()
-        await modal.on_submit(interaction)
+        if await modal.interaction_check(interaction):
+            await modal.on_submit(interaction)
         told = interaction.response.send_message.await_args
         answers[label] = (
             db.save_banner_settings.await_count,

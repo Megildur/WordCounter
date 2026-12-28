@@ -19,11 +19,14 @@ from cogs.utils import background, cards, lookup, people, resilience
 from cogs.utils.components import (
     BRAND_COLOR,
     AuthorOnlyView,
+    ManagerModal,
     acknowledge,
+    create_v2_view,
     error_view,
     make_button,
     manager_check_error,
     safe_name,
+    send_ephemeral,
 )
 from cogs.utils.mysql import LostCommit
 from cogs.utils.resilience import NETWORK_ERRORS
@@ -267,7 +270,7 @@ class ServerBanner(commands.Cog):
         panel.message = await interaction.followup.send(view=panel, ephemeral=True, wait=True)
 
 
-class TitleModal(discord.ui.Modal, title="Banner title"):
+class TitleModal(ManagerModal, title="Banner title"):
     text = discord.ui.TextInput(
         label="Title (empty for the default)",
         required=False,
@@ -280,12 +283,7 @@ class TitleModal(discord.ui.Modal, title="Banner title"):
         self.panel = panel
         self.text.default = panel.settings.title
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        # The panel checks Manage Server when its button is pressed, and a modal can stay open long after that, so it is checked again when it is sent.
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
+    async def handle_submit(self, interaction: discord.Interaction) -> None:
         await self.panel.save(interaction, replace(self.panel.settings, title=self.text.value or ""), "Title saved.")
 
 
@@ -384,6 +382,10 @@ class BannerPanel(AuthorOnlyView):
         except Exception as error:
             log.warning("Couldn't save banner settings: %s", error)
             self.banner = "That couldn't be saved. Try again in a moment."
+        if self.is_finished():
+            # A form sent after the panel ended. Drawing the panel again would put buttons up that nobody listens to.
+            await send_ephemeral(interaction, create_v2_view("Server banner", self.banner))
+            return
         self.build()
         await interaction.edit_original_response(view=self)
 
