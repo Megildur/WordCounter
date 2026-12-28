@@ -375,6 +375,9 @@ async def callback(request: web.Request) -> web.Response:
         return await _refuse_banned(user_id)
     if servers is not None:
         bot.db.remember_web_servers(user_id, servers)
+    else:
+        # A list from an earlier login may be out of date, and without one the dashboard offers to load it again.
+        bot.db.forget_web_servers(user_id)
 
     response = redirect(auth.after_login(next_url))
     response.set_cookie(

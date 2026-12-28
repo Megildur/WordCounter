@@ -699,8 +699,9 @@ class WordCounterDatabase(
         self._activity_logged = float("-inf")
         # Keeps a few connections open while the bot is quiet (keep_warm.py).
         self._keeper: asyncio.Task | None = None
-        # Website sessions found alive or missing a moment ago (see web_sessions.py).
+        # Website sessions found alive or missing a moment ago, and the look-ups under way (see web_sessions.py).
         self._web_kept: OrderedDict[str, tuple[float, int | None]] = OrderedDict()
+        self._web_looking: dict[str, asyncio.Task[int | None]] = {}
         self._web_epoch = 0
         self._web_pruned = float("-inf")
         self._web_servers: dict[int, tuple[float, list[dict[str, Any]], asyncio.TimerHandle | None]] = {}

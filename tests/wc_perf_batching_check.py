@@ -596,10 +596,201 @@ async def test_login_sessions() -> None:
         )
 
 
+class HeldBlock:
+    """Holds the first database block opened while it is in place, after the database has answered it and its connection went back, until `go` is set, as a slow way back from the server would."""
+
+    def __init__(self, db):
+        self.db, self.block = db, db.db_session
+        self.answered, self.go = asyncio.Event(), asyncio.Event()
+        self.holder = None
+
+    def __enter__(self):
+        self.db.db_session = self
+        return self
+
+    def __exit__(self, *_):
+        self.go.set()
+        self.db.db_session = self.block
+
+    async def __aenter__(self):
+        self.holder = self.holder or asyncio.current_task()
+        return await self.block.__aenter__()
+
+    async def __aexit__(self, *error):
+        done = await self.block.__aexit__(*error)
+        if self.holder is asyncio.current_task():
+            self.answered.set()
+            await self.go.wait()
+        return done
+
+
+class Unreachable:
+    """A database that gives no connection."""
+
+    async def __aenter__(self):
+        raise OperationalError(2003, "Can't connect to MySQL server")
+
+    async def __aexit__(self, *error):
+        return False
+
+
+async def test_kept_sessions() -> None:
+    """What memory holds between look-ups of a login session, for how long, and what makes it forget."""
+    steady = types.SimpleNamespace(now=100.0)
+    steady.monotonic = lambda: steady.now
+    steady.time = lambda: 5000.0 + steady.now
+    with mock.patch.object(W, "time", steady):
+        await kept_on(steady)
+
+
+async def kept_on(steady) -> None:
+    db, conn = make_sqlite_db()
+    sent = []
+    conn.set_trace_callback(sent.append)
+
+    async def asked(work):
+        """(what `work` returned, how many session look-ups it sent)"""
+        start = len(sent)
+        result = await work
+        return result, sum(sql.startswith("SELECT user_id FROM web_sessions") for sql in sent[start:])
+
+    def row_gone(token):
+        """The row goes without the bot being told."""
+        conn.execute("DELETE FROM web_sessions WHERE token_hash = ?", (token,))
+        conn.commit()
+
+    await db.create_web_session("s1", 7, 3600)
+    found, reads = await asked(asyncio.gather(*(db.web_session_user("s1") for _ in range(3))))
+    check(found == [7, 7, 7] and reads == 0, f"a session just made is known without asking the database ({reads})")
+    steady.now += 31
+    found, reads = await asked(db.web_session_user("s1"))
+    again, more = await asked(db.web_session_user("s1"))
+    check(
+        (found, reads, again, more) == (7, 1, 7, 0),
+        f"after 30 seconds it is looked up once more, then kept again ({reads} and {more} look-ups)",
+    )
+    row_gone("s1")
+    steady.now += 29
+    late = await db.web_session_user("s1")
+    steady.now += 2
+    check(
+        late == 7 and await db.web_session_user("s1") is None,
+        "a row that went without the bot being told lets someone in for 30 seconds at most",
+    )
+
+    found, reads = await asked(db.web_session_user("s2"))
+    steady.now += 299
+    again, more = await asked(db.web_session_user("s2"))
+    steady.now += 2
+    _, last = await asked(db.web_session_user("s2"))
+    check(
+        found is None and again is None and (reads, more, last) == (1, 0, 1),
+        f"a session that doesn't exist is asked about once in five minutes ({reads}, {more}, {last})",
+    )
+
+    # Several requests of one page at the same moment
+    await db.create_web_session("s3", 8, 3600)
+    steady.now += 31
+    with HeldBlock(db) as held:
+
+        async def page():
+            return await asyncio.gather(*(db.web_session_user("s3") for _ in range(5)))
+
+        together = asyncio.create_task(asked(page()))
+        await asyncio.wait_for(held.answered.wait(), 5)
+        held.go.set()
+        found, reads = await asyncio.wait_for(together, 5)
+    check(found == [8] * 5 and reads == 1, f"five requests at once share one look-up ({reads} sent)")
+    steady.now += 31
+    with HeldBlock(db) as held:
+        first, second = (asyncio.create_task(db.web_session_user("s3")) for _ in range(2))
+        await asyncio.wait_for(held.answered.wait(), 5)
+        first.cancel()
+        held.go.set()
+        check(
+            await asyncio.wait_for(second, 5) == 8, "a visitor who leaves doesn't end the look-up another one waits for"
+        )
+
+    # Everything that ends a session is felt at once.
+    await db.revoke_web_session("s3")
+    check(await db.web_session_user("s3") is None, "a revoked session isn't remembered as alive")
+    for ends, what in (
+        (lambda: db.revoke_web_session("s4"), "a revoke"),
+        (lambda: db.revoke_web_sessions(9), "a sign out everywhere"),
+    ):
+        await db.create_web_session("s4", 9, 3600)
+        steady.now += 31
+        with HeldBlock(db) as held:
+            under_way = asyncio.create_task(db.web_session_user("s4"))
+            await asyncio.wait_for(held.answered.wait(), 5)
+            await ends()
+            held.go.set()
+            await asyncio.wait_for(under_way, 5)
+        check(await db.web_session_user("s4") is None, f"a look-up {what} overtakes isn't kept")
+        steady.now += 301
+
+    for token, owner in (("s5", 10), ("s6", 11)):
+        await db.create_web_session(token, owner, 3600)
+        row_gone(token)
+    db.forget_web_sessions(10)
+    check(
+        await db.web_session_user("s5") is None and await db.web_session_user("s6") == 11,
+        "forgetting one person drops their sessions from memory and nobody else's",
+    )
+    db.forget_web_sessions()
+    check(await db.web_session_user("s6") is None, "forgetting everyone drops them all")
+
+    # A login ends other sessions too: the one it replaces, and the oldest beyond the limit.
+    await db.create_web_session("s20", 12, 3600)
+    await db.create_web_session("s21", 13, 3600, replace_hash="s20")
+    check(await db.web_session_user("s20") is None, "a replaced session isn't remembered as alive")
+    for number in range(W.SESSIONS_PER_USER + 1):
+        steady.now += 1
+        await db.create_web_session(f"t{number}", 14, 3600)
+    check(
+        [await db.web_session_user(f"t{number}") for number in (0, 1, W.SESSIONS_PER_USER)] == [None, 14, 14],
+        "nor is one that the limit on sessions dropped",
+    )
+
+    # Someone else's login changes nothing for a look-up under way, and nobody's login drops a server list.
+    await db.create_web_session("s7", 15, 3600)
+    db.remember_web_servers(15, [{"id": 1}])
+    steady.now += 31
+    with HeldBlock(db) as held:
+        under_way = asyncio.create_task(db.web_session_user("s7"))
+        await asyncio.wait_for(held.answered.wait(), 5)
+        await db.create_web_session("s22", 16, 3600)
+        held.go.set()
+        await asyncio.wait_for(under_way, 5)
+    _, reads = await asked(db.web_session_user("s7"))
+    check(reads == 0, f"someone else's login doesn't make the bot ask again ({reads})")
+    await db.create_web_session("s8", 15, 3600)
+    check(db.web_servers(15) == [{"id": 1}], "a login leaves the server list for the sign-in page to replace")
+    db.forget_web_servers()
+
+    # A database that can't be reached
+    block, db.db_session = db.db_session, Unreachable()
+    steady.now += 29
+    during = await db.web_session_user("s8")
+    steady.now += 2
+    failures = await asyncio.gather(*(db.web_session_user("s8") for _ in range(3)), return_exceptions=True)
+    db.db_session = block
+    check(
+        during == 15 and all(isinstance(error, OperationalError) for error in failures),
+        f"in an outage a session is trusted until its 30 seconds are over, then every look-up raises ({failures})",
+    )
+    check(await db.web_session_user("s8") == 15, "and a failed look-up isn't remembered")
+
+    await db.create_web_session("s9", 17, 10)
+    steady.now += 11
+    check(await db.web_session_user("s9") is None, "a session that ends within the 30 seconds isn't let in afterwards")
+
+
 async def main() -> int:
     await test_jar_record_fine_and_member_and_bundle()
     await test_database_batching()
     await test_login_sessions()
+    await test_kept_sessions()
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")
         return 1

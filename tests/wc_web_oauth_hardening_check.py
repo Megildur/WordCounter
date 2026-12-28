@@ -812,6 +812,20 @@ async def main() -> None:
                 "signing in again replaces the session and keeps the server list",
             )
 
+            # A login whose server list Discord didn't send drops the list from an earlier one, so the page offers to load it again.
+            db.forget_web_servers.reset_mock()
+            with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), None))):
+                r = await client.get(
+                    f"/callback?code=abc&state={st_val}",
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
+            check(
+                r.headers["Location"] == "/dashboard?msg=login_success"
+                and db.forget_web_servers.call_args_list == [mock.call(42)],
+                f"a login without a server list drops the old one ({db.forget_web_servers.call_args_list})",
+            )
+
             # A notice in the address the login was asked for isn't the one shown after it.
             told_cookie, told_state = auth.new_state("/?msg=login_banned")
             with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), []))):
