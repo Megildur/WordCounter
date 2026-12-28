@@ -616,24 +616,27 @@ class StoredDataQueries:
             return [BlacklistEntry(*row) for row in await cursor.fetchall()]
 
     async def add_to_blacklist(self, target_id: int, kind: str, reason: str | None, added_by: int) -> None:
-        # Banning an id that is already banned only changes the reason. Who added it and when stay as they were.
-        await self._write(
-            [
-                (
-                    """INSERT INTO blacklist (target_id, kind, reason, added_by, added_at) VALUES (?, ?, ?, ?, ?)
+        """Saves a ban and ends a banned user's website logins with it, so they are gone even when deleting the rest of their data fails. Banning an id that is already banned only changes the reason: who added it and when stay as they were. `blacklist.add` calls this and puts the ban in force."""
+        statements = [
+            (
+                """INSERT INTO blacklist (target_id, kind, reason, added_by, added_at) VALUES (?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE reason = VALUES(reason)""",
-                    [(target_id, kind, reason, added_by, time.time())],
-                )
-            ]
-        )
-        # Drop cached website sessions or server lists right away instead of waiting for ALIVE_SECONDS to pass.
+                [(target_id, kind, reason, added_by, time.time())],
+            )
+        ]
         if kind == "user":
-            self.forget_web_sessions(target_id)
-        else:
-            self.drop_web_server(target_id)
+            statements.append(("DELETE FROM web_sessions WHERE user_id = ?", [(target_id,)]))
+        try:
+            await self._write(statements)
+        finally:
+            # What is kept in memory goes at once instead of when ALIVE_SECONDS pass, and also when the write raises, because the ban can be saved without its answer arriving.
+            if kind == "user":
+                self.forget_web_sessions(target_id)
+            else:
+                self.drop_web_server(target_id)
 
     async def remove_from_blacklist(self, target_id: int) -> bool:
-        """Lifts a ban. Returns True if the id was on the list."""
+        """Lifts a ban. Returns True if the id was on the list. `blacklist.remove` calls this and lets them back in."""
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute("DELETE FROM blacklist WHERE target_id = ?", (target_id,))

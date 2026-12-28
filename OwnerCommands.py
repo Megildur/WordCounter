@@ -112,11 +112,13 @@ def found_lines(found: stored_data.Found) -> str:
 def deleted_text(deleted: stored_data.Deleted) -> str:
     rows, cleared = sum(deleted.removed.values()), sum(deleted.cleared.values())
     if not rows and not cleared:
-        text = "There were no rows left to delete."
+        text = "No row is known to be deleted." if deleted.broke_off else "There were no rows left to delete."
     else:
         text = f"Deleted {plural(rows, 'row')} from {plural(len(deleted.removed), 'table')}." if rows else ""
         if cleared:
             text += f"{' ' if text else ''}Took the ID out of the lists in {plural(cleared, 'row')} that belong to a server, which stay."
+    if deleted.broke_off:
+        text += "\n**Not finished:** An error stopped it partway, so some of their data may still be stored. Run `/owner delete_data` to delete the rest."
     if deleted.kept:
         text += f"\nKept under {KEPT_SECTION}: {stored_data.kept_text(deleted.kept)}, so the servers that chose not to count them still don't. Their counts and stats in those servers were deleted with the rest."
     if left := sum(deleted.changing.values()):
@@ -214,9 +216,21 @@ class DataConfirmView(ConfirmPanel):
         await interaction.response.defer()
         if self.ban:
             # The ban goes in first, saved and in `bot.blacklisted`. From then on this ID's events are screened (`blacklist.screen`), so the live counter stops saving anything new for it. The delete never touches the blacklist table.
-            await self.bot.db.add_to_blacklist(self.target.id, self.target.kind, self.reason, interaction.user.id)
-            self.bot.blacklisted.add(self.target.id)
-        deleted = await stored_data.delete(self.bot, self.target.id, self.target.kind)
+            try:
+                await blacklist.add(self.bot, self.target.id, self.target.kind, self.reason, interaction.user.id)
+            except Exception:
+                log.exception("Couldn't save a ban")
+                text = "The database didn't confirm the ban, so it may not have been saved. Nothing was deleted. Run `/owner blacklist` again in a moment."
+                await interaction.edit_original_response(
+                    view=create_v2_view("Not blacklisted", text, color=ERROR_COLOR)
+                )
+                return
+        deleted = stored_data.Deleted()
+        try:
+            await stored_data.delete(self.bot, self.target.id, self.target.kind, deleted)
+        except Exception:
+            # The administrator is shown what was done before it broke off, because that part is gone and a ban made above stands.
+            log.exception("Deleting the data of a %s broke off", self.target.what)
         # No ID in the log: a deletion that left the ID in a log file for 90 days would not be a deletion, and the Privacy Policy lists what the log can hold.
         log.info(
             "%s a %s: deleted %s, took the ID out of %s",
@@ -641,7 +655,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
                 ),
             )
             return
-        view = kept_view(target, found.kept(), await self.bot.db.blacklist_entry(target.id))
+        view = kept_view(target, found.kept(), await blacklist.entry(self.bot, target.id))
         await interaction.followup.send(view=view, allowed_mentions=NO_PINGS)
 
     @app_commands.command(
@@ -691,17 +705,18 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if problem:
             await interaction.followup.send(view=error_view(problem, title="Can't blacklist that"), ephemeral=True)
             return
-        entry = await self.bot.db.blacklist_entry(target.id)
+        entry = await blacklist.entry(self.bot, target.id)
+        found = await self.bot.db.find_by_id(target.id, target.kind)
         if entry is not None:
-            who = f"{target.label[0].upper()}{target.label[1:]}"
-            view = create_v2_view(
-                "Already blacklisted",
-                f"{who} has been blacklisted since <t:{int(entry.added_at)}:D>.",
-                color=NEUTRAL_COLOR,
+            text = (
+                f"{target.label[0].upper()}{target.label[1:]} has been blacklisted since <t:{int(entry.added_at)}:D>."
             )
+            if found.left_to_delete:
+                # The deletion that goes with a ban can break off after the ban was saved.
+                text += "\nWordCounter still stores data about them that a deletion removes. Use `/owner delete_data` to delete it."
+            view = create_v2_view("Already blacklisted", text, color=NEUTRAL_COLOR)
             await interaction.followup.send(view=view, ephemeral=True)
             return
-        found = await self.bot.db.find_by_id(target.id, target.kind)
         view = DataConfirmView(self.bot, interaction.user.id, target, found, ban=True, reason=reason)
         await interaction.followup.send(view=view, ephemeral=True)
         view.interaction = interaction
@@ -721,21 +736,23 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             return
         # The look-up and the write wait for the database (the delete also waits for any count being written), which can take longer than the 3 seconds Discord gives for a reply, so defer first.
         await interaction.response.defer(ephemeral=True)
-        entry = await self.bot.db.blacklist_entry(target_id)
-        if entry is None:
+        in_force = target_id in blacklist.ids(self.bot)
+        entry = await blacklist.entry(self.bot, target_id)
+        if entry is None and not in_force:
             await interaction.followup.send(
                 view=create_v2_view("Not blacklisted", f"`{target_id}` isn't on the blacklist.", color=NEUTRAL_COLOR),
                 ephemeral=True,
             )
             return
-        await self.bot.db.remove_from_blacklist(target_id)
-        # `bot.blacklisted` is what screens events while the bot runs, so it changes together with the table.
-        self.bot.blacklisted.discard(target_id)
+        if entry is not None:
+            await blacklist.remove(self.bot, target_id)
+        # A ban that was in force without a saved one was deleted by an earlier try that lost its answer, and reading the list lifted it.
+        kind = entry.kind if entry is not None else "ID"
         # The ban record is deleted when a ban is lifted, so its ID isn't kept in the log either.
-        log.info("Lifted the blacklist on a %s", entry.kind)
+        log.info("Lifted the blacklist on a %s", kind)
         view = create_v2_view(
             "Ban lifted",
-            f"The {entry.kind} `{target_id}` can use WordCounter again. The data deleted with the ban doesn't come back.",
+            f"The {kind} `{target_id}` can use WordCounter again. The data deleted with the ban doesn't come back.",
             color=SUCCESS_COLOR,
         )
         await interaction.followup.send(view=view, ephemeral=True)

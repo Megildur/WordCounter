@@ -1,9 +1,10 @@
 """Keeps banned users and servers from using WordCounter.
 
-Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` adds an interaction gate that answers them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and changed by /owner blacklist. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's.
+Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` adds an interaction gate that answers them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and kept in line with it by `entry`, `add` and `remove`, which every ban, lifted ban and look at one goes through. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's.
 """
 
 from __future__ import annotations
+import asyncio
 import logging
 from typing import Any
 from collections.abc import Iterator, Sequence
@@ -12,7 +13,9 @@ from cogs.utils import discord_shims
 from cogs.utils.background import Background
 from cogs.utils.components import ERROR_COLOR, create_v2_view
 from cogs.utils.config import SUPPORT_EMAIL, SUPPORT_URL
+from cogs.utils.mysql import answer_lost
 from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.stored_data import BlacklistEntry
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +27,8 @@ USER_TYPES = (discord.user.BaseUser, discord.Member)
 # High-frequency internal or non-actionable gateway events that never need blacklist reflection.
 _SKIP_EVENTS = frozenset({"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing"})
 _background = Background()
+# Held from a read or write of one ban until memory follows it, so two at once can't leave memory with the older one.
+_changing = asyncio.Lock()
 
 
 def ids(bot: Any) -> set[int]:
@@ -156,3 +161,44 @@ def install(bot: discord.Client) -> None:
 
 def uninstall(bot: discord.Client) -> None:
     discord_shims.remove_interaction_gate(bot, "blacklist")
+
+
+async def _saved(bot: Any, target_id: int) -> BlacklistEntry | None:
+    """The ban as the database has it, with memory put in line with it. Called with `_changing` held."""
+    found = await bot.db.blacklist_entry(target_id)
+    if found is None:
+        ids(bot).discard(target_id)
+    else:
+        ids(bot).add(target_id)
+    return found
+
+
+async def entry(bot: Any, target_id: int) -> BlacklistEntry | None:
+    """The ban on this ID, or None. Memory follows what is read, so a ban saved or deleted by a try that never heard back from the database takes effect here."""
+    async with _changing:
+        return await _saved(bot, target_id)
+
+
+async def add(bot: Any, target_id: int, kind: str, reason: str | None, added_by: int) -> None:
+    """Saves a ban and puts it in force. When the database's answer is lost, the list says whether it was saved, and the error is raised if it wasn't."""
+    async with _changing:
+        try:
+            # Saved before it takes effect, so a ban never lives only in memory.
+            await bot.db.add_to_blacklist(target_id, kind, reason, added_by)
+        except Exception as error:
+            if not answer_lost(error) or await _saved(bot, target_id) is None:
+                raise
+        ids(bot).add(target_id)
+
+
+async def remove(bot: Any, target_id: int) -> bool:
+    """Lifts a ban, and says whether there was one. A lost answer is settled as in `add`."""
+    async with _changing:
+        try:
+            removed = await bot.db.remove_from_blacklist(target_id)
+        except Exception as error:
+            if not answer_lost(error) or await _saved(bot, target_id) is not None:
+                raise
+            removed = True
+        ids(bot).discard(target_id)
+        return removed
