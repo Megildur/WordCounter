@@ -1109,6 +1109,7 @@ async def main():
         last_presses,
         page_buttons,
         ways_back,
+        closing_the_banner_panel,
     ):
         try:
             async with asyncio.timeout(20):

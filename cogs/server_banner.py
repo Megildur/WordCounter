@@ -18,6 +18,7 @@ from discord.ext import commands, tasks
 from cogs.utils import background, cards, lookup, people, resilience
 from cogs.utils.components import (
     BRAND_COLOR,
+    NEUTRAL_COLOR,
     AuthorOnlyView,
     ManagerModal,
     acknowledge,
@@ -29,7 +30,7 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.mysql import LostCommit
-from cogs.utils.resilience import NETWORK_ERRORS
+from cogs.utils.resilience import DISCORD_REST_ERRORS, NETWORK_ERRORS
 from cogs.utils.server_banner import (
     ACCENTS,
     BANNER_TIMEFRAMES,
@@ -365,6 +366,8 @@ class BannerPanel(AuthorOnlyView):
             )
             select.callback = self._choose(name, select)
             container.add_item(discord.ui.ActionRow(select))
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.ActionRow(make_button("Close", callback=self._close)))
         self.add_item(container)
 
     async def save(self, interaction: discord.Interaction, settings: BannerSettings, done: str) -> None:
@@ -381,13 +384,30 @@ class BannerPanel(AuthorOnlyView):
         except Exception as error:
             log.warning("Couldn't save banner settings: %s", error)
             self.banner = "That couldn't be saved. Try again in a moment."
-        if self.is_finished():
-            # A form sent after the panel ended. Drawing the panel again would put buttons up that nobody listens to.
-            await send_ephemeral(interaction, create_v2_view("Server banner", self.banner))
-            return
-        self.build()
-        await interaction.edit_original_response(view=self)
-        self.interaction = interaction
+        async with self._update_lock:
+            if not self.is_finished():
+                self.build()
+                await interaction.edit_original_response(view=self)
+                self.interaction = interaction
+                return
+        # A change that finished, or a form that was sent, after the panel ended. Drawing the panel again would put buttons up that nobody listens to.
+        await send_ephemeral(interaction, create_v2_view("Server banner", self.banner))
+
+    async def _close(self, interaction: discord.Interaction) -> None:
+        await acknowledge(interaction, "a press on Close in the banner settings")
+        async with self._update_lock:
+            if self.is_finished():
+                return
+            closed = create_v2_view(
+                "Server banner closed", "Run /banner to open its settings again.", color=NEUTRAL_COLOR
+            )
+            try:
+                await interaction.edit_original_response(view=closed)
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Discord refused to close the banner settings: %s", error)
+                await send_ephemeral(interaction, error_view("Discord didn't accept that. Try again in a moment."))
+                return
+            self.stop()
 
     async def _toggle(self, interaction: discord.Interaction) -> None:
         on = not self.settings.enabled
