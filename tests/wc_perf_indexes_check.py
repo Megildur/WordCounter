@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import types
+from unittest.mock import patch
 
 from asyncmy import errors
 
@@ -26,7 +27,9 @@ def check(cond, msg):
 
 
 class FakeSession:
-    def __init__(self, col_rows, idx_rows, duplicate_on=(), mark_rows=(), banned_rows=(), missing_tables=False):
+    def __init__(
+        self, col_rows, idx_rows, duplicate_on=(), mark_rows=(), banned_rows=(), missing_tables=False, refused=None
+    ):
         self.col_rows = list(col_rows)
         self.idx_rows = list(idx_rows)
         self.mark_rows = list(mark_rows)
@@ -35,6 +38,8 @@ class FakeSession:
         self.missing_tables = missing_tables
         # Columns and indexes another process adds between this one's read of the schema and its first change.
         self.duplicate_on = set(duplicate_on)
+        # {table, column or index: the error number the server refuses it with}.
+        self.refused = refused or {}
         # The statements of each round trip, in order.
         self.trips = []
         self.commits = 0
@@ -48,6 +53,8 @@ class FakeSession:
         created = D.CREATED_TABLE.match(sql)
         if created:
             table = created.group(1)
+            if table in self.refused:
+                raise errors.OperationalError(self.refused[table], f"refused {table}")
             self.missing_tables = False
             self.col_rows += [
                 (table, "dummy"),
@@ -58,6 +65,9 @@ class FakeSession:
         table = re.match(r"ALTER TABLE `(\w+)`", sql).group(1)
         columns = [(table, name) for name in re.findall(r"ADD COLUMN `(\w+)`", sql)]
         indexes = [(table, name) for name in re.findall(r"ADD INDEX `(\w+)`", sql)]
+        for _, name in columns + indexes:
+            if name in self.refused:
+                raise errors.OperationalError(self.refused[name], f"refused {name}")
         for code, added, rows in ((1060, columns, self.col_rows), (1061, indexes, self.idx_rows)):
             for row in added:
                 if row in rows or row[1] in self.duplicate_on:
@@ -174,6 +184,46 @@ async def test_indexes() -> None:
                 "an column", "a column"
             ),
         )
+
+    # An index the server won't add (a full disk, no permission, a lock waited for too long, too many indexes) only leaves reads slower, so the start goes on without it, says which one, and tries again next time.
+    slow = "idx_keyword_channel_user"
+    for code in (1114, 1142, 1205, 1069):
+        full = FakeSession(lacking, idx_rows=[], banned_rows=[(11,)], refused={slow: code})
+        db.db_session = FakeLock(full, db)
+        failed = startup = None
+        with patch.object(D.log, "warning") as warned, patch.object(D.log, "info") as said:
+            try:
+                startup = await db.create_tables()
+            except errors.MySQLError as error:
+                failed = error
+        lacks = {*col_rows, *idx_rows} - {*full.col_rows, *full.idx_rows}
+        told = [call.args[0] % call.args[1:] for call in warned.call_args_list]
+        check(
+            failed is None and startup == (False, {11}) and {name for _, name in lacks} == {slow},
+            f"an index refused with {code} doesn't stop the start, and the rest are added ({failed!r}, {startup}, not added: {lacks})",
+        )
+        check(
+            len(told) == 1 and slow in told[0] and str(code) in told[0],
+            f"and the log names it and the reason once ({told})",
+        )
+        check(
+            not any(slow in call.args[0] % call.args[1:] for call in said.call_args_list),
+            "and never says it was added",
+        )
+    # What the bot can't run without, and a connection that is gone, still end the start (a lost connection is then waited for and tried again).
+    for what, had, refused in (
+        ("a refused column", lacking, {"match_mode": 1114}),
+        ("a refused table", [row for row in col_rows if row[0] != "keyword"], {"keyword": 1142}),
+        ("a connection lost while an index is added", col_rows, {slow: 2013}),
+    ):
+        broken = FakeSession(had, idx_rows=[], refused=refused)
+        db.db_session = FakeLock(broken, db)
+        failed = None
+        try:
+            await db.create_tables()
+        except errors.MySQLError as error:
+            failed = error
+        check(failed is not None and failed.args[0] in refused.values(), f"{what} is raised ({failed!r})")
 
     # 4. The mark and the banned IDs come back from the same round trip; nothing else is read.
     session4 = FakeSession(col_rows, idx_rows=idx_rows, mark_rows=[("1700000000",)], banned_rows=[(11,), (22,)])

@@ -870,7 +870,7 @@ class WordCounterDatabase(
         getattr(self, "_rules_kept", {}).pop(guild_id, None)
 
     async def _change_tables(self, creates: Sequence[str], additions: Sequence[tuple[str, str]]) -> None:
-        """Runs the CREATE TABLE statements and then the additions, given as (table, its ADD COLUMN or ADD INDEX clause), in one round trip with one ALTER TABLE per table. Call it inside a block."""
+        """Runs the CREATE TABLE statements and then the additions, given as (table, its ADD COLUMN or ADD INDEX clause), in one round trip with one ALTER TABLE per table. A table or column the server refuses is raised, and so is a lost connection. An index only makes reads faster, so one it refuses (a full disk, no permission) is logged and left for the next start. Call it inside a block."""
         clauses: dict[str, list[str]] = {}
         for table, clause in additions:
             clauses.setdefault(table, []).append(clause)
@@ -880,16 +880,29 @@ class WordCounterDatabase(
         try:
             await self.db.run_many([(statement, ()) for statement in statements])
         except DatabaseError as error:
-            if not _already_there(error):
+            if sql_batch.connection_lost(error):
                 raise
-            # MySQL refuses the whole ALTER TABLE when one of its clauses is there already, and runs nothing after it, so each clause is tried by itself, the ones that got through included.
+            # MySQL refuses the whole ALTER TABLE when it refuses one of its clauses, and runs nothing after it, so the tables are made again (each only if it isn't there) and then each clause is tried by itself, the ones that got through included.
+            if creates:
+                await self.db.run_many([(statement, ()) for statement in creates])
             for table, clause in additions:
                 try:
                     await self.db.execute(f"ALTER TABLE `{table}` {clause}")
                 except DatabaseError as refused:
-                    if not _already_there(refused):
+                    if _already_there(refused):
+                        continue
+                    if sql_batch.connection_lost(refused) or not clause.startswith("ADD INDEX"):
                         raise
+                    clauses[table].remove(clause)
+                    log.warning(
+                        "The database refused an index, so some reads stay slower until a start can add it: %s, %s (%s)",
+                        table,
+                        clause,
+                        refused,
+                    )
         for table, adds in clauses.items():
+            if not adds:
+                continue
             log.info("Changed the table %s: %s", table, ", ".join(adds))
 
     async def create_tables(self) -> tuple[bool, set[int]] | None:
