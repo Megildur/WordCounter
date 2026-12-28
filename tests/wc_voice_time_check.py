@@ -252,6 +252,15 @@ async def cog_checks():
         guild.voice_channels[0].members = [ann, bob]
         await cog.on_guild_available(guild)
         db.queued.clear()
+        clock[0] += 60
+        await cog.forget_target(100)
+        check(
+            set(cog.ledger.open_in(1)) == {101} and not db.queued,
+            "deleting a person's data drops their open stretch without saving it, and leaves the others",
+        )
+        await cog.forget_target(1)
+        check(len(cog.ledger) == 0 and not db.queued, "deleting a server's data drops every stretch open in it")
+        await cog.on_guild_available(guild)
         guild.unavailable = True
         clock[0] += 300
         await cog.checkpoint.coro(cog)
@@ -460,18 +469,12 @@ def named(*names):
     return lambda f: (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)) in names
 
 
-def voice_forget(f):
-    """Matches `voice.forget(...)`, the voice cog's forget in the owner data delete (the jar and the analysis have their own)."""
-    return isinstance(f, ast.Attribute) and f.attr == "forget" and getattr(f.value, "id", None) == "voice"
-
-
 SIMPLE = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign)
 
 
 def wrapped_checks():
     """Each delete of counts has a call that drops the open voice stretches in a statement before it and in one after it, in the same block, so a forget around one reset can't stand in for another's."""
     paths = [
-        ("OwnerCommands.py", named("delete_by_id"), voice_forget),
         ("cogs/counter_cmds.py", named("reset_counts", "reset_entire_server"), named("forget_voice")),
         ("web/dashboard.py", named("reset_counts", "reset_entire_server"), named("forget_voice")),
     ]
@@ -493,18 +496,6 @@ def wrapped_checks():
                         f"{rel}:{statement.lineno} drops open voice stretches before and after its delete",
                     )
         check(found > 0, f"{rel} has a delete to check")
-    tree = ast.parse(pathlib.Path("OwnerCommands.py").read_text(encoding="utf-8"))
-    check(
-        any(
-            isinstance(n, ast.Call)
-            and getattr(n.func, "attr", None) == "get_cog"
-            and n.args
-            and isinstance(n.args[0], ast.Constant)
-            and n.args[0].value == "VoiceTime"
-            for n in ast.walk(tree)
-        ),
-        "the owner data delete asks for the VoiceTime cog by its name",
-    )
     check(V.VoiceTime.__name__ == "VoiceTime", "the cog's name is VoiceTime, the name the resets ask for")
 
 

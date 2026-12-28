@@ -81,8 +81,8 @@ class ServerBanner(commands.Cog):
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
 
-    def forget(self, target_id: int) -> None:
-        """Drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
+    async def forget_target(self, target_id: int) -> None:
+        """For a data deletion (`stored_data.delete`): drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
         for key in [key for key in self._faces if key[0] == target_id]:
             del self._faces[key]
         self._backoff.clear(target_id)

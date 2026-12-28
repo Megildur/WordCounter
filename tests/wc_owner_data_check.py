@@ -5,6 +5,8 @@ Each case calls the command as Discord does and presses the button it was answer
 """
 
 import asyncio
+import contextlib
+import inspect
 import json
 import os
 import sys
@@ -21,6 +23,12 @@ import discord  # noqa: E402
 import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 import OwnerCommands as O  # noqa: E402
+from cogs.analyze_chat import AnalyzeChat  # noqa: E402
+from cogs.server_banner import ServerBanner  # noqa: E402
+from cogs.stats_panel import StatsPanel  # noqa: E402
+from cogs.swear_jar import SwearJar  # noqa: E402
+from cogs.utils import components  # noqa: E402
+from cogs.voice import VoiceTime  # noqa: E402
 
 FAILS = []
 HOME = 111111111111111111
@@ -320,6 +328,65 @@ async def lists_that_change_meanwhile():
     )
 
 
+async def every_cog_forgets():
+    """Every cog that keeps something about people or servers in memory is told to drop the ID before the rows go and again after, whatever happens to the others or to the deletion."""
+    db, conn = make_db()
+    fill(conn)
+    order = []
+
+    class Remembers:
+        def __init__(self, name, error=None):
+            self.name, self.error = name, error
+
+        async def forget_target(self, target_id):
+            order.append((self.name, target_id))
+            if self.error is not None:
+                raise self.error
+
+    cogs = {"First": Remembers("First", RuntimeError("no")), "Plain": object(), "Second": Remembers("Second")}
+    real = db.delete_by_id
+
+    async def deleting(*args, **kwargs):
+        order.append("delete")
+        return await real(*args, **kwargs)
+
+    both = [("First", ALICE), ("Second", ALICE)]
+    components._fetched_names[ALICE] = (0.0, "Alice")
+    with patch.object(db, "delete_by_id", deleting):
+        _, pressed = await delete(make_bot(db, users={ALICE}, cogs=cogs), "User", ALICE)
+    check(
+        order == [*both, "delete", *both], f"each is told before and after the delete, one that fails or not ({order})"
+    )
+    check(ALICE not in components._fetched_names, "a name looked up for the leaderboards goes too")
+    check(
+        "Not finished" in pressed.text and pressed.text.count("`First`") == 1 and "Second" not in pressed.text,
+        f"and the one that couldn't is named once ({pressed.text})",
+    )
+
+    order.clear()
+
+    async def breaking(*args, **kwargs):
+        order.append("delete")
+        raise OSError("gone")
+
+    with patch.object(db, "delete_by_id", breaking), contextlib.suppress(OSError):
+        await delete(make_bot(db, users={BOB}, cogs=cogs), "User", BOB)
+    both = [("First", BOB), ("Second", BOB)]
+    check(order == [*both, "delete", *both], f"also when the delete breaks off ({order})")
+
+    for cog in (SwearJar, VoiceTime, AnalyzeChat, ServerBanner, StatsPanel):
+        method = getattr(cog, "forget_target", None)
+        check(inspect.iscoroutinefunction(method), f"{cog.__name__} is one of them")
+    panel = StatsPanel(SimpleNamespace())
+    panel.updates.cancel()
+    panel._backoff.fail(G)
+    await panel.forget_target(G)
+    check(
+        G in panel._mutated and panel._backoff.due(G),
+        "the stats panel's pass under way reads the server again before it posts there",
+    )
+
+
 async def main() -> int:
     for case in (
         only_the_right_kind,
@@ -328,6 +395,7 @@ async def main() -> int:
         views_and_odd_names,
         rows_that_come_and_go,
         lists_that_change_meanwhile,
+        every_cog_forgets,
     ):
         try:
             await case()

@@ -859,8 +859,8 @@ class AnalyzeChat(commands.Cog):
     async def is_busy(self, guild_id: int) -> bool:
         return guild_id in self.running_guilds or await self.bot.db.has_analysis_run(guild_id)
 
-    def forget(self, target_id: int) -> None:
-        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. The owner data commands call it before deleting stored data. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and the owner commands call this again after it, in case the run was resumed in between from the row as it was before."""
+    async def forget_target(self, target_id: int) -> None:
+        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
         if self.running_guilds:
             self.forgotten.add(target_id)
 

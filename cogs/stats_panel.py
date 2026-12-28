@@ -141,6 +141,11 @@ class StatsPanel(commands.Cog):
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
 
+    async def forget_target(self, target_id: int) -> None:
+        """For a data deletion (`stored_data.delete`): a server's panel goes with its rows, so its wait ends and a pass under way looks the panel up again before it edits or reposts it. A user's ID is no server's, and changes nothing."""
+        self._backoff.clear(target_id)
+        self._mutated.add(target_id)
+
     async def figures(self) -> Figures:
         count, complete = people.unique_users(self.bot)
         try:

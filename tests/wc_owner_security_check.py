@@ -123,10 +123,10 @@ async def gates():
 async def main():
     deletes = []
 
-    async def slow_delete(target_id, kind):
+    async def slow_delete(target_id, kind, deleted):
         deletes.append(target_id)
         await asyncio.sleep(0.02)
-        return stored_data.Deleted(removed={"server": 1}, cleared={})
+        deleted.removed["server"] = 1
 
     async def slow_defer():
         await asyncio.sleep(0.01)
@@ -136,7 +136,7 @@ async def main():
         forget_activity=lambda tid, kind: None,
         add_to_blacklist=mock.AsyncMock(),
     )
-    fake_bot = types.SimpleNamespace(db=fake_db, blacklisted=set(), get_cog=lambda name: None)
+    fake_bot = types.SimpleNamespace(db=fake_db, blacklisted=set(), cogs={})
     target = OC.Target(222222222222222222, blacklist.USER, "Alice")
     found = stored_data.Found(target.id, [])
 

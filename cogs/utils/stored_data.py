@@ -14,6 +14,7 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from cogs.utils.analytics_store import member_hours_delete
+from cogs.utils.components import forget_name
 from cogs.utils.mysql import TABLE_OPTIONS
 
 log = logging.getLogger(__name__)
@@ -176,17 +177,47 @@ class Found:
 
 @dataclass
 class Deleted:
-    """What `delete_by_id` did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS), and `changing` are rows that still list the id, because something else changed them each time it was taken out."""
+    """What a deletion did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS), and `changing` are rows that still list the id, because something else changed them each time it was taken out. `unstopped` names the cogs that couldn't drop what they hold in memory for the id, so they may save some of it again."""
 
     removed: dict[str, int] = field(default_factory=dict)
     cleared: dict[str, int] = field(default_factory=dict)
     kept: dict[str, int] = field(default_factory=dict)
     changing: dict[str, int] = field(default_factory=dict)
+    unstopped: list[str] = field(default_factory=list)
 
     @property
     def unfinished(self) -> bool:
-        """Whether the deletion left something it should have removed."""
-        return bool(self.changing)
+        """Whether the deletion left something it should have removed, or may have."""
+        return bool(self.changing or self.unstopped)
+
+
+async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
+    """Drops what the bot holds in memory for a user or a server and hasn't saved, which the database delete can't reach: the counts waiting for the next write, the name looked up for the leaderboards, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed (logged)."""
+    unstopped = []
+    bot.db.forget_activity(target_id, kind)
+    forget_name(target_id)
+    for name, cog in list(bot.cogs.items()):
+        forget_target = getattr(cog, "forget_target", None)
+        if forget_target is None:
+            continue
+        try:
+            await forget_target(target_id)
+        except Exception:
+            log.exception("%s couldn't drop what it holds in memory for a deletion", name)
+            unstopped.append(name)
+    return unstopped
+
+
+async def delete(bot: Any, target_id: int, kind: Kind) -> Deleted:
+    """Deletes everything stored about a user or a server, in the database (`delete_by_id`) and in memory. The memory is cleared before the delete, so nothing starts saving the ID again while it runs, and again after it, even when it failed, for what came in or was read from the old rows meanwhile."""
+    deleted = Deleted()
+    try:
+        deleted.unstopped = await forget_in_memory(bot, target_id, kind)
+        await bot.db.delete_by_id(target_id, kind, deleted)
+    finally:
+        again = await forget_in_memory(bot, target_id, kind)
+        deleted.unstopped += [name for name in again if name not in deleted.unstopped]
+    return deleted
 
 
 def kept_text(kept: dict[str, int]) -> str:
@@ -426,13 +457,14 @@ class StoredDataQueries:
                 left += bool(_holding(raw, entry, target_id))
         return changed, left
 
-    async def delete_by_id(self, target_id: int, kind: Kind) -> Deleted:
-        """Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS, which stay whole (counted in `kept`). The blacklist table is not touched.
+    async def delete_by_id(self, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
+        """The database's part of `delete`, noted in `deleted` when one is given and returned. Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS, which stay whole (counted in `kept`). The blacklist table is not touched.
 
         It holds the id's own lock (a server's is the one its read-then-write blocks take) and then `_flush_lock`, so no write to the counter tables runs meanwhile, and the id's waiting counts are dropped under it before the delete, so none of them land after it.
         """
         column = id_column(target_id, kind)
-        deleted = Deleted()
+        if deleted is None:
+            deleted = Deleted()
         try:
             await self.ensure_connected()
             async with self._guild_lock(target_id), self._flush_lock, self.db_session:
@@ -462,7 +494,7 @@ class StoredDataQueries:
                     for name, outcome in zip(hit_names, del_outcomes):
                         if outcome.rowcount and outcome.rowcount > 0:
                             deleted.removed[name] = deleted.removed.get(name, 0) + outcome.rowcount
-                # An interrupted run isn't running in memory for `AnalyzeChat.forget` to clean, and a resume reads its members back from this row.
+                # An interrupted run isn't running in memory for `AnalyzeChat.forget_target` to clean, and a resume reads its members back from this row.
                 for entry in ID_LISTS if kind == "user" else ():
                     if entry.table in id_columns:
                         changed, left = await self._take_out(entry, target_id)

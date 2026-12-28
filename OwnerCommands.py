@@ -27,7 +27,6 @@ from cogs.utils.components import (
     create_v2_container,
     create_v2_view,
     error_view,
-    forget_name,
     private_followup,
     safe_name,
 )
@@ -122,6 +121,9 @@ def deleted_text(deleted: stored_data.Deleted) -> str:
         text += f"\nKept under {KEPT_SECTION}: {stored_data.kept_text(deleted.kept)}, so the servers that chose not to count them still don't. Their counts and stats in those servers were deleted with the rest."
     if left := sum(deleted.changing.values()):
         text += f"\n**Not finished:** {plural(left, 'row')} kept changing and still {'lists' if left == 1 else 'list'} the ID. Run `/owner delete_data` again to clear {'it' if left == 1 else 'them'}."
+    if deleted.unstopped:
+        names = ", ".join(f"`{name}`" for name in deleted.unstopped)
+        text += f"\n**Not finished:** {names} couldn't drop what was held in memory for them, so some of it may be saved again. Restart WordCounter, then run `/owner delete_data` once more: it says if anything came back."
     return text
 
 
@@ -210,33 +212,7 @@ class DataConfirmView(ConfirmPanel):
             # The ban goes in first, saved and in `bot.blacklisted`. From then on this ID's events are screened (`blacklist.screen`), so the live counter stops saving anything new for it. The delete never touches the blacklist table.
             await self.bot.db.add_to_blacklist(self.target.id, self.target.kind, self.reason, interaction.user.id)
             self.bot.blacklisted.add(self.target.id)
-        # Counts that are only in memory, waiting for the next batch, can't be reached by the database delete, so they are dropped first.
-        self.bot.db.forget_activity(self.target.id, self.target.kind)
-        # Voice time keeps each call's open stretch in memory until it is settled, so the stretches of this ID are dropped unsaved, before the delete and again after it, like the jar's counts.
-        voice = self.bot.get_cog("VoiceTime")
-        if voice is not None:
-            voice.forget(self.target.id)
-        # The swear jar also keeps counts in memory before it saves them, which the database delete can't reach, so it is told to forget this ID, before the delete and again after it: a day-count write that starts after the first call leaves the ID out, one already waiting for the database's flush lock is ahead of the delete, which takes that lock too and removes what it wrote, and the second call drops counts that came in meanwhile.
-        jar = self.bot.get_cog("SwearJar")
-        if jar is not None:
-            jar.forget(self.target.id)
-        # A running /analyze_chat keeps counts in memory too, until its next checkpoint, and would save them (and mark the member analyzed) after the delete. It is told before the delete and checks again when its own write gets the database's flush lock, which the delete holds too. It is told again after the delete, like the jar, because a run that was interrupted and resumed while the delete was working read the saved row before the ID was taken out of it.
-        analysis = self.bot.get_cog("AnalyzeChat")
-        if analysis is not None:
-            analysis.forget(self.target.id)
-        deleted = await self.bot.db.delete_by_id(self.target.id, self.target.kind)
-        if jar is not None:
-            jar.forget(self.target.id)
-        if analysis is not None:
-            analysis.forget(self.target.id)
-        if voice is not None:
-            voice.forget(self.target.id)
-        # The leaderboards keep the names they looked up for an hour.
-        forget_name(self.target.id)
-        # The banners show members by name and avatar, so the avatars kept for this ID are dropped and every banner is looked at again on the next pass.
-        banner = self.bot.get_cog("ServerBanner")
-        if banner is not None:
-            banner.forget(self.target.id)
+        deleted = await stored_data.delete(self.bot, self.target.id, self.target.kind)
         # No ID in the log: a deletion that left the ID in a log file for 90 days would not be a deletion, and the Privacy Policy lists what the log can hold.
         log.info(
             "%s a %s: deleted %s, took the ID out of %s",
@@ -245,15 +221,15 @@ class DataConfirmView(ConfirmPanel):
             deleted.removed,
             deleted.cleared,
         )
+        color = WARNING_COLOR if deleted.unfinished else SUCCESS_COLOR
         if self.ban:
             who = f"{self.target.label[0].upper()}{self.target.label[1:]}"
             view = create_v2_view(
-                "Blacklisted", f"{who} can't use WordCounter any more.\n{deleted_text(deleted)}", color=SUCCESS_COLOR
+                "Blacklisted", f"{who} can't use WordCounter any more.\n{deleted_text(deleted)}", color=color
             )
         else:
-            view = create_v2_view(
-                "Data deleted", f"For {self.target.label}: {deleted_text(deleted)}", color=SUCCESS_COLOR
-            )
+            title = "Deletion not finished" if deleted.unfinished else "Data deleted"
+            view = create_v2_view(title, f"For {self.target.label}: {deleted_text(deleted)}", color=color)
         await interaction.edit_original_response(view=view)
 
 

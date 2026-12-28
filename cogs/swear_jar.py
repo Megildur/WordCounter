@@ -1045,13 +1045,17 @@ class SwearJar(commands.Cog):
         self._building.pop(guild_id, None)
 
     def forget(self, target_id: int) -> None:
-        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the owner data commands call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
+        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the data deletions (through `forget_target`) call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
         self.invalidate(target_id)
         for store in (self.recent, self.spam_until, self.day_counts):
             for key in [key for key in store if target_id in key]:
                 del store[key]
         # For the next FORGET_SECONDS this ID's day counts are refused by any flush that takes its counts in that time, and by a failed flush putting its counts back.
         self._forgotten[target_id] = time.monotonic() + FORGET_SECONDS
+
+    async def forget_target(self, target_id: int) -> None:
+        """`forget`, for a data deletion (`stored_data.delete`)."""
+        self.forget(target_id)
 
     def forget_member(self, guild_id: int, user_id: int) -> None:
         """Drops unsaved spam tracking and day counts for one member in one server. The per-member jar resets call it before their delete and again after, for the same reason `forget` is called both sides of a delete."""

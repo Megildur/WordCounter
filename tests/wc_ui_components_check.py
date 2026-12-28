@@ -1141,12 +1141,12 @@ async def confirmations(state):
 
     deleting = asyncio.Event()
 
-    async def delete_by_id(target_id, kind):
+    async def delete_by_id(target_id, kind, deleted):
         await deleting.wait()
-        return stored_data.Deleted(removed={"server": 1}, cleared={})
+        deleted.removed["server"] = 1
 
     db = SimpleNamespace(delete_by_id=delete_by_id, forget_activity=lambda target_id, kind: None)
-    bot = SimpleNamespace(db=db, blacklisted=set(), get_cog=lambda name: None)
+    bot = SimpleNamespace(db=db, blacklisted=set(), cogs={})
     target = OwnerCommands.Target(222222222222222222, blacklist.USER, "Alice")
     view = OwnerCommands.DataConfirmView(bot, OWNER_ID, target, stored_data.Found(target.id, []))
     with patch.object(OwnerCommands.DataConfirmView, "interaction_check", AuthorOnlyView.interaction_check):

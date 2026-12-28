@@ -1,8 +1,7 @@
-"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out, and the Members total counts people only), that the owner data delete tells the banner cog (read from the parsed code), and that the dashboard's banner page can be saved with its script on and then shows a fresh preview. Run from the WordCounter repo root:
+"""The server banner through the real code: its settings kept valid (`checked`) and saved and read back on SQLite (banner_store), the fingerprint, the picture (960 x 540, nothing written in the band Discord covers, long and emoji-only names), the Level 2 and permission gate, what an update sends and how it backs off (cogs/server_banner.py over a fake server), that one server's trouble doesn't keep the others from being updated, that the title modal checks Manage Server again, what it collects (members who left, bots and voice time when it isn't counted are left out, and the Members total counts people only), and that the dashboard's banner page can be saved with its script on and then shows a fresh preview. Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_server_banner_check.py
 """
 
-import ast
 import asyncio
 import contextlib
 import io
@@ -265,7 +264,7 @@ async def update_checks():
     check(cog._due(row, 1001.0), "a settings change makes it due at once")
     cog._faces[(5, "k")] = b"x"
     cog._tried[77] = 1000.0
-    cog.forget(5)
+    await cog.forget_target(5)
     check(
         (5, "k") not in cog._faces and cog._due(row, 1001.0),
         "forgetting a user drops their avatars and has every banner looked at again",
@@ -553,29 +552,6 @@ def gate_checks():
     )
 
 
-def owner_delete_check():
-    tree = ast.parse(pathlib.Path("OwnerCommands.py").read_text(encoding="utf-8"))
-    calls = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and getattr(n.func, "attr", None) == "forget"
-        and getattr(n.func.value, "id", None) == "banner"
-    ]
-    asks = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Call)
-        and getattr(n.func, "attr", None) == "get_cog"
-        and n.args
-        and getattr(n.args[0], "value", None) == "ServerBanner"
-    ]
-    check(
-        calls and asks and SB.ServerBanner.__name__ == "ServerBanner",
-        "the owner data delete tells the banner cog to forget the ID",
-    )
-
-
 async def save_form_checks():
     from web import banner as web_banner
 
@@ -686,7 +662,6 @@ async def main():
     await collect_checks()
     await store_checks()
     gate_checks()
-    owner_delete_check()
     await save_form_checks()
     await page_checks()
 

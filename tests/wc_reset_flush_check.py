@@ -1,4 +1,4 @@
-"""Swear jar resets against a day-count flush already under way, through the real code: SwearJar._flush_days, jar_add_day_messages, jar_reset_members and WordCounterDatabase._write over a database that records what it runs, plus the forget calls before and after the delete in the six reset paths and the owner data delete, and that nothing in the real `_write` can suspend before it queues for `_flush_lock` (the check's own session is a plain asyncio.Lock).
+"""Swear jar resets against a day-count flush already under way, through the real code: SwearJar._flush_days, jar_add_day_messages, jar_reset_members and WordCounterDatabase._write over a database that records what it runs, plus the forget calls before and after the delete in the six reset paths, what the owner's data deletion makes it forget (`forget_target`), and that nothing in the real `_write` can suspend before it queues for `_flush_lock` (the check's own session is a plain asyncio.Lock).
 
 `_write` reads the flush's rows before it queues for `_flush_lock`, with no await in between, and a reset's delete takes that lock too, so a flush that has its counts is always queued ahead of a later reset's delete and the delete removes what it wrote. The mutation run puts a wait between reading and queueing, and the check must fail then. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_reset_flush_check.py
@@ -116,6 +116,15 @@ async def runtime_checks():
         f"a whole-jar reset after a flush took its counts leaves no day rows ({days}, {order})",
     )
 
+    bot = types.SimpleNamespace(db=None, tree=types.SimpleNamespace(add_command=lambda c: None))
+    jar = SJ.SwearJar(bot)
+    jar.day_counts.update({(10, 20, 500): 5, (11, 20, 500): 2, (10, 21, 500): 3})
+    await jar.forget_target(20)
+    check(
+        dict(jar.day_counts) == {(10, 21, 500): 3} and jar._is_forgotten(12, 20),
+        f"the owner's data deletion drops a member's unsaved counts in every server and refuses late ones ({dict(jar.day_counts)})",
+    )
+
     # Mutation: a wait before queueing lets the reset's delete go first, and the flush writes the wiped counts back.
     days, order, _ = await race(True, member=True)
     check(
@@ -133,7 +142,6 @@ def static_checks():
         ("web/dashboard.py", "forget_member(", "jar_reset_members"),
         ("web/dashboard.py", "forget(", "reset_entire_server"),
         ("web/swearjar.py", "forget(", "jar_reset_members"),
-        ("OwnerCommands.py", "jar.forget(", "delete_by_id"),
     ]
     for rel, forget_call, db_call in paths:
         text = pathlib.Path(rel).read_text(encoding="utf-8")
