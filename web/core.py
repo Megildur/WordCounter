@@ -389,10 +389,41 @@ def client_id(bot) -> int:
 
 
 def current_user(request: web.Request) -> auth.User | None:
-    """The signed-in person. On the pages that act for someone (PRIVATE_PATHS) `site_middleware` has already checked that their session still exists. On a public page only the cookie is read, which is enough to show their name in the header, since nothing there changes anything."""
+    """The signed-in person, never a banned one. On the pages that act for someone (PRIVATE_PATHS) `site_middleware` has already checked that their session still exists. On a public page only the cookie is read, which is enough to show their name in the header, since nothing there changes anything."""
     if "user" in request:
         return request["user"]
     return auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
+
+
+async def end_banned_logins(db: Any, user_id: int) -> None:
+    """Ends every login of a banned person and drops their kept server list. The ban itself is checked in memory on every request, so a database that can't be reached only leaves rows that let nobody in."""
+    db.forget_web_servers(user_id)
+    try:
+        await db.revoke_web_sessions(user_id)
+    except Exception as error:
+        log.warning("Couldn't end a banned person's login sessions: %s", error)
+
+
+async def session_step(request: web.Request) -> bool:
+    """Works out who is signed in before the page is made, and returns whether a valid cookie's session couldn't be checked. It sets `request["user"]` and `request["session_ended"]` (the cookie is dropped from the answer).
+
+    The pages that act for the signed-in person (PRIVATE_PATHS) need a session that still exists: logging out, "Log out everywhere", a data deletion and a ban end it. It is kept in memory for a little while, so this isn't a database read on every click. A banned person's logins all end there, and `request["banned"]` lets the page tell them why. Any other page reads only the cookie, so one that counts for nothing or belongs to a banned person would otherwise stay in the browser, and keep every page uncached, until it expires. A static file, which shared caches may keep, never sets a cookie."""
+    token = request.cookies.get(auth.SESSION_COOKIE)
+    bot = request.app["bot"]
+    if is_private(request.path):
+        user, ended, unchecked = await auth.check_session(bot.db, token)
+        if user is not None and int(user["id"]) in bot.blacklisted:
+            await end_banned_logins(bot.db, int(user["id"]))
+            user, ended, request["banned"] = None, True, True
+        request["user"], request["session_ended"] = user, ended
+        return unchecked
+    if token and not request.path.startswith("/static/"):
+        user = auth.read_session(token)
+        if user is None:
+            _, request["session_ended"], _ = await auth.check_session(bot.db, token)
+        elif int(user["id"]) in bot.blacklisted:
+            request["user"], request["session_ended"] = None, True
+    return False
 
 
 def redirect(location: str) -> web.Response:
@@ -876,13 +907,8 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
         return response
-    if is_private(request.path):
-        # These pages act for the signed-in person, so their session has to still exist (it is ended by logging out, by "sign out everywhere", by a data deletion and by a ban). It is kept in memory for a little while, so this isn't a database read on every click.
-        request["user"], request["session_ended"], unchecked = await auth.check_session(
-            request.app["bot"].db, request.cookies.get(auth.SESSION_COOKIE)
-        )
-        if unchecked and _under(request.path, *SESSION_NEEDED_PATHS):
-            handler = _session_unchecked
+    if await session_step(request) and _under(request.path, *SESSION_NEEDED_PATHS):
+        handler = _session_unchecked
     # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
     try:
         response = await handler(request)
@@ -962,7 +988,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     ):
         # A page that loads no script (the analytics pages) has set the stricter policy itself, and keeps it.
         response.headers.setdefault("Content-Security-Policy", DASHBOARD_CSP)
-    # A cookie for a session that has ended is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
+    # A cookie for a session that has ended, or that never counted, is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
         response.del_cookie(auth.SESSION_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")
     # Static files are cached for a week, and the stylesheet's URL carries a `?v=` hash so a changed one is fetched again. Pages are "private, no-cache", so a shared cache never keeps one and the browser checks it again each time, and private, authenticated or 5xx responses are never stored.

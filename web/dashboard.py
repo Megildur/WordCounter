@@ -87,12 +87,12 @@ def paginate(items: list[Any], requested: Any) -> tuple[list[Any], int, int]:
 
 
 def require_user(request: web.Request) -> auth.User:
-    """Returns the signed-in user. Someone who isn't signed in is redirected to /login and back to this page afterwards, and a banned user gets a 403. Every dashboard handler goes through this, directly or through `member_access`."""
+    """Returns the signed-in user. Someone who isn't signed in is redirected to /login and back to this page afterwards. A banned user, whose logins the middleware has just ended, gets a 403 that says so; their next visit is a signed-out one. One banned while the page is being made gets it too. Every dashboard handler goes through this, directly or through `member_access`."""
     user = current_user(request)
+    if request.get("banned") or (user is not None and int(user["id"]) in request.app["bot"].blacklisted):
+        raise Banned(text="You've been banned from using WordCounter, so its dashboard is closed to you.")
     if user is None:
         raise web.HTTPFound(f"/login?next={quote(request.path_qs, safe='/?=&')}")
-    if int(user["id"]) in request.app["bot"].blacklisted:
-        raise Banned(text="You've been banned from using WordCounter, so its dashboard is closed to you.")
     # A handler that checks again, such as read_form after member_access, doesn't count the request twice.
     if not request.get("rate_checked"):
         request["rate_checked"] = True

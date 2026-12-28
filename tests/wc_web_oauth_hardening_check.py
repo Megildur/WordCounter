@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import sys
+import time
 import types
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -170,9 +171,172 @@ def settings() -> None:
         check(got == expected, f"BASE_URL {raw!r} gives {expected} (got {got})")
 
 
+def signed_in_as(user: dict, sid: str, *, age: float = 0, secret: str | None = None) -> str:
+    """The session cookie a login made `age` seconds ago, with the signing secret of that time."""
+    with (
+        mock.patch.object(auth, "time", types.SimpleNamespace(time=lambda: time.time() - age)),
+        mock.patch.object(auth, "SESSION_SECRET", secret or auth.SESSION_SECRET),
+    ):
+        return auth.sign_session(user, sid)
+
+
+async def dead_and_banned() -> None:
+    """Cookies that count for nothing, and people who are banned while signed in."""
+    person = {"id": "42", "username": "u", "name": "Visible Name", "avatar_url": "/a.png"}
+    sid = auth.new_session_id()
+    month = auth.SESSION_MAX_AGE + 60
+    good = signed_in_as(person, sid)
+    old = signed_in_as(person, sid, age=month)
+    rotated = signed_in_as(person, sid, secret="r" * 40)
+
+    db = types.SimpleNamespace(
+        web_session_user=mock.AsyncMock(return_value=42),
+        revoke_web_session=mock.AsyncMock(),
+        revoke_web_sessions=mock.AsyncMock(),
+        create_web_session=mock.AsyncMock(),
+        remember_web_servers=mock.MagicMock(),
+        forget_web_servers=mock.MagicMock(),
+        get_global_totals=mock.AsyncMock(return_value=(0, 0)),
+    )
+
+    def fresh() -> None:
+        for kept in vars(db).values():
+            if isinstance(kept, mock.Mock):
+                kept.reset_mock()
+
+    # What check_session says of each
+    for what, token, ends_row in (
+        ("too old", old, True),
+        ("signed with a dropped key", rotated, False),
+        ("garbage", "garbage.zz", False),
+        ("without a signature", "nonsense", False),
+    ):
+        fresh()
+        got = await auth.check_session(db, token)
+        check(got == (None, True, False), f"a cookie {what} counts as ended {got}")
+        check(
+            [tuple(call.args) for call in db.revoke_web_session.await_args_list]
+            == ([(auth.session_hash(sid),)] if ends_row else []),
+            f"a cookie {what} {'ends its row' if ends_row else 'asks the database nothing'}",
+        )
+    fresh()
+    check(await auth.check_session(db, None) == (None, False, False), "without a cookie there is nothing to end")
+    check(await auth.check_session(db, "") == (None, False, False), "nor with an empty one")
+    with mock.patch.object(auth, "SESSION_SECRET", ""), mock.patch.object(auth, "SESSION_SECRET_PREVIOUS", ""):
+        check(await auth.check_session(db, good) == (None, False, False), "without a key no cookie is thrown away")
+    with mock.patch.object(db, "revoke_web_session", mock.AsyncMock(side_effect=RuntimeError("db down"))):
+        check(await auth.check_session(db, old) == (None, True, False), "an outage still drops a cookie that is over")
+
+    bot = types.SimpleNamespace(
+        db=db,
+        guilds=[],
+        blacklisted=set(),
+        application_id=123456,
+        user=types.SimpleNamespace(id=123456),
+        tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
+        get_guild=lambda _: None,
+        get_user=lambda _: None,
+        get_cog=lambda _: None,
+    )
+    async with TestClient(TestServer(wc_web.create_app(bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
+        async def get(path, token, **cookies):
+            fresh()
+            jar = {auth.SESSION_COOKIE: token, **cookies}
+            line = "; ".join(f"{name}={value}" for name, value in jar.items())
+            answer = await client.get(path, headers={"Cookie": line}, allow_redirects=False)
+            return answer, await answer.text()
+
+        for path in ("/dashboard", "/login", "/terms", "/"):
+            for what, token in (("an old", old), ("a rotated-out", rotated), ("a garbage", "garbage.zz")):
+                answer, _ = await get(path, token)
+                check(drops_cookie(answer, auth.SESSION_COOKIE), f"{path} drops {what} cookie")
+        answer, html = await get("/terms", good)
+        check(
+            not drops_cookie(answer, auth.SESSION_COOKIE)
+            and "Visible Name" in html
+            and not db.web_session_user.await_count,
+            "a public page keeps a good cookie and asks the database nothing",
+        )
+        answer, _ = await get("/static/css/style.css", "garbage.zz")
+        check(
+            "Set-Cookie" not in answer.headers and "public" in answer.headers["Cache-Control"],
+            "a static file that caches may share never sets a cookie",
+        )
+
+        bot.blacklisted.add(42)
+        answer, html = await get("/dashboard", good)
+        check(answer.status == 403 and "banned" in html, f"a banned person is told so ({answer.status})")
+        check(
+            drops_cookie(answer, auth.SESSION_COOKIE)
+            and db.revoke_web_sessions.await_args_list == [mock.call(42)]
+            and mock.call(42) in db.forget_web_servers.call_args_list,
+            "their logins end, their server list goes and the cookie is dropped",
+        )
+        check("Visible Name" not in html, "and the page doesn't show them signed in")
+        with mock.patch.object(pages, "DISCORD_CLIENT_SECRET", "cs"):
+            answer, _ = await get("/login", good)
+        check(
+            answer.headers.get("Location", "").startswith("https://discord.com/")
+            and drops_cookie(answer, auth.SESSION_COOKIE),
+            "/login lets that browser sign in with another account",
+        )
+        answer, html = await get("/terms", good)
+        check(
+            answer.status == 200 and "Visible Name" not in html and drops_cookie(answer, auth.SESSION_COOKIE),
+            "a public page doesn't show a banned person signed in, and drops the cookie",
+        )
+        with mock.patch.object(db, "revoke_web_sessions", mock.AsyncMock(side_effect=RuntimeError("db down"))):
+            answer, _ = await get("/dashboard", good)
+        check(
+            answer.status == 403 and drops_cookie(answer, auth.SESSION_COOKIE),
+            "a ban holds when the rows can't be deleted",
+        )
+
+        # A banned account that logs in, and one banned while its login is on the way
+        async def bans_them(*_args, **_kwargs):
+            bot.blacklisted.add(42)
+
+        for when in ("before", "during"):
+            bot.blacklisted.clear()
+            if when == "before":
+                bot.blacklisted.add(42)
+            given, state = auth.new_state("/dashboard")
+            other = signed_in_as({**person, "id": "7"}, auth.new_session_id())
+            with (
+                mock.patch.object(pages, "DISCORD_CLIENT_SECRET", "cs"),
+                mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(person), []))),
+                mock.patch.object(db, "create_web_session", mock.AsyncMock(side_effect=bans_them)),
+                mock.patch.object(db, "web_session_user", mock.AsyncMock(return_value=7)),
+            ):
+                answer, _ = await get(f"/callback?code=abc&state={state}", other, **{auth.STATE_COOKIE: given})
+            check(
+                answer.headers.get("Location") == "/?msg=login_banned"
+                and db.revoke_web_sessions.await_args_list == [mock.call(42)],
+                f"an account banned {when} its login has every session ended",
+            )
+            check(
+                not drops_cookie(answer, auth.SESSION_COOKIE),
+                "and somebody else signed in on that browser stays signed in",
+            )
+        bot.blacklisted.clear()
+        given, state = auth.new_state("/dashboard")
+        with (
+            mock.patch.object(pages, "DISCORD_CLIENT_SECRET", "cs"),
+            mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(person), []))),
+            mock.patch.object(db, "create_web_session", mock.AsyncMock(side_effect=bans_them)),
+        ):
+            answer, _ = await get(f"/callback?code=abc&state={state}", good, **{auth.STATE_COOKIE: given})
+        check(
+            answer.headers.get("Location") == "/?msg=login_banned" and drops_cookie(answer, auth.SESSION_COOKIE),
+            "someone banned while signing in again loses the cookie they came with",
+        )
+
+
 async def main() -> None:
     await discord_answers()
     settings()
+    await dead_and_banned()
     user = {"id": "42", "username": "u", "name": "U", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
 
     # 1. SESSION_SECRET warnings
@@ -233,9 +397,14 @@ async def main() -> None:
         revoked.append(th)
         sessions_db.pop(th, None)
 
+    async def revoke_web_sessions(uid):
+        for th in [th for th, owner in sessions_db.items() if owner == uid]:
+            await revoke_web_session(th)
+
     db = types.SimpleNamespace(
         create_web_session=create_web_session,
         revoke_web_session=revoke_web_session,
+        revoke_web_sessions=revoke_web_sessions,
         web_session_user=mock.AsyncMock(return_value=None),
         remember_web_servers=mock.MagicMock(),
         forget_web_servers=mock.MagicMock(),

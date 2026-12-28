@@ -132,8 +132,8 @@ def _whole(value: Any, limit: int) -> int | None:
     return value
 
 
-def read_session(token: str | None) -> User | None:
-    """Returns the user from a session cookie whose signature matches (primary or previous rotation key), which is under SESSION_MAX_AGE (30 days) old and has a session id. A missing cookie, a wrong signature, bad contents, an old one or one from before sessions were kept in the table gives None. This only reads the cookie: `check_session` also asks whether the session still exists."""
+def _signed_contents(token: str | None) -> User | None:
+    """The contents of a cookie this website signed (primary or previous rotation key) for a user with a session id, whatever its age; None for anything else."""
     if not token or "." not in token or not secret_keys():
         return None
     payload, signature = token.rsplit(".", 1)
@@ -149,6 +149,14 @@ def read_session(token: str | None) -> User | None:
     session_id = data.get("sid")
     if not isinstance(session_id, str) or not 16 <= len(session_id) <= 64:
         return None
+    return data
+
+
+def read_session(token: str | None) -> User | None:
+    """Returns the user from a session cookie whose signature matches (primary or previous rotation key), which is under SESSION_MAX_AGE (30 days) old and has a session id. A missing cookie, a wrong signature, bad contents, an old one or one from before sessions were kept in the table gives None. This only reads the cookie: `check_session` also asks whether the session still exists."""
+    data = _signed_contents(token)
+    if data is None:
+        return None
     ts = data.get("ts", 0)
     if not isinstance(ts, (int, float)) or time.time() - ts > SESSION_MAX_AGE:
         return None
@@ -156,10 +164,18 @@ def read_session(token: str | None) -> User | None:
 
 
 async def check_session(db: Any, token: str | None) -> tuple[User | None, bool, bool]:
-    """Returns (the user, whether the session is known to be over, whether it couldn't be checked). The user is the one in a session cookie that is valid and whose session still exists, or None. A session that has ended gives (None, True, False), so the browser's cookie can be cleared. A valid cookie whose session the database can't be asked about gives (None, False, True): nobody is let in on a guess, nobody's cookie is thrown away over a blip, and the page can say the database is down instead of sending a signed-in person to log in again. Without a valid cookie the database isn't asked."""
+    """Returns (the user, whether the session is known to be over, whether it couldn't be checked). The user is the one in a session cookie that is valid and whose session still exists, or None. A session that has ended gives (None, True, False), so the browser's cookie can be cleared, and so does a cookie that no longer counts (past SESSION_MAX_AGE, or not signed by this website with a key it still accepts); a signed one also has its session row ended, so it can't linger in the table. A valid cookie whose session the database can't be asked about gives (None, False, True): nobody is let in on a guess, nobody's cookie is thrown away over a blip, and the page can say the database is down instead of sending a signed-in person to log in again. Without a cookie, or while no signing key is set (when no cookie can be read), the database isn't asked and nothing is cleared."""
     user = read_session(token)
     if user is None:
-        return None, False, False
+        if not token or not secret_keys():
+            return None, False, False
+        stale = _signed_contents(token)
+        if stale is not None:
+            try:
+                await db.revoke_web_session(session_hash(stale["sid"]))
+            except Exception as error:
+                log.warning("Couldn't end an old login session: %s", error)
+        return None, True, False
     try:
         owner = await db.web_session_user(session_hash(user["sid"]))
     except Exception as error:

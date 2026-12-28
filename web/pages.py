@@ -19,6 +19,7 @@ from web.core import (
     Refused,
     client_id,
     current_user,
+    end_banned_logins,
     post_form,
     redirect,
     render,
@@ -303,6 +304,14 @@ async def callback(request: web.Request) -> web.Response:
         resp.del_cookie(auth.STATE_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")
         return resp
 
+    async def _refuse_banned(user_id: int) -> web.Response:
+        # No login of a banned person outlives the attempt, on this browser or another. A cookie of theirs that this browser came with goes too; anyone else's stays.
+        await end_banned_logins(bot.db, user_id)
+        came_with = current_user(request)
+        if came_with is not None and int(came_with["id"]) == user_id:
+            request["session_ended"] = True
+        return _done(redirect("/?msg=login_banned"))
+
     # The state is checked before anything else, so a stray, expired or forged callback is turned away without contacting Discord.
     next_url = auth.check_state(state, cookie_val)
     if next_url is None:
@@ -326,8 +335,7 @@ async def callback(request: web.Request) -> web.Response:
     user_id = int(user["id"])
     if user_id in bot.blacklisted:
         # Nothing is saved for a banned person, not even a login session. The login's own cookie is dropped too.
-        bot.db.forget_web_servers(user_id)
-        return _done(redirect("/?msg=login_banned"))
+        return await _refuse_banned(user_id)
 
     # A new session id for every login, so an old cookie can't carry over. Its hash is saved first: a cookie is only given out once the session exists.
     session_id = auth.new_session_id()
@@ -339,12 +347,7 @@ async def callback(request: web.Request) -> web.Response:
         return _done(redirect("/?msg=oauth_failed"))
     # Re-check the blacklist after awaiting session creation so a ban added mid-login revokes the new row and issues no cookie.
     if user_id in bot.blacklisted:
-        bot.db.forget_web_servers(user_id)
-        try:
-            await bot.db.revoke_web_session(token_hash)
-        except Exception as error:
-            log.warning("Couldn't revoke mid-login banned session: %s", error)
-        return _done(redirect("/?msg=login_banned"))
+        return await _refuse_banned(user_id)
     if servers is not None:
         bot.db.remember_web_servers(user_id, servers)
     # Signing in again (or switching Discord accounts) from a browser that already holds a session cookie ends that browser's old session row.
