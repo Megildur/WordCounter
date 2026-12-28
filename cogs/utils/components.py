@@ -675,6 +675,79 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
         return True
 
 
+class ConfirmPanel(AuthorOnlyView):
+    """Asks before something that can't be taken back: what will happen, a button that does it, and Cancel. Subclasses do the work in `confirmed`, which answers the press itself.
+
+    The first press is the answer. The panel goes on listening until that is done, so a second click, or Cancel right after the button, is let go without a word instead of being told that the menu has expired. The question's time running out does nothing any more by then.
+    """
+
+    # The title of the card that Cancel leaves.
+    cancelled = "Cancelled"
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        *,
+        author_id: int,
+        confirm_label: str,
+        confirm_style: discord.ButtonStyle = discord.ButtonStyle.danger,
+        fields: Sequence[tuple[str, str]] | None = None,
+        footer: str | None = None,
+        color: discord.Colour | int = ERROR_COLOR,
+        timeout: float,
+        denied_message: str = "Only the person who opened this can use it.",
+        needs_manager: bool = False,
+    ) -> None:
+        super().__init__(
+            author_id=author_id, denied_message=denied_message, timeout=timeout, needs_manager=needs_manager
+        )
+        self._answered = False
+        buttons = discord.ui.ActionRow(
+            make_button(confirm_label, confirm_style, self._confirm), make_button("Cancel", callback=self._cancel)
+        )
+        self.add_item(
+            create_v2_container(title, description, fields=fields, footer=footer, color=color, action_rows=[buttons])
+        )
+
+    def refusal(self, interaction: discord.Interaction) -> str | None:
+        """Why it can't be done right now, which is told privately and leaves the question open, or None to go ahead. It runs in the same step as the press, so what `confirmed` needs can be claimed here."""
+        return None
+
+    async def confirmed(self, interaction: discord.Interaction) -> None:
+        raise NotImplementedError
+
+    async def _confirm(self, interaction: discord.Interaction) -> None:
+        if self._answered:
+            await acknowledge(interaction, "a press on a question that was answered")
+            return
+        reason = self.refusal(interaction)
+        if reason is not None:
+            await send_ephemeral(interaction, error_view(reason))
+            return
+        self._answered = True
+        try:
+            await self.confirmed(interaction)
+        finally:
+            self.stop()
+
+    async def _cancel(self, interaction: discord.Interaction) -> None:
+        if self._answered:
+            await acknowledge(interaction, "a press on a question that was answered")
+            return
+        self._answered = True
+        try:
+            await interaction.response.edit_message(
+                view=create_v2_view(self.cancelled, "Nothing was changed.", color=NEUTRAL_COLOR)
+            )
+        finally:
+            self.stop()
+
+    async def on_timeout(self) -> None:
+        if not self._answered:
+            await super().on_timeout()
+
+
 class TimedModal(discord.ui.Modal):
     """A form that is forgotten after a while. Discord doesn't say when someone closes one without sending it, and discord.py keeps a form with no timeout, with everything it holds on to, until the bot restarts. A title longer than Discord takes is cut."""
 

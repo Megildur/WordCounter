@@ -31,17 +31,15 @@ from cogs.utils.components import (
     SUCCESS_COLOR,
     TRACKING_OFF_MESSAGE,
     WARNING_COLOR,
-    AuthorOnlyView,
+    ConfirmPanel,
     activity_line,
     author_of,
     check_channel_with_config,
     code_span,
-    create_v2_container,
     create_v2_view,
     error_view,
     is_hidden,
     keyword_summary,
-    make_button,
     manager_check_error,
     place_of,
     private_followup,
@@ -631,8 +629,10 @@ class CrawlRun:
         )
 
 
-class AnalyzeConfirmView(AuthorOnlyView):
+class AnalyzeConfirmView(ConfirmPanel):
     """The Start and Cancel card shown before an analysis. Start hands over to the cog's `run_swears`, `run_member` or `run_server`, and that card is then edited into the progress card."""
+
+    cancelled = "Analysis cancelled"
 
     def __init__(
         self,
@@ -646,16 +646,6 @@ class AnalyzeConfirmView(AuthorOnlyView):
         already_done: int = 0,
         swears: bool = False,
     ) -> None:
-        super().__init__(
-            author_id=author_id,
-            denied_message="Only the person who ran this command can use these buttons.",
-            timeout=120.0,
-            needs_manager=True,
-        )
-        self.cog = cog
-        self.target = target
-        self.swears = swears
-
         if keywords:
             keyword_text = ", ".join(code_span(k) for k in keywords[:LIST_LIMIT])
             if len(keywords) > LIST_LIMIT:
@@ -687,43 +677,41 @@ class AnalyzeConfirmView(AuthorOnlyView):
             started = "The swear jar started" if swears else "Tracking started"
             description += f"\n-# {started} <t:{since}:D>. Messages counted live since then are skipped."
 
-        self.add_item(
-            create_v2_container(
-                title,
-                description,
-                fields=fields,
-                footer=footer,
-                color=WARNING_COLOR,
-                action_rows=[
-                    discord.ui.ActionRow(
-                        make_button("Start", discord.ButtonStyle.success, self._on_start),
-                        make_button("Cancel", discord.ButtonStyle.secondary, self._on_cancel),
-                    )
-                ],
-            )
+        super().__init__(
+            title,
+            description,
+            author_id=author_id,
+            confirm_label="Start",
+            confirm_style=discord.ButtonStyle.success,
+            fields=fields,
+            footer=footer,
+            color=WARNING_COLOR,
+            timeout=120.0,
+            denied_message="Only the person who ran this command can use these buttons.",
+            needs_manager=True,
         )
+        self.cog = cog
+        self.target = target
+        self.swears = swears
 
-    async def _on_start(self, interaction: discord.Interaction) -> None:
+    def refusal(self, interaction: discord.Interaction) -> str | None:
+        """Claims the server for this analysis when it can start."""
         guild = interaction.guild
         if guild is not None and self.cog._guild_blocked(guild.id):
-            await interaction.response.send_message(
-                view=error_view("This server can't run an analysis right now."),
-                ephemeral=True,
-            )
-            return
+            return "This server can't run an analysis right now."
         if guild is not None and not self.cog._reserve(guild.id):
-            await interaction.response.send_message(
-                view=error_view("An analysis is already running in this server. Wait for it to finish."),
-                ephemeral=True,
-            )
-            return
+            return "An analysis is already running in this server. Wait for it to finish."
+        return None
+
+    async def confirmed(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
         try:
-            # Stopping the view keeps on_timeout from firing later and overwriting the progress card.
-            self.stop()
             # The button press must be answered within 3 seconds, and the run takes far longer, so edit the card first and start the run after.
             await interaction.response.edit_message(
                 view=create_v2_view("Starting", "Getting the channel list ready.", color=WARNING_COLOR)
             )
+            # The question is off the message now, and the run can go on for hours.
+            self.stop()
             if self.swears:
                 await self.cog.run_swears(interaction, reserved=True)
             elif self.target is not None:
@@ -735,14 +723,8 @@ class AnalyzeConfirmView(AuthorOnlyView):
                 self.cog._finished(guild.id)
             raise
 
-    async def _on_cancel(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(
-            view=create_v2_view("Analysis cancelled", "Nothing was changed.", color=NEUTRAL_COLOR)
-        )
-
-    async def on_timeout(self) -> None:
-        message, self.message = self.message, None
+    async def grey_out(self, message: Any, interaction: discord.Interaction | None) -> None:
+        """Says that the question ran out and what to do about it, in place of its greyed out buttons."""
         if message is None:
             return
         with contextlib.suppress(*DISCORD_REST_ERRORS):

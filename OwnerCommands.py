@@ -21,15 +21,13 @@ from cogs.utils.components import (
     NEUTRAL_COLOR,
     SUCCESS_COLOR,
     WARNING_COLOR,
-    AuthorOnlyView,
-    acknowledge,
+    ConfirmPanel,
     code_span,
     create_v2_container,
     create_v2_view,
     error_view,
     forget_name,
     is_member_timed_out,
-    make_button,
     private_followup,
     safe_name,
 )
@@ -157,7 +155,7 @@ def kept_view(target: Target, kept: dict[str, int], banned: stored_data.Blacklis
     return view
 
 
-class DataConfirmView(AuthorOnlyView):
+class DataConfirmView(ConfirmPanel):
     """The confirm panel for /owner delete_data and, with `ban=True`, /owner blacklist. It lists what was found and what the button will do, and only the administrator who ran the command can press it."""
 
     def __init__(
@@ -170,10 +168,6 @@ class DataConfirmView(AuthorOnlyView):
         ban: bool = False,
         reason: str | None = None,
     ) -> None:
-        super().__init__(author_id=author_id, timeout=600)
-        self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
-        # Guards against a rapid double-click firing _confirm or _cancel twice before Discord disables the button.
-        self._busy = False
         who = f"{target.label[0].upper()}{target.label[1:]}"
         if ban:
             title = f"Blacklist this {target.what}?"
@@ -199,17 +193,8 @@ class DataConfirmView(AuthorOnlyView):
         if found.kept():
             description += f"\n**Stays:** {stored_data.kept_text(found.kept())} ({KEPT_WHY}, under {KEPT_SECTION})."
         footer = "This can't be undone." + (" Lifting the ban later doesn't bring the data back." if ban else "")
-        self.confirm_button = make_button(confirm, discord.ButtonStyle.danger, self._confirm)
-        self.cancel_button = make_button("Cancel", callback=self._cancel)
-        self.add_item(
-            create_v2_container(
-                title,
-                description,
-                footer=footer,
-                color=ERROR_COLOR,
-                action_rows=[discord.ui.ActionRow(self.confirm_button, self.cancel_button)],
-            )
-        )
+        super().__init__(title, description, author_id=author_id, confirm_label=confirm, footer=footer, timeout=600)
+        self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not await super().interaction_check(interaction):
@@ -231,12 +216,7 @@ class DataConfirmView(AuthorOnlyView):
         )
         return False
 
-    async def _confirm(self, interaction: discord.Interaction) -> None:
-        if self._busy:
-            await acknowledge(interaction, "a duplicate confirm press")
-            return
-        self._busy = True
-        self.stop()
+    async def confirmed(self, interaction: discord.Interaction) -> None:
         # Defer first: the delete searches every table, which can take longer than the 3 seconds Discord gives for a reply.
         await interaction.response.defer()
         if self.ban:
@@ -288,16 +268,6 @@ class DataConfirmView(AuthorOnlyView):
                 "Data deleted", f"For {self.target.label}: {deleted_text(deleted)}", color=SUCCESS_COLOR
             )
         await interaction.edit_original_response(view=view)
-
-    async def _cancel(self, interaction: discord.Interaction) -> None:
-        if self._busy:
-            await acknowledge(interaction, "a duplicate cancel press")
-            return
-        self._busy = True
-        self.stop()
-        await interaction.response.edit_message(
-            view=create_v2_view("Cancelled", "Nothing was changed.", color=NEUTRAL_COLOR)
-        )
 
 
 def _cog_files() -> list[str]:

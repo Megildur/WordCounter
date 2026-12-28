@@ -844,6 +844,116 @@ async def timeouts(state):
     check(came is None and question.message is None, f"/analyze_chat's question that ran out does too ({came!r})")
 
 
+async def confirmations(state):
+    """The two questions outside the settings menus take one answer: whichever press comes first counts, and a later one is let go without a word."""
+    guild = make_guild()
+    manager = SimpleNamespace(id=OWNER_ID, guild=guild, guild_permissions=discord.Permissions.all())
+    ran, freed = [], []
+    going = asyncio.Event()
+
+    async def run_server(interaction, *, reserved):
+        ran.append(reserved)
+        await going.wait()
+
+    claimed = set()
+    cog = SimpleNamespace(
+        bot=SimpleNamespace(db=None),
+        _guild_blocked=lambda guild_id: False,
+        _reserve=lambda guild_id: guild_id not in claimed and not claimed.add(guild_id),
+        _finished=freed.append,
+        run_server=run_server,
+    )
+
+    def ask(message_id):
+        claimed.clear()
+        ran.clear()
+        freed.clear()
+        view = AnalyzeConfirmView(cog, OWNER_ID, ["gg"], LiveCoverage(set(), {}, 1), pending=3)
+        message = Message(state, view, user=manager, message_id=message_id)
+        view.message = Handle()
+        return view, message
+
+    going.set()
+    view, message = ask(701)
+    first, second = message.press("Start"), message.press("Start")
+    await first.done()
+    check(ran == [True], f"a double click on Start starts one analysis ({ran})")
+    check(not first.told and not second.told, f"and isn't told that one is running already ({second.told})")
+    check("Starting" in words(message.on_screen), "the card says it is starting")
+    check(second.response.is_done(), "and the second click is answered")
+
+    view, message = ask(702)
+    cancel, start = message.press("Cancel"), message.press("Start")
+    await cancel.done()
+    check(ran == [] and claimed == set(), f"Start right after Cancel starts nothing ({ran})")
+    check("Analysis cancelled" in words(message.on_screen), "and the card says it was cancelled")
+
+    view, message = ask(703)
+    start, cancel = message.press("Start"), message.press("Cancel")
+    await start.done()
+    check(ran == [True], "Start followed by Cancel starts")
+    check(
+        not any("Analysis cancelled" in words(edit) for edit in message.edits), "and the card never says it's cancelled"
+    )
+
+    going.clear()
+    view, message = ask(704)
+    start = message.press("Start")
+    await asyncio.sleep(0.02)
+    handle = view.message
+    await view.on_timeout()
+    check(handle.edits == 0, "the question's time running out doesn't touch the card of an analysis that is running")
+    going.set()
+    await start.done()
+
+    view, message = ask(705)
+    claimed.add(GUILD_ID)
+    refused = message.press("Start")
+    await refused.done()
+    check("already running" in "".join(refused.told), "Start says so when an analysis is running already")
+    claimed.clear()
+    await message.press("Start").done()
+    check(ran == [True], "and works once that one is done")
+
+    async def fails(interaction, *, reserved):
+        raise RuntimeError("no")
+
+    with patch.object(cog, "run_server", fails), patch.object(discord.ui.LayoutView, "on_error", nothing_at_all):
+        view, message = ask(706)
+        await message.press("Start").done()
+    check(freed == [GUILD_ID], "an analysis that can't start gives the server up again")
+
+    deleting = asyncio.Event()
+
+    async def delete_by_id(target_id):
+        await deleting.wait()
+        return stored_data.Deleted(removed={"server": 1}, cleared={})
+
+    db = SimpleNamespace(delete_by_id=delete_by_id, forget_activity=lambda target_id: None)
+    bot = SimpleNamespace(db=db, blacklisted=set(), get_cog=lambda name: None)
+    target = OwnerCommands.Target(222222222222222222, blacklist.USER, "Alice")
+    view = OwnerCommands.DataConfirmView(bot, OWNER_ID, target, stored_data.Found(target.id, []))
+    with patch.object(OwnerCommands.DataConfirmView, "interaction_check", AuthorOnlyView.interaction_check):
+        message = Message(state, view, user=manager, message_id=707)
+        first = message.press("Delete everything")
+        await asyncio.sleep(0.02)
+        check(message.heard(message.id_of("Cancel")), "a deletion that is still working goes on listening")
+        late = message.press("Cancel")
+        await asyncio.sleep(0.02)
+        check(late.response.is_done() and not late.told and not message.edits, "and lets a late Cancel go quietly")
+        view.interaction = handle = Handle()
+        await view.on_timeout()
+        check(handle.edits == 0, "its time running out doesn't touch it either")
+        deleting.set()
+        await first.done()
+    check("Data deleted" in words(message.on_screen), "and it ends with what was deleted")
+    check(view.is_finished(), "and stops listening then")
+
+
+async def nothing_at_all(*args):
+    pass
+
+
 async def last_presses(state):
     """Every view that changes its message remembers the press it did it through, and every one that is sent keeps a way to edit it."""
     guild = make_guild()
@@ -891,6 +1001,7 @@ async def main():
         double_clicks,
         switches_say_what_they_do,
         timeouts,
+        confirmations,
         last_presses,
     ):
         try:
