@@ -56,12 +56,8 @@ LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
 
 
 def whole_number(value: Any) -> int | None:
-    """Returns the ID or page number in a query or form value as an int, or None when it isn't one. str.isdigit() also accepts characters like a superscript two, which int() refuses, and int() refuses a very long run of digits, so either would have been a server error. IDs fit in 63 bits, the size of the database's BIGINT."""
-    text = str(value or "")
-    if not (text.isascii() and text.isdigit()) or len(text) > 19:
-        return None
-    number = int(text)
-    return number if number < 2**63 else None
+    """Returns the ID or page number in a query or form value as an int, or None when it isn't one. IDs fit in 63 bits, the size of the database's BIGINT."""
+    return auth._whole(value, 2**63)
 
 
 def page_url(path: str, anchor: str = "", **query: Any) -> str:

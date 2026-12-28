@@ -14,7 +14,6 @@ from cogs.utils.mysql import DatabaseError
 from cogs.utils.stored_data import KEPT_POLICY
 from web import auth, link_preview
 from web.core import (
-    SECURE_COOKIES,
     Refused,
     TryAgain,
     client_id,
@@ -280,15 +279,7 @@ def _to_discord(bot: Any, next_url: str, *, prompt: str, retry: bool = False) ->
     challenge = auth.pkce_challenge(auth.state_verifier(cookie_val) or "")
     response = redirect(auth.login_url(client_id(bot), state, prompt=prompt, code_challenge=challenge))
     # SameSite=Lax rather than Strict, so the browser still sends this cookie when Discord redirects back to /callback.
-    response.set_cookie(
-        auth.STATE_COOKIE,
-        cookie_val,
-        max_age=auth.STATE_MAX_AGE,
-        httponly=True,
-        samesite="Lax",
-        secure=SECURE_COOKIES,
-        path="/",
-    )
+    auth.set_cookie(response, auth.STATE_COOKIE, cookie_val, auth.STATE_MAX_AGE)
     return response
 
 
@@ -313,7 +304,7 @@ async def callback(request: web.Request) -> web.Response:
     cookie_val = request.cookies.get(auth.STATE_COOKIE)
 
     def _done(resp: web.Response) -> web.Response:
-        resp.del_cookie(auth.STATE_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")
+        auth.drop_cookie(resp, auth.STATE_COOKIE)
         return resp
 
     async def _refuse_banned(user_id: int) -> web.Response:
@@ -380,15 +371,7 @@ async def callback(request: web.Request) -> web.Response:
         bot.db.forget_web_servers(user_id)
 
     response = redirect(auth.after_login(next_url))
-    response.set_cookie(
-        auth.SESSION_COOKIE,
-        auth.sign_session(user, session_id),
-        max_age=auth.SESSION_MAX_AGE,
-        httponly=True,
-        samesite="Lax",
-        secure=SECURE_COOKIES,
-        path="/",
-    )
+    auth.set_cookie(response, auth.SESSION_COOKIE, auth.sign_session(user, session_id), auth.SESSION_MAX_AGE)
     return _done(response)
 
 
@@ -418,5 +401,5 @@ async def logout(request: web.Request) -> web.Response:
         ended = False
         log.warning("Couldn't end a login session: %s", error)
     response = redirect("/?msg=logged_out_everywhere" if everywhere and ended else "/?msg=logged_out")
-    response.del_cookie(auth.SESSION_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")
+    auth.drop_cookie(response, auth.SESSION_COOKIE)
     return response

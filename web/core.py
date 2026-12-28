@@ -40,8 +40,6 @@ log = logging.getLogger("web")
 
 ROOT = Path(__file__).parent
 STATIC_MAX_AGE = 60 * 60 * 24 * 7
-# Cookies get the Secure flag only when the site runs on https, so a local http copy still works.
-SECURE_COOKIES = SITE_URL.startswith("https://")
 SITE_HOST = (urlsplit(SITE_URL).hostname or "").lower()
 SHOWCASE_DIR = ROOT / "static" / "img" / "showcase"
 SHOWCASE_TYPES = (".webp", ".png")
@@ -59,7 +57,7 @@ SECURITY_HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin",
 }
 # Browsers are told to use https for a year, but only when the site runs on https, so a local http copy still works.
-if SECURE_COOKIES:
+if auth.SECURE:
     SECURITY_HEADERS["Strict-Transport-Security"] = "max-age=31536000"
 
 # The one difference on a dashboard page that loaded (an HTML answer under /dashboard below 400, except the analytics pages, which load no script): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, error pages included, keeps script-src 'none'.
@@ -993,7 +991,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         response.headers.setdefault("Content-Security-Policy", DASHBOARD_CSP)
     # A cookie for a session that has ended, or that never counted, is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
-        response.del_cookie(auth.SESSION_COOKIE, path="/", secure=SECURE_COOKIES, httponly=True, samesite="Lax")
+        auth.drop_cookie(response, auth.SESSION_COOKIE)
     # Static files are cached for a week, and the stylesheet's URL carries a `?v=` hash so a changed one is fetched again. Pages are "private, no-cache", so a shared cache never keeps one and the browser checks it again each time, and private, authenticated or 5xx responses are never stored.
     private = is_private(request.path)
     authenticated = bool(request.cookies.get(auth.SESSION_COOKIE))

@@ -66,6 +66,15 @@ ICON_HASH = re.compile(r"[a-z0-9_]{1,64}")
 User = dict[str, Any]
 
 
+def set_cookie(response: Any, name: str, value: str, max_age: int) -> None:
+    response.set_cookie(name, value, max_age=max_age, httponly=True, samesite="Lax", secure=SECURE, path="/")
+
+
+def drop_cookie(response: Any, name: str) -> None:
+    # The same flags as when it was set: a browser ignores the deletion of a __Host- cookie that lacks Secure or Path=/.
+    response.del_cookie(name, path="/", secure=SECURE, httponly=True, samesite="Lax")
+
+
 def secret_keys() -> tuple[str, ...]:
     """(primary,) or (primary, previous) signing secrets, the second accepted while a new one is brought in. Empty when there is none to sign with, which closes logins."""
     if not SESSION_SECRET:

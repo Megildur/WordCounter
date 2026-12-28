@@ -28,7 +28,7 @@ os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
 from cogs.utils import config, http  # noqa: E402
-from web import auth, pages  # noqa: E402
+from web import auth, dashboard, pages  # noqa: E402
 
 FAILS = []
 
@@ -426,10 +426,91 @@ async def dead_and_banned() -> None:
         )
 
 
+async def cookie_flags() -> None:
+    """Every place that sets or drops a sign-in cookie gives it the same flags, because a browser ignores a `__Host-` cookie, or its deletion, that lacks one of them. `Secure` follows auth.SECURE alone."""
+    person = {"id": "42", "username": "u", "name": "U", "avatar_url": "/a.png"}
+    db = types.SimpleNamespace(
+        web_session_user=mock.AsyncMock(return_value=42),
+        create_web_session=mock.AsyncMock(),
+        revoke_web_session=mock.AsyncMock(),
+        remember_web_servers=mock.MagicMock(),
+        forget_web_servers=mock.MagicMock(),
+    )
+    bot = types.SimpleNamespace(
+        db=db,
+        guilds=[],
+        blacklisted=set(),
+        application_id=123456,
+        user=types.SimpleNamespace(id=123456),
+        tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
+    )
+    signed_in = auth.sign_session(person, auth.new_session_id())
+    csrf = auth.csrf_token(auth.read_session(signed_in))
+    login = mock.AsyncMock(return_value=(dict(person), []))
+    async with TestClient(TestServer(wc_web.create_app(bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+        for secure in (True, False):
+            with (
+                mock.patch.object(auth, "SECURE", secure),
+                mock.patch.object(pages, "DISCORD_CLIENT_SECRET", "cs"),
+                mock.patch.object(auth, "fetch_login", login),
+            ):
+                cookie, state = auth.new_state("/dashboard")
+                as_person = {"Cookie": f"{auth.SESSION_COOKIE}={signed_in}"}
+                for what, name, asked in (
+                    ("starting a login", auth.STATE_COOKIE, client.get("/login", allow_redirects=False)),
+                    (
+                        "finishing one",
+                        auth.SESSION_COOKIE,
+                        client.get(
+                            f"/callback?code=abc&state={state}",
+                            headers={"Cookie": f"{auth.STATE_COOKIE}={cookie}"},
+                            allow_redirects=False,
+                        ),
+                    ),
+                    ("a failed one", auth.STATE_COOKIE, client.get("/callback", allow_redirects=False)),
+                    (
+                        "logging out",
+                        auth.SESSION_COOKIE,
+                        client.post("/logout", data={"csrf": csrf}, headers=as_person, allow_redirects=False),
+                    ),
+                    (
+                        "a cookie that counts for nothing",
+                        auth.SESSION_COOKIE,
+                        client.get("/terms", headers={"Cookie": f"{auth.SESSION_COOKIE}=garbage"}),
+                    ),
+                ):
+                    answer = await asked
+                    lines = [line for line in answer.headers.getall("Set-Cookie", []) if line.startswith(f"{name}=")]
+                    flags = {part.strip().lower() for line in lines for part in line.split(";")[1:]}
+                    check(
+                        len(lines) == 1
+                        and {"httponly", "samesite=lax", "path=/"} <= flags
+                        and ("secure" in flags) == secure,
+                        f"{what} {'with' if secure else 'without'} https gives its cookie the right flags ({flags})",
+                    )
+
+
 async def main() -> None:
     await discord_answers()
     settings()
     await dead_and_banned()
+    await cookie_flags()
+    # What a query or a form may hold where a number belongs.
+    for typed, number in (
+        ("7", 7),
+        ("0", 0),
+        (str(2**63 - 1), 2**63 - 1),
+        (str(2**63), None),
+        ("9" * 5000, None),
+        ("²", None),
+        ("٣", None),
+        ("-1", None),
+        ("1.5", None),
+        ("", None),
+        (None, None),
+    ):
+        got = dashboard.whole_number(typed)
+        check(got == number, f"{str(typed)[:22]!r} is read as {number} ({got})")
     user = {"id": "42", "username": "u", "name": "U", "avatar_url": "https://cdn.discordapp.com/embed/avatars/0.png"}
 
     # 1. Where the signing secret comes from, and the SESSION_SECRET warnings
