@@ -13,6 +13,8 @@ from cogs.utils.config import PRIVACY_URL
 
 # The keywords named for the server the command is used in are cut to this many characters, so the reply and the whole quoted policy always fit in one message.
 KEYWORDS_TEXT = 500
+# How long each person waits between uses: anyone can use the command anywhere, and each use reads the database.
+COOLDOWN_SECONDS = 10.0
 HOW_TO_CHANGE = "These are the server's settings, not yours: a manager of the server can take you off a list in `/settings` (Who & where, or a keyword's People page) or on the website. Until then they stay, even if you ask us to delete your data, so a server that chose not to count you still doesn't. None of your counts stay with them."
 
 
@@ -89,6 +91,7 @@ class KeptData(commands.Cog):
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    @app_commands.checks.cooldown(1, COOLDOWN_SECONDS)
     async def kept_data(self, interaction: discord.Interaction) -> None:
         # Private whatever the server's reply settings: it is about the person who asks, and names lists only they should see.
         await interaction.response.defer(ephemeral=True)

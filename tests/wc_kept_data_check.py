@@ -476,12 +476,34 @@ def documents():
     )
 
 
+async def one_look_at_a_time(db):
+    """Anyone can use /kept_data anywhere, and each use reads the database, so each person has a short cooldown of their own."""
+    command = K.KeptData(SimpleNamespace(db=db)).kept_data
+
+    async def wait(user_id, seconds):
+        """How long /kept_data makes this person wait at this time, or 0 when it runs."""
+        inter = interaction(G, user_id)
+        inter.created_at = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=seconds)
+        try:
+            for allows in command.checks:
+                await discord.utils.maybe_coroutine(allows, inter)
+        except discord.app_commands.CommandOnCooldown as error:
+            return error.retry_after
+        return 0
+
+    check(await wait(GONE, 0) == 0, "/kept_data runs the first time")
+    check(0 < await wait(GONE, 1) <= 10, "a second use right after it waits a few seconds")
+    check(await wait(FRESH, 1) == 0, "someone else doesn't wait for it")
+    check(await wait(GONE, 11) == 0, "and it runs again once they are over")
+
+
 async def main():
     statics()
     db, conn = await deletion()
     await owner_commands(db)
     await still_uncounted(db, conn)
     await kept_data_command(db)
+    await one_look_at_a_time(db)
     await mode_switches(db, conn)
     await server_deletion(db, conn)
     documents()
