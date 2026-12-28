@@ -11,6 +11,7 @@ import io
 import os
 import sys
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -22,8 +23,7 @@ from live_message import Message, controls, http_error, words  # noqa: E402
 
 from cogs import counter_cmds, swear_jar  # noqa: E402
 from cogs.utils import cards  # noqa: E402
-from cogs.utils.components import tab_rows  # noqa: E402
-from paginator import ButtonPaginator  # noqa: E402
+from paginator import ButtonPaginator, TabbedPaginator  # noqa: E402
 
 FAILS = []
 
@@ -67,33 +67,24 @@ class SlowPicture(discord.Attachment):
         return discord.File(io.BytesIO(b"x"), "picture.png")
 
 
-class Tabs(ButtonPaginator):
+class Tabs(TabbedPaginator):
     """Two tabs of pages, read from `self.shelf`."""
 
-    SHOWN = (*ButtonPaginator.SHOWN, "tab")
+    tabs: ClassVar = {"a": "Tab A", "b": "Tab B"}
 
     def __init__(self, shelf):
-        super().__init__(shelf["a"], author_id=42)
+        super().__init__(author_id=42)
         self.shelf = shelf
-        self.tab = "a"
+        self.pages = shelf["a"]
 
     async def read(self, tab):
         found = self.shelf[tab]
         if isinstance(found, Exception):
             raise found
-        return {"tab": tab, "pages": found, "current_page": 0}
+        return {"pages": found}
 
     def format_page(self, page):
-        return f"tab {self.tab}: {page}"
-
-    def extra_rows(self):
-        return tab_rows({"a": "Tab A", "b": "Tab B"}, self.tab, self._switch_to)
-
-    def _switch_to(self, tab):
-        async def callback(interaction):
-            await self.show_other(interaction, lambda: self.read(tab))
-
-        return callback
+        return f"tab {self.active_tab}: {page}"
 
 
 async def pressed_while_drawn():
@@ -154,12 +145,18 @@ async def refused():
     on.fail = http_error(400, 50035)
     await on.press("Tab B").done()
     check(
-        (pager.tab, pager.current_page, pager.pages) == ("a", 1, ["a1", "a2"]) and "tab a: a2" in words(pager),
+        (pager.active_tab, pager.current_page, pager.pages) == ("a", 1, ["a1", "a2"]) and "tab a: a2" in words(pager),
         "a refused tab leaves the tab, the page and the pages as they were",
     )
     check(on.heard(on.id_of("Previous")) and on.heard(on.id_of("Tab B")), "every control answers after a refused tab")
     await on.press("Previous").done()
     check("tab a: a1" in words(on.on_screen), "Previous goes back in the tab the message shows")
+
+    pager = Tabs({"a": ["a1", "a2"], "b": ["b1", "b2"]})
+    on = await put_up(pager)
+    await on.press("Next").done()
+    await on.press("Tab B").done()
+    check("tab b: b1" in words(on.on_screen), "a tab opens on its first page")
 
 
 async def not_read():
@@ -168,7 +165,7 @@ async def not_read():
     with mock.patch.object(Tabs, "on_error", mock.AsyncMock()) as reported:
         await on.press("Tab B").done()
     check(reported.await_count == 1, "a tab that couldn't be read is reported")
-    check(pager.tab == "a" and not on.edits, "and the message keeps the tab it shows")
+    check(pager.active_tab == "a" and not on.edits, "and the message keeps the tab it shows")
     await on.press("Next").done()
     check("tab a: a2" in words(on.on_screen), "and its buttons go on working in that tab")
 
@@ -177,7 +174,7 @@ async def not_read():
     pager.format_page = lambda page: page if isinstance(page, str) else [object()]
     with mock.patch.object(Tabs, "on_error", mock.AsyncMock()) as reported:
         await on.press("Tab B").done()
-    check(reported.await_count == 1 and pager.tab == "a", "a tab that couldn't be drawn leaves the old one")
+    check(reported.await_count == 1 and pager.active_tab == "a", "a tab that couldn't be drawn leaves the old one")
     check(on.heard(on.id_of("Next")) and on.heard(on.id_of("Tab B")), "with all its controls")
 
     pager = Tabs({"a": ["a1", "a2"], "b": ["b1"]})
@@ -198,7 +195,7 @@ async def not_read():
         await pager.show_other(press, unknown)
         check(False, "a value the paginator doesn't keep is refused")
     except AttributeError:
-        check(pager.tab == "a", "a value the paginator doesn't keep is refused")
+        check(pager.active_tab == "a", "a value the paginator doesn't keep is refused")
 
 
 async def ended():
@@ -376,7 +373,7 @@ async def real_ones():
         )
         db.broken = False
         await on.press(other).done()
-        check(top.kind == "streak" and "day(s)" in words(on.on_screen), "and the tab opens once it can be")
+        check(top.active_tab == "streak" and "day(s)" in words(on.on_screen), "and the tab opens once it can be")
 
 
 async def main():

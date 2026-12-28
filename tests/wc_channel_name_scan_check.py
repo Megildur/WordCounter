@@ -18,7 +18,6 @@ FAILS = []
 WEBSITE = "the website doesn't ask yet"
 # What the scan finds and is let through, by file and function, and why. Each has to match something, or it is out of date.
 FINE = {
-    ("cogs/counter_cmds.py", "LeaderboardPaginator.format_page"): "what the leaderboard counts, not a Discord category",
     ("cogs/utils/discord_shims.py", "is_obfuscated_channel"): "the question itself",
     ("web/dashboard.py", "channel_groups"): WEBSITE,
     ("web/pages.py", "command_reference"): "the command at the top of a group",

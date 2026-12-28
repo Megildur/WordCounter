@@ -1,6 +1,6 @@
-"""The shared paged-menu helper, `ButtonPaginator`.
+"""The shared paged-menu helpers, `ButtonPaginator` and, for a list with tabs, `TabbedPaginator`.
 
-Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows` or `get_page_kwargs`, and one that can show other pages (the tabs of /leaderboard and /swearjar top) names what else it shows in `SHOWN` and changes it through `show_other`. /help, /stats user, /leaderboard, /swearjar top, /keyword list, the swear jar's word list and the owner blacklist list all use it.
+Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows` or `get_page_kwargs`, and one that can show other pages names what else it shows in `SHOWN` and changes it through `show_other`, which is what `TabbedPaginator` does for the tabs of /leaderboard and /swearjar top. /help, /stats user, /leaderboard, /swearjar top, /keyword list, the swear jar's word list and the owner blacklist list all use it.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
     AuthorOnlyView,
+    Callback,
     acknowledge,
     control_rows,
     create_v2_view,
@@ -29,6 +30,7 @@ from cogs.utils.components import (
     listen_before_edit,
     make_button,
     send_ephemeral,
+    tab_rows,
 )
 from cogs.utils.expired import expired_view
 from cogs.utils.menus import UNKNOWN_MESSAGE
@@ -300,3 +302,36 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             raise TypeError(f"Expected Interaction or Messageable, got {obj.__class__.__name__}")
 
         return self.message
+
+
+class TabbedPaginator(ButtonPaginator[PageT_co]):
+    """A paged list with a row of tabs under it, each a list of its own that is read when it is opened.
+
+    A subclass names its `tabs` as {key: label} and writes `read`. `await load(tab)` reads the first one, then `start` sends it.
+    """
+
+    SHOWN = (*ButtonPaginator.SHOWN, "active_tab")
+    tabs: ClassVar[dict[str, str]] = {}
+
+    def __init__(self, *, author_id: int | None = None) -> None:
+        super().__init__([], author_id=author_id)
+        self.active_tab: str = next(iter(self.tabs))
+
+    async def read(self, tab: str) -> dict[str, Any]:
+        """Reads one tab: its `pages`, and whatever else `SHOWN` names. Changes nothing itself, because the message goes on showing the old tab until the new one is on it."""
+        raise NotImplementedError
+
+    async def _open(self, tab: str) -> dict[str, Any]:
+        return {"active_tab": tab, "current_page": 0, **await self.read(tab)}
+
+    async def load(self, tab: str) -> None:
+        self._set_shown(await self._open(tab))
+
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
+        return tab_rows(self.tabs, self.active_tab, self._switch_to)
+
+    def _switch_to(self, tab: str) -> Callback:
+        async def callback(interaction: Interaction) -> None:
+            await self.show_other(interaction, lambda: self._open(tab))
+
+        return callback

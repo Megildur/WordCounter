@@ -38,7 +38,6 @@ from cogs.utils.components import (
     rank_prefix,
     safe_name,
     summarize_channels,
-    tab_rows,
     toggle_button,
 )
 from cogs.utils.jar import (
@@ -90,7 +89,7 @@ from cogs.utils.swear_filter import (
 from cogs.utils.swear_store import DAY_HISTORY_DAYS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from cogs.utils.resilience import DISCORD_REST_ERRORS
-from paginator import ButtonPaginator
+from paginator import ButtonPaginator, TabbedPaginator
 
 log = logging.getLogger(__name__)
 
@@ -215,34 +214,29 @@ class FormModal(ManagerModal):
         await self.handler(interaction, [item.value.strip() for item in self.inputs])
 
 
-class JarTopPaginator(ButtonPaginator):
-    SHOWN = (*ButtonPaginator.SHOWN, "kind", "entry_count")
+class JarTopPaginator(TabbedPaginator):
+    SHOWN = (*TabbedPaginator.SHOWN, "entry_count")
+    tabs = TOP_TABS
 
     def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, settings: dict[str, Any]) -> None:
-        super().__init__([], author_id=author_id)
+        super().__init__(author_id=author_id)
         self.denied_message = "Only the person who ran /swearjar top can use these buttons."
         self.bot = bot
         self.guild = guild
         self.settings = settings
-        self.kind = "swears"
         self.entry_count = 0
 
-    async def load(self, kind: str) -> None:
-        self._set_shown(await self.read(kind))
-
-    async def read(self, kind: str) -> dict[str, Any]:
-        rows = await self.bot.db.jar_leaderboard(self.guild.id, kind)
+    async def read(self, tab: str) -> dict[str, Any]:
+        rows = await self.bot.db.jar_leaderboard(self.guild.id, tab)
         return {
-            "kind": kind,
-            "current_page": 0,
             "pages": [rows[i : i + 10] for i in range(0, len(rows), 10)] or [[]],
             "entry_count": len(rows),
         }
 
     def _value(self, value: int) -> str:
-        if self.kind == "swears":
+        if self.active_tab == "swears":
             return f"{value:,} swears"
-        if self.kind == "streak":
+        if self.active_tab == "streak":
             return f"{value:,} day(s)"
         return safe_money(self.settings, value)
 
@@ -253,20 +247,11 @@ class JarTopPaginator(ButtonPaginator):
             for rank, (uid, value) in enumerate(chunk, start=self.current_page * 10 + 1)
         ]
         return create_v2_container(
-            title=f"Swear jar: {TOP_TABS[self.kind]}",
-            description=f"{TOP_DESCRIPTIONS[self.kind]}\n\n" + ("\n".join(lines) or "Nobody here yet."),
+            title=f"Swear jar: {TOP_TABS[self.active_tab]}",
+            description=f"{TOP_DESCRIPTIONS[self.active_tab]}\n\n" + ("\n".join(lines) or "Nobody here yet."),
             footer=f"{self.entry_count} member(s)",
             color=BRAND_COLOR,
         )
-
-    def extra_rows(self) -> list[discord.ui.ActionRow]:
-        return tab_rows(TOP_TABS, self.kind, self._switch_to)
-
-    def _switch_to(self, kind: str) -> Callback:
-        async def callback(interaction: discord.Interaction) -> None:
-            await self.show_other(interaction, lambda: self.read(kind))
-
-        return callback
 
 
 class JarSettingsView(SectionMenu):

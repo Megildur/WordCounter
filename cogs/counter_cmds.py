@@ -37,7 +37,6 @@ from cogs.utils.components import (
     rank_prefix,
     reply_privately,
     summarize_channels,
-    tab_rows,
 )
 from cogs.utils import cards, lookup
 from cogs.utils.menus import SectionMenu
@@ -52,7 +51,7 @@ from cogs.utils.server_settings import (
     analysis_state,
     parse_keywords,
 )
-from paginator import ButtonPaginator
+from paginator import TabbedPaginator
 
 log = logging.getLogger(__name__)
 OVERVIEW_CHANNEL_LIMIT = 25
@@ -644,13 +643,14 @@ class SettingsMenuView(RulesPages, SectionMenu):
         return callback
 
 
-class LeaderboardPaginator(ButtonPaginator):
+class LeaderboardPaginator(TabbedPaginator):
     """Pages of ranked members for one metric, with a podium picture on the first page and a row of buttons to switch metric.
 
     Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. All time for the server or one channel reads the running totals directly; a category or a time frame goes through the lookups (cogs/utils/lookup.py), the same numbers /count gives. Swears are kept all time only, so their tab ignores the time frame and says so.
     """
 
-    SHOWN = (*ButtonPaginator.SHOWN, "category", "entry_count", "note", "podium")
+    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium")
+    tabs = LEADERBOARDS
 
     def __init__(
         self,
@@ -667,7 +667,7 @@ class LeaderboardPaginator(ButtonPaginator):
         utc_offset: int = 0,
         include_left: bool = True,
     ) -> None:
-        super().__init__([], author_id=author_id)
+        super().__init__(author_id=author_id)
         self.denied_message = "Only the person who ran /leaderboard can use these buttons."
         self.bot = bot
         self.guild = guild
@@ -679,17 +679,13 @@ class LeaderboardPaginator(ButtonPaginator):
         self.utc_offset = utc_offset
         self.include_left = include_left
         self.note = ""
-        self.category = "words"
         self.entry_count = 0
         self.podium: bytes | None = None
         self.history: list[tuple[str, str]] = []
         self._history_loaded = False
 
-    async def load(self, category: str) -> None:
-        self._set_shown(await self.read(category))
-
     async def read(self, category: str) -> dict[str, Any]:
-        """Reads one board and draws its podium. Returns what `SHOWN` names, and leaves the board that is shown alone. The channel's history is read once, since every board has the same."""
+        """Reads one board and draws its podium. The channel's history is read once, since every board has the same."""
         channel_id = self.channel.id if self.channel else None
 
         if not self._history_loaded:
@@ -758,8 +754,6 @@ class LeaderboardPaginator(ButtonPaginator):
             else:
                 entries = [(uid, n) for uid, n in entries if self.guild.get_member(uid) is not None]
         return {
-            "category": category,
-            "current_page": 0,
             "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
             "entry_count": len(entries),
             "note": note,
@@ -784,7 +778,7 @@ class LeaderboardPaginator(ButtonPaginator):
     async def format_page(self, chunk: list) -> discord.ui.Container:
         where = self.place_label if self.channel else "this server"
         fields: list[tuple[str, str]] = []
-        if self.category == "keywords":
+        if self.active_tab == "keywords":
             description = f"Who says each keyword most in {where}"
             if not chunk:
                 description += "\n\nNo keyword use recorded yet."
@@ -805,7 +799,7 @@ class LeaderboardPaginator(ButtonPaginator):
             start = self.current_page * 10 + 1
             names = await member_names(self.bot, self.guild, [uid for uid, _ in chunk])
             lines = [
-                f"{rank_prefix(rank)} **{names[uid]}** · {lookup.amount(self.category, count)}"
+                f"{rank_prefix(rank)} **{names[uid]}** · {lookup.amount(self.active_tab, count)}"
                 for rank, (uid, count) in enumerate(chunk, start=start)
             ]
             description = f"Top members in {where}\n\n" + ("\n".join(lines) or "Nothing recorded yet.")
@@ -813,8 +807,8 @@ class LeaderboardPaginator(ButtonPaginator):
 
         if self.note:
             footer += f" · {self.note}"
-        title = f"{LEADERBOARDS[self.category]} leaderboard"
-        if self.window.kind != "all" and not (self.category == "swears"):
+        title = f"{LEADERBOARDS[self.active_tab]} leaderboard"
+        if self.window.kind != "all" and self.active_tab != "swears":
             title += f" · {self.window.label}"
         container = create_v2_container(
             title=title,
@@ -827,18 +821,9 @@ class LeaderboardPaginator(ButtonPaginator):
             return container
         picture = cards.gallery(
             cards.PODIUM_FILE,
-            f"The top three for {self.category} on podium blocks on Cradle Station's observation deck",
+            f"The top three for {self.active_tab} on podium blocks on Cradle Station's observation deck",
         )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
-
-    def extra_rows(self) -> list[discord.ui.ActionRow]:
-        return tab_rows(LEADERBOARDS, self.category, self._switch_to)
-
-    def _switch_to(self, category: str) -> Callback:
-        async def callback(interaction: discord.Interaction) -> None:
-            await self.show_other(interaction, lambda: self.read(category))
-
-        return callback
 
 
 class UpdateNoteView(AuthorOnlyView):
