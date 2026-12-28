@@ -204,7 +204,7 @@ async def question_buttons(state):
             if not question:
                 plain = named
                 continue
-            always = {"Go to a section", "Back to overview", "Close"}
+            always = {"Go to a section", "Back to overview", "Back to keywords", "Close"}
             shared += [
                 f"{tab} {question}: {plain[custom_id]}"
                 for custom_id, item in named.items()
@@ -1023,6 +1023,68 @@ async def page_buttons(state):
     check(not row.children[0].disabled and not row.children[2].disabled, "a list that goes round has no last page")
 
 
+async def ways_back(state):
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["gg"])
+    menu = await settings_menu(db)
+    menu.active_tab, menu.keyword_name = "keyword", "gg"
+    message = put_up(state, menu, 801)
+
+    def back():
+        labels = [getattr(item, "label", None) or "" for item in controls(message.on_screen)]
+        return [label for label in labels if label.startswith("Back")]
+
+    check(back() == ["Back to keywords"], f"a keyword's pages have one Back button ({back()})")
+    pressed = message.id_of("Back to keywords")
+    first, second = message.press(custom_id=pressed), message.press(custom_id=pressed)
+    await first.done()
+    await second.done()
+    check(
+        menu.current.active_tab == "keywords", f"a double click on it stops at the keywords ({menu.current.active_tab})"
+    )
+    check(back() == ["Back to overview"], f"which go back to the overview ({back()})")
+    await message.press("Back to overview").done()
+    check(menu.current.active_tab == "overview" and not back(), f"which has none ({back()})")
+
+    menu = await settings_menu(db)
+    menu.active_tab, menu.keyword_name = "keyword", "gone"
+    message = put_up(state, menu, 802)
+    check(back() == ["Back to keywords"], f"a keyword that was removed meanwhile has one as well ({back()})")
+
+
+async def closing_the_banner_panel(state):
+    guild = make_guild()
+    owner = SimpleNamespace(id=OWNER_ID, guild=guild, guild_permissions=discord.Permissions.all())
+    panel = banner_panel([], guild)
+    message = Message(state, panel, user=owner, message_id=811)
+    await message.press("Close").done()
+    check(
+        not controls(message.on_screen) and "Server banner closed" in words(message.on_screen),
+        "Close takes the /banner settings away",
+    )
+    check(panel.is_finished(), "and they stop listening")
+
+    panel = banner_panel([], guild)
+    message = Message(state, panel, user=owner, message_id=812)
+    message.fail = http_error(500, 0, "Discord is down")
+    refused = message.press("Close")
+    await refused.done()
+    check(
+        not panel.is_finished() and message.heard(message.id_of("Close")),
+        "a Close that Discord refuses can be pressed again",
+    )
+    check(bool(refused.told), "and the person is told")
+    message.fail = None
+
+    message.gate = asyncio.Event()
+    saving, close = message.press("Turn off"), message.press("Close")
+    await asyncio.sleep(0.01)
+    message.gate.set()
+    await saving.done()
+    await close.done()
+    check(not controls(message.on_screen), "a change that was on its way doesn't bring the buttons back after Close")
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -1046,6 +1108,7 @@ async def main():
         confirmations,
         last_presses,
         page_buttons,
+        ways_back,
     ):
         try:
             async with asyncio.timeout(20):

@@ -94,6 +94,10 @@ class SectionMenu(AuthorOnlyView):
     def description(self) -> str:
         return ""
 
+    def way_back(self) -> tuple[str, str]:
+        """What the Back button at the bottom says, and the section it goes to. The first section has no such button."""
+        return "Back to overview", self.sections[0][0]
+
     def build_ui(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_colour=self.status_banner[1] if self.status_banner else BRAND_COLOR)
@@ -127,7 +131,8 @@ class SectionMenu(AuthorOnlyView):
 
         bottom = []
         if self.active_tab != self.sections[0][0]:
-            bottom.append(make_button("Back to overview", discord.ButtonStyle.primary, self._goto(self.sections[0][0])))
+            label, section = self.way_back()
+            bottom.append(make_button(label, discord.ButtonStyle.primary, self._goto(section)))
         bottom.append(make_button("Close", discord.ButtonStyle.secondary, self._on_close_menu))
         container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.ActionRow(*bottom))

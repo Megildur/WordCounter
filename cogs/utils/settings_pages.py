@@ -140,6 +140,11 @@ class RulesPages:
             return f"Settings › Keywords › {code_span(self.keyword_name)} › {KEYWORD_PAGES[self.keyword_page]}"
         return f"Settings › {names.get(self.active_tab, 'Overview')}"
 
+    def way_back(self) -> tuple[str, str]:
+        if self.active_tab == "keyword":
+            return "Back to keywords", "keywords"
+        return super().way_back()
+
     def _setting_lines(self, names: Iterable[str]) -> str:
         settings = self.rules.settings
         lines = []
@@ -492,11 +497,6 @@ class RulesPages:
         rule = self.rules.keyword(self.keyword_name or "")
         if rule is None:
             container.add_item(discord.ui.TextDisplay("This keyword isn't tracked any more."))
-            container.add_item(
-                discord.ui.ActionRow(
-                    make_button("Back to keywords", discord.ButtonStyle.primary, self._goto("keywords"))
-                )
-            )
             return
         tabs = [
             make_button(
@@ -507,7 +507,6 @@ class RulesPages:
             )
             for key, label in KEYWORD_PAGES.items()
         ]
-        tabs.append(make_button("Back", discord.ButtonStyle.secondary, self._goto("keywords")))
         container.add_item(discord.ui.ActionRow(*tabs))
         getattr(self, f"_keyword_{self.keyword_page}")(container, rule)
 
