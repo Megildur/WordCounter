@@ -28,6 +28,7 @@ from cogs.utils.components import (
     format_channel_or_category,
     make_button,
     manager_check_error,
+    acknowledge,
     can_attach,
     code_span,
     private_followup,
@@ -205,13 +206,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             container.add_item(discord.ui.Separator())
 
         if self.pending_confirmation == "whole_server":
-            self._confirmation(
-                container,
-                "**Switch to whole server?**\nThis replaces your list of specific channels with server-wide tracking.",
-                "Switch",
-                discord.ButtonStyle.success,
-                self._confirm_whole_server,
-            )
+            self._whole_server_question(container)
             return
         if self.pending_confirmation == "disable_server":
             self._confirmation(
@@ -257,6 +252,15 @@ class SettingsMenuView(RulesPages, SectionMenu):
             )
         )
 
+    def _whole_server_question(self, container: discord.ui.Container) -> None:
+        self._confirmation(
+            container,
+            "**Switch to whole server?**\nThis replaces your list of specific channels with server-wide tracking.",
+            "Switch",
+            discord.ButtonStyle.success,
+            self._confirm_whole_server,
+        )
+
     def _populate_channels_tab(self, container: discord.ui.Container) -> None:
         if self.is_whole_server:
             header = (
@@ -281,6 +285,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
             self.guild, active_list, limit=CHANNELS_TAB_LIMIT, sep="\n", prefix="- ", empty="None yet."
         )
         container.add_item(discord.ui.TextDisplay(f"{header}\n\n**{list_label} ({len(active_list)}):**\n{listed}"))
+
+        if self.pending_confirmation == "whole_server":
+            self._whole_server_question(container)
+            return
 
         channel_select = discord.ui.ChannelSelect(
             placeholder=add_placeholder,
@@ -308,7 +316,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 "Switch to specific channels", discord.ButtonStyle.primary, self._switch_to_specific_mode
             )
         else:
-            switch = make_button("Switch to whole server", discord.ButtonStyle.success, self._confirm_whole_server)
+            switch = make_button("Switch to whole server", discord.ButtonStyle.success, self._btn_enable_whole_server)
         container.add_item(
             discord.ui.ActionRow(
                 switch,
@@ -460,8 +468,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _btn_enable_whole_server(self, interaction: discord.Interaction) -> None:
-        # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose.
-        if any(cid != 1 for cid in self.watched_ids):
+        await interaction.response.defer()
+        # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose. The list is read now, because channels may have been picked elsewhere since this page was drawn.
+        watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
+        if any(cid != 1 for cid in watched_ids):
             await self._prompt("whole_server")(interaction)
         else:
             await self._confirm_whole_server(interaction)
@@ -472,7 +482,8 @@ class SettingsMenuView(RulesPages, SectionMenu):
             swear_jar.invalidate(self.guild.id)
 
     async def _confirm_whole_server(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        # Already answered when it comes straight from `_btn_enable_whole_server`.
+        await acknowledge(interaction, "a press on Switch to whole server")
         await self.bot.db.enable_whole_server(self.guild.id)
         self._invalidate_jar()
         await self.refresh_and_edit(
@@ -510,7 +521,8 @@ class SettingsMenuView(RulesPages, SectionMenu):
             await self.bot.db.add_watched_channels(self.guild.id, selected)
             done = f"Now tracking: {listed}"
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
+        # A change to the list drops a question about it that was still on its way to the screen.
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(done, SUCCESS_COLOR))
 
     async def _on_channels_removed(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -523,7 +535,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             await self.bot.db.remove_watched_channels(self.guild.id, selected)
             done = f"No longer tracking: {listed}"
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(done, SUCCESS_COLOR))
 
     async def _clear_all_channels(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -534,7 +546,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             await self.bot.db.clear_watched_channels(self.guild.id)
             banner = ("Tracked list cleared.", WARNING_COLOR)
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction, status_banner=banner)
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     async def _open_add_keyword_modal(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(AddKeywordModal(self))

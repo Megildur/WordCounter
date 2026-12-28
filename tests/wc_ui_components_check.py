@@ -150,6 +150,7 @@ QUESTIONS = {
     },
     SettingsMenuView: {
         "overview": ("whole_server", "disable_server"),
+        "channels": ("whole_server",),
         "presets": ("preset:silent",),
         "reset": ("wipe_server", "scoped_reset", "reanalysis"),
     },
@@ -339,12 +340,99 @@ async def the_list_on_the_screen(state):
         await asyncio.sleep(0.05)
         message.gate.set()
         await clear.done()
-        _, ignored = await db.get_guild_tracking_config(GUILD_ID)
+        watched, ignored = await db.get_guild_tracking_config(GUILD_ID)
         if whole_server:
             check(ignored == set(), f"“Clear list” right after “{switch}” clears the ignore list that is shown")
         else:
             check(ignored == {11, 12}, f"“Clear list” right after “{switch}” keeps the ignore list ({ignored})")
+            check(watched == set(), f"and clears the tracked list that is shown ({watched})")
+            check(WHOLE_SERVER_QUESTION not in words(message.on_screen), "and no question is left about an empty list")
         check(not clear.told, "and gets no notice")
+
+
+WHOLE_SERVER_QUESTION = "Switch to whole server?"
+
+
+async def asking_before_whole_server(state):
+    """Whole server mode replaces the picked channels, so both buttons that turn it on ask first, whatever the panel they are on still shows."""
+    picked = {21, 22}
+    for number, (tab, ask) in enumerate((("overview", "Track whole server"), ("channels", "Switch to whole server"))):
+        switched = []
+
+        async def opened(message_id, channels=(), added_since=()):
+            db, _ = make_db()
+            await db.add_ignored_channels(GUILD_ID, [11])
+            if channels:
+                await db.add_watched_channels(GUILD_ID, sorted(channels))
+            menu = await settings_menu(db)
+            menu.active_tab = tab
+            message = put_up(state, menu, message_id + 10 * number)
+            if added_since:
+                await db.add_watched_channels(GUILD_ID, sorted(added_since))
+            enable = db.enable_whole_server
+            switched.clear()
+
+            async def enable_whole_server(guild_id):
+                switched.append(guild_id)
+                await enable(guild_id)
+
+            db.enable_whole_server = enable_whole_server
+            return db, message
+
+        async def watched(db):
+            return (await db.get_guild_tracking_config(GUILD_ID))[0]
+
+        def asks(message):
+            buttons = [name for name, _, _ in message.drawn]
+            return WHOLE_SERVER_QUESTION in words(message.on_screen) and "Cancel" in buttons
+
+        db, message = await opened(630, picked)
+        await message.press(ask).done()
+        check(await watched(db) == picked, f"{tab}: “{ask}” keeps the picked channels ({await watched(db)})")
+        check(asks(message), f"{tab}: and asks first")
+        if asks(message):
+            await message.press("Cancel").done()
+            check(await watched(db) == picked and not switched, f"{tab}: Cancel keeps them too")
+            check(not asks(message) and message.heard(message.id_of(ask)), f"{tab}: and the page is back as it was")
+
+        db, message = await opened(631, picked)
+        first = message.id_of(ask)
+        for _ in range(2):
+            late = message.press(custom_id=first)
+            await late.done()
+        check(await watched(db) == picked and asks(message), f"{tab}: a double click on “{ask}” only asks")
+        check(not late.told, f"{tab}: and the late click gets no notice")
+        if asks(message):
+            answers = [message.press("Switch"), message.press("Switch")]
+            await answers[-1].done()
+            check(await watched(db) == {1}, f"{tab}: Switch turns whole server mode on")
+            check(len(switched) == 1, f"{tab}: once, also after a double click ({len(switched)})")
+            check(not any(press.told for press in answers), f"{tab}: without a notice")
+            check("Whole server mode is on." in words(message.on_screen), f"{tab}: and the page says so")
+            check((await db.get_guild_tracking_config(GUILD_ID))[1] == {11}, f"{tab}: the ignore list stays")
+
+        db, message = await opened(632, picked)
+        await message.press(ask).done()
+        if asks(message):
+            message.gate = asyncio.Event()
+            message.press("Cancel")
+            await asyncio.sleep(0.05)
+            second = message.press("Switch")
+            await asyncio.sleep(0.05)
+            message.gate.set()
+            await second.done()
+            check(await watched(db) == picked and not switched, f"{tab}: Switch right after Cancel changes nothing")
+
+        db, message = await opened(633, added_since=picked)
+        await message.press(ask).done()
+        check(
+            await watched(db) == picked and asks(message),
+            f"{tab}: channels picked elsewhere since the page was drawn are asked about, not dropped ({await watched(db)})",
+        )
+
+        db, message = await opened(634)
+        await message.press(ask).done()
+        check(await watched(db) == {1} and not asks(message), f"{tab}: with nothing picked it switches at once")
 
 
 KEYWORDS = [code_span(f"keyword {number}, or so") for number in range(300)]
@@ -1223,6 +1311,7 @@ async def main():
         switches_say_what_they_do,
         forms_during_a_redraw,
         the_list_on_the_screen,
+        asking_before_whole_server,
         timeouts,
         confirmations,
         last_presses,
