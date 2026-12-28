@@ -320,7 +320,11 @@ async def callback(request: web.Request) -> web.Response:
             request["session_ended"] = True
         return _done(redirect("/?msg=login_banned"))
 
-    # The state is checked before anything else, so a stray, expired or forged callback is turned away without contacting Discord.
+    # The parameters and the state are checked before anything else, so a stray, expired or forged callback is turned away without contacting Discord.
+    problem = auth.validate_callback_query(request.query)
+    if problem:
+        log.warning("OAuth callback refused: %s", problem)
+        return _done(redirect("/?msg=oauth_failed"))
     next_url = auth.check_state(state, cookie_val)
     if next_url is None:
         return _done(redirect("/?msg=oauth_expired"))

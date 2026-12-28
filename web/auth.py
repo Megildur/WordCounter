@@ -13,7 +13,7 @@ import re
 import secrets
 import time
 from typing import Any
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from urllib.parse import urlencode
 import aiohttp
 from cogs.utils.config import (
@@ -46,7 +46,10 @@ MAX_ANSWER_BYTES = 256 * 1024
 MAX_SERVERS_BYTES = 4 * 1024 * 1024
 # A name goes into the login cookie, and browsers drop a cookie over 4 KB. Discord's own limit is 32.
 MAX_NAME_LENGTH = 64
+# What Discord answers to prompt=none when the person has never authorized the app, or isn't logged in to Discord.
 CONSENT_ERRORS = ("consent_required", "interaction_required", "login_required")
+# Who Discord says it is in the `iss` it adds to its answer (RFC 9207), as its /.well-known/oauth-authorization-server names it.
+DISCORD_ISSUER = "https://discord.com"
 # Discord's permission bits for Manage Server and Administrator.
 MANAGE_GUILD = 0x20
 ADMINISTRATOR = 0x8
@@ -253,6 +256,15 @@ def check_state(state: str | None, cookie_value: str | None, *, now: float | Non
     if not _verify_any(f"{sent_nonce}:{issued}:{next_url}", sent_mac, "oauth-state-key", hex_len=32):
         return None
     return safe_next(next_url)
+
+
+def validate_callback_query(query: Mapping[str, str]) -> str | None:
+    """What is wrong with the parameters /callback was sent, in words that repeat none of them, or None when they can be read. No name may come twice (RFC 6749, section 3.1), and an `iss` has to be Discord's exactly (RFC 9207), so an answer another sign-in service gave can't be passed off as Discord's. One with no `iss` is let through."""
+    if len(set(query)) != len(query):
+        return "a parameter sent twice"
+    if query.get("iss", DISCORD_ISSUER) != DISCORD_ISSUER:
+        return "an iss that isn't Discord's"
+    return None
 
 
 def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: str | None = None) -> str:

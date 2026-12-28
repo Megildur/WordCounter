@@ -45,6 +45,25 @@ def drops_cookie(resp, name: str) -> bool:
     )
 
 
+# What must not be added to a good callback (RFC 9207 for iss, RFC 6749 section 3.1 for a name sent twice). The same table is in Botzilla's test_web_oauth_hardening.py.
+ISSUER = "https://discord.com"
+BAD_CALLBACKS = (
+    ("another site's iss", [("iss", "https://evil.example")]),
+    ("an iss with a slash at the end", [("iss", f"{ISSUER}/")]),
+    ("an http iss", [("iss", "http://discord.com")]),
+    ("an iss in capitals", [("iss", "https://Discord.com")]),
+    ("an iss with a space", [("iss", f"{ISSUER} ")]),
+    ("an empty iss", [("iss", "")]),
+    ("a second iss from another site", [("iss", ISSUER), ("iss", "https://evil.example")]),
+    ("the right iss twice", [("iss", ISSUER), ("iss", ISSUER)]),
+    ("a second code", [("iss", ISSUER), ("code", "other-code")]),
+    ("a second state", [("iss", ISSUER), ("state", "other")]),
+    ("two errors", [("iss", ISSUER), ("error", "consent_required"), ("error", "access_denied")]),
+    ("a consent error with another site's iss", [("iss", "https://evil.example"), ("error", "consent_required")]),
+    ("a cancelled login with another site's iss", [("iss", "https://evil.example"), ("error", "access_denied")]),
+)
+
+
 class Lines(logging.Handler):
     """Everything logged while it is attached, as text."""
 
@@ -478,6 +497,42 @@ async def main() -> None:
                 not drops_cookie(r, auth.STATE_COOKIE) and rq.get("code_challenge") == [auth.pkce_challenge(verifier)],
                 "consent retry preserves STATE_COOKIE and PKCE challenge",
             )
+
+            # An answer that isn't Discord's (RFC 9207), or that says something twice, ends the login before its code is spent.
+            exchange = mock.AsyncMock(return_value=(None, None))
+            sent = [("code", "the-code"), ("state", st_val)]
+            with mock.patch.object(auth, "fetch_login", exchange):
+                for what, extra in BAD_CALLBACKS:
+                    lines = Lines()
+                    pages.log.addHandler(lines)
+                    r = await client.get(
+                        "/callback",
+                        params=sent + extra,
+                        headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                        allow_redirects=False,
+                    )
+                    pages.log.removeHandler(lines)
+                    check(
+                        r.headers.get("Location") == "/?msg=oauth_failed"
+                        and drops_cookie(r, auth.STATE_COOKIE)
+                        and not exchange.await_count,
+                        f"a callback with {what} is refused and its code isn't used",
+                    )
+                    check(
+                        lines.text.count("\n") == 1
+                        and not any(part in lines.text for part in ("the-code", "other-code", "evil", st_val)),
+                        f"a callback with {what} leaves one line in the log, with nothing the address held",
+                    )
+                    exchange.reset_mock()
+                for what, extra in (("Discord's iss", [("iss", ISSUER)]), ("no iss", [])):
+                    await client.get(
+                        "/callback",
+                        params=sent + extra,
+                        headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                        allow_redirects=False,
+                    )
+                    check(exchange.await_count == 1, f"a callback with {what} goes on to the code")
+                    exchange.reset_mock()
 
             # Every terminal error exit deletes STATE_COOKIE
             for qs, expected_msg in (
