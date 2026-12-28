@@ -61,7 +61,8 @@ async def test_keywords_budget_and_web() -> None:
     view.refresh_and_edit = AsyncMock()
     await view._open_bulk_keyword_modal(inter)
     inter.response.send_modal.assert_not_awaited()
-    inter.response.defer.assert_awaited_once()
+    view.refresh_and_edit.assert_awaited_once()
+    assert "over 2,000 characters" in view.refresh_and_edit.await_args.kwargs["status_banner"][0]
 
     # Web allows > 2000 chars up to 16000 without truncating and rejects > 16000 cleanly.
     db = MagicMock()

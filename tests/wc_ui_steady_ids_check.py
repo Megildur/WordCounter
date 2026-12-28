@@ -74,19 +74,20 @@ class _DemoMenu(SectionMenu):
         guild = SimpleNamespace(id=1, icon=None)
         super().__init__(SimpleNamespace(), guild, 1, denied_message="No")
         self.gate = gate
-        self.in_load = 0
-        self.max_concurrent_loads = 0
+        # Shared by every panel the menu puts up.
+        self.loads = {"now": 0, "most": 0, "all": 0}
 
     async def load_state(self) -> None:
-        self.in_load += 1
-        self.max_concurrent_loads = max(self.max_concurrent_loads, self.in_load)
+        self.loads["now"] += 1
+        self.loads["all"] += 1
+        self.loads["most"] = max(self.loads["most"], self.loads["now"])
         try:
             if self.gate is not None:
                 await self.gate.wait()
             else:
                 await asyncio.sleep(0)
         finally:
-            self.in_load -= 1
+            self.loads["now"] -= 1
 
     def _populate_one_tab(self, container: discord.ui.Container) -> None:
         container.add_item(discord.ui.ActionRow(make_button("Toggle", callback=self._noop)))
@@ -150,8 +151,8 @@ async def main() -> None:
         print("PASS SectionMenu defers second concurrent click immediately")
     gate.set()
     await asyncio.gather(t1, t2)
-    if locked_menu.max_concurrent_loads != 1:
-        failures.append(f"SectionMenu ran {locked_menu.max_concurrent_loads} concurrent load_state calls (expected 1)")
+    if (locked_menu.loads["most"], locked_menu.loads["all"]) != (1, 2):
+        failures.append(f"SectionMenu should load twice, one at a time, but it was {locked_menu.loads}")
     else:
         print("PASS SectionMenu serializes concurrent refresh_and_edit calls")
 

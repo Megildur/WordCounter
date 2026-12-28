@@ -126,8 +126,10 @@ class AlertModal(discord.ui.Modal, title="Alert details"):
                 "alert_reaction": self.reaction.value.strip(),
             }
         except ValueError:
-            self.menu.status_banner = ("The milestone and the cooldown must be whole numbers.", WARNING_COLOR)
-            await self.menu.refresh_and_edit(interaction)
+            await self.menu.refresh_and_edit(
+                interaction,
+                status_banner=("The milestone and the cooldown must be whole numbers.", WARNING_COLOR),
+            )
             return
         await self.menu._save_rule(interaction, replace(self.rule, **changes))
 
@@ -186,10 +188,10 @@ class RulesPages:
             await interaction.response.defer()
         try:
             await self.bot.db.save_settings(self.guild.id, changes, **lists)
-            self.status_banner = (done, SUCCESS_COLOR)
+            banner = (done, SUCCESS_COLOR)
         except ValueError as error:
-            self.status_banner = (str(error), WARNING_COLOR)
-        await self.refresh_and_edit(interaction)
+            banner = (str(error), WARNING_COLOR)
+        await self.refresh_and_edit(interaction, status_banner=banner)
 
     def _settings_page(self, container: discord.ui.Container, page: str, intro: str) -> None:
         container.add_item(
@@ -367,8 +369,7 @@ class RulesPages:
             try:
                 minutes = parse_utc_offset(text)
             except ValueError as error:
-                self.status_banner = (str(error), WARNING_COLOR)
-                await self.refresh_and_edit(inner)
+                await self.refresh_and_edit(inner, status_banner=(str(error), WARNING_COLOR))
                 return
             await self._save(inner, {"utc_offset": minutes}, f"Time zone set to {format_utc_offset(minutes)}.")
 
@@ -414,12 +415,14 @@ class RulesPages:
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
             await self.bot.db.apply_preset(self.guild.id, key)
-            self.pending_confirmation = None
             follow_up = (
                 " Pick command channels in Replies and display to keep answers in one place." if key == "silent" else ""
             )
-            self.status_banner = (f"{PRESETS[key][0]} is set.{follow_up}", SUCCESS_COLOR)
-            await self.refresh_and_edit(interaction)
+            await self.refresh_and_edit(
+                interaction,
+                pending_confirmation=None,
+                status_banner=(f"{PRESETS[key][0]} is set.{follow_up}", SUCCESS_COLOR),
+            )
 
         return callback
 
@@ -438,9 +441,7 @@ class RulesPages:
 
         def move(offset: int):
             async def callback(interaction: discord.Interaction) -> None:
-                self.keyword_offset = offset
-                self.status_banner = None
-                await self.refresh_and_edit(interaction)
+                await self.refresh_and_edit(interaction, keyword_offset=offset, status_banner=None)
 
             return callback
 
@@ -487,12 +488,14 @@ class RulesPages:
 
         async def on_pick(interaction: discord.Interaction) -> None:
             picked = interaction.data["values"][0]
-            self.keyword_name = by_value.get(picked, picked)
-            self.keyword_page = "match"
-            self.waiting_mode = None
-            self.active_tab = "keyword"
-            self.status_banner = None
-            await self.refresh_and_edit(interaction)
+            await self.refresh_and_edit(
+                interaction,
+                keyword_name=by_value.get(picked, picked),
+                keyword_page="match",
+                waiting_mode=None,
+                active_tab="keyword",
+                status_banner=None,
+            )
 
         select.callback = on_pick
         return discord.ui.ActionRow(select)
@@ -522,10 +525,7 @@ class RulesPages:
 
     def _keyword_page(self, page: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            self.keyword_page = page
-            self.waiting_mode = None
-            self.status_banner = None
-            await self.refresh_and_edit(interaction)
+            await self.refresh_and_edit(interaction, keyword_page=page, waiting_mode=None, status_banner=None)
 
         return callback
 
@@ -552,14 +552,14 @@ class RulesPages:
             switching_people = field == "people_mode" and {rule.people_mode, value} == {"only", "ignore"}
             if switching_people or (value in needs_list and not lists.get(field)):
                 # Saved together with the first pick below, since the rule isn't valid without one; switching between "only" and "ignore" clears the previous list so left-out members aren't flipped into targets.
-                self.waiting_mode = {field: value}
-                self.status_banner = (
+                hint = (
                     "Switching modes clears the previous list. Now pick below who this applies to, and it is saved with this choice."
                     if switching_people
-                    else "Now pick below who or where, and it is saved with this choice.",
-                    NEUTRAL_COLOR,
+                    else "Now pick below who or where, and it is saved with this choice."
                 )
-                await self.refresh_and_edit(interaction)
+                await self.refresh_and_edit(
+                    interaction, waiting_mode={field: value}, status_banner=(hint, NEUTRAL_COLOR)
+                )
                 return
             await self._save_rule(interaction, replace(rule, **{field: value}))
 
@@ -716,11 +716,13 @@ class RulesPages:
         # The rule as this menu last showed it, so only what was changed here is saved and a change made meanwhile on the website stays.
         problem = await self.bot.db.save_keyword_rule(self.guild.id, rule, base=self.rules.keyword(rule.keyword))
         if problem:
-            self.status_banner = (problem, WARNING_COLOR)
-        else:
-            self.waiting_mode = None
-            self.status_banner = (f"Saved how {code_span(rule.keyword)} is counted.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+            await self.refresh_and_edit(interaction, status_banner=(problem, WARNING_COLOR))
+            return
+        await self.refresh_and_edit(
+            interaction,
+            waiting_mode=None,
+            status_banner=(f"Saved how {code_span(rule.keyword)} is counted.", SUCCESS_COLOR),
+        )
 
     async def _open_swear_jar(self, interaction: discord.Interaction) -> None:
         """Opens the swear jar's own settings in a new private message, as /swearjar settings does, leaving this menu where it is."""

@@ -28,6 +28,19 @@ def controls(view: Any) -> list[Any]:
     return [i for i in view.walk_children() if hasattr(i, "custom_id")]
 
 
+class Shown:
+    """Stands for whichever panel a `SectionMenu`'s message shows: what is read from it, set on it or called on it goes to `menu.current`, for tests that press one control after another."""
+
+    def __init__(self, menu: Any) -> None:
+        object.__setattr__(self, "_menu", menu)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._menu.current, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._menu.current, name, value)
+
+
 class _Response:
     def __init__(self, press: Press) -> None:
         self.press = press

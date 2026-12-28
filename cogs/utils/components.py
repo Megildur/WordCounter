@@ -420,6 +420,55 @@ async def acknowledge(interaction: discord.Interaction, what: str = "a press") -
         log.warning("%s was already too late to answer", what[:1].upper() + what[1:])
 
 
+async def send_ephemeral(interaction: discord.Interaction, view: discord.ui.LayoutView) -> bool:
+    """Tells the person who pressed something privately, whether or not the press was answered already. Returns False when Discord wouldn't take it, which is logged. After a public `defer()` a follow-up isn't private: use `private_followup` there."""
+    try:
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.send_message(view=view, ephemeral=True)
+                return True
+            except discord.InteractionResponded:
+                pass
+            except discord.HTTPException as error:
+                # 40060: Discord already has an answer to this press, although discord.py never heard that it arrived.
+                if error.code != 40060:
+                    raise
+        await interaction.followup.send(view=view, ephemeral=True)
+    except DISCORD_REST_ERRORS as error:
+        log.info("Could not send someone a private notice: %s", error)
+        return False
+    return True
+
+
+def listen_before_edit(interaction: discord.Interaction, view: discord.ui.LayoutView, message: Any = None) -> None:
+    """Has `view` answer presses on the message that was pressed (or on `message`) before the edit that shows it, because people can press its buttons a moment before discord.py hears that the edit went through. Without it those presses get no answer. The view's custom_ids must be final."""
+    message_id = getattr(getattr(interaction, "message", None), "id", None) or getattr(message, "id", None)
+    if message_id is None or view.is_finished() or not view.is_dispatchable():
+        return
+    try:
+        discord_shims.listen_on_message(interaction, view, message_id)
+    except Exception:
+        # The edit itself registers the view too, only a moment later.
+        log.debug("Could not listen to a view before its edit", exc_info=True)
+
+
+async def edit_shown(
+    interaction: discord.Interaction, view: discord.ui.LayoutView, message: Any = None, **kwargs: Any
+) -> None:
+    """Edits the message a press was on through the press, or through `message` when the press was too late to answer (10062)."""
+    extras = getattr(interaction, "extras", None)
+    if message is None or not (extras is not None and extras.get("answered_too_late")):
+        try:
+            await interaction.edit_original_response(view=view, **kwargs)
+            return
+        except discord.NotFound as error:
+            if error.code != 10062 or message is None:
+                raise
+            if extras is not None:
+                extras["answered_too_late"] = True
+    await message.edit(view=view, **kwargs)
+
+
 class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
     """A LayoutView that only `author_id` can press, or anyone when it is None. Anyone else gets `denied_message` as a private reply. With `needs_manager` the author must also still have Manage Server on every press, so someone who loses it while the menu is open can't go on using it."""
 

@@ -103,8 +103,9 @@ class AddKeywordModal(discord.ui.Modal, title="Add keywords"):
         await interaction.response.defer()
         keywords = parse_keywords(self.keywords_input.value)
         if not keywords:
-            self.menu_view.status_banner = ("No keywords were entered.", WARNING_COLOR)
-            await self.menu_view.refresh_and_edit(interaction)
+            await self.menu_view.refresh_and_edit(
+                interaction, status_banner=("No keywords were entered.", WARNING_COLOR)
+            )
             return
 
         added, skipped = await self.menu_view.bot.db.add_keywords(interaction.guild_id, keywords)
@@ -113,8 +114,9 @@ class AddKeywordModal(discord.ui.Modal, title="Add keywords"):
             lines.append(f"Added {len(added)} keyword(s): {code_span(', '.join(added[:10]))}")
         if skipped:
             lines.append(f"Already tracked: {code_span(', '.join(skipped[:10]))}")
-        self.menu_view.status_banner = ("\n".join(lines), SUCCESS_COLOR if added else WARNING_COLOR)
-        await self.menu_view.refresh_and_edit(interaction)
+        await self.menu_view.refresh_and_edit(
+            interaction, status_banner=("\n".join(lines), SUCCESS_COLOR if added else WARNING_COLOR)
+        )
 
 
 class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
@@ -147,8 +149,10 @@ class BulkEditKeywordsModal(discord.ui.Modal, title="Edit keyword list"):
         await interaction.response.defer()
         keywords = parse_keywords(self.keywords_input.value or "")
         await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
-        self.menu_view.status_banner = (f"Keyword list saved. Tracking {len(keywords)} keyword(s).", SUCCESS_COLOR)
-        await self.menu_view.refresh_and_edit(interaction)
+        await self.menu_view.refresh_and_edit(
+            interaction,
+            status_banner=(f"Keyword list saved. Tracking {len(keywords)} keyword(s).", SUCCESS_COLOR),
+        )
 
 
 class SettingsMenuView(RulesPages, SectionMenu):
@@ -471,8 +475,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
     async def _dismiss_update_notice(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         await self.bot.db.dismiss_update_notice(self.guild.id)
-        self.status_banner = ("Hidden. The update note won't show again, here or on the website.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction,
+            status_banner=("Hidden. The update note won't show again, here or on the website.", SUCCESS_COLOR),
+        )
 
     async def _btn_enable_whole_server(self, interaction: discord.Interaction) -> None:
         # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose.
@@ -490,25 +496,28 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await interaction.response.defer()
         await self.bot.db.enable_whole_server(self.guild.id)
         self._invalidate_jar()
-        self.pending_confirmation = None
-        self.status_banner = ("Whole server mode is on. Every channel is counted now.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction,
+            pending_confirmation=None,
+            status_banner=("Whole server mode is on. Every channel is counted now.", SUCCESS_COLOR),
+        )
 
     async def _switch_to_specific_mode(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         # This only removes the whole-server row, so with no channels picked yet nothing is counted until some are added.
         await self.bot.db.switch_to_specific_mode(self.guild.id)
         self._invalidate_jar()
-        self.status_banner = ("Switched to specific channels. Pick what to track below.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, status_banner=("Switched to specific channels. Pick what to track below.", SUCCESS_COLOR)
+        )
 
     async def _confirm_disable_server(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         await self.bot.db.disable_server_tracking(self.guild.id)
         self._invalidate_jar()
-        self.pending_confirmation = None
-        self.status_banner = ("Tracking is off.", WARNING_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, pending_confirmation=None, status_banner=("Tracking is off.", WARNING_COLOR)
+        )
 
     async def _on_channels_added(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -517,12 +526,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
         # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
         if self.is_whole_server:
             await self.bot.db.add_ignored_channels(self.guild.id, selected)
-            self.status_banner = (f"Now ignoring: {listed}", SUCCESS_COLOR)
+            done = f"Now ignoring: {listed}"
         else:
             await self.bot.db.add_watched_channels(self.guild.id, selected)
-            self.status_banner = (f"Now tracking: {listed}", SUCCESS_COLOR)
+            done = f"Now tracking: {listed}"
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
 
     async def _on_channels_removed(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -530,35 +539,31 @@ class SettingsMenuView(RulesPages, SectionMenu):
         listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in selected)
         if self.is_whole_server:
             await self.bot.db.remove_ignored_channels(self.guild.id, selected)
-            self.status_banner = (f"No longer ignoring: {listed}", SUCCESS_COLOR)
+            done = f"No longer ignoring: {listed}"
         else:
             await self.bot.db.remove_watched_channels(self.guild.id, selected)
-            self.status_banner = (f"No longer tracking: {listed}", SUCCESS_COLOR)
+            done = f"No longer tracking: {listed}"
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
 
     async def _clear_all_channels(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if self.is_whole_server:
             await self.bot.db.clear_ignored_channels(self.guild.id)
-            self.status_banner = ("Ignore list cleared.", SUCCESS_COLOR)
+            banner = ("Ignore list cleared.", SUCCESS_COLOR)
         else:
             await self.bot.db.clear_watched_channels(self.guild.id)
-            self.status_banner = ("Tracked list cleared.", WARNING_COLOR)
+            banner = ("Tracked list cleared.", WARNING_COLOR)
         self._invalidate_jar()
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(interaction, status_banner=banner)
 
     async def _open_add_keyword_modal(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(AddKeywordModal(self))
 
     async def _open_bulk_keyword_modal(self, interaction: discord.Interaction) -> None:
         if len(", ".join(self.keywords)) > 2000:
-            await interaction.response.defer()
-            self.status_banner = (
-                "Your keyword list is over 2,000 characters, so it can't be edited in a Discord modal. Use Add, Remove, or the web dashboard.",
-                WARNING_COLOR,
-            )
-            await self.refresh_and_edit(interaction)
+            too_long = "Your keyword list is over 2,000 characters, so it can't be edited in a Discord modal. Use Add, Remove, or the web dashboard."
+            await self.refresh_and_edit(interaction, status_banner=(too_long, WARNING_COLOR))
             return
         await interaction.response.send_modal(BulkEditKeywordsModal(self, self.keywords))
 
@@ -566,26 +571,25 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await interaction.response.defer()
         removed = interaction.data.get("values", [])
         await self.bot.db.remove_keywords(self.guild.id, removed)
-        self.status_banner = (f"Removed {len(removed)} keyword(s): {code_span(', '.join(removed))}", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+        done = f"Removed {len(removed)} keyword(s): {code_span(', '.join(removed))}"
+        await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
 
     async def _clear_all_keywords(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         await self.bot.db.clear_keywords(self.guild.id)
-        self.status_banner = ("All keywords removed.", WARNING_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(interaction, status_banner=("All keywords removed.", WARNING_COLOR))
 
     async def _on_reset_user_selected(self, interaction: discord.Interaction) -> None:
         selected = self._selected_ids(interaction)
-        self.selected_reset_user_id = selected[0] if selected else None
-        self.status_banner = None
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, selected_reset_user_id=selected[0] if selected else None, status_banner=None
+        )
 
     async def _on_reset_channel_selected(self, interaction: discord.Interaction) -> None:
         selected = self._selected_ids(interaction)
-        self.selected_reset_channel_id = selected[0] if selected else None
-        self.status_banner = None
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(
+            interaction, selected_reset_channel_id=selected[0] if selected else None, status_banner=None
+        )
 
     def _reset_scope_text(self) -> str:
         uid, cid = self.selected_reset_user_id, self.selected_reset_channel_id
@@ -597,38 +601,35 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
     async def _execute_scoped_reset(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        self.pending_confirmation = None
         # Busy means an analysis is running or a saved run exists, and the reset is refused while either holds.
         _, busy = await analysis_state(self.bot, self.guild.id)
         if busy:
-            self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
-        elif self.selected_reset_user_id is not None or self.selected_reset_channel_id is not None:
+            banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
+        elif self.selected_reset_user_id is None and self.selected_reset_channel_id is None:
+            # The picks can be cleared just before the question is asked.
+            banner = ("Pick a member or a channel first.", WARNING_COLOR)
+        else:
             forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
             await self.bot.db.reset_counts(self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
             forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
-            self.status_banner = (f"Reset all counts for {self._reset_scope_text()}.", SUCCESS_COLOR)
-        await self.refresh_and_edit(interaction)
+            banner = (f"Reset all counts for {self._reset_scope_text()}.", SUCCESS_COLOR)
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     async def _execute_reanalysis(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        self.pending_confirmation = None
         uid = self.selected_reset_user_id
         _, busy = await analysis_state(self.bot, self.guild.id)
         if busy:
-            self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
+            banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
         else:
             await self.bot.db.allow_reanalysis(self.guild.id, uid)
-            if uid is not None:
-                self.status_banner = (
-                    f"Cleared <@{uid}>'s counts. Run `/analyze_chat single_user` to rebuild them.",
-                    SUCCESS_COLOR,
-                )
-            else:
-                self.status_banner = (
-                    "Cleared every member's counts. Run `/analyze_chat whole_server` to rebuild them.",
-                    SUCCESS_COLOR,
-                )
-        await self.refresh_and_edit(interaction)
+            banner = (
+                f"Cleared <@{uid}>'s counts. Run `/analyze_chat single_user` to rebuild them."
+                if uid is not None
+                else "Cleared every member's counts. Run `/analyze_chat whole_server` to rebuild them.",
+                SUCCESS_COLOR,
+            )
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     def _confirm_wipe_server(self, what: str) -> Callback:
         """Returns the button callback for one choice of `WIPES`: reset the stats and settings, the swear jar or both."""
@@ -636,12 +637,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
-            self.pending_confirmation = None
             # Unlike the other resets, only a run going right now blocks this one, because it also deletes an interrupted run's saved progress (a swears run when the jar is reset, any other run when the stats are).
             running, _ = await analysis_state(self.bot, self.guild.id)
             if running:
-                self.status_banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
-                await self.refresh_and_edit(interaction)
+                await self.refresh_and_edit(
+                    interaction, pending_confirmation=None, status_banner=(ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
+                )
                 return
             swear_jar = self.bot.get_cog("SwearJar") if jar else None
             if swear_jar is not None:
@@ -656,12 +657,14 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 swear_jar.forget(self.guild.id)
             elif counts:
                 self._invalidate_jar()
-            if counts:
-                self.selected_reset_user_id = None
-                self.selected_reset_channel_id = None
-                self.active_tab = "overview"
-            self.status_banner = (result, SUCCESS_COLOR)
-            await self.refresh_and_edit(interaction)
+            start_over = (
+                {"selected_reset_user_id": None, "selected_reset_channel_id": None, "active_tab": "overview"}
+                if counts
+                else {}
+            )
+            await self.refresh_and_edit(
+                interaction, pending_confirmation=None, status_banner=(result, SUCCESS_COLOR), **start_over
+            )
 
         return callback
 

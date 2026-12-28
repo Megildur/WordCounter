@@ -6,28 +6,54 @@ One message with a select to switch between sections, a body that changes with t
 from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
+import functools
+import logging
+from typing import Any, Self
 import discord
 from discord.ext import commands
 from cogs.utils.components import (
     BRAND_COLOR,
+    ERROR_COLOR,
     NEUTRAL_COLOR,
     SELECT_TYPES,
     AuthorOnlyView,
     Callback,
     acknowledge,
     create_v2_view,
+    edit_shown,
     fit_container_text,
+    listen_before_edit,
     make_button,
+    send_ephemeral,
 )
+from cogs.utils.expired import expired_view
+from cogs.utils.resilience import DISCORD_REST_ERRORS
+
+log = logging.getLogger(__name__)
 
 # (key, label, description) of one section, as shown in the section select.
 Section = tuple[str, str, str]
+Banner = tuple[str, discord.Colour]
+CANCELLED: Banner = ("Cancelled.", NEUTRAL_COLOR)
+# Discord's code for a message that was deleted.
+UNKNOWN_MESSAGE = 10008
+
+
+class _Lineage:
+    """What the panels that follow each other on one message share: the turn to change the message, the panel it shows now, the message itself, the last press that could still edit it, and whether the menu has ended."""
+
+    def __init__(self, shown: SectionMenu) -> None:
+        self.lock = asyncio.Lock()
+        self.shown = shown
+        self.message: discord.Message | discord.WebhookMessage | None = None
+        self.interaction: discord.Interaction | None = None
+        self.closed = False
 
 
 class SectionMenu(AuthorOnlyView):
-    """A menu in one message that is rebuilt from scratch on every change.
+    """A menu in one message that puts up a new panel on every change.
 
-    `build_ui` clears the view and draws the header, an optional status banner, the section select, the active section and the bottom buttons. Handlers change `active_tab`, `pending_confirmation` or `status_banner`, then call `refresh_and_edit`. Only `author_id` can use it.
+    `build_ui` draws the header, an optional status banner, the section select, the active section and the bottom buttons. A handler passes what changes (`active_tab`, `pending_confirmation`, `status_banner` or anything else the menu keeps) to `refresh_and_edit` and never sets it on the panel, because the panel stays as it was drawn: it goes on answering until the next one is up, and stays if Discord refuses the next one. Only `author_id` can use it.
     """
 
     sections: Sequence[Section] = ()
@@ -40,10 +66,24 @@ class SectionMenu(AuthorOnlyView):
         self.guild = guild
         self.active_tab = self.sections[0][0]
         self.pending_confirmation: str | None = None
-        self.status_banner: tuple[str, discord.Colour] | None = None
-        self.message: discord.Message | discord.WebhookMessage | None = None
-        # Serializes clicks that reload state and rebuild items so two rapid presses can't clear or overwrite each other mid-edit.
-        self._update_lock = asyncio.Lock()
+        self.status_banner: Banner | None = None
+        # Whether one of the buttons under this panel's question was pressed.
+        self._answered = False
+        self._lineage = _Lineage(self)
+
+    @property
+    def message(self) -> discord.Message | discord.WebhookMessage | None:
+        """The message the menu is on, the same for every panel that follows this one. Whoever sends the menu sets it."""
+        return self._lineage.message
+
+    @message.setter
+    def message(self, message: discord.Message | discord.WebhookMessage | None) -> None:
+        self._lineage.message = message
+
+    @property
+    def current(self) -> Self:
+        """The panel the message shows now, which is another one than this after a redraw."""
+        return self._lineage.shown
 
     async def load_state(self) -> None:
         return None
@@ -102,23 +142,37 @@ class SectionMenu(AuthorOnlyView):
         *,
         more: Sequence[tuple[str, discord.ButtonStyle, Callback]] = (),
     ) -> None:
-        """Adds a question with a confirm button and a Cancel button, and one more confirm button for each (label, style, callback) in `more`, for a question that asks which of several things to do. Callers return straight after it, so the section's normal buttons stay hidden while the question is open."""
+        """Adds a question with a confirm button and a Cancel button, and one more confirm button for each (label, style, callback) in `more`, for a question that asks which of several things to do. The first of them that is pressed counts. Callers return straight after it, so the section's normal buttons stay hidden while the question is open."""
         container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.TextDisplay(text))
         container.add_item(
             discord.ui.ActionRow(
-                make_button(confirm_label, style, on_confirm),
-                *(make_button(label, extra_style, callback) for label, extra_style, callback in more),
-                make_button("Cancel", discord.ButtonStyle.secondary, self._cancel_confirmation),
+                make_button(confirm_label, style, self._once(on_confirm)),
+                *(make_button(label, extra_style, self._once(callback)) for label, extra_style, callback in more),
+                make_button("Cancel", discord.ButtonStyle.secondary, self._once(self._cancel_confirmation)),
             )
         )
 
+    def _once(self, callback: Callback) -> Callback:
+        """Lets only the first press on this panel's question through. A question that stays up because its answer didn't work out can be answered again."""
+
+        @functools.wraps(callback)
+        async def first_answer(interaction: discord.Interaction) -> None:
+            if self._answered:
+                await acknowledge(interaction, "a second answer to a question")
+                return
+            self._answered = True
+            try:
+                await callback(interaction)
+            finally:
+                if self.current is self:
+                    self._answered = False
+
+        return first_answer
+
     def _goto(self, tab: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            self.active_tab = tab
-            self.pending_confirmation = None
-            self.status_banner = None
-            await self.refresh_and_edit(interaction)
+            await self.refresh_and_edit(interaction, active_tab=tab, pending_confirmation=None, status_banner=None)
 
         return callback
 
@@ -126,9 +180,9 @@ class SectionMenu(AuthorOnlyView):
         """Returns a button callback that sets the pending confirmation and redraws, so the section shows that question."""
 
         async def callback(interaction: discord.Interaction) -> None:
-            self.pending_confirmation = confirmation
-            self.status_banner = None
-            await self.refresh_and_edit(interaction)
+            await self.refresh_and_edit(
+                interaction, active_tab=self.active_tab, pending_confirmation=confirmation, status_banner=None
+            )
 
         return callback
 
@@ -137,55 +191,134 @@ class SectionMenu(AuthorOnlyView):
         await self._goto(values[0])(interaction)
 
     async def _cancel_confirmation(self, interaction: discord.Interaction) -> None:
-        self.pending_confirmation = None
-        self.status_banner = ("Cancelled.", NEUTRAL_COLOR)
-        await self.refresh_and_edit(interaction)
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=CANCELLED)
 
     def _selected_ids(self, interaction: discord.Interaction) -> list[int]:
         """Returns the ids picked in a channel, user or role select, taken from the raw interaction data because the select itself is out of reach of the view's callbacks."""
         return [int(value) for value in interaction.data.get("values", [])]
 
-    async def refresh_and_edit(self, interaction: discord.Interaction) -> None:
-        """Redraws the menu in place: defers if the handler hasn't answered yet, reloads the state from the database, rebuilds the items and edits the original response.
+    def _next_panel(self, guild: discord.Guild | None, changes: dict[str, Any]) -> Self:
+        """A new panel that has everything this one keeps, with `changes` made. It isn't built with the subclass's constructor, so a subclass can take whatever arguments it likes."""
+        panel = type(self).__new__(type(self))
+        discord.ui.LayoutView.__init__(panel, timeout=self.timeout)
+        # What discord.py keeps about a view (its items, its timer, whether it ended) belongs to that one view.
+        of_discord_py = set(vars(panel))
+        for name, value in vars(self).items():
+            if name not in of_discord_py:
+                setattr(panel, name, value)
+        panel._answered = False
+        # A new gateway session replaces every Guild object, so the one from the press is the newest.
+        panel.guild = guild or self.guild
+        for name, value in changes.items():
+            if not hasattr(panel, name):
+                raise AttributeError(f"{type(self).__name__} keeps nothing named {name!r}")
+            setattr(panel, name, value)
+        return panel
 
-        Handlers that write to the database defer first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running defers immediately and waits its turn so items are never cleared under an in-flight edit.
+    async def refresh_and_edit(self, interaction: discord.Interaction, **changes: Any) -> None:
+        """Puts up a new panel with `changes` made: answers the press if the handler hasn't, reloads the state from the database, builds the panel and edits the message.
+
+        Handlers that write to the database defer first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. The panel on the message answers presses until the new one is there. If Discord refuses the new one, the old one stays as it was and the person is told.
         """
-        if not interaction.response.is_done():
-            await acknowledge(interaction, f"a press on {self.title or 'a settings menu'}")
-        async with self._update_lock:
-            await self.load_state()
-            self.build_ui()
+        await acknowledge(interaction, f"a press on {self.title or 'a settings menu'}")
+        lineage = self._lineage
+        async with lineage.lock:
+            if lineage.closed:
+                await self._tell_ended(interaction, changes.get("status_banner"))
+                return
+            old = lineage.shown
+            panel = old._next_panel(getattr(interaction, "guild", None), changes)
             try:
-                await interaction.edit_original_response(view=self)
-            except discord.NotFound as error:
-                if error.code != 10062 or self.message is None:
-                    raise
-                await self.message.edit(view=self)
+                await panel.load_state()
+                panel.build_ui()
+                listen_before_edit(interaction, panel, lineage.message)
+                shown = await self._put_up(interaction, panel, changes.get("status_banner"))
+            except BaseException:
+                self._keep(old, panel, interaction)
+                raise
+            if not shown:
+                self._keep(old, panel, interaction)
+                return
+            # Stopping a panel makes discord.py forget every ID the panel had, also the ones the new panel uses, so the new one is registered again. No await may come between the two.
+            old.stop()
+            listen_before_edit(interaction, panel, lineage.message)
+            lineage.shown = panel
+
+    def _keep(self, old: SectionMenu, panel: SectionMenu, interaction: discord.Interaction) -> None:
+        """Goes back to `old`, the panel the message still shows, after `panel` couldn't be put up."""
+        panel.stop()
+        if not self._lineage.closed:
+            listen_before_edit(interaction, old, self._lineage.message)
+
+    async def _put_up(
+        self, interaction: discord.Interaction, view: discord.ui.LayoutView, banner: Banner | None = None
+    ) -> bool:
+        """Edits the menu's message to show `view`. Returns False after telling the person that Discord refused it, with what `banner` would have said, or that the menu is gone. Called with the lineage's lock held."""
+        lineage = self._lineage
+        try:
+            await edit_shown(interaction, view, lineage.message)
+        except DISCORD_REST_ERRORS as error:
+            if getattr(error, "code", None) == UNKNOWN_MESSAGE:
+                self._end()
+                if banner is not None:
+                    await self._tell_ended(interaction, banner)
+                return False
+            log.warning("Discord refused a change of %s: %s", self.title or "a settings menu", error)
+            text = "Discord didn't accept the change. Try again in a moment."
+            if banner is not None and banner is not CANCELLED:
+                text = f"{banner[0]}\n\nDiscord didn't accept the new page, so the menu still shows the old one."
+            await send_ephemeral(interaction, create_v2_view("Couldn't change the page", text, color=ERROR_COLOR))
+            return False
+        if not getattr(interaction, "extras", {}).get("answered_too_late"):
+            lineage.interaction = interaction
+        return True
+
+    async def _tell_ended(self, interaction: discord.Interaction, banner: Banner | None) -> None:
+        """Answers a press or a form whose menu was closed, timed out or deleted meanwhile, with what it did if it did something."""
+        if banner is None or banner is CANCELLED:
+            await send_ephemeral(interaction, expired_view())
+        else:
+            await send_ephemeral(interaction, create_v2_view(self.title, banner[0], color=banner[1]))
+
+    def _end(self) -> None:
+        lineage = self._lineage
+        lineage.closed = True
+        lineage.message = None
+        lineage.shown.stop()
 
     async def on_timeout(self) -> None:
-        message, self.message = self.message, None
-        if message is None:
-            return
-        changed = False
-        for item in self.walk_children():
-            if isinstance(item, discord.ui.Button) and item.style != discord.ButtonStyle.link and not item.disabled:
-                item.disabled = True
-                changed = True
-            elif isinstance(item, SELECT_TYPES) and not item.disabled:
-                item.disabled = True
-                changed = True
-        if not changed:
-            return
-        try:
-            await message.edit(view=self)
-        except discord.HTTPException:
-            pass
+        lineage = self._lineage
+        async with lineage.lock:
+            if lineage.closed or lineage.shown is not self:
+                return
+            message = lineage.message
+            self._end()
+            if message is None and lineage.interaction is None:
+                return
+            changed = False
+            for item in self.walk_children():
+                if isinstance(item, discord.ui.Button) and item.style != discord.ButtonStyle.link and not item.disabled:
+                    item.disabled = True
+                    changed = True
+                elif isinstance(item, SELECT_TYPES) and not item.disabled:
+                    item.disabled = True
+                    changed = True
+            if not changed:
+                return
+            try:
+                if lineage.interaction is not None:
+                    # A private message can only be edited for 15 minutes after the command or press it is edited through, so the last press is used, not the command.
+                    await lineage.interaction.edit_original_response(view=self)
+                else:
+                    await message.edit(view=self)
+            except DISCORD_REST_ERRORS as error:
+                log.debug("Could not grey out a menu that timed out: %s", error)
 
     async def _on_close_menu(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        self.message = None
-        closed = create_v2_view(f"{self.title} closed", self.closed_hint, color=NEUTRAL_COLOR)
-        if interaction.response.is_done():
-            await interaction.edit_original_response(view=closed)
-        else:
-            await interaction.response.edit_message(view=closed)
+        await acknowledge(interaction, f"a press on Close in {self.title or 'a settings menu'}")
+        async with self._lineage.lock:
+            if self._lineage.closed:
+                return
+            closed = create_v2_view(f"{self.title} closed", self.closed_hint, color=NEUTRAL_COLOR)
+            if await self._put_up(interaction, closed):
+                self._end()

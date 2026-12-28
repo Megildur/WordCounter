@@ -359,7 +359,7 @@ async def settings_panel(db):
     menu.status_banner = None
     menu.build_ui()
     await buttons(menu)["Got it, hide this"].callback(interaction())
-    text = text_of(menu.children[0])
+    text = text_of(menu.current.children[0])
     check(
         not (await db.get_rules(1)).settings.update_notice
         and "WordCounter has changed a lot" not in text

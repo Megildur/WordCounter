@@ -14,6 +14,7 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from live_message import Shown  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.counter_cmds import SECTIONS, SettingsMenuView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
@@ -148,7 +149,7 @@ async def budgets(db):
 
 async def handlers(db):
     await db.add_keywords(GUILD_ID, ["bruh", "gg"])
-    menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild(), 1)
+    menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild(), 1))
 
     async def rules():
         return await db.get_rules(GUILD_ID)

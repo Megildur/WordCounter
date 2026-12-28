@@ -56,6 +56,7 @@ def _fake_interaction(guild_id=123, user_id=456, done=False):
     inter.app_permissions = SimpleNamespace(attach_files=True)
     inter.command = SimpleNamespace(name="testcmd")
     inter.data = {}
+    inter.extras = {}
     inter.response = SimpleNamespace(
         is_done=lambda: done,
         send_message=AsyncMock(),
@@ -105,7 +106,8 @@ async def run_checks() -> None:
     await menu2._on_close_menu(inter_close)
     assert menu2.is_finished()
     inter_close.delete_original_response.assert_not_called()
-    inter_close.response.edit_message.assert_awaited_once()
+    inter_close.response.defer.assert_awaited_once()
+    inter_close.edit_original_response.assert_awaited_once()
 
     # 4. /leaderboard channel annotation includes TextChannel, ForumChannel, VoiceChannel and description mentions swears
     lb_cmd = Counter_Cmds.leaderboard

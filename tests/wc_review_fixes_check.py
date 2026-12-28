@@ -14,6 +14,7 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from live_message import Shown  # noqa: E402
 import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
@@ -44,7 +45,9 @@ def interaction(guild_id=GUILD_ID):
         state["done"] = True
 
     return SimpleNamespace(
-        guild=SimpleNamespace(id=guild_id, name="G"),
+        guild=SimpleNamespace(
+            id=guild_id, name="G", icon=None, get_channel=lambda cid: None, roles=[], text_channels=[]
+        ),
         guild_id=guild_id,
         channel=None,
         user=SimpleNamespace(id=1),
@@ -672,7 +675,7 @@ async def keyword_picker_pages():
     long_one = "z" * 150
     await db.add_keywords(GUILD_ID, [f"word{n:02d}" for n in range(60)] + [long_one])
     guild = SimpleNamespace(id=GUILD_ID, name="G", icon=None, get_channel=lambda cid: None, roles=[], text_channels=[])
-    menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1)
+    menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1))
     await menu.load_state()
     menu.active_tab = "keywords"
     menu.build_ui()
