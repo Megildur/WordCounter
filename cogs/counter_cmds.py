@@ -312,8 +312,13 @@ class SettingsMenuView(RulesPages, SectionMenu):
         container.add_item(
             discord.ui.ActionRow(
                 switch,
+                # An ID for each list, so a press on one never clears the other when the mode is changing.
                 make_button(
-                    "Clear list", discord.ButtonStyle.danger, self._clear_all_channels, disabled=not active_list
+                    "Clear list",
+                    discord.ButtonStyle.danger,
+                    self._clear_all_channels,
+                    disabled=not active_list,
+                    key="clear_ignored" if self.is_whole_server else "clear_tracked",
                 ),
             )
         )

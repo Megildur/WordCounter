@@ -318,6 +318,34 @@ async def forms_during_a_redraw(state):
     check("Removed 1 word(s)." in words(message.on_screen), "and the page says it was removed")
 
 
+async def the_list_on_the_screen(state):
+    """“Clear list” clears the list the person sees, also while the page for the other mode is on its way."""
+    for whole_server in (False, True):
+        db, _ = make_db()
+        await db.add_ignored_channels(GUILD_ID, [11, 12])
+        if whole_server:
+            await db.enable_whole_server(GUILD_ID)
+        else:
+            await db.add_watched_channels(GUILD_ID, [21, 22])
+        menu = await settings_menu(db)
+        menu.active_tab = "channels"
+        message = put_up(state, menu, 620 + whole_server)
+        switch = "Switch to specific channels" if whole_server else "Switch to whole server"
+        message.gate = asyncio.Event()
+        message.press(switch)
+        await asyncio.sleep(0.05)
+        clear = message.press("Clear list")
+        await asyncio.sleep(0.05)
+        message.gate.set()
+        await clear.done()
+        _, ignored = await db.get_guild_tracking_config(GUILD_ID)
+        if whole_server:
+            check(ignored == set(), f"“Clear list” right after “{switch}” clears the ignore list that is shown")
+        else:
+            check(ignored == {11, 12}, f"“Clear list” right after “{switch}” keeps the ignore list ({ignored})")
+        check(not clear.told, "and gets no notice")
+
+
 KEYWORDS = [code_span(f"keyword {number}, or so") for number in range(300)]
 
 
@@ -1155,6 +1183,7 @@ async def main():
         double_clicks,
         switches_say_what_they_do,
         forms_during_a_redraw,
+        the_list_on_the_screen,
         timeouts,
         confirmations,
         last_presses,
