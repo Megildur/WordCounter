@@ -201,7 +201,8 @@ SCHEMA = tuple(
         PRIMARY KEY (guild_id, keyword, role_id))""",
         """CREATE TABLE IF NOT EXISTS keyword_users (
         guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, user_id BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, keyword, user_id))""",
+        PRIMARY KEY (guild_id, keyword, user_id),
+        INDEX idx_keyword_users_user (user_id))""",
         # A server's settings (rules.SETTINGS), one row per setting that differs from its default, the value as text; `rules_at` is kept here too. Key and value rows mean a new setting needs no ALTER TABLE.
         """CREATE TABLE IF NOT EXISTS guild_settings (
         guild_id BIGINT NOT NULL, name VARCHAR(64) NOT NULL, value VARCHAR(255) NOT NULL,
@@ -212,7 +213,8 @@ SCHEMA = tuple(
         PRIMARY KEY (guild_id, role_id))""",
         """CREATE TABLE IF NOT EXISTS count_ignored_users (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_count_ignored_users_user (user_id))""",
         # The channels where WordCounter's commands answer publicly; none means everywhere.
         """CREATE TABLE IF NOT EXISTS command_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL,
@@ -223,13 +225,15 @@ SCHEMA = tuple(
         metric VARCHAR(16) NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, day, metric),
         INDEX idx_daily_counts_day (guild_id, day),
-        INDEX idx_daily_counts_prune (day, metric, guild_id))""",
+        INDEX idx_daily_counts_prune (day, metric, guild_id),
+        INDEX idx_daily_counts_user (user_id))""",
         """CREATE TABLE IF NOT EXISTS daily_keywords (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL,
         day INT NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id, channel_id, keyword, day),
         INDEX idx_daily_keywords_day (guild_id, day),
-        INDEX idx_daily_keywords_prune (day))""",
+        INDEX idx_daily_keywords_prune (day),
+        INDEX idx_daily_keywords_user (user_id))""",
         """CREATE TABLE IF NOT EXISTS keyword_channel (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, user_id BIGINT NOT NULL,
         count BIGINT NOT NULL,
@@ -530,6 +534,13 @@ ADDED_INDEXES = (
     ("attachments_channels", "idx_attachments_channels_user", "guild_id, user_id"),
     ("emojis_channels", "idx_emojis_channels_user", "guild_id, user_id"),
     ("swears_channels", "idx_swears_channels_user", "guild_id, user_id"),
+    # /kept_data, which anyone can use, and the owner's data commands look for a person in every server. These are the tables /kept_data reads and the biggest ones that name people.
+    ("count_ignored_users", "idx_count_ignored_users_user", "user_id"),
+    ("keyword_users", "idx_keyword_users_user", "user_id"),
+    ("daily_counts", "idx_daily_counts_user", "user_id"),
+    ("daily_keywords", "idx_daily_keywords_user", "user_id"),
+    ("jar_days", "idx_jar_days_user", "user_id"),
+    ("jar_fines", "idx_jar_fines_user", "user_id"),
 )
 
 

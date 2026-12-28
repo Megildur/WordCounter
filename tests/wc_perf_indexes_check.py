@@ -281,6 +281,13 @@ async def test_indexes() -> None:
         ("emojis_channels", ("guild_id", "user_id")),
         ("swears_channels", ("guild_id", "user_id")),
         ("keyword_channel", ("guild_id", "user_id")),
+        # /kept_data, which anyone can use, and the owner's data commands look for a person in every server.
+        ("count_ignored_users", ("user_id",)),
+        ("keyword_users", ("user_id",)),
+        ("daily_counts", ("user_id",)),
+        ("daily_keywords", ("user_id",)),
+        ("jar_days", ("user_id",)),
+        ("jar_fines", ("user_id",)),
     ):
         check(
             any(key[: len(wanted)] == wanted for key in keys[table]),
