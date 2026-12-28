@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pkgutil
+import random
 import sys
 import zipfile
 from types import SimpleNamespace
@@ -580,6 +581,7 @@ async def big_exports_stop_early():
     check(not sent and "Too big to upload" in said, f"one with too many rows is refused ({said})")
     check(read == [], f"before any of them is read ({read})")
     check("has to be exported from the database by hand" in said, "with what is left to do")
+    check("23 rows" in said, "and how many rows one export reads, since that many may well have fitted")
     said, sent, read = await asked_with(EXPORT_CHARACTERS=3000, ROWS_A_READ=5)
     check(not sent and "Too big to upload" in said, "one with too much text is refused")
     check("server" not in read and read, f"without reading the tables after the one that passed the limit ({read})")
@@ -600,6 +602,27 @@ async def big_exports_stop_early():
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         lines = archive.read("x.txt").decode().splitlines()
     check(name == "x.zip" and lines == ["a" * 1000] * 1000, "a zipped one holds every line")
+
+
+async def exports_that_fit_are_read():
+    """The limits on what an export reads don't refuse one whose zip Discord would take, for the rows there are most of: a member's and a server's daily counts."""
+    pick = random.Random(1)
+    columns = ["guild_id", "user_id", "channel_id", "day", "metric", "count"]
+    many = [pick.randrange(10**17, 10**18) for _ in range(20_000)]
+    for whose, servers, members in (("a member's", many[:60], [ALICE]), ("a server's", [G], many)):
+        rows = sorted(
+            (pick.choice(servers), pick.choice(members), pick.choice(many[:60]), pick.randrange(18_000, 20_000))
+            + (pick.choice(("words", "messages", "emojis")), pick.randrange(1, 900))
+            for _ in range(60_000)
+        )
+        table = S.Table("daily_counts", len(rows), ["user_id"], columns=columns, rows=rows)
+        _, packed = S.pack(S.report_lines(S.Found(ALICE, [table], has_rows=True), "Everything"), "x")
+        fit = len(rows) * S.UPLOAD_LIMIT // len(packed)
+        characters = fit * S._characters([table]) // len(rows)
+        check(S.EXPORT_ROWS >= fit, f"{whose} {fit:,} rows fit in a zip, and {S.EXPORT_ROWS:,} are read")
+        check(
+            S.EXPORT_CHARACTERS >= characters, f"with their {characters:,} characters of up to {S.EXPORT_CHARACTERS:,}"
+        )
 
 
 async def memory_goes_without_rows():
@@ -915,6 +938,7 @@ async def main() -> int:
         every_cog_forgets,
         the_ban_is_theirs_too,
         big_exports_stop_early,
+        exports_that_fit_are_read,
         memory_goes_without_rows,
         counting_goes_on_while_it_deletes,
         what_was_written_meanwhile_goes,

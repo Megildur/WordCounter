@@ -661,7 +661,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             return
         too_big = create_v2_view(
             "Too big to upload",
-            f"More is stored about {target.label} than fits in a file Discord lets WordCounter upload, even zipped. It has to be exported from the database by hand.",
+            f"More is stored about {target.label} than one export holds: a file small enough for Discord once it is zipped, made from at most {stored_data.EXPORT_ROWS:,} rows or {stored_data.EXPORT_CHARACTERS:,} characters. It has to be exported from the database by hand.",
             color=ERROR_COLOR,
         )
         try:

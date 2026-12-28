@@ -44,9 +44,9 @@ Kind = Literal["user", "server"]
 ID_COLUMNS: dict[str, str] = {"user": "user_id", "server": "guild_id"}
 # Discord takes uploads up to 10 MB from bots. This leaves room to spare, and a bigger export is zipped.
 UPLOAD_LIMIT = 8 * 1024 * 1024
-# Where an export stops, because its rows are held in memory until it is sent. Past either of these it wouldn't fit UPLOAD_LIMIT even zipped.
-EXPORT_ROWS = 150_000
-EXPORT_CHARACTERS = 64_000_000
+# Where an export stops, because its rows are held in memory until it is sent: a million rows of daily counts take about 250 MB. Their zip passes UPLOAD_LIMIT at about 480,000 rows for a server and 690,000 for a member, so these only refuse an export that would have fitted when its rows are shorter or more alike than those.
+EXPORT_ROWS = 1_000_000
+EXPORT_CHARACTERS = 128_000_000
 # How many rows of different tables one round trip reads, so the text is measured before much more of it is read. A table with more is read alone.
 ROWS_A_READ = 20_000
 # How many tables one round trip of an export reads. Each statement's answer waits for the ones before it, and the connection gives up on a round trip that stays silent for DATABASE_READ_SECONDS.
