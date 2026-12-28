@@ -306,6 +306,20 @@ def code_span(text: str) -> str:
     return f"`{shown}`" if shown else "(empty)"
 
 
+def code_list(names: Iterable[str], limit: int = 1500) -> str:
+    """Joins names as code spans with commas, in at most `limit` characters. What doesn't fit is left out by whole names and counted ("and 3 more"), because half a code span would turn the text after it into code. The first name always shows."""
+    spans = [code_span(name) for name in names]
+    text = ", ".join(spans)
+    if len(text) <= limit:
+        return text
+    room = limit - len(f" and {len(spans):,} more")
+    text, shown = spans[0], 1
+    while shown < len(spans) and len(text) + 2 + len(spans[shown]) <= room:
+        text += f", {spans[shown]}"
+        shown += 1
+    return f"{text} and {len(spans) - shown:,} more" if shown < len(spans) else text
+
+
 def keyword_summary(counts: Iterable[tuple[str, int]]) -> str:
     return " · ".join(f"{code_span(keyword)} {count:,}" for keyword, count in counts)
 

@@ -8,10 +8,10 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.utils import stored_data
-from cogs.utils.components import BRAND_COLOR, clip_text, code_span
+from cogs.utils.components import BRAND_COLOR, code_list
 from cogs.utils.config import PRIVACY_URL
 
-# The keywords named for the server the command is used in are cut to this many characters, so the reply and the whole quoted policy always fit in one message.
+# The list of keywords named for the server the command is used in takes at most this many characters, so the reply and the whole quoted policy always fit in one message.
 KEYWORDS_TEXT = 500
 # How long each person waits between uses: anyone can use the command anywhere, and each use reads the database.
 COOLDOWN_SECONDS = 10.0
@@ -25,7 +25,7 @@ def _servers(count: int, other: bool) -> str:
 def kept_data_view(entries: list[stored_data.KeptEntry], guild_id: int | None) -> discord.ui.LayoutView:
     """The private reply of /kept_data for `entries` (from `kept_entries`), used in the server `guild_id` (None in DMs)."""
     here = [entry for entry in entries if guild_id is not None and entry.guild_id == guild_id]
-    elsewhere = [entry for entry in entries if entry not in here]
+    elsewhere = [entry for entry in entries if guild_id is None or entry.guild_id != guild_id]
     lines = []
     if guild_id is not None:
         if here:
@@ -33,11 +33,9 @@ def kept_data_view(entries: list[stored_data.KeptEntry], guild_id: int | None) -
                 lines.append(
                     "- **This server** doesn't count your messages: you're on its \"don't count this member\" list."
                 )
-            keywords = [code_span(entry.keyword) for entry in here if entry.table == "keyword_users" and entry.keyword]
+            keywords = [entry.keyword for entry in here if entry.table == "keyword_users" and entry.keyword]
             if keywords:
-                lines.append(
-                    clip_text(f"- **This server's keywords that leave you out:** {', '.join(keywords)}", KEYWORDS_TEXT)
-                )
+                lines.append(f"- **This server's keywords that leave you out:** {code_list(keywords, KEYWORDS_TEXT)}")
         else:
             lines.append("- **This server:** nothing here names you.")
     if elsewhere:

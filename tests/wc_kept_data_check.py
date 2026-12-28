@@ -7,6 +7,7 @@ Runs the real code on SQLite. Run from the WordCounter repo root:
 import ast
 import asyncio
 import os
+import re
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, UTC
@@ -384,6 +385,55 @@ async def kept_data_command(db):
     size = len(text_of(K.kept_data_view(many, G)))
     check(size <= 4000, f"the longest reply fits Discord's 4,000 characters ({size})")
 
+    # Sixty keywords don't fit on their line, which is cut between two of them: half a code span would turn the lines under it into code.
+    words = [f"longkeyword{n}" for n in range(60)]
+    listed = [S.KeptEntry(G, "keyword_users", word) for word in words] + [S.KeptEntry(G2, "keyword_users", "y")]
+    shown = text_of(K.kept_data_view(listed, G))
+    line = next(line for line in shown.splitlines() if "leave you out:**" in line)
+    named = re.findall(r"`([^`]*)`", line)
+    check(
+        line.count("`") % 2 == 0
+        and named == words[: len(named)]
+        and 1 < len(named) < 60
+        and line.endswith(f" and {60 - len(named)} more"),
+        f"a long keyword list names whole keywords and says how many more there are ({line[-60:]!r})",
+    )
+    check("- **1 other server:** 1 keyword that leaves you out." in shown, "and the other servers still follow it")
+
+
+def heavy_confirm_cards():
+    """The question before a deletion or a ban keeps every line that matters, whatever the table list and the reason come to."""
+    tables = [
+        S.Table(f"a_table_with_a_long_name_{n:02d}", 12_345, ["credited"], listed=["credited"]) for n in range(38)
+    ]
+    kept = [S.Table(name, 3, ["user_id"], kept=3) for name in ("count_ignored_users", "keyword_users")]
+    found = S.Found(GONE, [*tables, *kept])
+    target = O.Target(GONE, "user", "*" * 32)
+    for ban, reason in ((True, "*" * 500), (True, None), (False, None)):
+        view = O.DataConfirmView(SimpleNamespace(), 1, target, found, ban=ban, reason=reason)
+        shown = "".join(text_of(child) for child in view.children)
+        what = ("a ban" if ban else "a deletion") + (" with a long reason" if reason else "")
+        lines = shown.splitlines()
+        more = next((line for line in lines if line.startswith("- and ")), "")
+        tables_shown = [line for line in lines if line.startswith("- `")]
+        check("**Stays:**" in shown and O.KEPT_SECTION in shown, f"{what}: what stays is said")
+        check("This can't be undone." in shown, f"{what}: and that it can't be undone")
+        check(
+            len(tables_shown) > 5 and more == f"- and {40 - len(tables_shown)} more tables",
+            f"{what}: the table list ends on a whole line that says how many more there are ({more!r})",
+        )
+        check("…" not in shown and len(shown) <= 4000, f"{what}: nothing is cut ({len(shown)})")
+
+    def asked(kind):
+        view = O.DataConfirmView(SimpleNamespace(), 1, O.Target(GONE, kind, None), S.Found(GONE, []), ban=True)
+        return "".join(text_of(child) for child in view.children)
+
+    check(
+        "where the swear jar removes swearing" in asked("user") and "without a fine" in asked("user"),
+        "banning a user says that the swear jar still removes their swearing",
+    )
+    check("swear jar" not in asked("server"), "banning a server doesn't: nothing there is acted on")
+
 
 async def mode_switches(db, conn):
     """A kept exclusion on a keyword can never be flipped into an 'only these members' target when a manager changes people_mode."""
@@ -504,6 +554,7 @@ async def main():
     await still_uncounted(db, conn)
     await kept_data_command(db)
     await one_look_at_a_time(db)
+    heavy_confirm_cards()
     await mode_switches(db, conn)
     await server_deletion(db, conn)
     documents()

@@ -22,8 +22,10 @@ from cogs.utils.components import (
     ERROR_COLOR,
     NEUTRAL_COLOR,
     SUCCESS_COLOR,
+    TEXT_BUDGET,
     WARNING_COLOR,
     ConfirmPanel,
+    code_list,
     code_span,
     create_v2_container,
     create_v2_view,
@@ -99,7 +101,8 @@ KEPT_WHY = "a server's choice not to count them, kept so they aren't counted aga
 KEPT_SECTION = f"{stored_data.KEPT_IN_POLICY} (`KEPT_POLICY`)"
 
 
-def found_lines(found: stored_data.Found) -> str:
+def found_lines(found: stored_data.Found, room: int) -> str:
+    """The tables with something stored, a line each, in at most `room` characters and LISTED_TABLES lines. The rest are left out by whole lines and counted."""
     # A row that only lists the id (in a saved analysis) stays, and the id is taken out of its list. A kept exclusion (KEPT_ROWS) stays whole.
     lines = []
     for table in found.tables:
@@ -109,9 +112,15 @@ def found_lines(found: stored_data.Found) -> str:
         if table.kept:
             line += f" ({'all' if table.kept == table.count else f'{table.kept:,}'} kept: {KEPT_WHY})"
         lines.append(line)
-    if len(lines) > LISTED_TABLES:
-        lines = lines[:LISTED_TABLES] + [f"- and {plural(len(lines) - LISTED_TABLES, 'more table')}"]
-    return "\n".join(lines)
+
+    def listing(shown: int) -> str:
+        rest = len(lines) - shown
+        return "\n".join(lines[:shown] + ([f"- and {plural(rest, 'more table')}"] if rest else []))
+
+    shown = min(len(lines), LISTED_TABLES)
+    while shown and len(listing(shown)) > room:
+        shown -= 1
+    return listing(shown)
 
 
 def deleted_text(deleted: stored_data.Deleted) -> str:
@@ -191,7 +200,7 @@ class DataConfirmView(ConfirmPanel):
             if target.kind == blacklist.SERVER:
                 does = "WordCounter stays in the server but ignores everything that happens there, and answers its commands and buttons with a notice that the server is banned."
             else:
-                does = "WordCounter stops counting their messages in every server, ignores everything they do, and answers their commands and buttons with a notice that they're banned."
+                does = "WordCounter stops counting their messages in every server, ignores everything they do, and answers their commands and buttons with a notice that they're banned. In servers where the swear jar removes swearing, it still removes theirs, without a fine."
             description = f"{who}.\n{does}"
             if reason:
                 description += f"\n**Reason:** {safe_name(reason)}"
@@ -205,11 +214,15 @@ class DataConfirmView(ConfirmPanel):
             title = f"Delete everything stored about this {target.what}?"
             description = f"WordCounter stores {stored_data.summary(found)} for {target.label}."
             confirm = "Delete everything"
-        if not found.empty:
-            description += "\n" + found_lines(found)
+        stays = ""
         if found.kept():
-            description += f"\n**Stays:** {stored_data.kept_text(found.kept())} ({KEPT_WHY}, under {KEPT_SECTION})."
+            stays = f"\n**Stays:** {stored_data.kept_text(found.kept())} ({KEPT_WHY}, under {KEPT_SECTION})."
         footer = "This can't be undone." + (" Lifting the ban later doesn't bring the data back." if ban else "")
+        if not found.empty:
+            # The table list gets what the other lines leave of the card, so none of them is cut off: a card that is too long loses its end, which says what stays. The last ten characters are the marks and line breaks around the parts.
+            room = TEXT_BUDGET - len(title) - len(description) - len(stays) - len(footer) - 10
+            description += "\n" + found_lines(found, room)
+        description += stays
         super().__init__(title, description, author_id=author_id, confirm_label=confirm, footer=footer)
         self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
 
@@ -287,12 +300,6 @@ def blacklist_pages(lines: list[str]) -> list[list[str]]:
         chunks[-1].append(line)
         size += len(line) + 1
     return chunks
-
-
-def code_list(names: list[str], limit: int = 1500) -> str:
-    """Joins names as inline code, cut at `limit` characters on a comma and ended with an ellipsis, so a long list still fits in a message."""
-    text = ", ".join(f"`{name}`" for name in names)
-    return text if len(text) <= limit else text[:limit].rsplit(",", 1)[0] + ", …"
 
 
 # The group only exists in ALLOWED_GUILDS and defaults to Administrators. Every command also checks for the Administrator permission when it runs, because a server can change who sees a command in its Integrations settings.
