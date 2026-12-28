@@ -37,6 +37,10 @@ MAX_CUSTOM_ID = 100
 STEADY_COUNT_ROOM = 3
 TRACKING_OFF_MESSAGE = "Tracking is off in this server. An admin can turn it on in `/settings`."
 SERVER_ONLY_MESSAGE = "This command only works in a server."
+# Discord's code for an interaction that has an answer already.
+ALREADY_ANSWERED = 40060
+# How long a lookup waits for the server's rules before it answers without them. It hasn't been deferred yet, and Discord drops a command that isn't answered within 3 seconds.
+RULES_WAIT = 1.2
 
 Callback = Callable[[discord.Interaction], Awaitable[None]]
 SELECT_TYPES = (
@@ -216,20 +220,55 @@ async def can_attach(interaction: discord.Interaction, title: str) -> bool:
     """
     if interaction.app_permissions.attach_files:
         return True
-    await interaction.response.send_message(view=error_view(ATTACH_FILES_NEEDED, title=title), ephemeral=True)
+    await send_ephemeral(interaction, error_view(ATTACH_FILES_NEEDED, title=title))
     return False
+
+
+async def make_room(interaction: discord.Interaction) -> None:
+    """Sees to it that a slash command's next follow-up can be private: one that fills a public "thinking" message is seen by everyone.
+
+    The message is deleted, or filled with a line that says nothing when Discord doesn't delete it. Raises what Discord raises when neither works, and then nothing private may be sent.
+    """
+    try:
+        await interaction.delete_original_response()
+        return
+    except discord.NotFound:
+        return
+    except DISCORD_REST_ERRORS:
+        log.debug("Could not delete the thinking message, so it is filled instead", exc_info=True)
+    try:
+        await interaction.edit_original_response(
+            view=create_v2_view(
+                "Answered privately",
+                "Only the person who used this command can see the answer.",
+                color=NEUTRAL_COLOR,
+            )
+        )
+    except discord.NotFound:
+        # A delete whose answer was lost on the way can have worked.
+        pass
+
+
+async def loads_in_public(interaction: discord.Interaction) -> bool:
+    """Whether a slash command's answer is, at Discord, still a "thinking" message everyone sees. A message Discord won't give back counts as no."""
+    try:
+        message = await interaction.original_response()
+    except DISCORD_REST_ERRORS:
+        return False
+    return message.flags.loading and not message.flags.ephemeral
 
 
 async def private_followup(
     interaction: discord.Interaction, view: discord.ui.LayoutView, *, public_defer: bool = True
-) -> None:
-    """Answers privately once the interaction has been deferred. After a public `defer()` the first follow-up replaces the "thinking" message and can't be private, so with `public_defer` that message is deleted first (a failed delete is ignored). Pass False after `defer(ephemeral=True)`."""
+) -> bool:
+    """Answers privately once the interaction has been deferred. After a public `defer()` the first follow-up replaces the "thinking" message and can't be private, so with `public_defer` that message is taken away first (`make_room`), and when it can't be, nothing is sent. Pass False after `defer(ephemeral=True)`. Returns whether the answer went out; a failure is logged."""
     if public_defer:
         try:
-            await interaction.delete_original_response()
-        except DISCORD_REST_ERRORS:
-            pass
-    await interaction.followup.send(view=view, ephemeral=True)
+            await make_room(interaction)
+        except DISCORD_REST_ERRORS as error:
+            log.warning("Could not answer privately: the public thinking message can't be taken away (%r)", error)
+            return False
+    return await send_ephemeral(interaction, view)
 
 
 def activity_line(words: int, messages: int, attachments: int, emojis: int, *, bold: bool = True) -> str:
@@ -265,7 +304,7 @@ def manager_check_error(interaction: discord.Interaction) -> str | None:
         return SERVER_ONLY_MESSAGE
     if is_member_timed_out(interaction.user):
         return "You can't change server settings while you're timed out."
-    if not interaction.user.guild_permissions.manage_guild:
+    if not getattr(getattr(interaction.user, "guild_permissions", None), "manage_guild", False):
         return "You need the Manage Server permission to do this."
     return None
 
@@ -481,13 +520,17 @@ class SteadyIds:
 
 
 async def acknowledge(interaction: discord.Interaction, what: str = "a press") -> None:
-    """Answers a press with a defer unless it was answered already, carrying on if the 3-second window already expired (10062)."""
+    """Answers a press with a defer unless it was answered already, also when only Discord knows that it was (ALREADY_ANSWERED), and carries on if the 3-second window already expired (10062)."""
     extras = getattr(interaction, "extras", None)
     if interaction.response.is_done() or (extras is not None and extras.get("answered_too_late")):
         return
     try:
         await interaction.response.defer()
-    except discord.NotFound as error:
+    except discord.InteractionResponded:
+        return
+    except discord.HTTPException as error:
+        if error.code == ALREADY_ANSWERED:
+            return
         if error.code != 10062:
             raise
         if extras is not None:
@@ -505,9 +548,11 @@ async def send_ephemeral(interaction: discord.Interaction, view: discord.ui.Layo
             except discord.InteractionResponded:
                 pass
             except discord.HTTPException as error:
-                # 40060: Discord already has an answer to this press, although discord.py never heard that it arrived.
-                if error.code != 40060:
+                if error.code != ALREADY_ANSWERED:
                     raise
+            # An earlier answer reached Discord but its reply was lost on the way back, so discord.py still thinks there was none.
+            if interaction.type is discord.InteractionType.application_command and await loads_in_public(interaction):
+                await make_room(interaction)
         await interaction.followup.send(view=view, ephemeral=True)
     except DISCORD_REST_ERRORS as error:
         log.info("Could not send someone a private notice: %s", error)
@@ -562,12 +607,12 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.author_id is not None and interaction.user.id != self.author_id:
-            await interaction.response.send_message(view=error_view(self.denied_message), ephemeral=True)
+            await send_ephemeral(interaction, error_view(self.denied_message))
             return False
         if self.needs_manager:
             reason = manager_check_error(interaction)
             if reason:
-                await interaction.response.send_message(view=error_view(reason), ephemeral=True)
+                await send_ephemeral(interaction, error_view(reason))
                 return False
         return True
 
@@ -682,22 +727,22 @@ def author_of(user: discord.Member | discord.User | discord.abc.User, webhook: b
 async def reply_privately(bot: Any, interaction: discord.Interaction, private: bool | None = None) -> tuple[bool, str]:
     """Decides whether a lookup answers only the person who asked, and returns (private, why) where `why` is a line to show when it was made private for them.
 
-    The person's own choice wins, then the server's `private_replies` setting. When the server picked command channels and this isn't one of them (or a thread or channel inside one), the answer is always private and `why` points to them; members with Manage Server are never confined. When the rules can't be read, the person's choice or a public answer is used, so a database outage never stops a lookup.
+    The person's own choice wins, then the server's `private_replies` setting. When the server picked command channels and this isn't one of them (or a thread or channel inside one), the answer is always private and `why` points to them; members who can manage the server (`manager_check_error`) are never confined. When the rules can't be read within RULES_WAIT, the person's choice or a public answer is used, so a database outage never stops a lookup.
     """
     if interaction.guild is None:
         return bool(private), ""
     try:
-        settings = (await bot.db.get_rules(interaction.guild.id)).settings
+        settings = (await asyncio.wait_for(bot.db.get_rules(interaction.guild.id), RULES_WAIT)).settings
     except Exception:
         return bool(private), ""
-    if settings.command_channels and not getattr(
-        getattr(interaction.user, "guild_permissions", None), "manage_guild", False
-    ):
+    if settings.command_channels and manager_check_error(interaction):
         _, related = (
             channel_family(interaction.guild, interaction.channel) if interaction.channel is not None else (0, set())
         )
         if not related & settings.command_channels:
             places = ", ".join(f"<#{channel_id}>" for channel_id in sorted(settings.command_channels)[:5])
+            if len(settings.command_channels) > 5:
+                places += f" and {len(settings.command_channels) - 5} more"
             return True, f"Answered privately: this server keeps WordCounter's public answers in {places}."
     return (settings.private_replies if private is None else private), ""
 
@@ -709,7 +754,7 @@ async def explain_private(interaction: discord.Interaction, why: str) -> None:
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(discord.ui.TextDisplay(f"-# {why}"))
     view.stop()
-    await interaction.followup.send(view=view, ephemeral=True)
+    await send_ephemeral(interaction, view)
 
 
 def is_hidden(channel: Any) -> bool:

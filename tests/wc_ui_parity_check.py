@@ -57,11 +57,13 @@ def _fake_interaction(guild_id=123, user_id=456, done=False):
     inter.command = SimpleNamespace(name="testcmd")
     inter.data = {}
     inter.extras = {}
+    answers = [AsyncMock() for _ in range(3)]
+    send_message, defer, edit_message = answers
     inter.response = SimpleNamespace(
-        is_done=lambda: done,
-        send_message=AsyncMock(),
-        defer=AsyncMock(),
-        edit_message=AsyncMock(),
+        is_done=lambda: done or any(answer.called for answer in answers),
+        send_message=send_message,
+        defer=defer,
+        edit_message=edit_message,
     )
     inter.followup = SimpleNamespace(send=AsyncMock())
     inter.original_response = AsyncMock()

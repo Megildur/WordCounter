@@ -1,4 +1,4 @@
-"""The shared Components v2 helpers (cogs/utils/components.py): custom IDs that stay put while a menu redraws, and that a late click can't carry over to a button that does something else.
+"""The shared Components v2 helpers (cogs/utils/components.py): text cut to fit, names shown as they are written, private answers that are never public, and custom IDs that stay put while a menu redraws and that a late click can't carry over to a button that does something else.
 
 discord.py's own view store routes the presses (tests/helpers/live_message.py), and the menus save to a real database (SQLite).
 
@@ -18,12 +18,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
 import discord  # noqa: E402
-from live_message import Message, controls, words  # noqa: E402
+from live_message import Message, controls, http_error, words  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
-from cogs.utils import lookup  # noqa: E402
+from cogs.utils import components, lookup  # noqa: E402
 from cogs.utils.components import (  # noqa: E402
     TEXT_BUDGET,
     AuthorOnlyView,
@@ -362,6 +362,150 @@ async def fitted_pages(state):
     )
 
 
+class Answer:
+    """An interaction Discord has a say in: `refuses` maps a call (send, defer, delete, fill, follow_up) to what it raises, and `seen` lists what reached Discord as (call, text, only for this person)."""
+
+    def __init__(self, *, answered=False, loading=False, kind=discord.InteractionType.component, **refuses):
+        self.seen, self.refuses, self.answered, self.loading = [], refuses, answered, loading
+        self.type, self.extras = kind, {}
+        self.guild, self.user = make_guild(), SimpleNamespace(id=1)
+        self.app_permissions = discord.Permissions.none()
+        self.response = SimpleNamespace(
+            is_done=lambda: self.answered, send_message=self._send, defer=lambda **kwargs: self._call("defer")
+        )
+        self.followup = SimpleNamespace(send=self._follow_up)
+
+    async def _call(self, name, view=None, private=False):
+        if name in self.refuses:
+            raise self.refuses[name]
+        self.seen.append((name, words(view) if view is not None else "", private))
+
+    async def _send(self, *, view, ephemeral=False):
+        await self._call("send", view, ephemeral)
+        self.answered = True
+
+    async def _follow_up(self, *, view, ephemeral=False, wait=False):
+        # Discord ignores `ephemeral` on the follow-up that fills a public "thinking" message.
+        await self._call("follow_up", view, ephemeral and not self.loading)
+        self.loading = False
+        return SimpleNamespace(id=77)
+
+    async def delete_original_response(self):
+        await self._call("delete")
+        self.loading = False
+
+    async def edit_original_response(self, *, view):
+        await self._call("fill", view)
+        self.loading = False
+
+    async def original_response(self):
+        return SimpleNamespace(flags=SimpleNamespace(loading=self.loading, ephemeral=False))
+
+    def told(self, text):
+        return [private for _, shown, private in self.seen if text in shown]
+
+
+async def outcome(coroutine):
+    """What a call returned, or the error it raised."""
+    try:
+        return await coroutine
+    except Exception as error:
+        return error
+
+
+async def private_answers(state):
+    secret = components.error_view("Only for you")
+    asked = {"answered": True, "loading": True}
+
+    press = Answer(**asked)
+    sent = await outcome(components.private_followup(press, secret))
+    check(sent is True and press.told("Only for you") == [True], "a private answer after a public defer is private")
+    press = Answer(**asked, delete=http_error(503, 0, "Unavailable"))
+    sent = await outcome(components.private_followup(press, secret))
+    check(
+        sent is True and press.told("Only for you") == [True] and press.told("Answered privately"),
+        "also when Discord doesn't delete the loading message, which then says it was answered privately",
+    )
+    press = Answer(**asked, delete=TimeoutError(), fill=TimeoutError())
+    sent = await outcome(components.private_followup(press, secret))
+    check(sent is False and not press.told("Only for you"), "and it isn't sent when that message can't be taken away")
+    press = Answer(answered=True, delete=http_error(404, 10008, "Unknown Message"))
+    sent = await outcome(components.private_followup(press, secret))
+    check(sent is True and press.told("Only for you") == [True], "a loading message already gone is no problem")
+    press = Answer(**asked, follow_up=http_error(503, 0, "Unavailable"))
+    check(await outcome(components.private_followup(press, secret)) is False, "a refused answer is told, not raised")
+    press = Answer(answered=True)
+    await outcome(components.private_followup(press, secret, public_defer=False))
+    check([name for name, _, _ in press.seen] == ["follow_up"], "after a private defer nothing is deleted")
+
+    already = http_error(400, 40060, "Interaction has already been acknowledged.")
+    press = Answer(loading=True, send=already, kind=discord.InteractionType.application_command)
+    sent = await outcome(components.send_ephemeral(press, secret))
+    check(
+        sent is True and press.told("Only for you") == [True],
+        "a command whose public defer arrived unheard is still answered privately",
+    )
+
+
+async def late_and_double_answers(state):
+    gone = http_error(404, 10062, "Unknown interaction")
+    already = http_error(400, 40060, "Interaction has already been acknowledged.")
+    for name, error in {"40060": already, "InteractionResponded": discord.InteractionResponded(MagicMock())}.items():
+        check(await outcome(components.acknowledge(Answer(defer=error))) is None, f"{name} counts as answered")
+    refused = http_error(500, 0, "Server error")
+    check(await outcome(components.acknowledge(Answer(defer=refused))) is refused, "another refusal is still raised")
+
+    view = AuthorOnlyView(author_id=OWNER_ID)
+    for name, press in {
+        "expired": Answer(send=gone),
+        "failed": Answer(send=TimeoutError()),
+        "already answered": Answer(answered=True),
+        "unheard": Answer(send=already),
+    }.items():
+        check(await outcome(view.interaction_check(press)) is False, f"someone else's {name} press is turned away")
+    check(press.told("Only the person") == [True], "with the reason as a follow-up")
+    view = AuthorOnlyView(author_id=1, needs_manager=True)
+    press = Answer(send=already)
+    check(
+        await outcome(view.interaction_check(press)) is False and press.told("Manage Server") == [True],
+        "a user Discord sent no permissions for can't manage the server",
+    )
+    check(await outcome(components.can_attach(Answer(send=gone), "Stats")) is False, "a late files check only says no")
+    press = Answer(answered=True, follow_up=TimeoutError())
+    check(await outcome(components.explain_private(press, "why")) is None, "a reason that can't be sent is let go")
+
+
+async def public_or_private(state):
+    channels = frozenset(range(101, 109))
+    settings = SimpleNamespace(command_channels=channels, private_replies=False)
+
+    async def rules(guild_id):
+        return SimpleNamespace(settings=settings)
+
+    async def stuck(guild_id):
+        await asyncio.sleep(10)
+
+    def manager(timed_out):
+        permissions = discord.Permissions(manage_guild=True)
+        return SimpleNamespace(id=1, guild_permissions=permissions, is_timed_out=lambda: timed_out)
+
+    async def ask(user=None, get_rules=rules):
+        asked = Answer()
+        asked.channel, asked.user = SimpleNamespace(id=5, category_id=None), user or asked.user
+        return await components.reply_privately(SimpleNamespace(db=SimpleNamespace(get_rules=get_rules)), asked)
+
+    private, why = await ask()
+    check(private and "<#105> and 3 more." in why and "<#106>" not in why, "the channels left out are counted")
+    settings.command_channels = frozenset({101, 102})
+    check((await ask())[1].endswith("<#101>, <#102>."), "and nothing is when all are named")
+    check(await ask(manager(False)) == (False, ""), "a manager is never confined to them")
+    check((await ask(manager(True)))[0], "unless they are timed out")
+    began = asyncio.get_running_loop().time()
+    check(await ask(get_rules=stuck) == (False, ""), "a database that doesn't answer never stops a lookup")
+    waited = asyncio.get_running_loop().time() - began
+    check(waited < 2, f"or holds it past the 3 seconds Discord gives ({waited:.1f} s)")
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -369,6 +513,9 @@ async def main():
         escaped_names,
         fitted_containers,
         fitted_pages,
+        private_answers,
+        late_and_double_answers,
+        public_or_private,
         long_names,
         handed_over,
         every_page,

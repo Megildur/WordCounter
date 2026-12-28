@@ -575,6 +575,7 @@ async def private_reasons():
             f"{path}: every reply_privately reason is shown ({len(callers)} callers)",
         )
     inter = interaction()
+    await inter.response.defer()
     await explain_private(inter, "Answered privately: this server keeps WordCounter's public answers in <#9>.")
     sent = inter.followup.send.call_args.kwargs
     check(
