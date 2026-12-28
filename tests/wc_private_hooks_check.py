@@ -367,6 +367,31 @@ async def who_is_listening():
         "a view or form that was stopped isn't listening any more",
     )
 
+    menu = view("a1b2:Menu:turn_on")
+    menu.add_item(discord.ui.Button(custom_id="a1b2:Menu:close"))
+    state.store_view(menu, 700)
+    menu.remove_item(menu.children[0])
+    gone = press_payload("a1b2:Menu:turn_on", message_id=700)
+    check(
+        discord_shims.listening_for(state, gone) is False,
+        "a control taken out of its view isn't listening, although discord.py still has it filed",
+    )
+    moved_on = {
+        "a control taken out of a menu that is up": (gone, True),
+        "one the menu had on an earlier page": (press_payload("a1b2:Menu:turn_off", message_id=700), True),
+        "one of the menu that was there before": (press_payload("ffff:Menu:turn_off", message_id=700), False),
+        "an id without a code": (press_payload("turn_off", message_id=700), False),
+        "a message with no menu up": (press_payload("a1b2:Menu:turn_on", message_id=701), False),
+        "a press that names nothing": ({"data": {}}, False),
+    }
+    wrong = {
+        name: got
+        for name, (data, want) in moved_on.items()
+        if (got := discord_shims.panel_moved_on(state, data)) is not want
+    }
+    check(not wrong, f"a button that has gone from a menu still up is told from a menu that has gone ({wrong})")
+    menu.stop()
+
 
 async def self_check():
     """interaction-create-gate: the check that keeps a changed discord.py from having working presses answered as expired"""
@@ -483,6 +508,32 @@ def custom_ids():
     ]
     check(not wrong, f"a control says whether it was given its custom ID ({wrong})")
     check(discord_shims.has_own_custom_id(types.SimpleNamespace()), "one that doesn't say is left alone")
+
+
+async def ahead_of_the_edit():
+    """view-pre-edit-register"""
+    state = discord.Client(intents=discord.Intents.none())._connection
+    press = types.SimpleNamespace(_state=state)
+
+    def panel(custom_id):
+        made = discord.ui.LayoutView(timeout=60)
+        made.add_item(discord.ui.ActionRow(discord.ui.Button(custom_id=custom_id)))
+        return made
+
+    def heard_by(custom_id):
+        item = state._view_store._views.get(800, {}).get((2, custom_id))
+        return item and item.view
+
+    old, new = panel("same"), panel("same")
+    state.store_view(old, 800)
+    discord_shims.listen_on_message(press, new, 800)
+    check(heard_by("same") is new, "a panel can be listened to before the edit that shows it")
+    old.stop()
+    check(heard_by("same") is None, "stopping the old panel takes the new one's controls with the same ids away too")
+    discord_shims.listen_on_message(press, new, 800)
+    check(heard_by("same") is new, "so listening to the new one again brings them back")
+    new.stop()
+    check(800 not in state._view_store._views, "and a stopped panel leaves nothing behind")
 
 
 async def error_hooks():
@@ -1064,6 +1115,7 @@ def main():
     asyncio.run(a_session_loading())
     asyncio.run(one_listener())
     custom_ids()
+    asyncio.run(ahead_of_the_edit())
     asyncio.run(error_hooks())
     loops()
     cooldown_windows()

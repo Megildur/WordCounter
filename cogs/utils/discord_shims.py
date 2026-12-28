@@ -105,12 +105,26 @@ def listening_for(state: Any, data: dict) -> bool | None:
             return custom_id in store._modals
         key = (int(payload.get("component_type", 0)), custom_id)
         message_id = int(data["message"]["id"]) if data.get("message") else None
-        # A view sent without waiting for its message, such as followup.send without wait=True, is registered under no message, so the None bucket is checked too.
-        if key in store._views.get(message_id, {}) or key in store._views.get(None, {}):
-            return True
+        # A view sent without waiting for its message, such as followup.send without wait=True, is registered under no message, so the None bucket is checked too. A control taken out of its view stays filed, but discord.py drops its presses.
+        for filed in (store._views.get(message_id, {}), store._views.get(None, {})):
+            if key in filed:
+                return filed[key].view is not None
         return any(pattern.fullmatch(custom_id) for pattern in store._dynamic_items)
     except Exception:
         return None
+
+
+def panel_moved_on(state: Any, data: dict) -> bool:
+    """Whether the control pressed in this raw payload belongs to a panel that is still up on its message with other controls: one filed for that message that has been taken out of its view, or one whose id shares the code before the first colon with them (`SteadyIds`)."""
+    try:
+        custom_id = str(data["data"]["custom_id"])
+        code, colon, _ = custom_id.partition(":")
+        filed = state._view_store._views.get(int(data["message"]["id"]), {})
+        up = [other for (_, other), item in filed.items() if item.view is not None]
+        taken_out = bool(up) and custom_id not in up and any(other == custom_id for _, other in filed)
+        return taken_out or bool(colon) and any(other.startswith(f"{code}:") for other in up)
+    except Exception:
+        return False
 
 
 _CHECK_ID = "wordcounter-expired-check"
@@ -288,6 +302,15 @@ def send_event(bot: Any, listener: Callable[..., Any], name: str, *args: Any, **
 def has_own_custom_id(item: Any) -> bool:
     """Whether the control was given its custom ID, instead of getting a random one from discord.py. True for one that doesn't say."""
     return bool(getattr(item, "_provided_custom_id", True))
+
+
+# DPY-SHIM: view-pre-edit-register
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: discord.py can register a view for a message publicly before the edit that shows it.
+# discord.py listens to an edited-in view only once Discord has answered the edit. `Client.add_view` takes persistent views only.
+def listen_on_message(interaction: Any, view: discord.ui.view.BaseView, message_id: int) -> None:
+    """Has discord.py send presses on the message to `view` from now on. Doing it again later only restarts the view's timeout."""
+    interaction._state.store_view(view, message_id)
 
 
 # DPY-SHIM: error-handler-hooks

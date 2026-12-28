@@ -132,7 +132,23 @@ async def main():
             now == [None, None] and not send.called,
             f"a press that doesn't say which control it is goes straight to discord.py and isn't called expired ({now}, {send.await_count})",
         )
-    for view in (menu, quick, form):
+
+        # A double click on "Turn on": the first click's redraw has swapped the button for "Turn off" by the time the second one arrives.
+        send.reset_mock()
+        let_go = mock.AsyncMock()
+        redrawn = discord.ui.View(timeout=None).add_item(discord.ui.Button(custom_id="a1b2:Menu:turn_off"))
+        state.store_view(redrawn, 323)
+        with mock.patch.object(discord.InteractionResponse, "defer", let_go):
+            parse(press("a1b2:Menu:turn_on", message_id=323))
+            await settle()
+            quiet = (let_go.await_count, send.await_count)
+            parse(press("ffff:Menu:turn_on", message_id=323))
+            await settle()
+        check(
+            quiet == (1, 0) and (let_go.await_count, send.await_count) == (1, 1),
+            f"a late click on a button its menu has just swapped is answered without a word, and one on the menu that was there before is still called expired ({quiet}, {let_go.await_count}, {send.await_count})",
+        )
+    for view in (menu, quick, form, redrawn):
         view.stop()
     await client.close()
 
