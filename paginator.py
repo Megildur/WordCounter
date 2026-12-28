@@ -20,6 +20,7 @@ from discord.ext import commands
 from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
+    PANEL_TIMEOUT,
     AuthorOnlyView,
     Callback,
     acknowledge,
@@ -74,7 +75,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         pages: Sequence[PageT_co],
         *,
         author_id: int | None = None,
-        timeout: float | None = 180.0,
+        timeout: float | None = PANEL_TIMEOUT,
         per_page: int = 1,
         loop: bool = False,
         custom_buttons: Sequence[discord.ui.Button | discord.ui.Select] | None = None,

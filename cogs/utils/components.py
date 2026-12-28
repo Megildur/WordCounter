@@ -39,6 +39,8 @@ TRACKING_OFF_MESSAGE = "Tracking is off in this server. An admin can turn it on 
 SERVER_ONLY_MESSAGE = "This command only works in a server."
 # How long a panel or a form waits for someone, in seconds. Discord takes changes to a private message for only 15 minutes after the press that made it, so a panel has to grey its buttons out before that.
 PANEL_TIMEOUT = 840.0
+# How long a question about something that can't be taken back waits: what it says about the stored data or the channels should still be true when it is answered.
+CONFIRM_TIMEOUT = 180.0
 # Discord's code for an interaction that has an answer already.
 ALREADY_ANSWERED = 40060
 # How long a lookup waits for the server's rules before it answers without them. It hasn't been deferred yet, and Discord drops a command that isn't answered within 3 seconds.
@@ -624,7 +626,7 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
         *,
         author_id: int | None,
         denied_message: str = "Only the person who opened this can use it.",
-        timeout: float | None = 180.0,
+        timeout: float | None = PANEL_TIMEOUT,
         needs_manager: bool = False,
     ) -> None:
         super().__init__(timeout=timeout)
@@ -695,12 +697,11 @@ class ConfirmPanel(AuthorOnlyView):
         fields: Sequence[tuple[str, str]] | None = None,
         footer: str | None = None,
         color: discord.Colour | int = ERROR_COLOR,
-        timeout: float,
         denied_message: str = "Only the person who opened this can use it.",
         needs_manager: bool = False,
     ) -> None:
         super().__init__(
-            author_id=author_id, denied_message=denied_message, timeout=timeout, needs_manager=needs_manager
+            author_id=author_id, denied_message=denied_message, timeout=CONFIRM_TIMEOUT, needs_manager=needs_manager
         )
         self._answered = False
         buttons = discord.ui.ActionRow(

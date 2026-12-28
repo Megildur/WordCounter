@@ -830,7 +830,7 @@ class UpdateNoteView(AuthorOnlyView):
     """The update note (rules.UPDATE_NOTE), sent privately after a command, with a button that hides it for the whole server."""
 
     def __init__(self, bot: commands.Bot, author_id: int) -> None:
-        super().__init__(author_id=author_id, needs_manager=True, timeout=600)
+        super().__init__(author_id=author_id, needs_manager=True)
         self.bot = bot
         self.draw()
 

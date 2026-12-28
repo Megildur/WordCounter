@@ -193,7 +193,7 @@ class DataConfirmView(ConfirmPanel):
         if found.kept():
             description += f"\n**Stays:** {stored_data.kept_text(found.kept())} ({KEPT_WHY}, under {KEPT_SECTION})."
         footer = "This can't be undone." + (" Lifting the ban later doesn't bring the data back." if ban else "")
-        super().__init__(title, description, author_id=author_id, confirm_label=confirm, footer=footer, timeout=600)
+        super().__init__(title, description, author_id=author_id, confirm_label=confirm, footer=footer)
         self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:

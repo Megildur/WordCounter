@@ -686,7 +686,6 @@ class AnalyzeConfirmView(ConfirmPanel):
             fields=fields,
             footer=footer,
             color=WARNING_COLOR,
-            timeout=120.0,
             denied_message="Only the person who ran this command can use these buttons.",
             needs_manager=True,
         )

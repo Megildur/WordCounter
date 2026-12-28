@@ -64,7 +64,7 @@ class SectionMenu(AuthorOnlyView):
     def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, *, denied_message: str) -> None:
         if not self.sections:
             raise ValueError(f"{type(self).__name__} lists no sections")
-        super().__init__(author_id=author_id, denied_message=denied_message, timeout=300.0, needs_manager=True)
+        super().__init__(author_id=author_id, denied_message=denied_message, needs_manager=True)
         self.bot = bot
         self.guild = guild
         self.active_tab = self.sections[0][0]

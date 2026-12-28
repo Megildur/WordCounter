@@ -64,7 +64,6 @@ class ErrorDisplayView(AuthorOnlyView):
         super().__init__(
             author_id=author_id,
             denied_message="Only the person who hit this error can see the traceback.",
-            timeout=300,
         )
         self.traceback_str = traceback_str
 

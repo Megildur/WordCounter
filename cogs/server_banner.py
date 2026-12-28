@@ -298,7 +298,7 @@ class BannerPanel(AuthorOnlyView):
         settings: BannerSettings,
         uploaded_at: float | None,
     ) -> None:
-        super().__init__(author_id=author_id, needs_manager=True, timeout=600)
+        super().__init__(author_id=author_id, needs_manager=True)
         self.cog, self.guild, self.settings, self.uploaded_at = cog, guild, settings, uploaded_at
         self.banner = ""
         self.build()

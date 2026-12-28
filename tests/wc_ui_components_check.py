@@ -25,6 +25,7 @@ from live_message import Message, Press, controls, http_error, words  # noqa: E4
 from wc_sqlite_db import make_db  # noqa: E402
 
 import OwnerCommands  # noqa: E402
+from Errors import ErrorDisplayView  # noqa: E402
 from cogs import count, server_banner  # noqa: E402
 from cogs.analyze_chat import AnalyzeConfirmView, LiveCoverage  # noqa: E402
 from cogs.counter_cmds import (  # noqa: E402
@@ -842,6 +843,14 @@ async def timeouts(state):
     question.message = Handle(TimeoutError())
     came = await outcome(question.on_timeout())
     check(came is None and question.message is None, f"/analyze_chat's question that ran out does too ({came!r})")
+
+    # A private message can be changed for 15 minutes after the last press, so 14 minutes leaves time to grey the buttons out.
+    waits = {type(view).__name__: view.timeout for view in every_view()}
+    waits |= {type(view).__name__: view.timeout for view in (menu, question, await settings_menu(db))}
+    waits["ErrorDisplayView"] = ErrorDisplayView("Oops", "It broke.", "Traceback").timeout
+    asks = {name: waits.pop(name) for name in ("DataConfirmView", "AnalyzeConfirmView")}
+    check(set(waits.values()) == {840.0}, f"every menu, list and panel waits 14 minutes ({waits})")
+    check(set(asks.values()) == {180.0}, f"and a question about something that can't be taken back 3 ({asks})")
 
 
 async def confirmations(state):
