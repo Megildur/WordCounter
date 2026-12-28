@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import aiohttp.web
+import yarl
 from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.path.abspath("."))
@@ -67,6 +68,54 @@ BAD_VERIFIERS = (
     ("a line break at the end", "a" * 43 + "\n"),
     ("a character outside the set", "a" * 42 + "+"),
     ("nothing", ""),
+)
+# Pages a login may return to, and addresses it answers with the dashboard instead. The same tables are in Botzilla's test_web_oauth_hardening.py.
+GOOD_NEXT = (
+    "/",
+    "/dashboard",
+    "/dashboard/12345?days=7&half=%25&plus=a%2Bb#top",
+    "/commands?q=%C3%A9",
+    "/login-help",
+    "/terms?from=/login",
+    "/" + "a" * 511,
+)
+BAD_NEXT = (
+    None,
+    "",
+    "evil",
+    "https://evil.example",
+    "//evil.example",
+    "/\\evil.example",
+    "/\t/evil.example",
+    "/ /evil.example",
+    "/\x00/x",
+    "/\x7f",
+    "/" + "a" * 512,
+    "/é",
+    "/\u2028/x",
+    "/login",
+    "/login?force=1",
+    "/login/",
+    "/login#top",
+    "/%6cogin?force=1",
+    "/x/../login",
+    "/x/%2e%2e/login",
+    "/./login",
+    "/callback?code=abc",
+    "/logout",
+    "/invite",
+    "/support",
+)
+# Where a login that asked for the first address ends up: one msg, the login's own. The same table is in Botzilla's test_web_oauth_hardening.py.
+AFTER_LOGIN = (
+    ("/dashboard", "/dashboard?msg=login_success"),
+    ("/?msg=login_banned", "/?msg=login_success"),
+    ("/?msg=", "/?msg=login_success"),
+    ("/?msg", "/?msg=login_success"),
+    ("/?m%73g=login_banned", "/?msg=login_success"),
+    ("/?msg=a&msg=b", "/?msg=login_success"),
+    ("/dashboard?days=7&msg=saved&plus=a%2Bb&blank=#top", "/dashboard?days=7&plus=a%2Bb&blank=&msg=login_success#top"),
+    ("/dashboard?note=msg", "/dashboard?note=msg&msg=login_success"),
 )
 # What must not be added to a good callback (RFC 9207 for iss, RFC 6749 section 3.1 for a name sent twice). The same table is in Botzilla's test_web_oauth_hardening.py.
 ISSUER = "https://discord.com"
@@ -486,6 +535,14 @@ async def main() -> None:
     for flipped in ("1", "2", ""):
         forged = ".".join([*parts[:2], flipped, parts[-1]]) + f":{path}"
         check(auth.check_state(forged, cval, now=t0 + 10) is None, f"a retry bit changed to {flipped!r} is refused")
+    for asked in GOOD_NEXT:
+        check(auth.safe_next(asked) == asked, f"a login may return to {asked[:60]!r}")
+    for asked in BAD_NEXT:
+        got = auth.safe_next(asked)
+        check(got == "/dashboard", f"a login that asks for {str(asked)[:60]!r} returns to the dashboard ({got[:40]!r})")
+    for asked, lands in AFTER_LOGIN:
+        got = auth.after_login(asked)
+        check(got == lands, f"a login that asked for {asked!r} ends at {lands!r} ({got!r})")
 
     # 4. Live /login & /callback checks
     sessions_db = {}
@@ -523,6 +580,21 @@ async def main() -> None:
 
     with mock.patch.object(pages, "DISCORD_CLIENT_SECRET", "cs"):
         async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as client:
+            # Sent to log in from an address with a query: /login gets the whole address back as ?next= and nothing else, so the address can't add a ?force= or ?refresh= of its own.
+            for address in (
+                "/dashboard/12345/analytics?days=7&refresh=1",
+                "/dashboard/12345?a=1&force=1&prompt=consent",
+                "/dashboard/12345/leaderboard?q=a%26b%20c&next=//evil.example",
+                "/dashboard/12345?half=%25&plus=a%2Bb",
+                "/dashboard/12345",
+            ):
+                resp = await client.get(yarl.URL(address, encoded=True), allow_redirects=False)
+                sent = urlsplit(resp.headers.get("Location", ""))
+                check(
+                    sent.path == "/login" and parse_qs(sent.query, keep_blank_values=True) == {"next": [address]},
+                    f"{address} comes back whole after the login ({sent.query})",
+                )
+
             resp = await client.get("/login?next=/dashboard", allow_redirects=False)
             loc_q = parse_qs(urlsplit(resp.headers["Location"]).query)
             sc = next(l for l in resp.headers.getall("Set-Cookie", []) if l.startswith(f"{auth.STATE_COOKIE}="))
@@ -738,6 +810,20 @@ async def main() -> None:
                 and r.headers["Location"] == "/dashboard?msg=login_success"
                 and mock.call(42) not in db.forget_web_servers.call_args_list,
                 "signing in again replaces the session and keeps the server list",
+            )
+
+            # A notice in the address the login was asked for isn't the one shown after it.
+            told_cookie, told_state = auth.new_state("/?msg=login_banned")
+            with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(dict(user), []))):
+                r = await client.get(
+                    "/callback",
+                    params={"code": "abc", "state": told_state},
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={told_cookie}"},
+                    allow_redirects=False,
+                )
+            check(
+                r.headers.get("Location") == "/?msg=login_success",
+                f"a finished login shows its own notice ({r.headers.get('Location')})",
             )
 
             # Before the blacklist has loaded nobody can be let in, so the one-time code isn't spent and the cookie stays: a refresh finishes the login.

@@ -6,7 +6,6 @@ The home page, command reference, terms, privacy policy, invite and support redi
 from __future__ import annotations
 import logging
 from typing import Any
-from urllib.parse import parse_qs
 from aiohttp import web
 from discord import AppCommandOptionType, AppCommandType, app_commands
 from cogs.utils import people
@@ -377,13 +376,7 @@ async def callback(request: web.Request) -> web.Response:
     if servers is not None:
         bot.db.remember_web_servers(user_id, servers)
 
-    base_next, hash_sep, fragment = next_url.partition("#")
-    if "msg" in parse_qs(base_next.partition("?")[2], keep_blank_values=True):
-        dest = next_url
-    else:
-        separator = "&" if "?" in base_next else "?"
-        dest = f"{base_next}{separator}msg=login_success{hash_sep}{fragment}"
-    response = redirect(dest)
+    response = redirect(auth.after_login(next_url))
     response.set_cookie(
         auth.SESSION_COOKIE,
         auth.sign_session(user, session_id),

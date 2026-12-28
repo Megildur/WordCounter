@@ -9,12 +9,13 @@ import hashlib
 import hmac
 import json
 import logging
+import posixpath
 import re
 import secrets
 import time
 from typing import Any
 from collections.abc import Collection, Mapping
-from urllib.parse import urlencode
+from urllib.parse import unquote, unquote_plus, urlencode
 import aiohttp
 from cogs.utils.config import (
     DISCORD_CLIENT_SECRET,
@@ -52,6 +53,10 @@ MAX_NAME_LENGTH = 64
 CONSENT_ERRORS = ("consent_required", "interaction_required", "login_required")
 # Who Discord says it is in the `iss` it adds to its answer (RFC 9207), as its /.well-known/oauth-authorization-server names it.
 DISCORD_ISSUER = "https://discord.com"
+# The longest address a login returns to. It goes to Discord inside the state, where every character can take three, and an address that is too long is refused there.
+NEXT_LIMIT = 512
+# Pages a login never returns to: the login's own, which would start it over or end it, and the two that lead to another site.
+NO_RETURN = ("/login", "/callback", "/logout", "/invite", "/support")
 # Discord's permission bits for Manage Server and Administrator.
 MANAGE_GUILD = 0x20
 ADMINISTRATOR = 0x8
@@ -203,12 +208,24 @@ def check_csrf(user: User, token: str | None) -> bool:
 
 
 def safe_next(path: str | None, default: str = "/dashboard") -> str:
-    """Returns `path` when it starts with a single `/` and has no backslash, space or control character, otherwise `default`. `//` and a backslash are refused because browsers read them as another site, and so is a tab or line break, because browsers drop those from a URL, which turns `/<tab>/host` into `//host`."""
-    if not path or not path.startswith("/") or path.startswith("//") or "\\" in path:
+    """`path` when a login may return to it, otherwise `default`. Only a page of this site in plain ASCII, so ?next= can't be used as an open redirect: `//` and a backslash are refused because browsers read them as another site, and so is a tab, line break or any other space or control character, because browsers drop those from a URL, which turns `/<tab>/host` into `//host`. The pages in NO_RETURN and anything over NEXT_LIMIT are refused too."""
+    if not path or len(path) > NEXT_LIMIT or not path.isascii():
+        return default
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
         return default
     if any(char.isspace() or not char.isprintable() for char in path):
         return default
-    return path
+    # Read as the page it opens: a browser works out "/x/../login", and the server decodes "/%6cogin".
+    page = posixpath.normpath(unquote(re.split("[?#]", path, maxsplit=1)[0]))
+    return default if page in NO_RETURN else path
+
+
+def after_login(next_url: str) -> str:
+    """Where a finished login sends the browser: `next_url` with msg=login_success as its only `msg`, so a link to /login can't choose the notice someone sees once they are signed in. The rest of the address stays as it was written."""
+    address, mark, fragment = next_url.partition("#")
+    page, _, query = address.partition("?")
+    kept = [part for part in query.split("&") if part and unquote_plus(part.partition("=")[0]) != "msg"]
+    return f"{page}?{'&'.join([*kept, 'msg=login_success'])}{mark}{fragment}"
 
 
 def pkce_challenge(verifier: str) -> str:

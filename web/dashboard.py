@@ -92,7 +92,8 @@ def require_user(request: web.Request) -> auth.User:
     if request.get("banned") or (user is not None and int(user["id"]) in request.app["bot"].blacklisted):
         raise Banned(text="You've been banned from using WordCounter, so its dashboard is closed to you.")
     if user is None:
-        raise web.HTTPFound(f"/login?next={quote(request.path_qs, safe='/?=&')}")
+        # "&" and "?" are escaped too, or the rest of this address would be read as /login's own ?force= or ?refresh=.
+        raise web.HTTPFound(f"/login?next={quote(request.path_qs, safe='/')}")
     # A handler that checks again, such as read_form after member_access, doesn't count the request twice.
     if not request.get("rate_checked"):
         request["rate_checked"] = True
