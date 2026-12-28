@@ -4,6 +4,7 @@
 
 import ast
 import asyncio
+import contextlib
 import io
 import os
 import pathlib
@@ -34,6 +35,13 @@ def check(cond, msg):
     print(("PASS " if cond else "FAIL ") + msg)
     if not cond:
         FAILS.append(msg)
+
+
+@contextlib.contextmanager
+def at(now):
+    """Puts both clocks the banner reads at `now`: the computer's, which times the refresh, and the one the waits run on."""
+    with mock.patch.object(SB.time, "time", lambda: now), mock.patch.object(SB.resilience, "clock", lambda: now):
+        yield
 
 
 def settings_checks():
@@ -191,26 +199,29 @@ async def update_checks():
     refused.fail = discord.Forbidden(types.SimpleNamespace(status=403, reason="x"), "no")
     await cog.update(refused, BannerRow(77, on))
     check(bot.db.paused[-1] == B.PAUSED_PERMISSION, "a 403 pauses the banner like a lost permission")
-    with mock.patch.object(SB.time, "time", lambda: 1000.0):
+    with mock.patch.object(SB.resilience, "clock", lambda: 1000.0):
         refused.fail = http_error(429)
         await cog.update(refused, BannerRow(77, on))
-        check(cog._backoff[77][0] == 1000.0 + SB.RATE_LIMITED_WAIT, "a 429 waits RATE_LIMITED_WAIT")
-        cog._backoff.clear()
+        check(cog._backoff.waits[77][0] == 1000.0 + SB.RATE_LIMITED_WAIT, "a 429 waits RATE_LIMITED_WAIT")
+        cog._backoff.clear(77)
         refused.fail = http_error(503)
         await cog.update(refused, BannerRow(77, on))
-        first = cog._backoff[77][0]
+        first = cog._backoff.waits[77][0]
         await cog.update(refused, BannerRow(77, on))
         check(
-            first == 1000.0 + SB.FIRST_BACKOFF and cog._backoff[77][0] == 1000.0 + 2 * SB.FIRST_BACKOFF,
+            first == 1000.0 + SB.FIRST_BACKOFF and cog._backoff.waits[77][0] == 1000.0 + 2 * SB.FIRST_BACKOFF,
             "a 5xx waits FIRST_BACKOFF, then twice as long",
         )
+        for wall in (0.0, 4e9):
+            with mock.patch.object(SB.time, "time", lambda wall=wall: wall):
+                waits = not cog._due(BannerRow(77, on), wall)
+            check(waits, f"setting the computer's clock to {wall:.0f} doesn't end the wait")
         for _ in range(10):
             await cog.update(refused, BannerRow(77, on))
-        check(cog._backoff[77][0] <= 1000.0 + SB.MAX_BACKOFF, "the wait never passes MAX_BACKOFF")
+        check(cog._backoff.waits[77][0] <= 1000.0 + SB.MAX_BACKOFF, "the wait never passes MAX_BACKOFF")
         refused.fail = None
-        cog._backoff.clear()
         await cog.update(refused, BannerRow(77, on))
-        check(77 not in cog._backoff, "a banner that goes up again ends the backoff")
+        check(77 not in cog._backoff.waits, "a banner that goes up again ends the backoff")
     # Through `update` itself, so the time it notes for the refresh is there too: a refused banner is due when its wait is over, whatever its refresh time.
     for minutes in (B.REFRESH_RANGE[0], 30, B.REFRESH_RANGE[1]):
         row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=minutes))
@@ -220,13 +231,17 @@ async def update_checks():
             ("a 429", http_error(429), (SB.RATE_LIMITED_WAIT,)),
         ):
             cog._tried.clear()
-            cog._backoff.clear()
+            cog._backoff.clear(77)
             refused.fail = error
             now, due = 10_000.0, []
             for wait in waits:
-                with mock.patch.object(SB.time, "time", lambda now=now: now):
+                around = []
+                with at(now):
                     await cog.update(refused, row)
-                due.append((cog._due(row, now + wait - 1), cog._due(row, now + wait)))
+                for later in (now + wait - 1, now + wait):
+                    with at(later):
+                        around.append(cog._due(row, later))
+                due.append(tuple(around))
                 now += wait
             check(
                 due == [(False, True)] * len(waits),
@@ -240,7 +255,7 @@ async def update_checks():
                 "and once it went up, at its refresh time",
             )
     row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
-    cog._backoff.clear()
+    cog._backoff.clear(77)
     cog._tried[77] = 1000.0
     check(
         not cog._due(row, 1000.0 + 29 * 60) and cog._due(row, 1000.0 + 30 * 60),
@@ -282,37 +297,37 @@ async def updates_checks():
         return [len(guild.edits) for guild in guilds.values()]
 
     own, guilds[1].me = guilds[1].me, None
-    with mock.patch.object(SB.time, "time", lambda: 1000.0):
+    with at(1000.0):
         await run_once(cog)
     check(
         edits() == [0, 1, 1] and db.paused == [],
         f"a server whose own member isn't in the cache is passed over, not paused, and the others are updated ({edits()}, {db.paused})",
     )
     guilds[1].me = own
-    with mock.patch.object(SB.time, "time", lambda: 1060.0):
+    with at(1060.0):
         await run_once(cog)
     check(edits() == [1, 1, 1], f"and it is updated on the next pass once it is back ({edits()})")
 
     cog._tried.clear()
     trouble[1] = AttributeError("a bug over one server")
-    with mock.patch.object(SB.time, "time", lambda: 2000.0), mock.patch.object(SB.log, "exception") as logged:
+    with at(2000.0), mock.patch.object(SB.log, "exception") as logged:
         await run_once(cog)
         check(
             edits() == [1, 2, 2] and logged.call_count == 1 and not cog._busy,
             f"an error over one server is logged and the others are still updated ({edits()}, {logged.call_count} logged)",
         )
-    with mock.patch.object(SB.time, "time", lambda: 2060.0), mock.patch.object(SB.log, "exception") as logged:
+    with at(2060.0), mock.patch.object(SB.log, "exception") as logged:
         await run_once(cog)
         check(logged.call_count == 0, "and it waits before it is tried again, so it isn't logged every minute")
     trouble.clear()
-    with mock.patch.object(SB.time, "time", lambda: 2000.0 + SB.FIRST_BACKOFF):
+    with at(2000.0 + SB.FIRST_BACKOFF):
         await run_once(cog)
     check(edits() == [2, 2, 2], f"then it is updated after FIRST_BACKOFF, not at its refresh time ({edits()})")
 
     cog._tried.clear()
     trouble[2] = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
     raised = None
-    with mock.patch.object(SB.time, "time", lambda: 9000.0):
+    with at(9000.0):
         try:
             await run_once(cog)
         except Exception as error:
@@ -322,7 +337,7 @@ async def updates_checks():
         f"a database that went away ends the pass, so the loop counts the outage ({raised!r}, {edits()})",
     )
     trouble.clear()
-    with mock.patch.object(SB.time, "time", lambda: 9000.0 + SB.FIRST_BACKOFF):
+    with at(9000.0 + SB.FIRST_BACKOFF):
         await run_once(cog)
     check(edits() == [3, 3, 3], f"and the banners it missed go up once it is back ({edits()})")
 
@@ -345,7 +360,7 @@ async def unnoted_upload_checks():
     with mock.patch.object(SB.log, "exception"):
         for minute in range(180):
             before = len(guild.edits)
-            with mock.patch.object(SB.time, "time", lambda minute=minute: 1_000_000.0 + minute * 60):
+            with at(1_000_000.0 + minute * 60):
                 await run_once(cog)
             if len(guild.edits) > before:
                 sent.append(minute)

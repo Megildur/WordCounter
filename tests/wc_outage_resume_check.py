@@ -394,7 +394,8 @@ async def stats_panel_outage():
             raise error[0]
 
     cog = P.StatsPanel.__new__(P.StatsPanel)
-    cog.lock, cog._mutated, cog._backoff = asyncio.Lock(), set(), {}
+    cog.lock, cog._mutated = asyncio.Lock(), set()
+    cog._backoff = resilience.GuildBackoff(P.FIRST_BACKOFF, P.MAX_BACKOFF)
     cog._draw = mock.AsyncMock(return_value=(None, b""))
     cog.bot = SimpleNamespace(
         db=SimpleNamespace(
@@ -534,7 +535,7 @@ async def stats_panel_backoff():
         return tried
 
     def fresh():
-        for kept in (edits, sent, failing, saving, missing, cog._backoff):
+        for kept in (edits, sent, failing, saving, missing, cog._backoff.waits):
             kept.clear()
         cog._draw.reset_mock()
         resilience._trackers.clear()
@@ -602,14 +603,15 @@ async def stats_panel_backoff():
         fresh()
         failing[1] = gone
         await passes(1)
-        check(not cog._backoff and sent == [1], f"a panel that was posted again doesn't wait ({cog._backoff}, {sent})")
+        waits = cog._backoff.waits
+        check(not waits and sent == [1], f"a panel that was posted again doesn't wait ({waits}, {sent})")
 
         fresh()
         failing[1], guilds[1].me = gone, None
         tried = await passes(2)
         check(
-            tried == [0, 1] and not cog._backoff,
-            f"a gap in the member cache isn't counted as a failure ({tried}, {cog._backoff})",
+            tried == [0, 1] and not cog._backoff.waits,
+            f"a gap in the member cache isn't counted as a failure ({tried}, {cog._backoff.waits})",
         )
         guilds[1].me = object()
 
@@ -622,7 +624,7 @@ async def stats_panel_backoff():
 
         interaction = SimpleNamespace(followup=SimpleNamespace(send=mock.AsyncMock()))
         await cog._post(interaction, (1, 10, 100), Channel(10))
-        check(list(cog._backoff) == [2], f"a panel posted anew starts without a wait ({list(cog._backoff)})")
+        check(list(cog._backoff.waits) == [2], f"a panel posted anew starts without a wait ({cog._backoff.waits})")
 
         # The COMMIT of the new place got no answer, so what the database holds afterwards decides what is said and which message goes.
         titles = {}
@@ -655,13 +657,13 @@ async def stats_panel_backoff():
             f"one nobody can tell about is never called failed ({titles['unknown']})",
         )
         await cog.on_guild_remove(guilds[2])
-        check(not cog._backoff, f"a server that is left takes its wait along ({cog._backoff})")
+        check(not cog._backoff.waits, f"a server that is left takes its wait along ({cog._backoff.waits})")
         fresh()
         failing[1] = refusal(403)
         await passes(1)
         panels.pop(0)
         await passes(1)
-        check(not cog._backoff, f"so does a panel that is gone without an event ({cog._backoff})")
+        check(not cog._backoff.waits, f"so does a panel that is gone without an event ({cog._backoff.waits})")
     resilience._trackers.clear()
 
 

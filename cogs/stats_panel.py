@@ -135,8 +135,7 @@ class StatsPanel(commands.Cog):
         # Held per panel mutation or edit so channel/guild events or /owner stats_panel can run between panels during a pass.
         self.lock = asyncio.Lock()
         self._mutated: set[int] = set()
-        # In memory only, by server: until when its panel waits after a failed update, and how many have failed in a row.
-        self._backoff: dict[int, tuple[float, int]] = {}
+        self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
         self.updates.start()
 
     async def cog_unload(self) -> None:
@@ -191,16 +190,6 @@ class StatsPanel(commands.Cog):
         headers = getattr(getattr(error, "response", None), "headers", None) or {}
         return str(headers.get("Retry-After", "not sent"))
 
-    def _wait(self, guild_id: int, seconds: float | None = None) -> None:
-        """Backs a server's panel off after a failed update, for `seconds` or a wait that doubles each time."""
-        _, failures = self._backoff.get(guild_id, (0.0, 0))
-        wait = seconds if seconds is not None else min(MAX_BACKOFF, FIRST_BACKOFF * 2**failures)
-        self._backoff[guild_id] = (resilience.clock() + wait, failures + 1)
-
-    def _due(self, guild_id: int) -> bool:
-        until, _ = self._backoff.get(guild_id, (0.0, 0))
-        return resilience.clock() >= until
-
     async def refresh(self, panel: tuple[int, int, int], now: Figures, picture: bytes) -> bool:
         """Show the current numbers on a panel, posting it again when its message is gone. A failure backs its server off, and an update that worked ends that. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again. A database error is raised, after a reposted panel that couldn't be saved is taken down again."""
         guild_id, channel_id, message_id = panel
@@ -225,7 +214,7 @@ class StatsPanel(commands.Cog):
                 view=panel_view(now, int(time.time())),
                 attachments=[cards.picture_file(picture, cards.BOT_STATS_FILE)],
             )
-            self._backoff.pop(guild_id, None)
+            self._backoff.clear(guild_id)
             return True
         except discord.NotFound:
             pass
@@ -237,12 +226,12 @@ class StatsPanel(commands.Cog):
                 self._retry_after(error),
                 exc_info=True,
             )
-            self._wait(guild_id, RATE_LIMITED_WAIT if error.status == 429 else None)
+            self._backoff.fail(guild_id, RATE_LIMITED_WAIT if error.status == 429 else None)
             return error.status != 429
         except resilience.NETWORK_ERRORS as error:
             # Discord can't be reached, so the other panels would fail too: this pass stops. The server waits as well, so a panel that times out every time doesn't end every pass before the ones after it.
             resilience.tracker("network").record_failure(error, "updating a stats panel")
-            self._wait(guild_id)
+            self._backoff.fail(guild_id)
             return False
         if guild.me is None:
             # A gap in the member cache, such as while a reconnect fills it: the permissions can't be read, which is no failure, so the next pass looks again.
@@ -250,7 +239,7 @@ class StatsPanel(commands.Cog):
         missing = missing_in(channel)
         if missing:
             log.warning("Can't post the stats panel in channel %s: it needs %s", channel_id, ", ".join(missing))
-            self._wait(guild_id)
+            self._backoff.fail(guild_id)
             return True
         try:
             message = await self._send(channel, now, picture)
@@ -262,11 +251,11 @@ class StatsPanel(commands.Cog):
                 self._retry_after(error),
                 exc_info=True,
             )
-            self._wait(guild_id, RATE_LIMITED_WAIT if error.status == 429 else None)
+            self._backoff.fail(guild_id, RATE_LIMITED_WAIT if error.status == 429 else None)
             return error.status != 429
         except resilience.NETWORK_ERRORS as error:
             resilience.tracker("network").record_failure(error, "posting a stats panel")
-            self._wait(guild_id)
+            self._backoff.fail(guild_id)
             return False
         try:
             await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
@@ -276,9 +265,9 @@ class StatsPanel(commands.Cog):
             if resilience.is_transient_error(error):
                 raise
             log.warning("Could not save the reposted stats panel in channel %s", channel_id, exc_info=True)
-            self._wait(guild_id)
+            self._backoff.fail(guild_id)
             return True
-        self._backoff.pop(guild_id, None)
+        self._backoff.clear(guild_id)
         return True
 
     @tasks.loop(minutes=UPDATE_MINUTES)
@@ -288,9 +277,8 @@ class StatsPanel(commands.Cog):
             panels = await self.bot.db.stats_panels()
             self._mutated.clear()
             # A wait ends with its panel, also when no event said the panel is gone (its channel deleted, or the server left while the bot was offline).
-            posted = {panel[0] for panel in panels}
-            self._backoff = {guild_id: wait for guild_id, wait in self._backoff.items() if guild_id in posted}
-        panels = [panel for panel in panels if self._due(panel[0])]
+            self._backoff.prune(panel[0] for panel in panels)
+        panels = [panel for panel in panels if self._backoff.due(panel[0])]
         if not panels:
             return
         now, picture = await self._draw()
@@ -306,7 +294,7 @@ class StatsPanel(commands.Cog):
                         break
             except Exception as error:
                 # One panel's trouble waits by itself and doesn't keep the others from being updated. An outage concerns them all, so it ends the pass and `keep_running` counts it.
-                self._wait(panel[0])
+                self._backoff.fail(panel[0])
                 if resilience.is_transient_error(error):
                     raise
                 log.exception("The stats panel in channel %s failed to update", panel[1])
@@ -328,7 +316,7 @@ class StatsPanel(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         async with self.lock:
-            self._backoff.pop(guild.id, None)
+            self._backoff.clear(guild.id)
             try:
                 await self.bot.db.delete_stats_panel(guild.id)
                 self._mutated.add(guild.id)
@@ -418,7 +406,7 @@ class StatsPanel(commands.Cog):
         if saved is not False:
             self._mutated.add(place[0])
             # A new panel's message is fresh, whatever kept the old one from being updated.
-            self._backoff.pop(place[0], None)
+            self._backoff.clear(place[0])
         return saved
 
     async def _post(

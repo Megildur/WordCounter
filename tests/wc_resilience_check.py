@@ -1,6 +1,6 @@
 """Checks cogs/utils/resilience.py, the outage helpers WordCounter and Botzilla share by name.
 
-Which errors count as an outage (a lost connection, a timeout, a database that went away, a 5xx) and which are bugs or settings that must fail at once (a wrong token, a refused database login, a database TLS handshake that can't succeed, found under asyncmy's 2003 through __cause__ or __context__, SQL mistakes, disk errors), with real asyncmy handshakes against a loopback fake server (a wrong CA, a host name the certificate wasn't issued for and a server without TLS end the start, a connection cut mid-handshake is waited on); the waits between tries (doubling, capped, jittered, and cut short by the stop event); the tracker's three kinds of log line (one warning when an outage starts, a summary every five minutes, one line when it ends, and the end by itself after a quiet spell); the log filter (which tracebacks it keeps out of the log and which it lets through); `keep_running` on a real discord.py loop; and `start_with_retry` (a login retried while Discord can't be reached, a wrong token raised at once, a stop that ends the waiting).
+Which errors count as an outage (a lost connection, a timeout, a database that went away, a 5xx) and which are bugs or settings that must fail at once (a wrong token, a refused database login, a database TLS handshake that can't succeed, found under asyncmy's 2003 through __cause__ or __context__, SQL mistakes, disk errors), with real asyncmy handshakes against a loopback fake server (a wrong CA, a host name the certificate wasn't issued for and a server without TLS end the start, a connection cut mid-handshake is waited on); the waits between tries (doubling, capped, jittered, cut short by the stop event, and kept per server by `GuildBackoff`); the tracker's three kinds of log line (one warning when an outage starts, a summary every five minutes, one line when it ends, and the end by itself after a quiet spell); the log filter (which tracebacks it keeps out of the log and which it lets through); `keep_running` on a real discord.py loop; and `start_with_retry` (a login retried while Discord can't be reached, a wrong token raised at once, a stop that ends the waiting).
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_resilience_check.py
@@ -22,6 +22,7 @@ import threading
 import time
 import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 
@@ -486,6 +487,39 @@ async def waits():
     except OverflowError as error:
         wait = error
     check(wait == 60.0, f"and so does one whose waits grow a million times each try ({wait!r})")
+
+    now = [100.0]
+    with mock.patch.object(R, "clock", lambda: now[0]), mock.patch.object(R.time, "time", lambda: 5e9):
+        guilds = R.GuildBackoff(300, 3600)
+        check(guilds.due(1), "a server that never failed is due")
+        waits_seen = []
+        for _ in range(6):
+            guilds.fail(1)
+            waits_seen.append(guilds.waits[1][0] - now[0])
+        check(
+            waits_seen == [300, 600, 1200, 2400, 3600, 3600],
+            f"a server's waits double up to the cap, on the clock that never jumps ({waits_seen})",
+        )
+        now[0] += 3599
+        early = guilds.due(1)
+        now[0] += 1
+        check(not early and guilds.due(1) and guilds.due(2), "it is due once its wait is over, and only it waited")
+        guilds.waits[1] = (0.0, 100_000)
+        guilds.fail(1)
+        check(guilds.waits[1][0] == now[0] + 3600, "failing for weeks keeps the wait at the cap without overflowing")
+        guilds.fail(2, 1800)
+        given = guilds.waits[2][0] - now[0]
+        guilds.fail(2)
+        check(
+            given == 1800 and guilds.waits[2][0] - now[0] == 600,
+            f"a wait that was given is kept as it is and still counts as a failure ({given}, {guilds.waits[2]})",
+        )
+        guilds.clear(2)
+        guilds.clear(3)
+        guilds.fail(2)
+        check(guilds.waits[2][0] - now[0] == 300, "clearing a server starts its waits over")
+        guilds.prune(iter((2, 9)))
+        check(list(guilds.waits) == [2] and guilds.due(1), f"pruning keeps only the servers named ({guilds.waits})")
 
     stop = asyncio.Event()
     began = time.monotonic()

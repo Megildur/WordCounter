@@ -70,9 +70,9 @@ class ServerBanner(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._faces: OrderedDict[tuple[int, str], bytes | None] = OrderedDict()
-        # In memory only, by server: when the banner was last looked at (nothing after a refusal or an error, which its own wait times), and that wait (until when, how many in a row).
+        # In memory only, by server: when the banner was last looked at (nothing after a refusal or an error, which its wait in `_backoff` times).
         self._tried: dict[int, float] = {}
-        self._backoff: dict[int, tuple[float, int]] = {}
+        self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
         self._busy: set[int] = set()
 
     async def cog_load(self) -> None:
@@ -85,13 +85,13 @@ class ServerBanner(commands.Cog):
         """Drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
         for key in [key for key in self._faces if key[0] == target_id]:
             del self._faces[key]
-        self._backoff.pop(target_id, None)
+        self._backoff.clear(target_id)
         self._tried.clear()
 
     def refresh_soon(self, guild_id: int) -> None:
         """Looks at this server's banner on the next pass (after its settings changed)."""
         self._tried.pop(guild_id, None)
-        self._backoff.pop(guild_id, None)
+        self._backoff.clear(guild_id)
 
     async def _face(self, member: discord.Member) -> bytes | None:
         key = (member.id, member.display_avatar.key)
@@ -164,12 +164,10 @@ class ServerBanner(commands.Cog):
         data, faces = await self.collect(guild, settings)
         return await asyncio.to_thread(render, data, faces)
 
-    def _wait(self, guild_id: int, now: float, seconds: float | None = None) -> None:
+    def _wait(self, guild_id: int, seconds: float | None = None) -> None:
         """Backs a server's banner off after a refusal or an error, for `seconds` or a wait that doubles each time. It is tried again once that has passed, not at its refresh time, which can be a day away."""
         self._tried.pop(guild_id, None)
-        _, refusals = self._backoff.get(guild_id, (0.0, 0))
-        wait = seconds if seconds is not None else min(MAX_BACKOFF, FIRST_BACKOFF * 2**refusals)
-        self._backoff[guild_id] = (now + wait, refusals + 1)
+        self._backoff.fail(guild_id, seconds)
 
     async def update(self, guild: discord.Guild, row: Any) -> None:
         """Brings one enabled banner up to date: pauses it when the server can't have one, and sends a new picture when what it shows changed."""
@@ -194,25 +192,21 @@ class ServerBanner(commands.Cog):
             await self.bot.db.note_banner_paused(guild.id, PAUSED_PERMISSION)
             return
         except discord.HTTPException as error:
-            if error.status == 429:
-                self._wait(guild.id, now, RATE_LIMITED_WAIT)
-            else:
-                self._wait(guild.id, now)
+            self._wait(guild.id, RATE_LIMITED_WAIT if error.status == 429 else None)
             log.warning("Discord refused a server banner (status %s); trying again later", error.status)
             return
         except NETWORK_ERRORS as error:
-            self._wait(guild.id, now)
+            self._wait(guild.id)
             log.warning(
                 "Discord couldn't be reached for a server banner (%s); trying again later", type(error).__name__
             )
             return
         await self.bot.db.note_banner_upload(guild.id, fingerprint, now)
         # Only once it is noted: a banner that went up but couldn't be noted is sent again, and that has to wait longer each time too.
-        self._backoff.pop(guild.id, None)
+        self._backoff.clear(guild.id)
 
     def _due(self, row: Any, now: float) -> bool:
-        until, _ = self._backoff.get(row.guild_id, (0.0, 0))
-        if now < until:
+        if not self._backoff.due(row.guild_id):
             return False
         # A banner not looked at since the start, since its settings changed or since a refusal or an error it has waited out is due at once.
         last = self._tried.get(row.guild_id)
@@ -233,7 +227,7 @@ class ServerBanner(commands.Cog):
                 await self.update(guild, row)
             except Exception as error:
                 # One server's trouble waits by itself and doesn't keep the banners after it from being looked at. An outage concerns them all, so it ends the pass and `keep_running` counts it.
-                self._wait(row.guild_id, now)
+                self._wait(row.guild_id)
                 if resilience.is_transient_error(error):
                     raise
                 log.exception("The banner of server %s couldn't be updated; trying again later", row.guild_id)

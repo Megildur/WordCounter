@@ -1,7 +1,7 @@
 """What WordCounter does when the host loses its internet or the database stops answering. Botzilla's Source/Utils/Resilience.py does the same jobs under the same names.
 
 - `is_transient_error` says whether waiting can fix an error (a lost connection, a timeout, a database that went away), as opposed to a bug or a wrong setting (`tls_setting_error` finds a database TLS handshake that can't succeed under the 2003 asyncmy wraps it in), and `dependency_of` names what couldn't be reached: "database" for MySQL and for the bot's own `DatabaseUnavailable` (WordCounter only), and "network" for the rest. "discord" is the gateway and the login, which `start_with_retry` and the log filter name themselves.
-- `Backoff` is the wait between tries: doubling from `base` up to `cap`, each wait a random point in the top half, so tries from many places don't all land at once. `sleep_or_stop` waits it out unless the bot is stopping.
+- `Backoff` is the wait between tries: doubling from `base` up to `cap`, each wait a random point in the top half, so tries from many places don't all land at once. `sleep_or_stop` waits it out unless the bot is stopping. `GuildBackoff` keeps such a wait per server, for a loop that goes on with the other servers meanwhile.
 - `OutageTracker`, one per dependency from `tracker(name)`, turns a run of failures into a few log lines: one warning when the outage starts, a summary every SUMMARY_SECONDS while failures go on, and one line when it is over.
 - `OutageLogFilter` sits on the root log handler and hands a transient error's traceback to its tracker instead of the log: a database error from anywhere, anything discord.py logs (its gateway reconnects, its loop retries and an event listener that raised), and a network error from anywhere while Discord is known to be unreachable. Every other error, and every bug, is logged as before.
 - `keep_running` goes under every `@tasks.loop`, so a failed run never ends the loop, and `start_with_retry` logs in and connects, waiting and trying again while Discord can't be reached.
@@ -85,7 +85,7 @@ LABELS = {"database": "the database", "discord": "Discord", "network": "the netw
 # discord.py's log line before each gateway reconnect.
 GATEWAY_RECONNECT = "Attempting a reconnect in"
 
-# The clock the trackers and keep_running read; the checks replace it.
+# The clock the trackers, GuildBackoff and keep_running read; the checks replace it.
 clock: Callable[[], float] = time.monotonic
 
 
@@ -209,6 +209,35 @@ class Backoff:
 
     def reset(self) -> None:
         self.tries = 0
+
+
+class GuildBackoff:
+    """Which servers' own jobs (a banner, a panel) wait after they failed, in memory only. Each failure in a row waits twice as long as the one before, from `first` seconds up to `cap`, and a server's wait never holds up the others. `waits` holds, by server ID, until when it waits on `clock` and how many failures there were in a row."""
+
+    def __init__(self, first: float, cap: float) -> None:
+        self.first, self.cap = first, cap
+        self.waits: dict[int, tuple[float, int]] = {}
+
+    def fail(self, guild_id: int, wait: float | None = None) -> None:
+        """Notes a failure: the server waits `wait` seconds if given (such as after a 429), otherwise the doubled wait."""
+        _, failures = self.waits.get(guild_id, (0.0, 0))
+        if wait is None:
+            wait = min(self.cap, self.first * 2 ** min(failures, 64))
+        self.waits[guild_id] = (clock() + wait, failures + 1)
+
+    def due(self, guild_id: int) -> bool:
+        """Whether the server may be tried now: it isn't waiting, or its wait is over."""
+        waiting = self.waits.get(guild_id)
+        return waiting is None or clock() >= waiting[0]
+
+    def clear(self, guild_id: int) -> None:
+        """Ends the server's wait and starts its waits over, after a try worked or when its settings changed."""
+        self.waits.pop(guild_id, None)
+
+    def prune(self, active_ids: Iterable[int]) -> None:
+        """Forgets every server that isn't in `active_ids`."""
+        active = set(active_ids)
+        self.waits = {guild_id: waiting for guild_id, waiting in self.waits.items() if guild_id in active}
 
 
 async def sleep_or_stop(delay: float, stop: asyncio.Event | None = None) -> bool:
