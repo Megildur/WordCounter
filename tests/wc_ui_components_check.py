@@ -641,6 +641,94 @@ async def name_lookups(state):
     loop.set_exception_handler(None)
 
 
+async def what_listens(state):
+    """A message listens for presses exactly when it has something to press, and rows and labels stay within Discord's limits."""
+
+    def link(n):
+        return make_button(f"Site {n}", url=f"https://example.com/{n}")
+
+    async def send(**kwargs):
+        sent.append(kwargs)
+
+    async def original_response():
+        asked.append(True)
+        return SimpleNamespace(edit=nothing)
+
+    async def started(paginator):
+        sent.clear()
+        asked.clear()
+        interaction = MagicMock(spec=discord.Interaction)
+        interaction.response = SimpleNamespace(is_done=lambda: False, send_message=send)
+        interaction.original_response = original_response
+        await paginator.start(interaction)
+        return paginator
+
+    sent, asked = [], []
+    links = await started(ButtonPaginator(["One page"], author_id=OWNER_ID, custom_buttons=[link(1)]))
+    check(links.is_finished() and not asked, "one page with only links under it listens for nothing")
+    page = discord.ui.Container(discord.ui.ActionRow(make_button("Press me", callback=nothing)))
+    pressed = await started(ButtonPaginator([page], author_id=OWNER_ID))
+    check(not pressed.is_finished() and asked == [True], "one page with a button of its own keeps listening for it")
+    pressed.stop()
+    row = discord.ui.ActionRow
+    check(
+        components.create_v2_view("Title", "Text", action_rows=[row(link(1))]).is_finished(),
+        "so does a reply: only links, nothing to listen for",
+    )
+    reply = components.create_v2_view("Title", "Text", action_rows=[row(make_button("Press me", callback=nothing))])
+    check(not reply.is_finished(), "and a button is listened for")
+    reply.stop()
+
+    for bad in (0, -1):
+        try:
+            ButtonPaginator(["a", "b"], per_page=bad)
+            check(False, f"{bad} pages at a time is refused when the menu is built")
+        except ValueError:
+            check(True, f"{bad} pages at a time is refused when the menu is built")
+
+    def rows_of(items):
+        paginator = ButtonPaginator(["One page"], custom_buttons=items)
+        return [
+            [child.label if hasattr(child, "label") else "select" for child in r.children]
+            for r in paginator.extra_rows()
+        ]
+
+    pick = discord.ui.Select(options=[discord.SelectOption(label="a")])
+    check(
+        rows_of([link(n) for n in range(7)]) == [[f"Site {n}" for n in range(5)], ["Site 5", "Site 6"]],
+        "seven buttons under a page are all there, five to a row",
+    )
+    check(rows_of([link(1), pick, link(2)]) == [["Site 1"], ["select"], ["Site 2"]], "a select has a row to itself")
+
+    label = make_button("word " * 30).label
+    check(
+        len(label) <= 80 and label.endswith("…"), f"a button's label is cut to the 80 characters it may have ({label})"
+    )
+    check(make_button("Site " * 30, url="https://example.com").label.endswith("…"), "a link's too")
+    check(make_button("x" * 80).label == "x" * 80, "one that fits is left as it is")
+
+    db, _ = make_db()
+    menu = await jar_menu(db)
+    container = discord.ui.Container()
+    more = [(f"Choice {n}", discord.ButtonStyle.danger, nothing) for n in range(5)]
+    try:
+        menu._confirmation(container, "Which?", "First", discord.ButtonStyle.danger, nothing, more=more)
+        rows = [child for child in container.children if isinstance(child, row)]
+        check([len(r.children) for r in rows] == [5, 2], "a question with many answers spreads them over rows")
+    except ValueError as error:
+        check(False, f"a question with many answers spreads them over rows ({error})")
+
+    menu.active_tab = "words"
+    message = put_up(state, menu, 711)
+    picker = next(item for item in menu.walk_children() if isinstance(item, discord.ui.Select))
+    press = message.press(custom_id=picker.custom_id, values=["no_such_section"])
+    await outcome(press.done())
+    check(
+        menu.current.active_tab == "words" and len(message.edits) == 1 and not press.told,
+        f"a section that isn't there leaves the menu on the one it shows ({menu.current.active_tab})",
+    )
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -653,6 +741,7 @@ async def main():
         public_or_private,
         forms,
         name_lookups,
+        what_listens,
         long_names,
         handed_over,
         every_page,

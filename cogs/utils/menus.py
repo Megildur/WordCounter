@@ -19,6 +19,7 @@ from cogs.utils.components import (
     AuthorOnlyView,
     Callback,
     acknowledge,
+    control_rows,
     create_v2_view,
     edit_shown,
     fit_container_text,
@@ -62,6 +63,8 @@ class SectionMenu(AuthorOnlyView):
     closed_hint = ""
 
     def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, *, denied_message: str) -> None:
+        if not self.sections:
+            raise ValueError(f"{type(self).__name__} lists no sections")
         super().__init__(author_id=author_id, denied_message=denied_message, timeout=300.0, needs_manager=True)
         self.bot = bot
         self.guild = guild
@@ -153,14 +156,11 @@ class SectionMenu(AuthorOnlyView):
         )
         # Named after the question, so a late click never answers one it wasn't meant for: neither the second click on the button that asked, which often has the same words, nor one meant for another question.
         question = short_hash(text)
-        container.add_item(
-            discord.ui.ActionRow(
-                *(
-                    make_button(label, answer_style, self._once(callback), key=f"{question}_{label}")
-                    for label, answer_style, callback in answers
-                )
-            )
-        )
+        for row in control_rows(
+            make_button(label, answer_style, self._once(callback), key=f"{question}_{label}")
+            for label, answer_style, callback in answers
+        ):
+            container.add_item(row)
 
     def _once(self, callback: Callback) -> Callback:
         """Lets only the first press on this panel's question through. A question that stays up because its answer didn't work out can be answered again."""
@@ -196,8 +196,10 @@ class SectionMenu(AuthorOnlyView):
         return callback
 
     async def _on_tab_select(self, interaction: discord.Interaction) -> None:
-        values = interaction.data.get("values") or [self.sections[0][0]]
-        await self._goto(values[0])(interaction)
+        picked = next(iter(interaction.data.get("values") or ()), None)
+        # A section this menu doesn't have leaves it where it is.
+        known = any(picked == key for key, _, _ in self.sections)
+        await self._goto(picked if known else self.active_tab)(interaction)
 
     async def _cancel_confirmation(self, interaction: discord.Interaction) -> None:
         await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=CANCELLED)

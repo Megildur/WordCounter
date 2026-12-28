@@ -17,6 +17,7 @@ from cogs.utils.components import (
     Callback,
     ManagerModal,
     code_span,
+    control_rows,
     error_view,
     make_button,
     toggle_button,
@@ -160,7 +161,7 @@ class RulesPages:
             )
             for name in names
         ]
-        return [discord.ui.ActionRow(*buttons[start : start + 5]) for start in range(0, len(buttons), 5)]
+        return control_rows(buttons)
 
     def _switch(self, name: str, value: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:

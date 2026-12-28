@@ -45,6 +45,8 @@ ALREADY_ANSWERED = 40060
 RULES_WAIT = 1.2
 
 Callback = Callable[[discord.Interaction], Awaitable[None]]
+# The longest label Discord takes on a button.
+BUTTON_LABEL = 80
 SELECT_TYPES = (
     discord.ui.Select,
     discord.ui.ChannelSelect,
@@ -63,7 +65,8 @@ def make_button(
     url: str | None = None,
     key: str | None = None,
 ) -> discord.ui.Button:
-    """Builds a button. With `url` it is a link button, which has no callback and ignores `style` and `disabled`. `key` names the button for `SteadyIds`, where its callback and label don't: one of several alike, or one whose label changes while it stays the same button."""
+    """Builds a button, its label cut to the BUTTON_LABEL characters Discord takes. With `url` it is a link button, which has no callback and ignores `style` and `disabled`. `key` names the button for `SteadyIds`, where its callback and label don't: one of several alike, or one whose label changes while it stays the same button."""
+    label = clip_text(label, BUTTON_LABEL)
     if url:
         return discord.ui.Button(label=label, style=discord.ButtonStyle.link, url=url)
     button = discord.ui.Button(label=label, style=style, disabled=disabled)
@@ -428,7 +431,7 @@ def create_v2_view(
     action_rows: Sequence[discord.ui.ActionRow] | None = None,
     timeout: float | None = 180.0,
 ) -> discord.ui.LayoutView:
-    """Wraps `create_v2_container` in a LayoutView. A view with no action rows is stopped at once, since nothing in it can be pressed."""
+    """Wraps `create_v2_container` in a LayoutView. A view with nothing that sends the bot a press, which link buttons don't, is stopped at once."""
     view = discord.ui.LayoutView(timeout=timeout)
     view.add_item(
         create_v2_container(
@@ -441,7 +444,7 @@ def create_v2_view(
             action_rows=action_rows,
         )
     )
-    if not action_rows:
+    if not view.is_dispatchable():
         view.stop()
     return view
 
@@ -667,7 +670,25 @@ def tab_rows(tabs: dict[str, str], current: str, switch_to: Callable[[str], Call
         )
         for key, label in tabs.items()
     ]
-    return [discord.ui.ActionRow(*buttons[start : start + 5]) for start in range(0, len(buttons), 5)]
+    return control_rows(buttons)
+
+
+def control_rows(items: Iterable[discord.ui.Item]) -> list[discord.ui.ActionRow]:
+    """Puts buttons and selects into rows in the order given: up to five buttons to a row, and each select in a row of its own, as Discord asks."""
+    rows: list[discord.ui.ActionRow] = []
+    row: list[discord.ui.Item] = []
+    for item in items:
+        alone = isinstance(item, SELECT_TYPES)
+        if row and (alone or len(row) == 5):
+            rows.append(discord.ui.ActionRow(*row))
+            row = []
+        if alone:
+            rows.append(discord.ui.ActionRow(item))
+        else:
+            row.append(item)
+    if row:
+        rows.append(discord.ui.ActionRow(*row))
+    return rows
 
 
 def channel_family(

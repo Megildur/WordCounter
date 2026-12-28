@@ -24,6 +24,7 @@ from cogs.utils.components import (
     SELECT_TYPES,
     AuthorOnlyView,
     acknowledge,
+    control_rows,
     create_v2_view,
     edit_shown,
     fit_container_text,
@@ -76,8 +77,10 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         timeout: float | None = 180.0,
         per_page: int = 1,
         loop: bool = False,
-        custom_buttons: list[discord.ui.Button] | None = None,
+        custom_buttons: Sequence[discord.ui.Button | discord.ui.Select] | None = None,
     ) -> None:
+        if per_page < 1:
+            raise ValueError(f"A page shows at least one entry, not {per_page}")
         super().__init__(
             author_id=author_id,
             denied_message="Only the person who opened this can use these buttons.",
@@ -86,7 +89,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.current_page: int = 0
         self.per_page: int = per_page
         self.loop: bool = loop
-        self.custom_buttons: list[discord.ui.Button] | None = custom_buttons
+        self.custom_buttons = custom_buttons
         # Held while a page is read, drawn and sent, because drawing awaits (names, the podium) and reads the attributes in `SHOWN` as it goes.
         self._update_lock = asyncio.Lock()
         # Whether the page on the message came with files of its own, which the next page has to take off again. Files passed to `start` stay on every page.
@@ -110,9 +113,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.current_page = max(0, min(self.max_pages - 1, self.current_page))
 
     def extra_rows(self) -> list[discord.ui.ActionRow]:
-        if not self.custom_buttons:
-            return []
-        return [discord.ui.ActionRow(*self.custom_buttons[:5])]
+        return control_rows(self.custom_buttons or ())
 
     def _navigation_row(self) -> discord.ui.ActionRow:
         at_start = not self.loop and self.current_page == 0
@@ -307,8 +308,8 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self, obj: Interaction | Messageable, **send_kwargs: Any
     ) -> discord.Message | discord.WebhookMessage | None:
         kwargs = await self.get_page_kwargs(self.get_page(self.current_page))
-        # One page and no extra rows leaves nothing to press, so stop listening now instead of waiting for the timeout.
-        if self.max_pages < 2 and not self.extra_rows():
+        # With nothing on it that sends the bot a press, which link buttons don't, stop listening now instead of waiting for the timeout.
+        if not self.is_dispatchable():
             self.stop()
 
         self.reset_files(kwargs)
