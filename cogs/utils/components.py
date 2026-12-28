@@ -30,6 +30,8 @@ ERROR_COLOR = discord.Colour(0xE04B3C)
 
 # A Components v2 message holds 4000 characters of text in all, so one container keeps its text under this.
 TEXT_BUDGET = 3800
+# A mention, timestamp, custom emoji, command or bracketed link: "<#123>", "</settings:123>".
+DISCORD_TOKEN = re.compile(r"<[^<>\n]{1,150}>")
 MAX_CUSTOM_ID = 100
 # Kept free at the end of a steady ID for the number that tells controls with the same name apart.
 STEADY_COUNT_ROOM = 3
@@ -258,13 +260,29 @@ def manager_check_error(interaction: discord.Interaction) -> str | None:
 
 
 def clip_text(text: str, limit: int) -> str:
-    """Shortens text to `limit` characters or fewer (for a `limit` of 2 or more), cutting at the last line break that fits, or mid-line when there is none, and ending with an ellipsis line."""
+    """Shortens text to `limit` characters or fewer, ending with an ellipsis.
+
+    It cuts at the last line break that fits, or else between two items of a list or two words, whichever comes first in that order and keeps at least half of what fits: a heading's line break must not cost the long line under it. A mention, timestamp, emoji or code span is kept whole or left out, because half of one shows as raw text or turns the rest into code.
+    """
     if len(text) <= limit:
         return text
-    cut = text.rfind("\n", 0, limit - 2)
-    if cut <= 0:
-        cut = limit - 2
-    return text[:cut].rstrip() + "\n…"
+    if limit < 2:
+        return "…"[: max(0, limit)]
+    for separator, ending in (("\n", "\n…"), (" · ", " · …"), (", ", ", …"), (" ", " …")):
+        cut = text.rfind(separator, 0, limit - 1)
+        if cut >= limit // 2:
+            break
+    else:
+        cut, ending = limit - 1, "…"
+    for token in DISCORD_TOKEN.finditer(text):
+        if token.start() < cut < token.end():
+            cut = token.start()
+            break
+    kept = text[:cut]
+    if kept.count("`") % 2:
+        kept = kept[: kept.rfind("`")]
+    kept = kept.rstrip(" ·,\n")
+    return kept + ending if kept else "…"
 
 
 def summarize_channels(
@@ -280,26 +298,17 @@ def summarize_channels(
     return sep.join(shown)
 
 
-def fit_container_text(container: discord.ui.Container, budget: int = TEXT_BUDGET) -> None:
-    """Clips TextDisplay contents inside `container` so their total stays within Discord's 4,000-character Components v2 ceiling."""
-    displays: list[discord.ui.TextDisplay] = []
-    for child in container.children:
-        if isinstance(child, discord.ui.TextDisplay):
-            displays.append(child)
-        elif isinstance(child, discord.ui.Section):
-            for sub in child.children:
-                if isinstance(sub, discord.ui.TextDisplay):
-                    displays.append(sub)
-    if sum(len(td.content) for td in displays) <= budget:
-        return
+def fit_container_text(container: discord.ui.Container | discord.ui.LayoutView, budget: int = TEXT_BUDGET) -> None:
+    """Clips the text in `container`, or in all of a view, so its total stays within Discord's 4,000-character Components v2 ceiling. Only the longest parts are cut, all to the same length, so headings and footers stay whole."""
+    displays = [item for item in container.walk_children() if isinstance(item, discord.ui.TextDisplay)]
     remaining = budget
-    for idx, td in enumerate(displays):
-        # Leave at least 1 character ("…") for each following TextDisplay so none becomes empty.
-        reserve = len(displays) - 1 - idx
-        avail = max(1, remaining - reserve)
-        if len(td.content) > avail:
-            td.content = clip_text(td.content, avail) if avail >= 2 else "…"
-        remaining -= len(td.content)
+    for position, length in enumerate(sorted(len(display.content) for display in displays)):
+        share = remaining // (len(displays) - position)
+        if length > share:
+            for display in displays:
+                display.content = clip_text(display.content, share)
+            return
+        remaining -= length
 
 
 def create_v2_container(
@@ -314,14 +323,10 @@ def create_v2_container(
 ) -> discord.ui.Container:
     """Builds the standard reply container: a header with a title and description (and an optional thumbnail), then the fields, a footer line and any action rows, each part under a separator.
 
-    The text is clipped to TEXT_BUDGET in total, header first, so long field text is cut instead of the message failing. Fields are left out when 50 or fewer characters of budget remain.
+    The text is clipped to TEXT_BUDGET in total, its longest parts first, so long text is cut instead of the message failing.
     """
     container = discord.ui.Container(accent_colour=color)
-    footer_text = f"-# {footer}" if footer else ""
-    budget = TEXT_BUDGET - len(footer_text)
-
-    header = clip_text(f"### {title}\n{description}" if description else f"### {title}", budget)
-    budget -= len(header)
+    header = f"### {title}\n{description}" if description else f"### {title}"
     if thumbnail_url:
         container.add_item(
             discord.ui.Section(discord.ui.TextDisplay(header), accessory=discord.ui.Thumbnail(thumbnail_url))
@@ -329,14 +334,15 @@ def create_v2_container(
     else:
         container.add_item(discord.ui.TextDisplay(header))
 
-    if fields and budget > 50:
+    if fields:
         body = "\n\n".join(f"**{name}**\n{value}" for name, value in fields)
         container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(clip_text(body, budget)))
+        container.add_item(discord.ui.TextDisplay(body))
 
-    if footer_text:
+    if footer:
         container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(footer_text))
+        container.add_item(discord.ui.TextDisplay(f"-# {footer}"))
+    fit_container_text(container)
 
     if action_rows:
         container.add_item(discord.ui.Separator())

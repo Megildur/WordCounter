@@ -26,6 +26,7 @@ from cogs.utils.components import (
     acknowledge,
     create_v2_view,
     edit_shown,
+    fit_container_text,
     listen_before_edit,
     make_button,
     send_ephemeral,
@@ -264,7 +265,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
     ) -> dict[str, Any]:
         """Builds the keyword arguments to send or edit with: this view, rebuilt around the page, plus any files.
 
-        The navigation row and `extra_rows` go at the bottom of the last container. The view's own items are swapped at the very end with no await in between, so the page on the message answers presses while the next one is drawn, and stays whole if drawing fails.
+        The navigation row and `extra_rows` go at the bottom of the last container, and a page with more text than a message holds is cut to fit. The view's own items are swapped at the very end with no await in between, so the page on the message answers presses while the next one is drawn, and stays whole if drawing fails.
         """
         formatted_page = page if skip_formatting else await discord.utils.maybe_coroutine(self.format_page, page)
         containers: list[discord.ui.Container] = []
@@ -284,6 +285,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
                 target_container.add_item(row)
 
         self._put_items(containers)
+        fit_container_text(self)
         self._assign_steady_ids()
 
         kwargs: dict[str, Any] = {"view": self}

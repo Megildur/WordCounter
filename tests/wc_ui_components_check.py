@@ -22,8 +22,17 @@ from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
-from cogs.utils.components import AuthorOnlyView, make_button  # noqa: E402
+from cogs.utils.components import (  # noqa: E402
+    TEXT_BUDGET,
+    AuthorOnlyView,
+    clip_text,
+    code_span,
+    create_v2_container,
+    fit_container_text,
+    make_button,
+)
 from cogs.utils.settings_pages import KEYWORD_PAGES  # noqa: E402
+from paginator import ButtonPaginator  # noqa: E402
 
 FAILS = []
 GUILD_ID = 999
@@ -240,9 +249,77 @@ async def switches_say_what_they_do(state):
     check(message.id_of(name) == press_id, "back on, the switch has its first ID again")
 
 
+KEYWORDS = [code_span(f"keyword {number}, or so") for number in range(300)]
+
+
+async def clipped_text(state):
+    long = "one two, three · four\n" * 40
+    over = [limit for limit in range(-3, 200) if len(clip_text(long, limit)) > max(0, limit)]
+    check(not over, f"clipped text is never longer than the limit, however small (over at {over[:5]})")
+    check(clip_text("short", 5) == "short", "text that fits is left as it is")
+
+    for separator in (" · ", ", ", "\n"):
+        clipped = clip_text("**Keywords**\n" + separator.join(KEYWORDS), 1000)
+        kept = clipped.removeprefix("**Keywords**\n").removesuffix("…").strip(" ·,\n")
+        check(len(clipped) > 900, f"a heading over a long list split by {separator!r} keeps the list ({len(clipped)})")
+        whole = all(item in KEYWORDS for item in re.findall("`[^`]*`", kept))
+        check(kept.count("`") % 2 == 0 and whole, f"and ends after a whole keyword: {clipped[-30:]!r}")
+
+    names = {
+        "channels": "<#100000000000000001>",
+        "times": "<t:1700000000:R>",
+        "commands": "</swearjar settings:100000000000000001>",
+        "emojis": "<:wave:100000000000000001>",
+    }
+    for kind, name in names.items():
+        cut = [clip_text(name * 6, limit) for limit in range(20, 100)]
+        broken = [text for text in cut if "<" in text.replace(name, "")]
+        check(not broken, f"{kind} are never cut in half {broken[:1]}")
+
+
+async def fitted_containers(state):
+    footer = "-# The footer that says what to do next"
+    container = discord.ui.Container()
+    for text in ("### Header", "a long line of words\n" * 1000, "another long one\n" * 1000, footer):
+        container.add_item(discord.ui.TextDisplay(text))
+    fit_container_text(container)
+    texts = [child.content for child in container.children]
+    check(sum(map(len, texts)) <= TEXT_BUDGET, "a container that is too long is cut to what fits")
+    check(texts[0] == "### Header" and texts[-1] == footer, f"its short parts stay whole ({texts[-1]!r})")
+    check(min(len(texts[1]), len(texts[2])) > 1500, "and the long ones share what is left")
+
+    for name, options in {
+        "a long footer": {"description": "What happened", "footer": "f " * 2100},
+        "a long title": {"description": "What happened", "footer": "The end"},
+        "long everything": {"description": "d " * 3000, "fields": [("Field", "v " * 3000)], "footer": "f " * 3000},
+    }.items():
+        container = create_v2_container("T " * 2100 if name == "a long title" else "Title", **options)
+        size = sum(len(item.content) for item in container.children if isinstance(item, discord.ui.TextDisplay))
+        check(size <= TEXT_BUDGET, f"a reply with {name} fits in a message ({size} characters)")
+        check("What happened" in str(options) or "**Field**" in container.children[2].content, "with its fields")
+
+
+async def fitted_pages(state):
+    def box(letter):
+        return discord.ui.Container(discord.ui.TextDisplay(f"{letter} " * 1500))
+
+    for name, page in {"one long text": "A " * 2250, "two containers": (box("B"), box("C"))}.items():
+        paginator = ButtonPaginator([page, "Another page"], author_id=OWNER_ID)
+        await paginator.get_page_kwargs(page)
+        check(paginator.content_length() <= TEXT_BUDGET, f"a page of {name} is cut to fit in a message")
+        check(paginator.content_length() > 3000, "without losing more of it than it has to")
+    check(
+        len(box("B").children[0].content) == 3000 and len(page[0].children[0].content) == 3000,
+        "the page kept to be shown again stays whole",
+    )
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
+        clipped_text,
+        fitted_containers,
+        fitted_pages,
         long_names,
         handed_over,
         every_page,
