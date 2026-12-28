@@ -1,4 +1,4 @@
-"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is between its count and its delete, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Callers that arrive while the database is being set up wait for its tables, and a close under way opens nothing and closes everything even when it is cancelled. Who has seen the update note isn't kept in memory when the note was hidden while that was read. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
+"""WordCounter's database blocks on a real asyncmy pool of several connections (only the wire faked, asyncmy_wire.py): reads run side by side while another connection is stuck inside an analysis checkpoint, each task sees only its own session, a second block in one task is refused, one server's fine and daily pay wait for each other while another server's settings write runs meanwhile, a fine and a daily pay wait for a member's data deletion that is deleting from a table, a reset can't let waiting counts land after its delete, and a connection whose ping fails or is cancelled is closed before it goes back to the pool. Callers that arrive while the database is being set up wait for its tables, and a close under way opens nothing and closes everything even when it is cancelled. Who has seen the update note isn't kept in memory when the note was hidden while that was read. Each ordering claim also runs against a mutation (the lock taken away) and must fail there.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_pool_concurrency_check.py
@@ -223,7 +223,7 @@ async def fines_and_pay(mutate):
 
 
 async def jar_writes_against_deletion(which, mutate):
-    """A member's data deletion held between its count and its delete: a fine (or the server's daily pay) for that member must not reach the wire until the delete has run, or it writes rows the deletion has already counted past and leaves them behind."""
+    """A member's data deletion held in the middle of its delete from one table: a fine (or the server's daily pay) for that member must not reach the wire until that delete has run, or it works from rows that are being deleted."""
     wire = Wire(3)
     db = database(wire)
 
@@ -235,11 +235,11 @@ async def jar_writes_against_deletion(which, mutate):
         }
 
     db._id_columns = id_columns
-    hold = wire.gate("SELECT COUNT(*) FROM `jar_members`")
+    hold = wire.gate("DELETE FROM `jar_members`")
     deleting = asyncio.create_task(db.delete_by_id(2, "user"))
-    await asyncio.wait_for(wire.arrived["SELECT COUNT(*) FROM `jar_members`"].wait(), 2)
+    await asyncio.wait_for(wire.arrived["DELETE FROM `jar_members`"].wait(), 2)
     if mutate:
-        # The mutation: the jar write takes a flush lock of its own, as it did before it shared the deletion's.
+        # The mutation: the jar write takes a flush lock of its own instead of sharing the deletion's.
         db._flush_lock = asyncio.Lock()
     if which == "fine":
         writing = asyncio.create_task(db.jar_record_fine(1, 2, 3, 4, swears=1, amount=5, day=100))
@@ -530,7 +530,7 @@ async def main():
             ordered, where = await jar_writes_against_deletion(which, mutate=False)
             check(
                 ordered,
-                f"a member's {which} waits for a data deletion that is between its count and its delete (flush lock), so it lands after the delete ({where})",
+                f"a member's {which} waits for a data deletion that is deleting from a table (flush lock), so it lands after the delete ({where})",
             )
             ordered, where = await jar_writes_against_deletion(which, mutate=True)
             check(

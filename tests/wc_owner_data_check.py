@@ -27,7 +27,7 @@ from cogs.analyze_chat import AnalyzeChat  # noqa: E402
 from cogs.server_banner import ServerBanner  # noqa: E402
 from cogs.stats_panel import StatsPanel  # noqa: E402
 from cogs.swear_jar import SwearJar  # noqa: E402
-from cogs.utils import components  # noqa: E402
+from cogs.utils import components, stored_data as S  # noqa: E402
 from cogs.voice import VoiceTime  # noqa: E402
 
 FAILS = []
@@ -449,6 +449,113 @@ async def memory_goes_without_rows():
     check("Not finished" in asked.text and "`Holds`" in asked.text, f"one that fails is named ({asked.text})")
 
 
+@contextlib.contextmanager
+def watched(db, before=None):
+    """Lists every statement a block runs, as (its text, whether the flush lock was held). `before(text)` runs ahead of each one, and a task it starts gets to run up to its first wait, as it would while the real database answers."""
+    ran = []
+    real = SqliteSession.execute
+
+    async def execute(self, sql, args=()):
+        text = " ".join(sql.split())
+        if before is not None:
+            before(text)
+            await asyncio.sleep(0)
+        ran.append((text, db._flush_lock.locked()))
+        return await real(self, sql, args)
+
+    with patch.object(SqliteSession, "execute", execute):
+        yield ran
+
+
+async def counting_goes_on_while_it_deletes():
+    """A deletion counts the rows without keeping the message counts waiting, and lets them through between two batches of a big table."""
+    db, conn = make_db()
+    fill(conn)
+    for day in range(20261201, 20261206):
+        conn.execute(
+            "INSERT INTO daily_counts (guild_id, user_id, channel_id, day, metric, count) VALUES (?, ?, ?, ?, 'messages', 5)",
+            (G, ALICE, CHANNEL, day),
+        )
+        conn.execute("INSERT INTO hourly_counts VALUES (?, ?, ?, 9, 5)", (G, CHANNEL, day))
+    conn.commit()
+    turns = []
+
+    async def another_write():
+        async with db._flush_lock:
+            left = conn.execute("SELECT COUNT(*) FROM daily_counts WHERE user_id = ?", (ALICE,)).fetchone()[0]
+            hours = conn.execute("SELECT COUNT(*) FROM hourly_counts").fetchone()[0]
+            turns.append((left, hours))
+
+    waiting = []
+
+    def before(text):
+        if text.startswith("DELETE FROM `daily_counts`"):
+            waiting.append(asyncio.create_task(another_write()))
+
+    with patch.object(S, "DELETE_BATCH", 3, create=True), watched(db, before) as ran:
+        deleted = await db.delete_by_id(ALICE, "user")
+    await asyncio.gather(*waiting)
+    counted = [held for text, held in ran if text.startswith("SELECT COUNT(*)")]
+    check(counted and not any(counted), f"no count holds the flush lock ({sum(counted)} of {len(counted)} did)")
+    check(all(held for text, held in ran if text.startswith("DELETE")), "every delete does")
+    check(
+        len(turns) > 1 and turns[0] == (4, 0),
+        f"a write that waits gets its turn after one batch, with the hours of all the days gone already ({turns})",
+    )
+    check(
+        deleted.removed == {"daily_counts": 7, "hourly_counts": 5, "server": 2},
+        f"the batches add up ({deleted.removed})",
+    )
+
+
+async def what_was_written_meanwhile_goes():
+    """The swear jar's daily pay, let in between two tables, writes a balance from days that are deleted a moment later: that goes too."""
+    for passes, left_behind in ((S.DELETE_PASSES, 0), (1, 1)):
+        db, conn = make_db()
+        fill(conn)
+        conn.execute("INSERT INTO jar_days (guild_id, user_id, day, messages) VALUES (?, ?, 100, 50)", (G, ALICE))
+        conn.commit()
+        paying = []
+
+        def before(text):
+            if text.startswith("DELETE") and not paying:
+                paying.append(asyncio.create_task(db.jar_credit_day(G, 100, 1, lambda streak: 5)))
+
+        with patch.object(S, "DELETE_PASSES", passes), watched(db, before):
+            await db.delete_by_id(ALICE, "user")
+        paid = await paying[0]
+        left = conn.execute("SELECT COUNT(*) FROM jar_members WHERE user_id = ?", (ALICE,)).fetchone()[0]
+        check(
+            paid == [(ALICE, 1)] and left == left_behind,
+            f"with {passes} looks for rows, {left} of the balances written meanwhile stay",
+        )
+
+
+async def breaking_off_partway():
+    """A deletion that fails partway has deleted some tables for good, and what it noted is exactly that."""
+    db, conn = make_db()
+    fill(conn)
+    conn.execute("INSERT INTO jar_members (guild_id, user_id, balance) VALUES (?, ?, 5)", (G, ALICE))
+    conn.commit()
+
+    def before(text):
+        if text.startswith("DELETE FROM `server`"):
+            raise OSError("gone")
+
+    deleted = S.Deleted()
+    with watched(db, before), contextlib.suppress(OSError):
+        await S.delete(make_bot(db), ALICE, "user", deleted)
+    left = {
+        table: conn.execute(f"SELECT COUNT(*) FROM {table} WHERE user_id = ?", (ALICE,)).fetchone()[0]
+        for table in ("daily_counts", "jar_members", "server")
+    }
+    check(left == {"daily_counts": 0, "jar_members": 0, "server": 2}, f"what went before the failure is gone ({left})")
+    check(deleted.removed == {"daily_counts": 2, "jar_members": 1}, f"and only that is noted ({deleted.removed})")
+    check(deleted.broke_off and deleted.unfinished, "with the deletion marked unfinished")
+    await S.delete(make_bot(db), ALICE, "user", deleted)
+    check(not deleted.broke_off and deleted.removed.get("server") == 2, "running it again finishes it")
+
+
 async def main() -> int:
     for case in (
         only_the_right_kind,
@@ -460,6 +567,9 @@ async def main() -> int:
         every_cog_forgets,
         the_ban_is_theirs_too,
         memory_goes_without_rows,
+        counting_goes_on_while_it_deletes,
+        what_was_written_meanwhile_goes,
+        breaking_off_partway,
     ):
         try:
             await case()

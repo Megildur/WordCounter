@@ -25,6 +25,7 @@ class FakeSession:
         self.tables = tables
         self.exec_calls = 0
         self.batches = []
+        self.deletes = []
 
     async def execute(self, sql, params=()):
         self.exec_calls += 1
@@ -39,6 +40,13 @@ class FakeSession:
             return types.SimpleNamespace(fetchall=lambda r=rows: _ret(r), rowcount=0)
         if sql.startswith("UPDATE `analysis_runs`"):
             return types.SimpleNamespace(rowcount=1)
+        if sql.startswith("DELETE FROM `"):
+            name = sql.split("`")[1]
+            self.deletes.append(name)
+            kept = [r for r in self.tables[name]["rows"] if params[0] not in r]
+            gone = len(self.tables[name]["rows"]) - len(kept)
+            self.tables[name]["rows"] = kept
+            return types.SimpleNamespace(rowcount=gone)
         return types.SimpleNamespace(fetchall=lambda: _ret([]), rowcount=0)
 
     async def run_many(self, statements):
@@ -61,9 +69,6 @@ class FakeSession:
                     outcomes.append(Outcome(0, [(len(rows),)], 0))
             elif sql.startswith("SELECT *"):
                 outcomes.append(Outcome(0, rows, 0))
-            elif sql.startswith("DELETE FROM"):
-                self.tables[tbl]["rows"] = [r for r in self.tables[tbl]["rows"] if params[0] not in r]
-                outcomes.append(Outcome(len(rows), [], 0))
         return outcomes
 
     async def commit(self):
@@ -135,13 +140,13 @@ async def main() -> int:
         f"find_by_id(rows=True) with 0 hits reads no table's rows, only the ban ({len(session2.batches)})",
     )
 
-    # delete_by_id counts in 1 batch and deletes only matching tables in 1 batch.
+    # delete_by_id counts every table in 1 batch, before the deletes and once more after them, and deletes from the matching tables only.
     session3 = FakeSession(make_tables())
     db.db_session = FakeLock(db, session3)
     deleted = await db.delete_by_id(42, "user")
     check(
-        len(session3.batches) == 2 and len(session3.batches[0]) == 25 and len(session3.batches[1]) == 2,
-        f"delete_by_id uses 2 batches and deletes only the 2 matching tables ({len(session3.batches[1])})",
+        [len(batch) for batch in session3.batches] == [25, 25] and session3.deletes == ["t_02", "t_17"],
+        f"delete_by_id counts in 1 batch a look and deletes only from the 2 matching tables ({[len(batch) for batch in session3.batches]}, {session3.deletes})",
     )
     check(deleted.removed == {"t_02": 1, "t_17": 1}, f"delete_by_id removed counts accurate ({deleted.removed})")
 

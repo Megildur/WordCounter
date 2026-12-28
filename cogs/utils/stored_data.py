@@ -43,6 +43,10 @@ ID_COLUMNS: dict[str, str] = {"user": "user_id", "server": "guild_id"}
 UPLOAD_LIMIT = 8 * 1024 * 1024
 # How often a deletion takes an ID out of a list that keeps changing under it before it gives up and says so.
 TAKE_OUT_TRIES = 3
+# How many rows of a table a deletion removes at a time, letting other writes through in between.
+DELETE_BATCH = 5000
+# How often a deletion looks for rows. The second look finds what a write that ran between two tables worked out from rows that were still there (the swear jar's daily pay turns a day into a balance).
+DELETE_PASSES = 2
 # A name that can stand between backticks in SQL as it is.
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9_]+")
 # What a deletion keeps, as paragraphs. The privacy page shows them under "What we keep after a deletion request", and /owner kept_data and /kept_data quote them, so the wording is changed here and nowhere else. Drafted without a lawyer, like the rest of the policy.
@@ -183,18 +187,19 @@ class Found:
 
 @dataclass
 class Deleted:
-    """What a deletion did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS), and `changing` are rows that still list the id, because something else changed them each time it was taken out. `unstopped` names the cogs that couldn't drop what they hold in memory for the id, so they may save some of it again."""
+    """What a deletion did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS), and `changing` are rows that still list the id, because something else changed them each time it was taken out. `unstopped` names the cogs that couldn't drop what they hold in memory for the id, so they may save some of it again. `broke_off` is whether an error stopped it before the end: what it names is gone for good, and the rest may still be there."""
 
     removed: dict[str, int] = field(default_factory=dict)
     cleared: dict[str, int] = field(default_factory=dict)
     kept: dict[str, int] = field(default_factory=dict)
     changing: dict[str, int] = field(default_factory=dict)
     unstopped: list[str] = field(default_factory=list)
+    broke_off: bool = False
 
     @property
     def unfinished(self) -> bool:
         """Whether the deletion left something it should have removed, or may have."""
-        return bool(self.changing or self.unstopped)
+        return bool(self.changing or self.unstopped or self.broke_off)
 
 
 async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
@@ -214,12 +219,15 @@ async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
     return unstopped
 
 
-async def delete(bot: Any, target_id: int, kind: Kind) -> Deleted:
-    """Deletes everything stored about a user or a server, in the database (`delete_by_id`) and in memory. The memory is cleared before the delete, so nothing starts saving the ID again while it runs, and again after it, even when it failed, for what came in or was read from the old rows meanwhile."""
-    deleted = Deleted()
+async def delete(bot: Any, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
+    """Deletes everything stored about a user or a server, in the database (`delete_by_id`) and in memory. The memory is cleared before the delete, so nothing starts saving the ID again while it runs, and again after it, even when it failed, for what came in or was read from the old rows meanwhile. The tables go one after another, so an error partway leaves some of them deleted: it is raised, and a caller that tells somebody what was done passes its own `deleted`, which is filled in on the way."""
+    if deleted is None:
+        deleted = Deleted()
+    deleted.broke_off = True
     try:
         deleted.unstopped = await forget_in_memory(bot, target_id, kind)
         await bot.db.delete_by_id(target_id, kind, deleted)
+        deleted.broke_off = False
     finally:
         again = await forget_in_memory(bot, target_id, kind)
         deleted.unstopped += [name for name in again if name not in deleted.unstopped]
@@ -479,52 +487,73 @@ class StoredDataQueries:
                 left += bool(_holding(raw, entry, target_id))
         return changed, left
 
+    async def _rows_to_delete(self, names: list[str], target_id: int, kind: Kind, deleted: Deleted) -> list[str]:
+        """Which of the tables `names` hold rows a deletion removes, counted in one round trip, with the rows it keeps noted in `deleted.kept`."""
+        if not names:
+            return []
+        async with self.db_session:
+            counts = await self.db.run_many([_counting(name, kind, target_id) for name in names])
+        hits = []
+        deleted.kept.clear()
+        for name, outcome in zip(names, counts):
+            total, removed = _counted(outcome.rows)
+            if removed:
+                hits.append(name)
+            if total > removed:
+                deleted.kept[name] = total - removed
+        return hits
+
+    async def _delete_rows(self, name: str, target_id: int, kind: Kind, deleted: Deleted, *, hours: bool) -> None:
+        """Deletes an id's rows from one table, a DELETE_BATCH at a time with each batch saved on its own, and adds them to `deleted.removed`. With `hours`, a member's daily counts take the hourly counts they are part of along."""
+        while True:
+            hours_gone = 0
+            async with self._flush_lock, self.db_session:
+                if hours and kind == "user" and name == "daily_counts":
+                    # The hourly counts name no member, so the days of the channels this one wrote in go, found through the daily counts deleted next, in the same transaction.
+                    hours_gone = (await self.db.execute(*member_hours_delete(target_id))).rowcount or 0
+                    hours = False
+                cursor = await self.db.execute(
+                    f"DELETE FROM `{name}` WHERE {deleted_rows(name, kind)} LIMIT {DELETE_BATCH}", (target_id,)
+                )
+                gone = cursor.rowcount or 0
+            for table, count in (("hourly_counts", hours_gone), (name, gone)):
+                if count > 0:
+                    deleted.removed[table] = deleted.removed.get(table, 0) + count
+            if gone < DELETE_BATCH:
+                return
+
     async def delete_by_id(self, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
         """The database's part of `delete`, noted in `deleted` when one is given and returned. Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS, which stay whole (counted in `kept`). The blacklist table is not touched.
 
-        It holds the id's own lock (a server's is the one its read-then-write blocks take) and then `_flush_lock`, so no write to the counter tables runs meanwhile, and the id's waiting counts are dropped under it before the delete, so none of them land after it.
+        It holds the id's own lock throughout (a server's is the one its read-then-write blocks take) and `_flush_lock` only for one batch of one table at a time, so messages go on being counted while a big server's rows are counted and deleted. A batch is saved before it is noted in `deleted`, so when an error stops the rest, `deleted` says what is gone for good. The id's waiting counts are dropped under the flush lock before the first look, so none of them land after it.
         """
         column = id_column(target_id, kind)
         if deleted is None:
             deleted = Deleted()
         try:
             await self.ensure_connected()
-            async with self._guild_lock(target_id), self._flush_lock, self.db_session:
-                forget_activity = getattr(self, "forget_activity", None)
-                if forget_activity is not None:
-                    forget_activity(target_id, kind)
-                id_columns = await self._id_columns()
+            async with self._guild_lock(target_id):
+                async with self._flush_lock:
+                    self.forget_activity(target_id, kind)
+                async with self.db_session:
+                    id_columns = await self._id_columns()
                 names = [name for name, columns in id_columns.items() if column in columns]
-                # Count first in 1 RT, then DELETE in 1 RT only on tables that actually hold `target_id`.
-                counts = await self.db.run_many([_counting(name, kind, target_id) for name in names]) if names else []
-                hit_names = []
-                for name, outcome in zip(names, counts):
-                    total, removed = _counted(outcome.rows)
-                    if removed:
-                        hit_names.append(name)
-                    if total > removed:
-                        deleted.kept[name] = total - removed
-                if kind == "user" and "daily_counts" in hit_names and "hourly_counts" in id_columns:
-                    # The hourly counts name no member, so the days of the channels this one wrote in go, found through the daily counts deleted next.
-                    hours = await self.db.execute(*member_hours_delete(target_id))
-                    if hours.rowcount and hours.rowcount > 0:
-                        deleted.removed["hourly_counts"] = hours.rowcount
-                if hit_names:
-                    del_outcomes = await self.db.run_many(
-                        [(f"DELETE FROM `{name}` WHERE {deleted_rows(name, kind)}", (target_id,)) for name in hit_names]
-                    )
-                    for name, outcome in zip(hit_names, del_outcomes):
-                        if outcome.rowcount and outcome.rowcount > 0:
-                            deleted.removed[name] = deleted.removed.get(name, 0) + outcome.rowcount
+                for _ in range(DELETE_PASSES):
+                    hits = await self._rows_to_delete(names, target_id, kind, deleted)
+                    if not hits:
+                        break
+                    for name in hits:
+                        await self._delete_rows(name, target_id, kind, deleted, hours="hourly_counts" in id_columns)
                 # An interrupted run isn't running in memory for `AnalyzeChat.forget_target` to clean, and a resume reads its members back from this row.
                 for entry in ID_LISTS if kind == "user" else ():
                     if entry.table in id_columns:
-                        changed, left = await self._take_out(entry, target_id)
+                        async with self._flush_lock, self.db_session:
+                            changed, left = await self._take_out(entry, target_id)
+                        deleted.changing.pop(entry.table, None)
                         if changed:
                             deleted.cleared[entry.table] = changed
                         if left:
                             deleted.changing[entry.table] = left
-                await self.db.commit()
         finally:
             forget_kept = getattr(self, "forget_kept", None)
             if forget_kept is not None:

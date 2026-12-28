@@ -69,7 +69,9 @@ class SqliteSession:
                 self.kept_guilds.add(self.kept_scope)
             else:
                 self.kept_all = True
-        return Cursor(self.conn.execute(translate(sql), tuple(args)))
+        # The translation gives SQLite a DELETE with a LIMIT only when the table's name has no backticks.
+        plain = re.sub(r"^DELETE FROM `(\w+)` (?=WHERE .+ LIMIT \d+$)", r"DELETE FROM \1 ", sql)
+        return Cursor(self.conn.execute(translate(plain), tuple(args)))
 
     async def executemany(self, sql, rows):
         for row in rows:
