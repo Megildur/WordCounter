@@ -275,19 +275,11 @@ def refuse_while_starting(bot: Any) -> None:
         raise TryAgain(text="WordCounter is still starting up. Try again in a moment.")
 
 
-@routes.get("/login")
-async def login(request: web.Request) -> web.Response:
-    if not DISCORD_CLIENT_SECRET or not auth.secret_keys():
-        return redirect("/?msg=oauth_missing_secret")
-    next_url = auth.safe_next(request.query.get("next"))
-    # Someone already signed in goes straight on, unless ?force=1 asks to sign in again.
-    if current_user(request) and request.query.get("force") != "1":
-        return redirect(next_url)
-    refuse_while_starting(request.app["bot"])
-    cookie_val, state = auth.new_state(next_url)
-    verifier = auth.state_verifier(cookie_val)
-    challenge = auth.pkce_challenge(verifier) if verifier else None
-    response = redirect(auth.login_url(client_id(request.app["bot"]), state, code_challenge=challenge))
+def _to_discord(bot: Any, next_url: str, *, prompt: str, retry: bool = False) -> web.Response:
+    """Sends the browser to Discord's login with a new state and PKCE verifier, and the cookie that has to come back with them."""
+    cookie_val, state = auth.new_state(next_url, retry=retry)
+    challenge = auth.pkce_challenge(auth.state_verifier(cookie_val) or "")
+    response = redirect(auth.login_url(client_id(bot), state, prompt=prompt, code_challenge=challenge))
     # SameSite=Lax rather than Strict, so the browser still sends this cookie when Discord redirects back to /callback.
     response.set_cookie(
         auth.STATE_COOKIE,
@@ -299,6 +291,19 @@ async def login(request: web.Request) -> web.Response:
         path="/",
     )
     return response
+
+
+@routes.get("/login")
+async def login(request: web.Request) -> web.Response:
+    if not DISCORD_CLIENT_SECRET or not auth.secret_keys():
+        return redirect("/?msg=oauth_missing_secret")
+    next_url = auth.safe_next(request.query.get("next"))
+    # Someone already signed in goes straight on, unless ?force=1 asks to sign in again.
+    if current_user(request) and request.query.get("force") != "1":
+        return redirect(next_url)
+    refuse_while_starting(request.app["bot"])
+    # Discord skips its consent screen when it can. When it can't, /callback asks once more with the screen shown.
+    return _to_discord(request.app["bot"], next_url, prompt="none")
 
 
 @routes.get("/callback")
@@ -325,19 +330,16 @@ async def callback(request: web.Request) -> web.Response:
     if problem:
         log.warning("OAuth callback refused: %s", problem)
         return _done(redirect("/?msg=oauth_failed"))
-    next_url = auth.check_state(state, cookie_val)
-    if next_url is None:
+    checked = auth.check_state(state, cookie_val)
+    if checked is None:
         return _done(redirect("/?msg=oauth_expired"))
-    verifier = auth.state_verifier(cookie_val)
-    # The first attempt asks Discord to skip its consent screen. If Discord answers with one of these errors, send them back with the screen shown (keeping STATE_COOKIE intact for the retry).
-    if error in auth.CONSENT_ERRORS:
-        challenge = auth.pkce_challenge(verifier) if verifier else None
-        return redirect(
-            auth.login_url(client_id(request.app["bot"]), state, prompt="consent", code_challenge=challenge)
-        )
+    next_url, verifier, retried = checked
+    # Login first tries prompt=none, so someone who has never authorized the app is sent on to the consent screen, once. A second such answer ends the login below, or a browser Discord keeps refusing would go round for good.
+    if error in auth.CONSENT_ERRORS and not retried:
+        return _to_discord(request.app["bot"], next_url, prompt="consent", retry=True)
     if error == "access_denied":
         return _done(redirect("/?msg=oauth_cancelled"))
-    if error or not code or not verifier:
+    if error or not code:
         return _done(redirect("/?msg=oauth_failed"))
 
     bot = request.app["bot"]

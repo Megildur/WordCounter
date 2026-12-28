@@ -1,4 +1,4 @@
-r"""Checks for WordCounter OAuth/session hardening: STATE_COOKIE cleanup on all exits, mid-login blacklist session revocation, SESSION_SECRET warnings, subkey separation, key rotation, server-side state TTL, and PKCE S256.
+r"""Checks for WordCounter OAuth/session hardening: STATE_COOKIE cleanup on all exits, mid-login blacklist session revocation, SESSION_SECRET warnings, subkey separation, key rotation, server-side state TTL, PKCE S256 bound to the state, one consent retry, and callback parameters that aren't Discord's.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_oauth_hardening_check.py
@@ -45,6 +45,29 @@ def drops_cookie(resp, name: str) -> bool:
     )
 
 
+def path_of(checked: tuple[str, str, bool] | None) -> str | None:
+    """The return path from what check_state answered, or None when it refused the state."""
+    return checked[0] if checked else None
+
+
+def given_cookie(resp, name: str) -> str:
+    """The value a response sets for the cookie `name`, or "" when it sets none (or only drops it)."""
+    for line in resp.headers.getall("Set-Cookie", []):
+        if line.startswith(f"{name}="):
+            return line.split("=", 1)[1].split(";")[0].strip('"')
+    return ""
+
+
+# Cookie halves that are no PKCE verifier (RFC 7636: 43 to 128 of A-Z a-z 0-9 - . _ ~). The same table is in Botzilla's test_web_oauth_hardening.py.
+BAD_VERIFIERS = (
+    ("a non-ASCII letter", "é" * 43),
+    ("a non-ASCII digit", "٣" * 43),
+    ("42 characters", "a" * 42),
+    ("129 characters", "a" * 129),
+    ("a line break at the end", "a" * 43 + "\n"),
+    ("a character outside the set", "a" * 42 + "+"),
+    ("nothing", ""),
+)
 # What must not be added to a good callback (RFC 9207 for iss, RFC 6749 section 3.1 for a name sent twice). The same table is in Botzilla's test_web_oauth_hardening.py.
 ISSUER = "https://discord.com"
 BAD_CALLBACKS = (
@@ -423,7 +446,7 @@ async def main() -> None:
     ):
         check(auth.read_session(old_cookie) is not None, "rotation accepts previous session cookie")
         check(auth.check_csrf({**user, "sid": sid}, old_csrf), "rotation accepts previous CSRF token")
-        check(auth.check_state(old_st, old_sc) == "/dashboard", "rotation accepts previous OAuth state")
+        check(path_of(auth.check_state(old_st, old_sc)) == "/dashboard", "rotation accepts previous OAuth state")
     with mock.patch.object(auth, "SESSION_SECRET", new_secret), mock.patch.object(auth, "SESSION_SECRET_PREVIOUS", ""):
         check(
             auth.read_session(old_cookie) is None and not auth.check_csrf({**user, "sid": sid}, old_csrf),
@@ -433,10 +456,36 @@ async def main() -> None:
     # 3. Server-side state TTL + tamper rejection + PKCE
     t0 = 1_700_000_000.0
     cval, st = auth.new_state("/dashboard", now=t0)
-    check(auth.check_state(st, cval, now=t0 + 599) == "/dashboard", "state valid within 600s")
+    check(path_of(auth.check_state(st, cval, now=t0 + 599)) == "/dashboard", "state valid within 600s")
     check(auth.check_state(st, cval, now=t0 + 601) is None, "state rejected server-side after 600s")
     check(auth.check_state(st.replace("/dashboard", "/commands"), cval, now=t0 + 10) is None, "tampered state rejected")
     check(auth.check_state("raw:/dashboard", "raw") is None, "unsigned legacy state rejected")
+    nonce, _, verifier = cval.partition(".")
+    for what, bad in BAD_VERIFIERS:
+        try:
+            refused = (
+                auth.state_verifier(f"{nonce}.{bad}") is None
+                and auth.check_state(st, f"{nonce}.{bad}", now=t0 + 10) is None
+            )
+        except ValueError as error:
+            refused = False
+            print("  raised", type(error).__name__)
+        check(refused, f"a state cookie whose verifier has {what} is refused")
+    other = auth.new_state("/dashboard", now=t0)[0].partition(".")[2]
+    check(
+        auth.check_state(st, f"{nonce}.{other}", now=t0 + 10) is None,
+        "another login's verifier beside this login's nonce is refused",
+    )
+    check(auth.check_state(st, nonce, now=t0 + 10) is None, "a state cookie with no verifier is refused")
+    check(
+        auth.check_state(st, cval, now=t0 + 10) == ("/dashboard", verifier, False),
+        "a state from /login hasn't used its consent retry",
+    )
+    header, _, path = st.partition(":")
+    parts = header.split(".")
+    for flipped in ("1", "2", ""):
+        forged = ".".join([*parts[:2], flipped, parts[-1]]) + f":{path}"
+        check(auth.check_state(forged, cval, now=t0 + 10) is None, f"a retry bit changed to {flipped!r} is refused")
 
     # 4. Live /login & /callback checks
     sessions_db = {}
@@ -486,17 +535,52 @@ async def main() -> None:
                 "/login sends PKCE S256 challenge",
             )
 
-            # Consent retry preserves STATE_COOKIE & PKCE
-            r = await client.get(
-                f"/callback?error=consent_required&state={st_val}",
-                headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
-                allow_redirects=False,
-            )
-            rq = parse_qs(urlsplit(r.headers["Location"]).query)
+            async def callback(state, cookie, **query):
+                return await client.get(
+                    "/callback",
+                    params={"state": state, **query},
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={cookie}"},
+                    allow_redirects=False,
+                )
+
+            # The consent screen is asked for once, with a nonce and verifier of its own.
+            r = await callback(st_val, sc_val, error="consent_required")
+            retry_q = parse_qs(urlsplit(r.headers["Location"]).query)
+            retry_cookie = given_cookie(r, auth.STATE_COOKIE)
+            retry_verifier = auth.state_verifier(retry_cookie)
             check(
-                not drops_cookie(r, auth.STATE_COOKIE) and rq.get("code_challenge") == [auth.pkce_challenge(verifier)],
-                "consent retry preserves STATE_COOKIE and PKCE challenge",
+                retry_q.get("prompt") == ["consent"]
+                and retry_verifier not in (None, verifier)
+                and retry_cookie.split(".")[0] != sc_val.split(".")[0]
+                and retry_q.get("code_challenge") == [auth.pkce_challenge(retry_verifier)],
+                "the consent retry gets a fresh STATE_COOKIE and the challenge that matches it",
             )
+            retry_state = retry_q["state"][0]
+            check(
+                auth.check_state(retry_state, retry_cookie or sc_val) == ("/dashboard", retry_verifier, True),
+                "the retry's state says the retry is used and keeps the return path",
+            )
+            r = await callback(st_val, retry_cookie, error="consent_required")
+            check(
+                "msg=oauth_expired" in r.headers["Location"] and drops_cookie(r, auth.STATE_COOKIE),
+                "the first state sent again after the retry is refused",
+            )
+            for consent_error in ("consent_required", "interaction_required", "login_required"):
+                r = await callback(retry_state, retry_cookie, error=consent_error)
+                check(
+                    r.headers["Location"] == "/?msg=oauth_failed" and drops_cookie(r, auth.STATE_COOKIE),
+                    f"a second {consent_error} ends the login instead of going round again",
+                )
+            for what, bad in (("non-ASCII", "é" * 43), ("too short", "a" * 42)):
+                for query in ({"code": "abc"}, {"error": "consent_required"}):
+                    with mock.patch.object(auth, "fetch_login", mock.AsyncMock(return_value=(None, None))):
+                        r = await callback(st_val, f"{sc_val.split('.')[0]}.{bad}", **query)
+                    check(
+                        r.status == 302
+                        and "msg=oauth_expired" in r.headers.get("Location", "")
+                        and drops_cookie(r, auth.STATE_COOKIE),
+                        f"a callback ({next(iter(query))}) whose cookie holds a {what} verifier starts over, with no error page",
+                    )
 
             # An answer that isn't Discord's (RFC 9207), or that says something twice, ends the login before its code is spent.
             exchange = mock.AsyncMock(return_value=(None, None))

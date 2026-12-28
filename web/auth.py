@@ -35,6 +35,8 @@ STATE_COOKIE = f"{_PREFIX}wordcounter_login"
 SESSION_MAX_AGE = 86400 * 30
 STATE_MAX_AGE = 600
 STATE_CLOCK_SKEW = 30
+# A PKCE code_verifier as RFC 7636 (section 4.1) allows it. ASCII only, because Discord hashes its bytes and so does pkce_challenge.
+PKCE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 MIN_SECRET_LENGTH = 32
 API = "https://discord.com/api/v10"
 REDIRECT_URI = f"{SITE_URL}/callback"
@@ -215,36 +217,41 @@ def pkce_challenge(verifier: str) -> str:
 
 
 def state_verifier(cookie_value: str | None) -> str | None:
-    """Extracts the PKCE code_verifier stored alongside the state nonce in STATE_COOKIE, or None if malformed."""
-    if not cookie_value or "." not in cookie_value:
-        return None
-    _, verifier = cookie_value.split(".", 1)
-    if not (32 <= len(verifier) <= 128) or not all(ch.isalnum() or ch in "-_" for ch in verifier):
-        return None
-    return verifier
+    """The PKCE code_verifier kept beside the nonce in STATE_COOKIE, or None when it isn't one RFC 7636 allows."""
+    verifier = (cookie_value or "").partition(".")[2]
+    return verifier if PKCE_VERIFIER.fullmatch(verifier) else None
 
 
-def new_state(next_url: str, *, now: float | None = None) -> tuple[str, str]:
-    """Returns (cookie value 'nonce.verifier', signed state 'nonce.issued.mac:next_url') enforcing server-side STATE_MAX_AGE expiry and binding PKCE to this browser's STATE_COOKIE."""
+def _state_contents(nonce: str, issued: int, retry: str, verifier: str, next_url: str) -> str:
+    """What a state's signature covers. The verifier goes in as its challenge, so one login's cookie can't be completed with another's verifier, and nothing the state shows gives the verifier away."""
+    return f"{nonce}:{issued}:{retry}:{pkce_challenge(verifier)}:{next_url}"
+
+
+def new_state(next_url: str, *, retry: bool = False, now: float | None = None) -> tuple[str, str]:
+    """Returns (the STATE_COOKIE value 'nonce.verifier', the signed state 'nonce.issued.retry.mac:next_url'). `retry` marks the one more try, with the consent screen, that a login gets; it is signed, so a browser can't take a second. The Botzilla website uses the same format."""
     clean_next = safe_next(next_url)
     nonce = secrets.token_urlsafe(16)
     verifier = secrets.token_urlsafe(32)
     issued = int(time.time() if now is None else now)
-    mac = _sign(f"{nonce}:{issued}:{clean_next}", purpose="oauth-state-key")[:32]
-    return f"{nonce}.{verifier}", f"{nonce}.{issued}.{mac}:{clean_next}"
+    used = "1" if retry else "0"
+    mac = _sign(_state_contents(nonce, issued, used, verifier, clean_next), purpose="oauth-state-key")[:32]
+    return f"{nonce}.{verifier}", f"{nonce}.{issued}.{used}.{mac}:{clean_next}"
 
 
-def check_state(state: str | None, cookie_value: str | None, *, now: float | None = None) -> str | None:
-    """Returns the safe next page when `state` matches `cookie_value`'s nonce, has a valid HMAC signature, and was issued within STATE_MAX_AGE seconds; otherwise None."""
-    if not state or not cookie_value or ":" not in state or not secret_keys():
+def check_state(
+    state: str | None, cookie_value: str | None, *, now: float | None = None
+) -> tuple[str, str, bool] | None:
+    """(the safe return path, the PKCE code_verifier, whether the consent retry is used) when `state` was signed here for this cookie's nonce and verifier within the last STATE_MAX_AGE seconds; otherwise None."""
+    verifier = state_verifier(cookie_value)
+    if not state or not cookie_value or verifier is None or ":" not in state or not secret_keys():
         return None
     header, next_url = state.split(":", 1)
     parts = header.split(".")
-    if len(parts) != 3:
+    if len(parts) != 4:
         return None
-    sent_nonce, issued_raw, sent_mac = parts
+    sent_nonce, issued_raw, retry, sent_mac = parts
     cookie_nonce = cookie_value.split(".", 1)[0]
-    if not sent_nonce or not cookie_nonce or not _same(sent_nonce, cookie_nonce):
+    if not sent_nonce or not cookie_nonce or not _same(sent_nonce, cookie_nonce) or retry not in ("0", "1"):
         return None
     issued = _whole(issued_raw, 2**63)
     if issued is None:
@@ -253,9 +260,10 @@ def check_state(state: str | None, cookie_value: str | None, *, now: float | Non
     age = current - issued
     if age < -STATE_CLOCK_SKEW or age > STATE_MAX_AGE:
         return None
-    if not _verify_any(f"{sent_nonce}:{issued}:{next_url}", sent_mac, "oauth-state-key", hex_len=32):
+    contents = _state_contents(sent_nonce, issued, retry, verifier, next_url)
+    if not _verify_any(contents, sent_mac, "oauth-state-key", hex_len=32):
         return None
-    return safe_next(next_url)
+    return safe_next(next_url), verifier, retry == "1"
 
 
 def validate_callback_query(query: Mapping[str, str]) -> str | None:
@@ -268,7 +276,7 @@ def validate_callback_query(query: Mapping[str, str]) -> str | None:
 
 
 def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: str | None = None) -> str:
-    # The default value asks Discord to skip its consent screen when it can. If Discord answers with one of CONSENT_ERRORS, the callback builds this URL again with "consent".
+    # The default value asks Discord to skip its consent screen when it can. If Discord answers with one of CONSENT_ERRORS, the callback sends the person back once, with "consent" and a new state.
     query = {
         "client_id": client_id,
         "response_type": "code",
