@@ -1390,10 +1390,11 @@ class SwearJar(commands.Cog):
         await self._run_daily_each(last, today, week)
 
     async def _run_daily_each(self, guild_ids: Iterable[int], today: int, week: int) -> None:
-        """`run_daily` for these servers, one after another. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
+        """`run_daily` for these servers, one after another, without the banned ones. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
         for guild_id in guild_ids:
             guild = self.bot.get_guild(guild_id)
-            if guild is None:
+            # A ban deletes a server's rows, but one that broke off partway can leave some.
+            if guild is None or guild_id in self.bot.blacklisted:
                 continue
             try:
                 await self._run_daily_for(guild, today, week)
@@ -1413,8 +1414,12 @@ class SwearJar(commands.Cog):
         # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days.
         for day in range(max(settings["processed_day"] + 1, today - DAY_HISTORY_DAYS), today):
             credited = await db.jar_credit_day(guild.id, day, ACTIVE_DAY_MESSAGES, credit_for)
-            # Anyone credited with a streak of CLEAN_ROLE_STREAK days or more gets the clean streak role.
-            clean = [guild.get_member(uid) for uid, streak in credited if streak >= CLEAN_ROLE_STREAK]
+            # Anyone credited with a streak of CLEAN_ROLE_STREAK days or more gets the clean streak role, unless they're banned from WordCounter.
+            clean = [
+                guild.get_member(uid)
+                for uid, streak in credited
+                if streak >= CLEAN_ROLE_STREAK and uid not in self.bot.blacklisted
+            ]
             await self._set_role(guild, settings["clean_role_id"], add=[member for member in clean if member])
         if settings["rotated_week"] < week:
             await self._rotate_potty_role(guild, settings, today)
@@ -1422,13 +1427,13 @@ class SwearJar(commands.Cog):
             await db.jar_update(guild.id, rotated_week=week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
-        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, nobody holds it."""
+        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it."""
         role = guild.get_role(settings["potty_role_id"] or 0)
         if role is None or role_problem(guild, role):
             return
         start = week_start(today)
         winner_id = await self.bot.db.jar_top_fined(guild.id, start - 7 * DAY_SECONDS, start)
-        winner = guild.get_member(winner_id) if winner_id else None
+        winner = guild.get_member(winner_id) if winner_id and winner_id not in self.bot.blacklisted else None
         remove = [member for member in role.members if winner is None or member.id != winner.id]
         if len(remove) > POTTY_ROLE_MAX_HOLDERS:
             log.warning(

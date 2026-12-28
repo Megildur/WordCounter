@@ -128,7 +128,7 @@ class MyBot(commands.Bot):
         self._installed = False
 
     def dispatch(self, event_name: str, /, *args: Any, **kwargs: Any) -> None:
-        """Drops an event that involves a banned user or server before any cog sees it. Cogs with `acts_on_blacklisted` still get a banned user's events, see `blacklist.screen`."""
+        """Drops an event that involves a banned user or server before any cog sees it. Cogs with `acts_on_blacklisted` still get a banned user's events, and every cog hears of WordCounter leaving a banned server, see `blacklist.screen`."""
         if not blacklist.screen(self, event_name, args, kwargs):
             super().dispatch(event_name, *args, **kwargs)
 
@@ -186,7 +186,10 @@ class MyBot(commands.Bot):
         while True:
             try:
                 # The banned IDs come back with the schema check, in the same round trip.
-                self.blacklisted.update(await self.db.connect())
+                banned = await self.db.connect()
+                # Replaced, not added to: this runs again when a failed login is retried, and a ban may have been lifted since.
+                self.blacklisted.clear()
+                self.blacklisted.update(banned)
                 break
             except resilience.DatabaseClosed:
                 # The bot was closed while this was still connecting: the start ends as it does for a stop during the wait.

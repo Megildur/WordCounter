@@ -1,4 +1,4 @@
-"""Records the servers the bot joins or leaves (a banned server's events never reach it), in bot_server_joins.log and, when BOT_WEBHOOK_URL is set, as a card posted to that Discord webhook."""
+"""Records the servers the bot joins or leaves (but not a banned one), in bot_server_joins.log and, when BOT_WEBHOOK_URL is set, as a card posted to that Discord webhook."""
 
 from __future__ import annotations
 import asyncio
@@ -95,6 +95,8 @@ class ServerJoinLogger(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
+        if guild.id in self.bot.blacklisted:
+            return
         self.logger.info("Guild remove: %s (%s), owner %s (%s)", guild.name, guild.id, guild.owner, guild.owner_id)
         await self.send_webhook_message(
             guild_log_view(self.bot, guild, await owner_display_name(self.bot, guild), joined=False)

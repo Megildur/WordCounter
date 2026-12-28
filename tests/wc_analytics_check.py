@@ -349,7 +349,7 @@ async def deletion_checks() -> None:
 
 async def cog_checks() -> None:
     db, conn = make_db()
-    bot = types.SimpleNamespace(db=db, get_guild=lambda gid: object() if gid == GID else None)
+    bot = types.SimpleNamespace(db=db, blacklisted=set(), get_guild=lambda gid: object() if gid == GID else None)
     cog = cog_module.Analytics(bot)
     slash = types.SimpleNamespace(qualified_name="stats user")
     menu = mock.Mock(spec=app_commands.ContextMenu)
@@ -361,7 +361,7 @@ async def cog_checks() -> None:
         types.SimpleNamespace(guild_id=GID, user=who), types.SimpleNamespace(qualified_name="owner delete_data")
     )
     await cog.on_guild_join(object())
-    await cog.on_guild_remove(object())
+    await cog.on_guild_remove(types.SimpleNamespace(id=GID))
     cog.answered("home page", 200)
     cog.answered("home page", 204)
     cog.answered("dashboard", 503)

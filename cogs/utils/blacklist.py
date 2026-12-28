@@ -1,6 +1,6 @@
 """Keeps banned users and servers from using WordCounter.
 
-Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` adds an interaction gate that answers them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and kept in line with it by `entry`, `add` and `remove`, which every ban, lifted ban and look at one goes through. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's.
+Gateway events from them are dropped by `screen`, which MyBot.dispatch calls first. Commands, buttons and modals don't go through dispatch, so `install` adds an interaction gate that answers them with a ban notice. The ids live in `bot.blacklisted`, loaded from the blacklist table at startup and kept in line with it by `entry`, `add` and `remove`, which every ban, lifted ban and look at one goes through. A cog with `acts_on_blacklisted` still gets a banned user's events, never a banned server's. The one event of a banned server that every cog gets is WordCounter leaving it, because that is when they drop what they hold for it.
 """
 
 from __future__ import annotations
@@ -24,8 +24,12 @@ SERVER = "server"
 # The cog attribute that opts a cog in to a banned user's events.
 GUARD = "acts_on_blacklisted"
 USER_TYPES = (discord.user.BaseUser, discord.Member)
-# High-frequency internal or non-actionable gateway events that never need blacklist reflection.
-_SKIP_EVENTS = frozenset({"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing"})
+# WordCounter leaving a server: every cog hears of it, banned server or not, because that is when they forget it.
+_LEFT = "guild_remove"
+# Never checked: frequent events that no cog acts on, and `_LEFT`.
+_SKIP_EVENTS = frozenset(
+    {"socket_raw_receive", "socket_response", "socket_event_type", "presence_update", "typing", _LEFT}
+)
 _background = Background()
 # Held from a read or write of one ban until memory follows it, so two at once can't leave memory with the older one.
 _changing = asyncio.Lock()
@@ -83,7 +87,7 @@ def blocked_by(bot: Any, args: Sequence[Any]) -> str | None:
 
 
 def screen(bot: Any, event: str, args: Sequence[Any], kwargs: dict[str, Any]) -> bool:
-    """Returns True if the event is blocked, and MyBot.dispatch then drops it.
+    """Returns True if the event is blocked, and MyBot.dispatch then drops it. WordCounter leaving a server never is.
 
     When only a user is banned, the listeners of cogs with `acts_on_blacklisted` still get the event, scheduled directly. Only cog listeners are re-sent, not the bot's own handlers.
     """
@@ -108,16 +112,20 @@ def _snowflake(value: Any) -> int | None:
 
 
 def blocked_kind(bot: Any, data: dict) -> str | None:
-    """Runs the same check on a raw INTERACTION_CREATE payload, before discord.py builds an Interaction from it. Returns USER, SERVER or None, looking at the user first."""
+    """Runs the same check on a raw INTERACTION_CREATE payload, before discord.py builds an Interaction from it. Returns USER, SERVER or None, looking at the user first. If the check itself fails, the interaction is let through: an error raised while a gateway payload is read would end the connection."""
     blocked = ids(bot)
     if not blocked:
         return None
-    user = (data.get("member") or {}).get("user") or data.get("user") or {}
-    if _snowflake(user.get("id")) in blocked:
-        return USER
-    if _snowflake(data.get("guild_id")) in blocked:
-        return SERVER
-    return None
+    try:
+        user = (data.get("member") or {}).get("user") or data.get("user") or {}
+        if _snowflake(user.get("id")) in blocked:
+            return USER
+        if _snowflake(data.get("guild_id")) in blocked:
+            return SERVER
+        return None
+    except Exception as error:
+        log.warning("Couldn't check an interaction against the blacklist: %s", error)
+        return None
 
 
 def banned_view(kind: str) -> discord.ui.LayoutView:

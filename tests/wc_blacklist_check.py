@@ -1,6 +1,6 @@
-"""Bans, on the real tables: a ban and the lifting of one take effect whatever happens to the database's answer, and what /owner blacklist says about them is what happened.
+"""Bans, on the real tables: a ban and the lifting of one take effect whatever happens to the database's answer, and what /owner blacklist says about them is what happened. What a banned server or user can still set off is checked too: the events, the odd payload, the loops that act by themselves and a repeated start.
 
-Each case calls the command as Discord does and presses the button it was answered with. Runs the real code on SQLite. Run from the WordCounter repo root:
+The cases about the command call it as Discord does and press the button it was answered with. Runs the real code on SQLite. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_blacklist_check.py
 """
 
@@ -8,13 +8,35 @@ import asyncio
 import contextlib
 import os
 import sys
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from wc_owner_data_check import ADMIN, ALICE, BOB, FAILS, G, HOME, O, Press, S, check, fill, make_bot, watched  # noqa: E402
+import discord  # noqa: E402
+from wc_owner_data_check import (  # noqa: E402
+    ADMIN,
+    ALICE,
+    BOB,
+    CAROL,
+    FAILS,
+    G,
+    G2,
+    HOME,
+    O,
+    Press,
+    S,
+    check,
+    fill,
+    make_bot,
+    watched,
+)
 from wc_sqlite_db import Block, SqliteSession, make_db  # noqa: E402
+import Server_log  # noqa: E402
+from main import MyBot  # noqa: E402
+from cogs import stats_panel as P, swear_jar as J  # noqa: E402
+from cogs.analytics import Analytics  # noqa: E402
 from cogs.utils import blacklist, mysql  # noqa: E402
 
 BAN_WRITES = ("INSERT INTO blacklist", "DELETE FROM blacklist")
@@ -278,8 +300,163 @@ async def bans_that_lock_out():
         )
 
 
+def server_of(guild_id, **known):
+    return MagicMock(spec=discord.Guild, id=guild_id, unavailable=False, **known)
+
+
+async def leaving_a_banned_server():
+    """WordCounter leaving a banned server reaches the cogs, which forget the server then. Nothing else from it does."""
+    bot = MyBot()
+    bot.loop = asyncio.get_running_loop()
+    bot.blacklisted.add(G)
+    heard = []
+
+    def hears(event):
+        async def listener(guild):
+            heard.append((event, guild.id))
+
+        bot.add_listener(listener, f"on_{event}")
+
+    for event in ("guild_remove", "guild_join", "guild_update"):
+        hears(event)
+    for event in ("guild_join", "guild_update", "guild_remove"):
+        bot.dispatch(event, server_of(G))
+    bot.dispatch("guild_join", server_of(HOME))
+    async with asyncio.timeout(5):
+        while ("guild_join", HOME) not in heard:
+            await asyncio.sleep(0)
+    check(
+        sorted(heard) == sorted([("guild_remove", G), ("guild_join", HOME)]),
+        f"of a banned server's events, only WordCounter leaving it reaches the cogs ({heard})",
+    )
+
+
+async def a_banned_server_left_quietly():
+    """Leaving a banned server is neither counted in the analytics nor written to the join log, which leave its joining out too. Any other server is in both."""
+    db = SimpleNamespace(count_events=AsyncMock())
+    bot = SimpleNamespace(blacklisted={G}, db=db)
+    counts, joins = Analytics(bot), Server_log.ServerJoinLogger.__new__(Server_log.ServerJoinLogger)
+    joins.bot, joins.logger, joins.send_webhook_message = bot, MagicMock(), AsyncMock()
+    with (
+        patch.object(Server_log, "guild_log_view", lambda *_, **__: None),
+        patch.object(Server_log, "owner_display_name", AsyncMock(return_value="Dee")),
+    ):
+        for guild_id, said in ((G, 0), (G2, 1)):
+            for cog in (counts, joins):
+                await cog.on_guild_remove(server_of(guild_id, owner="Dee", owner_id=CAROL))
+            found = [
+                db.count_events.await_count,
+                joins.logger.info.call_count,
+                joins.send_webhook_message.await_count,
+            ]
+            check(found == [said] * 3, f"leaving server {guild_id}: counted, logged and posted {found}, want {said}")
+
+
+async def a_payload_that_makes_no_sense():
+    """What arrives on the gateway never breaks the connection, however it is shaped: discord.py lets an error in a parser end it."""
+    bot = SimpleNamespace(blacklisted={ALICE, G})
+    for data in ({"member": "text"}, {"member": {"user": "text"}}, {"user": [1]}, "text", None):
+        try:
+            with patch.object(blacklist.log, "warning") as noted:
+                found = blacklist.blocked_kind(bot, data)
+        except Exception as error:
+            found, noted = error, MagicMock(called=False)
+        check(found is None and noted.called, f"the interaction {data!r} is let through and logged ({found!r})")
+    for data, kind in (
+        ({"member": {"user": {"id": str(ALICE)}}, "guild_id": str(HOME)}, "user"),
+        ({"user": {"id": str(BOB)}, "guild_id": str(G)}, "server"),
+        ({"user": {"id": str(BOB)}}, None),
+    ):
+        found = blacklist.blocked_kind(bot, data)
+        check(found == kind, f"a proper interaction is still checked ({found} for {kind})")
+
+
+async def the_jars_daily_pass():
+    """A row that is still there for someone banned gives them no role, and a banned server gets no pass at all."""
+    given, taken, passed = [], [], []
+
+    def member(user_id, *roles):
+        async def add_roles(role, **_):
+            given.append((role.id, user_id))
+
+        async def remove_roles(role, **_):
+            taken.append((role.id, user_id))
+
+        return SimpleNamespace(id=user_id, roles=list(roles), add_roles=add_roles, remove_roles=remove_roles)
+
+    clean, potty = SimpleNamespace(id=1, members=[]), SimpleNamespace(id=2, members=[])
+    members = {ALICE: member(ALICE), BOB: member(BOB), CAROL: member(CAROL, potty)}
+    potty.members = [members[CAROL]]
+
+    def guild(guild_id):
+        return SimpleNamespace(id=guild_id, get_role={1: clean, 2: potty}.get, get_member=members.get)
+
+    async def jar_settings(guild_id):
+        passed.append(guild_id)
+        return {"processed_day": 98, "rotated_week": 0, "clean_role_id": 1, "potty_role_id": 2}
+
+    cog = J.SwearJar.__new__(J.SwearJar)
+    cog._daily_last = {}
+    cog.bot = SimpleNamespace(
+        blacklisted={G, ALICE},
+        get_guild={G: guild(G), G2: guild(G2)}.get,
+        db=SimpleNamespace(
+            jar_settings=jar_settings,
+            jar_credit_day=AsyncMock(return_value=[(ALICE, 1000), (BOB, 1000)]),
+            jar_top_fined=AsyncMock(return_value=ALICE),
+            jar_update=AsyncMock(),
+        ),
+    )
+    with patch.object(J, "role_problem", lambda *_: None):
+        await cog._run_daily_each([G, G2], 100, J.week_index(100))
+    check(passed == [G2], f"the jar's daily pass leaves a banned server out ({passed})")
+    check(given == [(1, BOB)], f"someone banned gets neither the clean streak role nor Potty Mouth ({given})")
+    check(taken == [(2, CAROL)], f"last week's Potty Mouth still ends ({taken})")
+
+
+async def a_banned_servers_panel():
+    """The stats panel of a banned server is left alone, and its row still goes once WordCounter has left the server."""
+    sent = []
+    here = {G: server_of(G), G2: server_of(G2)}
+
+    async def edit(**_):
+        sent.append("edit")
+
+    channel = SimpleNamespace(get_partial_message=lambda _: SimpleNamespace(edit=edit))
+    cog = P.StatsPanel.__new__(P.StatsPanel)
+    cog._backoff = MagicMock()
+    db = SimpleNamespace(delete_stats_panel=AsyncMock())
+    cog.bot = SimpleNamespace(
+        blacklisted={G}, db=db, get_guild=here.get, get_channel=lambda _: channel, is_ready=lambda: True
+    )
+    with patch.object(P, "panel_view", lambda *_: None), patch.object(P.cards, "picture_file", lambda *_: None):
+        going_on = await cog.refresh((G, 1, 2), None, b"")
+        check(going_on and not sent, f"a banned server's stats panel isn't updated, and the pass goes on ({sent})")
+        await cog.refresh((G2, 1, 2), None, b"")
+        check(sent == ["edit"], f"another server's is ({sent})")
+        del here[G]
+        await cog.refresh((G, 1, 2), None, b"")
+    check(db.delete_stats_panel.await_count == 1, "a banned server WordCounter has left loses its panel's row")
+
+
+async def a_start_that_is_repeated():
+    """The start-up may run twice, and a ban lifted between the two doesn't stay in memory."""
+    bot = MyBot()
+    bot.db = SimpleNamespace(connect=AsyncMock(side_effect=[{ALICE, BOB}, {BOB}]), waiting_at_start=True)
+    held = bot.blacklisted
+    await bot._connect_database()
+    await bot._connect_database()
+    check(bot.blacklisted == {BOB} and bot.blacklisted is held, f"the second start's list counts ({bot.blacklisted})")
+
+
 async def main() -> int:
     for case in (
+        leaving_a_banned_server,
+        a_banned_server_left_quietly,
+        a_payload_that_makes_no_sense,
+        the_jars_daily_pass,
+        a_banned_servers_panel,
+        a_start_that_is_repeated,
         bans_that_lock_out,
         a_ban_whose_answer_is_lost,
         lifting_whose_answer_is_lost,

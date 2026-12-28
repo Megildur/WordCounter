@@ -206,6 +206,9 @@ class StatsPanel(commands.Cog):
             # The bot left while it was offline, so no event said so.
             await self.bot.db.delete_stats_panel(guild_id)
             return True
+        if guild_id in self.bot.blacklisted:
+            # A ban deletes the panel's row, but one that broke off partway can leave it.
+            return True
         channel = self.bot.get_channel(channel_id)
         if channel is None:
             if self.bot.is_ready() and not guild.unavailable and guild.get_channel(channel_id) is None:

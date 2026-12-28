@@ -42,7 +42,9 @@ def server(name="Kaiju Club", owner="dee"):
 
 
 def bot(servers=3, fetch_user=None):
-    return types.SimpleNamespace(guilds=list(range(servers)), get_user=lambda uid: None, fetch_user=fetch_user)
+    return types.SimpleNamespace(
+        guilds=list(range(servers)), blacklisted=set(), get_user=lambda uid: None, fetch_user=fetch_user
+    )
 
 
 async def opened_on_load(folder):

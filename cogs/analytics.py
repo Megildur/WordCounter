@@ -1,6 +1,6 @@
 """Counts for the website's analytics pages that no other table has: how often each command is used, which days servers add or remove WordCounter, and how the website answers.
 
-Each is a daily total (cogs/utils/analytics_store.py) and goes to `bot.db.count_events`, which writes it with the waiting message counts. A command counts once for its server, on the day in that server's time zone, and once in the whole bot's totals, which name no server. Nothing here sees who used a command, who visited a page, or any address. The website's answers arrive many at a time, so they are added up in memory and handed over once a minute, before the owner's page is shown and when the module unloads. The events of a server banned from WordCounter never reach a cog, so it isn't counted as joining or leaving after the ban.
+Each is a daily total (cogs/utils/analytics_store.py) and goes to `bot.db.count_events`, which writes it with the waiting message counts. A command counts once for its server, on the day in that server's time zone, and once in the whole bot's totals, which name no server. Nothing here sees who used a command, who visited a page, or any address. The website's answers arrive many at a time, so they are added up in memory and handed over once a minute, before the owner's page is shown and when the module unloads. A server banned from WordCounter isn't counted as joining or leaving after the ban.
 
 Messages per hour, the fourth thing the pages need, are counted by cogs/counter.py with the message itself.
 """
@@ -92,6 +92,8 @@ class Analytics(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
+        if guild.id in self.bot.blacklisted:
+            return
         await self.bot.db.count_events([(None, day_number(discord.utils.utcnow()), GUILD_LEAVE, "", 1)])
 
 

@@ -101,6 +101,7 @@ async def stats_panel():
 
     channel = SimpleNamespace(id=2, get_partial_message=lambda message_id: SimpleNamespace(edit=edit))
     cog.bot = SimpleNamespace(
+        blacklisted=set(),
         get_guild=lambda gid: SimpleNamespace(id=1, unavailable=False),
         get_channel=lambda cid: channel,
         is_ready=lambda: True,

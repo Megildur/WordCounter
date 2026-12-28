@@ -128,6 +128,7 @@ async def test_stats_panel_lock_and_prune() -> None:
     )
     bot = types.SimpleNamespace(
         db=db,
+        blacklisted=set(),
         is_ready=mock.MagicMock(return_value=True),
         get_guild=mock.MagicMock(
             side_effect=lambda gid: types.SimpleNamespace(id=gid, unavailable=False, get_channel=lambda _cid: None)

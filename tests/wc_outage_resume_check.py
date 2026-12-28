@@ -194,7 +194,7 @@ async def daily_pass():
             pruned.append(1)
 
     guilds = {1: SimpleNamespace(id=1, get_role=lambda r: None), 2: SimpleNamespace(id=2, get_role=lambda r: None)}
-    cog.bot = SimpleNamespace(db=Db(), get_guild=guilds.get)
+    cog.bot = SimpleNamespace(db=Db(), blacklisted=set(), get_guild=guilds.get)
     with mock.patch.object(J.log, "exception"):
         await cog.run_daily(100)
     check(
@@ -259,7 +259,9 @@ async def daily_pass_outage():
             pruned.append(1)
 
     cog.bot = SimpleNamespace(
-        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+        db=Db(),
+        blacklisted=set(),
+        get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None),
     )
     with (
         mock.patch.object(J.log, "exception") as logged,
@@ -325,7 +327,9 @@ async def daily_pass_stuck_server():
             pruned.append(1)
 
     cog.bot = SimpleNamespace(
-        db=Db(), get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None)
+        db=Db(),
+        blacklisted=set(),
+        get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None),
     )
 
     async def passes(count):
@@ -402,6 +406,7 @@ async def stats_panel_outage():
             stats_panels=mock.AsyncMock(return_value=[(1, 10, 100), (2, 20, 200), (3, 30, 300)]),
             delete_stats_panel=delete_stats_panel,
         ),
+        blacklisted=set(),
         get_guild=lambda guild_id: None,
         is_ready=lambda: True,
     )
@@ -519,6 +524,7 @@ async def stats_panel_backoff():
                 get_guild=guilds.get,
                 get_channel=Channel,
                 is_ready=lambda: True,
+                blacklisted=set(),
             )
         )
     cog._draw = mock.AsyncMock(return_value=(None, b""))
