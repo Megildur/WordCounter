@@ -318,9 +318,11 @@ def listen_on_message(interaction: Any, view: discord.ui.view.BaseView, message_
 # Retire when: discord.py has a global error handler for views and forms, and a public way to ask whether a command handles its own errors.
 # The hooks replace `on_error` on the BaseView and Modal classes themselves, so every view and form reports through them unless it defines its own.
 def install_error_hooks(tree: Any, *, command: Any, component: Any, form: Any) -> Callable[[], None]:
-    """Sends errors to `command(interaction, error)`, `component(view, interaction, error, item)` and `form(modal, interaction, error)`. Returns what puts the handlers from before back."""
-    view_class, form_class = discord.ui.view.BaseView, discord.ui.Modal
-    before = (tree.on_error, view_class.on_error, form_class.on_error)
+    """Sends errors to `command(interaction, error)`, `component(view, interaction, error, item)` and `form(modal, interaction, error)`. Returns what takes them off again: the ones installed before serve on, unless they were taken off too, and handlers installed since are left alone."""
+    places = (tree, discord.ui.view.BaseView, discord.ui.Modal)
+
+    async def on_command_error(interaction: Any, error: Exception) -> None:
+        await command(interaction, error)
 
     # Plain functions, because only those become methods of the view or form they are called on.
     async def on_view_error(view: Any, interaction: Any, error: Exception, item: Any) -> None:
@@ -329,10 +331,17 @@ def install_error_hooks(tree: Any, *, command: Any, component: Any, form: Any) -
     async def on_form_error(modal: Any, interaction: Any, error: Exception) -> None:
         await form(modal, interaction, error)
 
-    tree.on_error, view_class.on_error, form_class.on_error = command, on_view_error, on_form_error
+    ours: tuple[Any, ...] = (on_command_error, on_view_error, on_form_error)
+    for place, handler in zip(places, ours):
+        handler.installed_over = place.on_error
+        place.on_error = handler
 
     def put_back() -> None:
-        tree.on_error, view_class.on_error, form_class.on_error = before
+        for handler in ours:
+            handler.taken_off = True
+        for place in places:
+            while getattr(place.on_error, "taken_off", False):
+                place.on_error = place.on_error.installed_over
 
     return put_back
 

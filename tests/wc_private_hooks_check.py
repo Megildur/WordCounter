@@ -581,6 +581,39 @@ async def error_hooks():
         "and the handlers from before are put back",
     )
 
+    def now():
+        return tree.on_error, view_class.on_error, form_class.on_error
+
+    def install():
+        return discord_shims.install_error_hooks(tree, command=command, component=component, form=form)
+
+    # A reload can load the new handler before the old one is taken down, and take them down in either order.
+    first_off = install()
+    first = now()
+    second_off = install()
+    second = now()
+    first_off()
+    check(now() == second, "taking down the older handlers leaves the newer ones in place")
+    second_off()
+    check(now() == before, "and the older ones never come back once they are gone")
+    first_off, second_off = install(), install()
+    second_off()
+    told.clear()
+    await tree.on_error("press", "error")
+    check(now() != before and told == [("command", "press", "error")], "the older ones serve on when the newer go")
+    first_off()
+    first_off()
+    check(now() == before and first != before, "and taking them down twice changes nothing")
+    off = install()
+
+    async def another(interaction, error):
+        pass
+
+    tree.on_error = another
+    off()
+    check(tree.on_error is another, "a handler somebody else set meanwhile is left alone")
+    tree.on_error = before[0]
+
     async def breaks(interaction):
         raise RuntimeError("broken")
 
