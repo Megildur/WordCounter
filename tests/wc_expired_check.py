@@ -1,4 +1,4 @@
-"""Presses on menus and forms nobody listens for (cogs/utils/expired.py): they get a private "expired" answer, and a press that is only quicker than discord.py, or names no control, doesn't.
+"""Presses on menus and forms nobody listens for (cogs/utils/expired.py): they get a private "expired" answer that says whether it was a menu or a form, and a press that is only quicker than discord.py, or names no control, doesn't.
 
 Run from the WordCounter repo root:
     python tests/wc_expired_check.py
@@ -96,6 +96,19 @@ async def main():
             f"a press on an old menu and a form nobody waits for get one private answer each, soon ({len(shown)}, {took:.2f} s)",
         )
         check(heard == [False, False], f"and still go on to discord.py, for on_interaction listeners ({heard})")
+        told = [
+            [item.content for item in each["view"].walk_children() if isinstance(item, discord.ui.TextDisplay)]
+            for each in shown
+        ]
+        of_menu, of_form = (" ".join(parts) for parts in told)
+        check(
+            "This menu has expired" in of_menu and "form" not in of_menu,
+            f"the press is told its menu expired ({of_menu!r})",
+        )
+        check(
+            "This form has expired" in of_form and "wasn't saved" in of_form and "replaced" not in of_form,
+            f"the form is told that it expired and that nothing typed was saved ({of_form!r})",
+        )
 
         heard.clear()
         send.reset_mock()
@@ -107,8 +120,30 @@ async def main():
             f"a press on an open menu goes straight on ({heard})",
         )
 
+        # WordCounter's own menus are layouts, with their buttons inside a container.
+        heard.clear()
+        layout = discord.ui.LayoutView(timeout=None)
+        layout.add_item(discord.ui.Container(discord.ui.ActionRow(discord.ui.Button(custom_id="nested"))))
+        state.store_view(layout, 324)
+        waiting = discord.ui.Modal(title="Form", custom_id="open-form")
+        state.store_view(waiting)
+        parse(press("nested", message_id=324))
+        parse(press("open-form", kind=5))
+        check(
+            heard == [True, True] and not len(expired._background) and not send.called,
+            f"and so do one on a button inside a layout's container and a form that is still waited for ({heard})",
+        )
+        heard.clear()
+        parse(press("nested", message_id=325))
+        await settle()
+        check(
+            heard == [False] and send.await_count == 1,
+            f"the same button on another message is an expired one ({heard}, {send.await_count})",
+        )
+
         # discord.py starts listening only once Discord has answered the request that sent the buttons or the form.
         heard.clear()
+        send.reset_mock()
         quick = discord.ui.View(timeout=None).add_item(discord.ui.Button(custom_id="quick"))
         form = discord.ui.Modal(title="Form", custom_id="quick-form")
         parse(press("quick", message_id=322))
@@ -148,7 +183,32 @@ async def main():
             quiet == (1, 0) and (let_go.await_count, send.await_count) == (1, 1),
             f"a late click on a button its menu has just swapped is answered without a word, and one on the menu that was there before is still called expired ({quiet}, {let_go.await_count}, {send.await_count})",
         )
-    for view in (menu, quick, form, redrawn):
+
+        expired.install(client)
+        send.reset_mock()
+        parse(press("old"))
+        await settle()
+        check(send.await_count == 1, f"installing it a second time doesn't answer twice ({send.await_count})")
+
+        expired.uninstall(client)
+        heard.clear()
+        send.reset_mock()
+        state.parsers["INTERACTION_CREATE"](press("old"))
+        await settle()
+        check(
+            heard == [False] and not send.called,
+            f"once it is taken out, an old press goes to discord.py alone ({heard}, {send.await_count})",
+        )
+        with (
+            mock.patch.object(discord_shims, "knows_who_listens", lambda _bot: False),
+            mock.patch.object(expired.log, "warning") as warned,
+        ):
+            expired.install(client)
+        check(
+            not discord_shims.has_interaction_gate(client, "expired") and warned.call_count == 1,
+            f"a discord.py that keeps its views differently is left to answer by itself, with one warning ({warned.call_count})",
+        )
+    for view in (menu, layout, waiting, quick, form, redrawn):
         view.stop()
     await client.close()
 

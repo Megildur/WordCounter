@@ -1,6 +1,6 @@
 """Answers a press on a menu, or a form sent from one, that nobody is listening for, instead of leaving Discord's "This interaction failed" on screen. Botzilla's Source/Utils/Expired.py does the same.
 
-A menu stops listening when its view times out, when the bot restarts, or when a new menu replaces it on the same message (a menu that redraws itself keeps its control IDs through `SteadyIds`), but its message keeps its old buttons. discord.py drops a press on such a button without answering. `install` adds an interaction gate, after the blacklist's and the start-up one, and when `discord_shims.listening_for` finds no view, form or button class for a press, even a moment later, answers privately that the menu has expired, or lets the press go quietly when its menu is still up and only that button has gone.
+A menu stops listening when its view times out, when the bot restarts, or when a new menu replaces it on the same message (a menu that redraws itself keeps its control IDs through `SteadyIds`), but its message keeps its old buttons. discord.py drops a press on such a button without answering. `install` adds an interaction gate, after the blacklist's and the start-up one, and when `discord_shims.listening_for` finds no view, form or button class for a press, even a moment later, answers privately that the menu or the form has expired, or lets the press go quietly when its menu is still up and only that button has gone.
 """
 
 from __future__ import annotations
@@ -20,7 +20,14 @@ _background = Background()
 WAIT_SECONDS = 0.25
 
 
-def expired_view() -> discord.ui.LayoutView:
+def expired_view(is_modal: bool = False) -> discord.ui.LayoutView:
+    """The notice for a menu that has ended, or for a form (`is_modal`) that nothing was waiting for when it was sent."""
+    if is_modal:
+        return create_v2_view(
+            "This form has expired",
+            "It was open for too long, or WordCounter restarted meanwhile, so what you typed wasn't saved. Open the form again, or run the command again to get a fresh menu.",
+            color=NEUTRAL_COLOR,
+        )
     # A different menu that replaces an old one on the same message gives its controls new IDs, so a press on the old one that was already on its way lands here too, which is why the text doesn't only say it timed out.
     return create_v2_view(
         "This menu has expired",
@@ -30,8 +37,9 @@ def expired_view() -> discord.ui.LayoutView:
 
 
 async def _answer(interaction: discord.Interaction) -> None:
+    is_modal = interaction.type is discord.InteractionType.modal_submit
     try:
-        await interaction.response.send_message(view=expired_view(), ephemeral=True)
+        await interaction.response.send_message(view=expired_view(is_modal), ephemeral=True)
     except DISCORD_REST_ERRORS as error:
         log.debug("Could not tell someone their menu expired: %s", error)
     except Exception:
