@@ -84,6 +84,9 @@ class VoiceTime(commands.Cog):
             if current is None:
                 self._offsets.pop(guild.id, None)
             return
+        if guild.id in self.bot.blacklisted:
+            # Banned while the rules were read: its stretches were dropped then, and no later pass would close one opened here.
+            return
         if rooms is None:
             # The rules can't be read, so nobody new starts; the open stretches carry on only for members still in the same channel, so an outage never keeps crediting people who left.
             present = {

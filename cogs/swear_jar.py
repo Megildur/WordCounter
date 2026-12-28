@@ -75,7 +75,7 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import background, cards, resilience
+from cogs.utils import background, blacklist, cards, resilience
 from cogs.utils.menus import SectionMenu
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, TRACKABLE_CHANNEL_TYPES, analysis_state, parse_keywords
 from cogs.utils.swear_filter import (
@@ -1204,9 +1204,9 @@ class SwearJar(commands.Cog):
         state: JarState,
         tiers: list[int],
     ) -> None:
-        """Charges a swearing message (or the increase from an edit) atomically and replies to it."""
+        """Charges a swearing message (or the increase from an edit) atomically and replies to it. One whose author or server was banned while its swears were looked for is left alone, since their data is being deleted by then."""
         swears, amount = fine_for(tiers, prices(state.settings))
-        if not amount:
+        if not amount or blacklist.blocked_by(self.bot, (message,)):
             return
         key = (message.guild.id, message.author.id)
         # Prior-fine dedup and delta calculation run under the server's database lock, so concurrent edits can't double-charge.

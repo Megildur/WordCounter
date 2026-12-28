@@ -22,6 +22,7 @@ from wc_owner_data_check import (  # noqa: E402
     BOB,
     BOT,
     CAROL,
+    CHANNEL,
     FAILS,
     G,
     G2,
@@ -37,9 +38,11 @@ from wc_owner_data_check import (  # noqa: E402
 from wc_sqlite_db import Block, SqliteSession, make_db  # noqa: E402
 import Server_log  # noqa: E402
 from main import MyBot  # noqa: E402
-from cogs import stats_panel as P, swear_jar as J  # noqa: E402
+from cogs import counter as C, stats_panel as P, swear_jar as J, voice as V  # noqa: E402
 from cogs.analytics import Analytics  # noqa: E402
 from cogs.utils import blacklist, config, mysql  # noqa: E402
+from cogs.utils.counting import MessageStats  # noqa: E402
+from cogs.utils.rules import ServerRules  # noqa: E402
 
 BAN_WRITES = ("INSERT INTO blacklist", "DELETE FROM blacklist")
 
@@ -276,6 +279,83 @@ async def two_at_once():
         go_on.set()
         await asyncio.wait_for(asyncio.gather(reading, lifting), 5)
     check(not banned(conn, ALICE) and ALICE not in bot.blacklisted, "a ban read while it is lifted stays lifted")
+
+
+async def what_was_under_way():
+    """Work that had already begun when its author or server was banned saves nothing about them, although it was let through when it started."""
+    guild = server_of(G)
+    for banning in (None, ALICE, G):
+        who = {None: "nobody", ALICE: "its author", G: "its server"}[banning]
+        want = banning is None
+        bot = SimpleNamespace(blacklisted=set(), user=None, tree=MagicMock(), get_guild=lambda _: guild)
+
+        async def ban_now(*_):
+            if banning is not None:
+                bot.blacklisted.add(banning)
+            return True
+
+        bot.db = SimpleNamespace(
+            get_guild_tracking_config=AsyncMock(return_value=({CHANNEL}, set())),
+            get_rules=AsyncMock(return_value=ServerRules()),
+            queue_activity=AsyncMock(),
+            jar_record_fine=AsyncMock(return_value=(None, None, 0, False)),
+        )
+        message = message_in(guild, ALICE)
+        message.configure_mock(id=1, content="one", attachments=[], stickers=[], created_at=discord.utils.utcnow())
+        message.is_system.return_value = False
+        edited = MagicMock(spec=discord.Message, content="one two", attachments=[], stickers=[])
+
+        counter = C.Counter(bot)
+        counter.alerts = MagicMock()
+        counter._was_counted = ban_now
+        counts = {"one": MessageStats(1, 0, 0, {"k": 1}), "one two": MessageStats(2, 0, 0, {"k": 2})}
+        counter._stats = lambda _rules, _place, of: counts[of.content]
+
+        async def read(_):
+            await ban_now()
+            return ServerRules()
+
+        for what, event, reads in (
+            ("sent", lambda: counter.on_message(message), read),
+            ("edited", lambda: counter.on_message_edit(message, edited), bot.db.get_rules),
+            ("deleted", lambda: counter.on_message_delete(message), bot.db.get_rules),
+        ):
+            bot.blacklisted.clear()
+            bot.db.queue_activity.reset_mock()
+            with patch.object(bot.db, "get_rules", reads), patch.object(C, "place_of", MagicMock()):
+                await event()
+            saved = bot.db.queue_activity.await_count
+            check(saved == want, f"a message being {what} while {who} is banned is counted {saved} times")
+        check(counter.alerts.heard.called == want, f"and its keyword alerts start only for nobody banned ({who})")
+
+        bot.blacklisted.clear()
+
+        async def find(*_):
+            await ban_now()
+            return [1]
+
+        jar = J.SwearJar.__new__(J.SwearJar)
+        jar.bot = bot
+        state = SimpleNamespace(settings={"delete_mode": False}, matcher=object(), live_since=0)
+        jar.state = AsyncMock(return_value=state)
+        jar._checks, jar._is_forgotten = lambda *_: (True, CHANNEL), lambda *_: True
+        message.author.bot = False
+        with patch.multiple(J, _find_swears=find, prices=lambda _: {}, fine_for=lambda *_: (1, 10)):
+            await jar.on_message(message)
+        fined = bot.db.jar_record_fine.await_count
+        check(fined == want, f"a swear being looked for while {who} is banned is fined {fined} times")
+
+    bot.blacklisted.clear()
+    voice = V.VoiceTime.__new__(V.VoiceTime)
+    voice.bot, voice.ledger, voice._offsets = bot, V.Ledger(), {}
+
+    async def rooms(_):
+        bot.blacklisted.add(G)
+        return {CHANNEL: {BOB}}
+
+    voice._rooms = rooms
+    await voice.settle(guild)
+    check(not voice.ledger.open_in(G), "a server banned while its voice channels are read starts no voice time")
 
 
 async def bans_that_lock_out():
@@ -618,6 +698,7 @@ async def main() -> int:
         banning_again,
         a_deletion_that_breaks_off,
         two_at_once,
+        what_was_under_way,
     ):
         try:
             await case()

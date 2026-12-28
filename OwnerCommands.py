@@ -234,7 +234,7 @@ class DataConfirmView(ConfirmPanel):
         if not await self._took_press(interaction):
             return
         if self.ban:
-            # The ban goes in first, saved and in `bot.blacklisted`. From then on this ID's events are screened (`blacklist.screen`), so the live counter stops saving anything new for it. The delete never touches the blacklist table.
+            # The ban goes in first, saved and in `bot.blacklisted`. From then on this ID's events are screened (`blacklist.screen`), and a message, a fine or voice time already being worked on looks again before it saves, so nothing new is saved for it. The delete never touches the blacklist table.
             try:
                 await blacklist.add(self.bot, self.target.id, self.target.kind, self.reason, interaction.user.id)
             except Exception:

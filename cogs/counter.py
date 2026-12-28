@@ -29,7 +29,7 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.analyze_chat import LiveCoverage
-from cogs.utils import background, cards, resilience
+from cogs.utils import background, blacklist, cards, resilience
 from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
@@ -295,7 +295,10 @@ class Counter(commands.Cog):
         }
         return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
 
-    async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> None:
+    async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> bool:
+        """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then."""
+        if blacklist.blocked_by(self.bot, (message,)):
+            return False
         # The month (UTC) and the day and hour (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
         created = message.created_at
         await self.bot.db.queue_activity(
@@ -308,6 +311,7 @@ class Counter(commands.Cog):
             hour=hour_number(created, rules.settings.utc_offset),
             **changes,
         )
+        return True
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -318,7 +322,7 @@ class Counter(commands.Cog):
         stats = self._stats(rules, place, message)
         if stats == NOTHING:
             return
-        await self._apply(
+        counted = await self._apply(
             message,
             rules,
             place.channel_id,
@@ -328,7 +332,7 @@ class Counter(commands.Cog):
             emojis=stats.emojis,
             keywords=stats.keywords,
         )
-        if stats.keywords:
+        if counted and stats.keywords:
             self.alerts.heard(message, rules, stats.keywords)
 
     # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow deletes.
