@@ -1,6 +1,6 @@
 """Error handling for slash commands, context menus, buttons, selects and modals.
 
-`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference, and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is removed first, as long as Discord and the network allow checking it. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
+`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference (one that belongs to an outage is counted by `OutageLogFilter` instead), and the person gets an `ErrorDisplayView` (not for an expired interaction). It is private, also after a public defer, where the "thinking" message is removed first, as long as Discord and the network allow checking it. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from cogs.utils.components import (
     make_button,
 )
 from cogs.utils.config import ALLOWED_GUILD_IDS, SUPPORT_EMAIL, SUPPORT_URL
-from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.resilience import DISCORD_REST_ERRORS, is_transient_error
 
 log = logging.getLogger("Errors")
 
@@ -120,7 +120,7 @@ async def can_see_details(interaction: discord.Interaction) -> bool:
 def format_error_details(error: BaseException, detailed: bool = False) -> tuple[str, str, str]:
     """Returns (title, description, full traceback) for an error.
 
-    discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks and Discord API errors get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and message, which can name file paths or the database host.
+    discord.py wraps an exception raised in a command in a CommandInvokeError, so the traceback and the Discord API checks use `.original`. Missing permissions, cooldowns, failed checks, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and message, which can name file paths or the database host.
     """
     original = getattr(error, "original", error)
     full_traceback = "".join(traceback.format_exception(type(original), original, original.__traceback__)).strip()
@@ -154,6 +154,12 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
         else:
             description = f"Discord returned an error ({original.status}). Try again in a moment."
         return "Discord API error", description, full_traceback
+    if is_transient_error(original):
+        return (
+            "Temporarily unavailable",
+            "WordCounter can't reach something it needs right now. Try again in a moment.",
+            full_traceback,
+        )
 
     if not detailed:
         return (
@@ -179,6 +185,7 @@ async def handle_interaction_error(
     interaction: discord.Interaction, error: BaseException, context_name: str = "Command"
 ) -> None:
     """Logs an interaction error with the command, user, server and channel, then shows the user an `ErrorDisplayView`. Slash commands, context menus, components and modals all end up here."""
+    original = getattr(error, "original", error)
     detailed = await can_see_details(interaction)
     title, description, full_traceback = format_error_details(error, detailed)
     # Written in the log and shown to the person, so the developer can find the entry for a report.
@@ -219,8 +226,9 @@ async def handle_interaction_error(
             description,
         )
     else:
+        # With the error itself in `exc_info` and not pasted in as text, OutageLogFilter sees it, and counts one that belongs to an outage instead of logging a traceback for every command.
         log.error(
-            "Error [%s] in %s '%s' by %s (%s) in %s, %s:\n%s",
+            "Error [%s] in %s '%s' by %s (%s) in %s, %s",
             reference,
             context_name,
             command_name,
@@ -228,10 +236,9 @@ async def handle_interaction_error(
             interaction.user.id,
             guild_info,
             channel_info,
-            full_traceback,
+            exc_info=(type(original), original, original.__traceback__),
         )
 
-    original = getattr(error, "original", error)
     # Error 10062 is "Unknown interaction", usually because the 3 second window to answer had passed, so there is nothing to reply to. It is logged above and skipped.
     if isinstance(original, discord.NotFound) and original.code == 10062:
         return
@@ -287,9 +294,9 @@ class ErrorHandler(commands.Cog):
             return
         original = getattr(error, "original", error)
         log.error(
-            "Error in prefix command '%s':\n%s",
+            "Error in prefix command '%s'",
             ctx.command,
-            "".join(traceback.format_exception(type(original), original, original.__traceback__)).strip(),
+            exc_info=(type(original), original, original.__traceback__),
         )
 
 

@@ -1,10 +1,12 @@
-r"""Checks Errors.py against Botzilla's: the exception text and traceback go to an active administrator of an owner server or to the bot's owner (a slow or failing owner lookup is a no), the "Show traceback" button asks the same and is greyed out when its time is up, and the tree's error handler leaves a command with its own error handler alone.
+r"""Checks Errors.py against Botzilla's: the exception text and traceback go to an active administrator of an owner server or to the bot's owner (a slow or failing owner lookup is a no), the "Show traceback" button asks the same and is greyed out when its time is up, an error that belongs to an outage is counted instead of logged, and the tree's error handler leaves a command with its own error handler alone.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_errors_parity_check.py
 """
 
 import asyncio
+import contextlib
+import logging
 import os
 import sys
 import types
@@ -13,7 +15,12 @@ from unittest import mock
 sys.path.insert(0, os.getcwd())
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
+import discord  # noqa: E402
+from asyncmy import errors as mysql_errors  # noqa: E402
+from discord.ext import commands  # noqa: E402
+
 import Errors  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
 
 FAILS = []
 OWNER_GUILD = 555555555555555555
@@ -120,6 +127,110 @@ async def timing_out():
         )
 
 
+def reported(*, answered=False, owner=True, original=None, delete=None, send=None):
+    """A slash command that failed, as `handle_interaction_error` gets it, with what it was sent in `shown`. `original` is the answer Discord gives back for it, or the error asking raises; `delete` and `send` are errors those raise."""
+    shown = []
+    used = press(owner=owner)
+
+    async def show(*, view, ephemeral, wait=False):
+        if send is not None:
+            raise send
+        shown.append(view)
+        return types.SimpleNamespace(edit=mock.AsyncMock()) if wait else None
+
+    async def original_response():
+        if isinstance(original, Exception):
+            raise original
+        return original or answer(loading=False, private=True)
+
+    used.guild = used.channel = used.command = None
+    used.channel_id, used.data, used.type = 5, {"name": "x"}, discord.InteractionType.application_command
+    used.response = types.SimpleNamespace(is_done=lambda: answered, send_message=show)
+    used.followup = types.SimpleNamespace(send=show)
+    used.original_response = original_response
+    used.delete_original_response = mock.AsyncMock(side_effect=delete)
+    used.shown = shown
+    return used
+
+
+def answer(*, loading, private):
+    return types.SimpleNamespace(flags=types.SimpleNamespace(loading=loading, ephemeral=private))
+
+
+def texts(view):
+    return "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+
+def buttons(view):
+    return [item.label for item in view.walk_children() if isinstance(item, discord.ui.Button)]
+
+
+@contextlib.contextmanager
+def logged():
+    """The lines the bot's log gets from Errors.py, traceback included, with the outage filter on as in main.py and no outage known yet."""
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append((record.levelno, handler.format(record)))
+    handler.addFilter(resilience.OutageLogFilter())
+    level, Errors.log.propagate = Errors.log.level, False
+    Errors.log.setLevel(logging.INFO)
+    Errors.log.addHandler(handler)
+    try:
+        with mock.patch.dict(resilience._trackers, clear=True):
+            yield lines
+    finally:
+        Errors.log.removeHandler(handler)
+        Errors.log.setLevel(level)
+        Errors.log.propagate = True
+
+
+def raised(error):
+    """The error with a traceback, as one that was raised has."""
+    try:
+        raise error
+    except Exception as caught:
+        return caught
+
+
+def wrapped(error):
+    """The error as discord.py hands on what a command raised."""
+    command = types.SimpleNamespace(name="x")
+    return discord.app_commands.CommandInvokeError(command, raised(error))
+
+
+async def outages():
+    """A database that can't be reached is counted as an outage, not logged as a bug for each command, and the person is told to try again."""
+    lost = mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query")
+    with logged() as lines:
+        used = reported(owner=False)
+        await Errors.handle_interaction_error(used, wrapped(lost))
+        down = resilience.tracker("database").offline
+        await Errors.ErrorHandler(None).on_command_error(
+            types.SimpleNamespace(command="wcquicksync"), commands.CommandInvokeError(raised(lost))
+        )
+        check(
+            not lines and down and resilience.tracker("database").failures == 2,
+            f"a lost database in a command and in a prefix command is counted, not logged ({lines}, {down})",
+        )
+        said = texts(used.shown[0])
+        check(
+            "### Temporarily unavailable" in said
+            and "Try again in a moment" in said
+            and "developer can look" not in said,
+            f"and the person hears that it is temporary ({said!r})",
+        )
+    with logged() as lines:
+        await Errors.handle_interaction_error(reported(), wrapped(KeyError("a bug")))
+        await Errors.ErrorHandler(None).on_command_error(
+            types.SimpleNamespace(command="wcquicksync"), commands.CommandInvokeError(raised(KeyError("a bug")))
+        )
+        check(
+            [level for level, _ in lines] == [logging.ERROR] * 2
+            and all(line.count("Traceback (most recent call last)") == 1 and "KeyError" in line for _, line in lines),
+            f"a bug is still logged, with its traceback once ({[line[:60] for _, line in lines]})",
+        )
+
+
 async def local_handlers():
     handled = []
 
@@ -147,6 +258,7 @@ async def local_handlers():
 async def main():
     await details()
     await timing_out()
+    await outages()
     await local_handlers()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     return 1 if FAILS else 0
