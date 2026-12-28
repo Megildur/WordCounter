@@ -9,6 +9,7 @@ Run from the WordCounter repo root:
 import ast
 import asyncio
 import gc
+import io
 import os
 import re
 import sys
@@ -566,6 +567,24 @@ async def late_and_double_answers(state):
     check(await outcome(components.can_attach(Answer(send=gone), "Stats")) is False, "a late files check only says no")
     press = Answer(answered=True, follow_up=TimeoutError())
     check(await outcome(components.explain_private(press, "why")) is None, "a reason that can't be sent is let go")
+
+    # Sending a file reads it to its end, also when Discord turns the press down after that.
+    sent = []
+
+    async def through_the_press(*, view, attachments):
+        sent.append(attachments[0].fp.read())
+        raise gone
+
+    async def through_the_message(*, view, attachments):
+        sent.append(attachments[0].fp.read())
+
+    press = SimpleNamespace(edit_original_response=through_the_press, extras={})
+    message = SimpleNamespace(edit=through_the_message)
+    for picture in (b"first", b"second"):
+        file = discord.File(io.BytesIO(picture), filename="podium.png")
+        await components.edit_shown(press, view, message, attachments=[file])
+    check(sent[:2] == [b"first", b"first"], f"a press too late to answer still shows the whole picture ({sent[:2]})")
+    check(sent[2:] == [b"second"], "and the next edit goes straight through the message")
 
 
 async def public_or_private(state):

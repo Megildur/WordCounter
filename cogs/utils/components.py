@@ -607,6 +607,10 @@ async def edit_shown(
                 raise
             if extras is not None:
                 extras["answered_too_late"] = True
+            # The first try read each new file to its end.
+            for file in kwargs.get("attachments", ()):
+                if isinstance(file, discord.File):
+                    file.reset()
     await message.edit(view=view, **kwargs)
 
 
