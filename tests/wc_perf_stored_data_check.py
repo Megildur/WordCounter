@@ -9,6 +9,7 @@ import types
 sys.path.insert(0, os.getcwd())
 from cogs.utils import database as D
 from cogs.utils.sql_batch import Outcome
+from cogs.utils.stored_data import BLACKLIST_READ
 
 FAILS = []
 
@@ -45,6 +46,9 @@ class FakeSession:
         self.batches.append(batch)
         outcomes = []
         for sql, params in batch:
+            if sql == BLACKLIST_READ:
+                outcomes.append(Outcome(0, [], 0))
+                continue
             tbl = sql.split("FROM `", 1)[1].split("`", 1)[0]
             rows = [r for r in self.tables[tbl]["rows"] if params[0] in r]
             if sql.startswith("SELECT COUNT(*)"):
@@ -108,8 +112,8 @@ async def main() -> int:
         f"find_by_id(rows=True) uses 2 run_many batches across 25 tables ({len(session.batches)})",
     )
     check(
-        len(session.batches[0]) == 25 and len(session.batches[1]) == 2,
-        f"second batch fetches SELECT * only for the 2 matching tables ({len(session.batches[1])})",
+        len(session.batches[0]) == 25 and len(session.batches[1]) == 3 and session.batches[1][-1][0] == BLACKLIST_READ,
+        f"second batch reads only the 2 matching tables and the ban on the ID ({len(session.batches[1])})",
     )
     check(
         found.rows == 2 and [t.name for t in found.tables if t.name.startswith("t_")] == ["t_02", "t_17"],
@@ -120,13 +124,15 @@ async def main() -> int:
         "find_by_id(rows=True) preserves column order and row tuples",
     )
 
-    # Empty ID export skips the second batch completely.
+    # With no table hit, the second batch only looks for a ban on the ID.
     session2 = FakeSession(make_tables())
     db.db_session = FakeLock(db, session2)
     empty_found = await db.find_by_id(12345, "user", rows=True)
     check(
-        empty_found.empty and len(session2.batches) == 1,
-        f"find_by_id(rows=True) with 0 hits uses only 1 run_many batch ({len(session2.batches)})",
+        empty_found.empty
+        and len(session2.batches) == 2
+        and [sql for sql, _ in session2.batches[1]] == [BLACKLIST_READ],
+        f"find_by_id(rows=True) with 0 hits reads no table's rows, only the ban ({len(session2.batches)})",
     )
 
     # delete_by_id counts in 1 batch and deletes only matching tables in 1 batch.

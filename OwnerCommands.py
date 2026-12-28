@@ -91,7 +91,7 @@ class Target:
 
 
 KEPT_WHY = "a server's choice not to count them, kept so they aren't counted again"
-KEPT_SECTION = 'the Privacy Policy\'s "What we keep after a deletion request" (`KEPT_POLICY`)'
+KEPT_SECTION = f"{stored_data.KEPT_IN_POLICY} (`KEPT_POLICY`)"
 
 
 def found_lines(found: stored_data.Found) -> str:
@@ -122,9 +122,13 @@ def deleted_text(deleted: stored_data.Deleted) -> str:
     if left := sum(deleted.changing.values()):
         text += f"\n**Not finished:** {plural(left, 'row')} kept changing and still {'lists' if left == 1 else 'list'} the ID. Run `/owner delete_data` again to clear {'it' if left == 1 else 'them'}."
     if deleted.unstopped:
-        names = ", ".join(f"`{name}`" for name in deleted.unstopped)
-        text += f"\n**Not finished:** {names} couldn't drop what was held in memory for them, so some of it may be saved again. Restart WordCounter, then run `/owner delete_data` once more: it says if anything came back."
+        text += f"\n{unstopped_text(deleted.unstopped)}"
     return text
+
+
+def unstopped_text(cogs: list[str]) -> str:
+    names = ", ".join(f"`{name}`" for name in cogs)
+    return f"**Not finished:** {names} couldn't drop what was held in memory for them, so some of it may be saved again. Restart WordCounter, then run `/owner delete_data` once more: it says if anything came back."
 
 
 def kept_view(target: Target, kept: dict[str, int], banned: stored_data.BlacklistEntry | None) -> discord.ui.LayoutView:
@@ -523,18 +527,17 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             await interaction.followup.send(view=error_view(problem, title="Can't use that ID"), ephemeral=True)
             return
         found = await self.bot.db.find_by_id(target.id, target.kind)
-        if found.empty:
-            view = create_v2_view(
-                "Nothing stored", f"WordCounter has nothing stored about {target.label}.", color=NEUTRAL_COLOR
-            )
-            await interaction.followup.send(view=view, ephemeral=True)
-            return
         if not found.left_to_delete:
-            view = create_v2_view(
-                "Nothing left to delete",
-                f"WordCounter only keeps {stored_data.kept_text(found.kept())} for {target.label}: {KEPT_WHY}, under {KEPT_SECTION}. A deletion leaves them, and `/owner kept_data` posts what stays and why.",
-                color=NEUTRAL_COLOR,
-            )
+            if found.empty:
+                title = "Nothing to delete"
+                text = f"WordCounter has nothing stored about {target.label} that a deletion removes."
+            else:
+                title = "Nothing left to delete"
+                text = f"WordCounter only keeps {stored_data.kept_text(found.kept())} for {target.label}: {KEPT_WHY}, under {KEPT_SECTION}. A deletion leaves them, and `/owner kept_data` posts what stays and why."
+            # Memory can hold what no table has yet (a saved copy, a count on its way), so it is cleared without asking: there is nothing left to lose.
+            unstopped = await stored_data.forget_in_memory(self.bot, target.id, target.kind)
+            text += "\n" + (unstopped_text(unstopped) if unstopped else "Anything held in memory for them was dropped.")
+            view = create_v2_view(title, text, color=WARNING_COLOR if unstopped else NEUTRAL_COLOR)
             await interaction.followup.send(view=view, ephemeral=True)
             return
         view = DataConfirmView(self.bot, interaction.user.id, target, found)

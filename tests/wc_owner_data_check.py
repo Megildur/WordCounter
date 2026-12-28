@@ -170,7 +170,7 @@ async def only_the_right_kind():
         bot = make_bot(db, users={wrong} if kind == "User" else ())
         asked, pressed = await delete(bot, kind, wrong)
         check(
-            pressed is None and "Nothing stored" in asked.text and snapshot(conn) == before,
+            pressed is None and "Nothing to delete" in asked.text and snapshot(conn) == before,
             f"{name} finds nothing and deletes nothing ({asked.text.splitlines()[:1]})",
         )
     db, conn = make_db()
@@ -387,6 +387,68 @@ async def every_cog_forgets():
     )
 
 
+async def export(bot, kind, target_id, **options):
+    """/owner export_data. Returns the command's press and the text of the file it sent, or "" when it sent none."""
+    asked = Press()
+    await O.OwnerCog.export_data.callback(O.OwnerCog(bot), asked, kind, str(target_id), **options)
+    return asked, asked.files[0].fp.read().decode() if asked.files else ""
+
+
+async def the_ban_is_theirs_too():
+    """An export has the ban on the person or server it is about, without the name of whoever added it, and a deletion never finds it."""
+    db, conn = make_db()
+    fill(conn)
+    conn.execute("INSERT INTO blacklist VALUES (?, 'user', 'spam in every server', ?, 1700000000)", (ALICE, ADMIN))
+    conn.execute("INSERT INTO blacklist VALUES (?, 'server', 'a raid', ?, 1700000000)", (G2, ALICE))
+    conn.commit()
+    bot = make_bot(db, users={ALICE, BOB})
+    _, text = await export(bot, "User", ALICE)
+    check("spam in every server" in text and "== server: 2 rows ==" in text, "a banned user's export has their ban")
+    check(str(ADMIN) not in text and "hidden" in text, "with whoever added it hidden")
+    check("a raid" not in text, "and not a ban they added to someone else")
+    check("stays until" in text, "it says that a deletion keeps the ban")
+    _, text = await export(bot, "User", BOB)
+    check("== server: 2 rows ==" in text and "blacklist" not in text, "someone who isn't banned has no such part")
+    _, pressed = await delete(bot, "User", ALICE)
+    check(pressed is not None and "blacklist" not in pressed.text, "a deletion doesn't count the ban")
+    asked, text = await export(bot, "User", ALICE)
+    check(
+        "spam in every server" in text and "1 row in 1 table" in asked.text,
+        f"and with the rest deleted, the ban is still exported ({asked.text})",
+    )
+    asked, _ = await delete(bot, "User", ALICE)
+    check("a deletion removes" in asked.text, f"which isn't called nothing stored ({asked.text})")
+    asked, text = await export(bot, "Server", G2)
+    check("a raid" in text and str(ALICE) not in text.split("== blacklist")[-1], "a banned server's export has its ban")
+
+
+async def memory_goes_without_rows():
+    """With no row left to delete, what is only in memory is dropped at once, and a cog that can't is named."""
+    db, conn = make_db()
+    told = []
+
+    async def forget_target(target_id):
+        told.append(target_id)
+
+    cogs = {"Holds": SimpleNamespace(forget_target=forget_target)}
+    bot = make_bot(db, users={ALICE}, cogs=cogs)
+    asked, pressed = await delete(bot, "User", ALICE)
+    check(pressed is None and told == [ALICE], f"nothing stored still clears memory ({told})")
+    check("held in memory" in asked.text, f"and says so ({asked.text})")
+    conn.execute("INSERT INTO count_ignored_users (guild_id, user_id) VALUES (?, ?)", (G, ALICE))
+    conn.commit()
+    told.clear()
+    asked, pressed = await delete(bot, "User", ALICE)
+    check(pressed is None and told == [ALICE], f"so does only having what is kept ({told}, {asked.text})")
+
+    async def broken(target_id):
+        raise RuntimeError("no")
+
+    cogs["Holds"] = SimpleNamespace(forget_target=broken)
+    asked, _ = await delete(bot, "User", ALICE)
+    check("Not finished" in asked.text and "`Holds`" in asked.text, f"one that fails is named ({asked.text})")
+
+
 async def main() -> int:
     for case in (
         only_the_right_kind,
@@ -396,6 +458,8 @@ async def main() -> int:
         rows_that_come_and_go,
         lists_that_change_meanwhile,
         every_cog_forgets,
+        the_ban_is_theirs_too,
+        memory_goes_without_rows,
     ):
         try:
             await case()

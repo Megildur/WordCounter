@@ -1,6 +1,6 @@
 """Finds, exports and deletes everything WordCounter stores about a Discord user or server, and holds the blacklist queries.
 
-/owner delete_data, export_data, kept_data and blacklist use it, and /kept_data reads what a deletion keeps. It reads information_schema and searches every table with the column that holds that kind of ID (ID_COLUMNS: a user's is always `user_id`, a server's always `guild_id`), so a new table that uses those names is covered without changes here, and an ID of another kind (a channel's, a role's, or a user's given as a server's) never finds or deletes anything. `find_by_id` counts what it finds and reads the rows only for the export. The one other place a user's id is stored is the JSON lists named in ID_LISTS (the members a saved `/analyze_chat` run has counted), which are searched as well. Text that people typed isn't searched. The id search and the deletion skip the blacklist table, a user's deletion keeps the servers' choices not to count them (KEPT_ROWS), and KEPT_POLICY is the text that says why.
+/owner delete_data, export_data, kept_data and blacklist use it, and /kept_data reads what a deletion keeps. It reads information_schema and searches every table with the column that holds that kind of ID (ID_COLUMNS: a user's is always `user_id`, a server's always `guild_id`), so a new table that uses those names is covered without changes here, and an ID of another kind (a channel's, a role's, or a user's given as a server's) never finds or deletes anything. `find_by_id` counts what it finds and reads the rows only for the export. The one other place a user's id is stored is the JSON lists named in ID_LISTS (the members a saved `/analyze_chat` run has counted), which are searched as well. Text that people typed isn't searched. The id search and the deletion skip the blacklist table (only the export shows the ban on the ID itself), a user's deletion keeps the servers' choices not to count them (KEPT_ROWS), and KEPT_POLICY is the text that says why.
 """
 
 from __future__ import annotations
@@ -27,6 +27,10 @@ BLACKLIST_SCHEMA = (
         added_by BIGINT NOT NULL, added_at DOUBLE NOT NULL)"""
     + TABLE_OPTIONS,
 )
+BLACKLIST_COLUMNS = ("target_id", "kind", "reason", "added_by", "added_at")
+BLACKLIST_READ = f"SELECT {', '.join(BLACKLIST_COLUMNS)} FROM blacklist WHERE target_id = ?"
+# What an export shows in place of another person's ID.
+HIDDEN = "(hidden: another person's)"
 META_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS db_meta (
         name VARCHAR(64) PRIMARY KEY, value TEXT)"""
@@ -48,6 +52,8 @@ KEPT_POLICY = (
     "A server's choice not to count you: if a server's managers put you on its \"don't count this member\" list, or on the list of members a keyword leaves out, we keep that entry: your user ID, the server's ID and, for a keyword, the keyword. None of your counts stay with it. We keep it so that deleting your data doesn't start counting you again in a server that chose not to count you, which would mean collecting new data about you there. It stays until the server's managers take you off the list (in /settings or on the website), or until the server's data is deleted. A keyword that counts only the members picked isn't a choice not to count you: your place on its list is deleted with the rest of your data. You can check privately which of these entries name you with /kept_data in Discord, which names the keywords only for the server you use it in and only counts the entries in other servers.",
     "Under the GDPR (and the UK GDPR, which uses the same article numbers), we keep both because of our legitimate interest (Article 6(1)(f)): for a ban, in keeping WordCounter and the servers that use it safe (Recital 49 recognises keeping a service secure against unlawful or malicious actions as a legitimate interest); for a server's choice not to count you, in respecting that choice and in not collecting data about you again after you asked us to delete it. The right to erasure doesn't reach them: they are still needed for the purpose they were kept for (Article 17(1)(a)), and keeping a ban, or a choice not to count someone, in force is an overriding legitimate ground for keeping it (Articles 17(1)(c) and 21(1)). You can still ask for a copy of them (Article 15) and complain to your data protection authority (Article 77).",
 )
+
+KEPT_IN_POLICY = 'the Privacy Policy\'s "What we keep after a deletion request"'
 
 
 @dataclass(frozen=True)
@@ -277,9 +283,13 @@ def report(found: Found, heading: str) -> str:
     for table in found.tables:
         lines.append(f"== {table.name}: {_plural(table.count, 'row')} ==")
         lines.append(f"Found in: {', '.join(table.matched)}.")
-        if table.kept:
+        if table.name == BLACKLIST_TABLE:
             lines.append(
-                f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again (the Privacy Policy's \"What we keep after a deletion request\")."
+                f"This is a ban from using WordCounter, so a deletion request keeps it, and it stays until we lift it ({KEPT_IN_POLICY}). Where added_by is about another person, who stays private, it is hidden."
+            )
+        elif table.kept:
+            lines.append(
+                f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again ({KEPT_IN_POLICY})."
             )
         if table.listed:
             lines.append(
@@ -371,7 +381,7 @@ class StoredDataQueries:
         return [tuple(row) for row in await cursor.fetchall() if _holding(row[-1], entry, user_id)]
 
     async def find_by_id(self, target_id: int, kind: Kind, *, rows: bool = False) -> Found:
-        """Returns every table that holds a user's or a server's id in the column for its kind (ID_COLUMNS) or, for a user, in a list of ID_LISTS, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory."""
+        """Returns every table that holds a user's or a server's id in the column for its kind (ID_COLUMNS) or, for a user, in a list of ID_LISTS, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory. A ban on the id is about them as well, so it is among the rows, with whoever added it hidden, but it is never counted without them, because a deletion doesn't touch it."""
         column = id_column(target_id, kind)
         await self.ensure_connected()
         tables: list[Table] = []
@@ -386,10 +396,18 @@ class StoredDataQueries:
                 total, removed = _counted(outcome.rows)
                 if total:
                     tables.append(Table(name, total, [column], kept=total - removed))
-            if rows and tables:
-                row_outcomes = await self.db.run_many(
-                    [(f"SELECT * FROM `{table.name}` WHERE `{column}` = ?", (target_id,)) for table in tables]
+            banned: list[tuple[Any, ...]] = []
+            if rows:
+                *row_outcomes, ban = await self.db.run_many(
+                    [
+                        *((f"SELECT * FROM `{table.name}` WHERE `{column}` = ?", (target_id,)) for table in tables),
+                        (BLACKLIST_READ, (target_id,)),
+                    ]
                 )
+                banned = [
+                    tuple(HIDDEN if name == "added_by" else value for name, value in zip(BLACKLIST_COLUMNS, row))
+                    for row in ban.rows
+                ]
                 for table, outcome in zip(tables, row_outcomes):
                     table.columns = list(all_columns.get(table.name, ()))
                     table.rows = [tuple(row) for row in outcome.rows]
@@ -425,6 +443,10 @@ class StoredDataQueries:
                         for row in hits
                     ]
                 tables.append(table)
+            if banned:
+                tables.append(
+                    Table(BLACKLIST_TABLE, len(banned), ["target_id"], len(banned), [], list(BLACKLIST_COLUMNS), banned)
+                )
         return Found(target_id, tables, has_rows=rows)
 
     async def _take_out(self, entry: IdList, target_id: int) -> tuple[int, int]:
@@ -552,9 +574,7 @@ class StoredDataQueries:
     async def blacklist_entry(self, target_id: int) -> BlacklistEntry | None:
         await self.ensure_connected()
         async with self.db_session:
-            cursor = await self.db.execute(
-                "SELECT target_id, kind, reason, added_by, added_at FROM blacklist WHERE target_id = ?", (target_id,)
-            )
+            cursor = await self.db.execute(BLACKLIST_READ, (target_id,))
             row = await cursor.fetchone()
         return BlacklistEntry(*row) if row else None
 
