@@ -11,6 +11,7 @@ import os
 import re
 import sys
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -22,6 +23,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
+from cogs.utils import lookup  # noqa: E402
 from cogs.utils.components import (  # noqa: E402
     TEXT_BUDGET,
     AuthorOnlyView,
@@ -29,7 +31,9 @@ from cogs.utils.components import (  # noqa: E402
     code_span,
     create_v2_container,
     fit_container_text,
+    format_channel_or_category,
     make_button,
+    safe_name,
 )
 from cogs.utils.settings_pages import KEYWORD_PAGES  # noqa: E402
 from paginator import ButtonPaginator  # noqa: E402
@@ -277,6 +281,50 @@ async def clipped_text(state):
         check(not broken, f"{kind} are never cut in half {broken[:1]}")
 
 
+async def escaped_names(state):
+    shown_as_typed = {
+        "https://evil.test/claim?x=**bold**": "https\\://evil.test/claim?x=\\*\\*bold\\*\\*",
+        "[click](https://evil.test)": "[click]\\(https\\://evil.test)",
+        "<#123456789012345678>": "\\<#123456789012345678>",
+        "<t:1700000000:R>": "\\<t:1700000000:R>",
+        "\\<#123456789012345678>": "\\\\\\<#123456789012345678>",
+        "<:coin:123456789012345678>": "<:coin:123456789012345678>",
+        "  spaced  ": "spaced",
+        "Alice\r\n🥈 Bob\u2028Carol": "Alice 🥈 Bob Carol",
+        "right\u202eto left\u2066": "rightto left",
+        "👩\u200d💻 می\u200cخواهم": "👩\u200d💻 می\u200cخواهم",
+        "\u200b \u202e": "Unnamed",
+    }
+    for typed, expected in shown_as_typed.items():
+        shown = safe_name(typed)
+        check(shown == expected, f"the name {typed!r} shows as typed ({shown!r})")
+    check("@everyone" not in safe_name("@everyone"), "a name that looks like a ping pings nobody")
+
+    typed_words = {
+        "a\n### Fake": "`a ### Fake`",
+        "a\u202eb": "`ab`",
+        "a`b": "`aˋb`",
+        "": "(empty)",
+        "\u202e": "(empty)",
+    }
+    for typed, expected in typed_words.items():
+        shown = code_span(typed)
+        check(shown == expected, f"the word {typed!r} stays in its code span ({shown!r})")
+
+    category = MagicMock(spec=discord.CategoryChannel)
+    category.name = "**evil** [click](https://evil.test) @everyone"
+    category.permissions_for.return_value = discord.Permissions.all()
+    guild = make_guild()
+    guild.get_channel = {50: category}.get
+    shown = format_channel_or_category(guild, 50)
+    check(shown == f"**{safe_name(category.name)}** (category)", f"a category's name is escaped ({shown!r})")
+    category.channels = []
+    label = lookup.expand_channels(guild, 50)[1]
+    check(label == f"the {safe_name(category.name)} category", f"and where /count counted, too ({label!r})")
+    page = lookup.expand_channels(guild, 50, escape=str)[1]
+    check(page == f"the {category.name} category", "but not on the website, which escapes for itself")
+
+
 async def fitted_containers(state):
     footer = "-# The footer that says what to do next"
     container = discord.ui.Container()
@@ -318,6 +366,7 @@ async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
         clipped_text,
+        escaped_names,
         fitted_containers,
         fitted_pages,
         long_names,

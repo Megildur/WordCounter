@@ -690,7 +690,7 @@ async def count_get(request: web.Request) -> web.Response:
             }
         else:
             member_id = people[0]
-    channel_ids, place = lookup.expand_channels(guild, form["channel"])
+    channel_ids, place = lookup.expand_channels(guild, form["channel"], escape=str)
     if notice is None:
         try:
             start, end = lookup.parse_day(form["start"] or None), lookup.parse_day(form["end"] or None)

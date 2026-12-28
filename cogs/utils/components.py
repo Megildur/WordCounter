@@ -143,12 +143,22 @@ async def _fetch_name(client: discord.Client, user_id: int) -> None:
 _LINK_BREAK = ""
 
 
+# Characters that don't show but turn the direction of the text after them, or pad a name to look empty. The joiners that emojis and Persian are written with aren't among them.
+_HIDDEN_CHARACTERS = re.compile("[\u200b\u200e\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]")
+# The start of anything Discord reads between "<" and ">", apart from a custom emoji, which a server may use as the name of its swear jar tokens.
+_LIVE_BRACKET = re.compile(r"<(?!a?:\w{2,32}:\d{17,20}>)")
+
+
+def one_line(text: str) -> str:
+    """Typed text on one line, with single spaces and without hidden characters: a line break in it would start a line of its own (a heading, a made-up row of a list), and a right-to-left override would turn the rest of the line around."""
+    return " ".join(_HIDDEN_CHARACTERS.sub("", " ".join(text.split())).split())
+
+
 def safe_name(name: str) -> str:
-    """Escapes markdown and mentions, so a display name can't format the message around it, hold a link or look like a ping. The "](" every link needs is broken up before escape_markdown runs: its own link pattern runs from the first "[" to the last ")" on a line, escapes only the "[" and leaves everything in between (bold, a spoiler, a code fence) live."""
-    escaped = discord.utils.escape_markdown(name.replace("](", "]" + _LINK_BREAK + "(")).replace(
-        "]" + _LINK_BREAK + "(", "]\\("
-    )
-    return discord.utils.escape_mentions(escaped)
+    """Escapes markdown and mentions, so a display name shows as typed and can't format the message around it, hold a link or look like a ping, a channel or a time. A custom emoji still shows. The "](" every link needs is broken up before escape_markdown runs: its own link pattern runs from the first "[" to the last ")" on a line, escapes only the "[" and leaves everything in between (bold, a spoiler, a code fence) live."""
+    broken = (one_line(name) or "Unnamed").replace("](", "]" + _LINK_BREAK + "(")
+    escaped = discord.utils.escape_markdown(broken, ignore_links=False).replace("]" + _LINK_BREAK + "(", "]\\(")
+    return discord.utils.escape_mentions(_LIVE_BRACKET.sub(r"\\<", escaped.replace("://", "\\://")))
 
 
 async def member_names(client: discord.Client, guild: discord.Guild, user_ids: Iterable[int]) -> dict[int, str]:
@@ -229,8 +239,9 @@ def activity_line(words: int, messages: int, attachments: int, emojis: int, *, b
 
 
 def code_span(text: str) -> str:
-    """Puts text a member typed, such as a keyword, in an inline code span. A backtick can't be escaped inside one, so it would end the span early and leave the rest of the text live (a link, bold), so it is swapped for a look-alike."""
-    return "`" + text.replace("`", "ˋ") + "`"
+    """Puts text a member typed, such as a keyword, in an inline code span, on one line. A backtick can't be escaped inside one, so it would end the span early and leave the rest of the text live (a link, bold), so it is swapped for a look-alike. Text with nothing to show reads "(empty)", because two backticks with nothing between them show as backticks."""
+    shown = one_line(text).replace("`", "ˋ")
+    return f"`{shown}`" if shown else "(empty)"
 
 
 def keyword_summary(counts: Iterable[tuple[str, int]]) -> str:
@@ -724,5 +735,7 @@ def format_channel_or_category(guild: discord.Guild, target_id: int) -> str:
         return "**Entire server**"
     channel = guild.get_channel(target_id)
     if isinstance(channel, discord.CategoryChannel):
-        return f"**Hidden category** ({target_id})" if is_hidden(channel) else f"**{channel.name}** (category)"
+        return (
+            f"**Hidden category** ({target_id})" if is_hidden(channel) else f"**{safe_name(channel.name)}** (category)"
+        )
     return channel.mention if channel is not None else f"<#{target_id}>"

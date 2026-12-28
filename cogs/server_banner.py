@@ -23,6 +23,7 @@ from cogs.utils.components import (
     error_view,
     make_button,
     manager_check_error,
+    safe_name,
 )
 from cogs.utils.mysql import LostCommit
 from cogs.utils.resilience import NETWORK_ERRORS
@@ -315,7 +316,7 @@ class BannerPanel(AuthorOnlyView):
             "",
             f"**Shows:** {', '.join(shows) or 'only the title'} · **Time frame:** {BANNER_TIMEFRAMES[s.timeframe]}",
             f"**Text leaderboard:** {TEXT_METRICS[s.text_metric]} · **Updates:** every {refresh_label(s.refresh_minutes)} · **Colour:** {ACCENTS[s.accent][0]}",
-            f"**Title:** {discord.utils.escape_markdown(s.heading())}",
+            f"**Title:** {safe_name(s.heading())}",
         ]
         if s.show_voice:
             lines.append("-# Voice time shows once the server counts it (/settings > Voice Time).")
