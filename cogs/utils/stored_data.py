@@ -4,6 +4,7 @@
 """
 
 from __future__ import annotations
+import asyncio
 import datetime
 import io
 import json
@@ -11,6 +12,7 @@ import logging
 import re
 import time
 import zipfile
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from cogs.utils.analytics_store import member_hours_delete
@@ -40,7 +42,15 @@ INTEGER_TYPES = ("bigint", "int", "integer", "mediumint", "smallint", "tinyint")
 Kind = Literal["user", "server"]
 # The column that holds each kind of ID, in every table that names one. A table with another name for a person or a server isn't searched.
 ID_COLUMNS: dict[str, str] = {"user": "user_id", "server": "guild_id"}
+# Discord takes uploads up to 10 MB from bots. This leaves room to spare, and a bigger export is zipped.
 UPLOAD_LIMIT = 8 * 1024 * 1024
+# Where an export stops, because its rows are held in memory until it is sent. Past either of these it wouldn't fit UPLOAD_LIMIT even zipped.
+EXPORT_ROWS = 150_000
+EXPORT_CHARACTERS = 64_000_000
+# How many rows of different tables one round trip reads, so the text is measured before much more of it is read. A table with more is read alone.
+ROWS_A_READ = 20_000
+# How many tables one round trip of an export reads. Each statement's answer waits for the ones before it, and the connection gives up on a round trip that stays silent for DATABASE_READ_SECONDS.
+TABLES_A_TRIP = 25
 # How often a deletion takes an ID out of a list that keeps changing under it before it gives up and says so.
 TAKE_OUT_TRIES = 3
 # How many rows of a table a deletion removes at a time, letting other writes through in between.
@@ -93,6 +103,10 @@ KEPT_ROWS: dict[str, KeptRows] = {
         ),
     )
 }
+
+
+class TooBig(Exception):
+    """More is stored about this ID than an export can hold."""
 
 
 def id_column(target_id: int, kind: str) -> str:
@@ -282,42 +296,50 @@ def _show(value: Any) -> str:
     return str(value).replace("\n", "\n        ")
 
 
-def report(found: Found, heading: str) -> str:
-    """Renders what was found as plain text for the export file: the heading, a summary line, then each table's rows. `found` must come from `find_by_id(..., rows=True)`: a count-only result raises instead of exporting empty tables."""
+def report_lines(found: Found, heading: str) -> Iterator[str]:
+    """The export as plain text, each line made only when it is asked for: the heading, a summary line, then each table's rows. `found` must come from `find_by_id(..., rows=True)`: a count-only result raises instead of exporting empty tables."""
     if not found.has_rows:
-        raise ValueError("report() needs find_by_id(..., rows=True), which reads the rows")
+        raise ValueError("an export needs find_by_id(..., rows=True), which reads the rows")
+    return _lines(found, heading)
+
+
+def _lines(found: Found, heading: str) -> Iterator[str]:
     now = datetime.datetime.now(datetime.UTC)
-    lines = [heading, f"Exported {now:%Y-%m-%d %H:%M} UTC: {summary(found)}.", ""]
+    yield heading
+    yield f"Exported {now:%Y-%m-%d %H:%M} UTC: {summary(found)}."
+    yield ""
     for table in found.tables:
-        lines.append(f"== {table.name}: {_plural(table.count, 'row')} ==")
-        lines.append(f"Found in: {', '.join(table.matched)}.")
+        yield f"== {table.name}: {_plural(table.count, 'row')} =="
+        yield f"Found in: {', '.join(table.matched)}."
         if table.name == BLACKLIST_TABLE:
-            lines.append(
-                f"This is a ban from using WordCounter, so a deletion request keeps it, and it stays until we lift it ({KEPT_IN_POLICY}). Where added_by is about another person, who stays private, it is hidden."
-            )
+            yield f"This is a ban from using WordCounter, so a deletion request keeps it, and it stays until we lift it ({KEPT_IN_POLICY}). Where added_by is about another person, who stays private, it is hidden."
         elif table.kept:
-            lines.append(
-                f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again ({KEPT_IN_POLICY})."
-            )
+            yield f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again ({KEPT_IN_POLICY})."
         if table.listed:
-            lines.append(
-                "The row belongs to a server and only lists this ID among the members a saved analysis has counted: deleting takes the ID out of the list and keeps the row, and this export shows only those lists, with just this ID in each."
-            )
+            yield "The row belongs to a server and only lists this ID among the members a saved analysis has counted: deleting takes the ID out of the list and keeps the row, and this export shows only those lists, with just this ID in each."
         for number, row in enumerate(table.rows, 1):
-            lines.append(f"  Row {number}")
-            lines.extend(f"    {name}: {_show(value)}" for name, value in zip(table.columns, row))
-        lines.append("")
-    return "\n".join(lines)
+            yield f"  Row {number}"
+            yield from (f"    {name}: {_show(value)}" for name, value in zip(table.columns, row))
+        yield ""
 
 
-def pack(text: str, stem: str) -> tuple[str, bytes] | None:
-    """Returns (file name, bytes) for an export: a .txt if it fits UPLOAD_LIMIT, otherwise a .zip, or None if even the zip is too big."""
-    data = text.encode("utf-8")
-    if len(data) <= UPLOAD_LIMIT:
-        return f"{stem}.txt", data
+def pack(lines: Iterable[str], stem: str) -> tuple[str, bytes] | None:
+    """Returns (file name, bytes) for an export: a .txt if it fits UPLOAD_LIMIT, otherwise a .zip, or None if even the zip is too big. The lines go into the zip one at a time and stop at the limit, so the whole text is never in memory at once. Blocking for a big export: call it with asyncio.to_thread."""
+    lines = iter(lines)
+    plain = bytearray()
+    for line in lines:
+        plain += line.encode("utf-8") + b"\n"
+        if len(plain) > UPLOAD_LIMIT:
+            break
+    else:
+        return f"{stem}.txt", bytes(plain)
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(f"{stem}.txt", data)
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive, archive.open(f"{stem}.txt", "w") as file:
+        file.write(plain)
+        for line in lines:
+            file.write(line.encode("utf-8") + b"\n")
+            if buffer.tell() > UPLOAD_LIMIT:
+                return None
     packed = buffer.getvalue()
     return (f"{stem}.zip", packed) if len(packed) <= UPLOAD_LIMIT else None
 
@@ -345,6 +367,30 @@ def _holding(raw: Any, entry: IdList, target_id: int) -> list[str]:
         for name in entry.lists
         if isinstance(data.get(name), list) and any(str(item) == str(target_id) for item in data[name])
     ]
+
+
+def _reads(tables: Iterable[Table]) -> Iterator[list[Table]]:
+    """The tables split into round trips of at most TABLES_A_TRIP tables and ROWS_A_READ rows."""
+    group: list[Table] = []
+    held = 0
+    for table in tables:
+        if group and (len(group) == TABLES_A_TRIP or held + table.count > ROWS_A_READ):
+            yield group
+            group, held = [], 0
+        group.append(table)
+        held += table.count
+    if group:
+        yield group
+
+
+def _characters(tables: Iterable[Table]) -> int:
+    """About how long these tables' rows are as text."""
+    return sum(
+        len(name) + len(value if isinstance(value, (str, bytes)) else str(value))
+        for table in tables
+        for row in table.rows
+        for name, value in zip(table.columns, row)
+    )
 
 
 class StoredDataQueries:
@@ -389,7 +435,7 @@ class StoredDataQueries:
         return [tuple(row) for row in await cursor.fetchall() if _holding(row[-1], entry, user_id)]
 
     async def find_by_id(self, target_id: int, kind: Kind, *, rows: bool = False) -> Found:
-        """Returns every table that holds a user's or a server's id in the column for its kind (ID_COLUMNS) or, for a user, in a list of ID_LISTS, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory. A ban on the id is about them as well, so it is among the rows, with whoever added it hidden, but it is never counted without them, because a deletion doesn't touch it."""
+        """Returns every table that holds a user's or a server's id in the column for its kind (ID_COLUMNS) or, for a user, in a list of ID_LISTS, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory. A ban on the id is about them as well, so it is among the rows, with whoever added it hidden, but it is never counted without them, because a deletion doesn't touch it. With `rows=True` it raises TooBig when they are more than an export holds: by their number before any is read, and by their length after each round trip."""
         column = id_column(target_id, kind)
         await self.ensure_connected()
         tables: list[Table] = []
@@ -397,7 +443,7 @@ class StoredDataQueries:
         await self.flush_activity()
         async with self.db_session:
             id_columns, all_columns = await self._schema_columns()
-            # One round trip counts every table, and for a KEPT_ROWS table how many rows a deletion keeps; when `rows=True`, only tables with hits are fetched in a second batch.
+            # One round trip counts every table, and for a KEPT_ROWS table how many rows a deletion keeps; with `rows=True`, only the tables with hits are read after it.
             names = [name for name, columns in id_columns.items() if column in columns]
             outcomes = await self.db.run_many([_counting(name, kind, target_id) for name in names]) if names else []
             for name, outcome in zip(names, outcomes):
@@ -406,22 +452,35 @@ class StoredDataQueries:
                     tables.append(Table(name, total, [column], kept=total - removed))
             banned: list[tuple[Any, ...]] = []
             if rows:
-                *row_outcomes, ban = await self.db.run_many(
-                    [
-                        *((f"SELECT * FROM `{table.name}` WHERE `{column}` = ?", (target_id,)) for table in tables),
-                        (BLACKLIST_READ, (target_id,)),
-                    ]
-                )
-                banned = [
-                    tuple(HIDDEN if name == "added_by" else value for name, value in zip(BLACKLIST_COLUMNS, row))
-                    for row in ban.rows
-                ]
-                for table, outcome in zip(tables, row_outcomes):
-                    table.columns = list(all_columns.get(table.name, ()))
-                    table.rows = [tuple(row) for row in outcome.rows]
-                    # Rows can come and go between the two reads, and the file must say how many it holds.
-                    table.kept = min(table.kept, len(table.rows))
-                    table.count = len(table.rows)
+                if sum(table.count for table in tables) > EXPORT_ROWS:
+                    raise TooBig
+                characters = 0
+                # The ban is read with the first tables, or alone when no table has the id.
+                extra = [(BLACKLIST_READ, (target_id,))]
+                for group in list(_reads(tables)) or [[]]:
+                    outcomes = await self.db.run_many(
+                        [
+                            *((f"SELECT * FROM `{table.name}` WHERE `{column}` = ?", (target_id,)) for table in group),
+                            *extra,
+                        ]
+                    )
+                    for outcome in outcomes[len(group) :]:
+                        banned = [
+                            tuple(
+                                HIDDEN if name == "added_by" else value for name, value in zip(BLACKLIST_COLUMNS, row)
+                            )
+                            for row in outcome.rows
+                        ]
+                    extra = []
+                    for table, outcome in zip(group, outcomes):
+                        table.columns = list(all_columns.get(table.name, ()))
+                        table.rows = [tuple(row) for row in outcome.rows]
+                        # Rows can come and go between the two reads, and the file must say how many it holds.
+                        table.kept = min(table.kept, len(table.rows))
+                        table.count = len(table.rows)
+                    characters += await asyncio.to_thread(_characters, group)
+                    if characters > EXPORT_CHARACTERS:
+                        raise TooBig
                 tables = [table for table in tables if table.count]
             for entry in ID_LISTS if kind == "user" else ():
                 if entry.table not in id_columns:

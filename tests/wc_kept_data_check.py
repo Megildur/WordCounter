@@ -232,7 +232,7 @@ async def deletion():
         not again.left_to_delete and again.kept() == deleted.kept,
         "afterwards nothing is left to delete but the kept rows",
     )
-    report = S.report(await db.find_by_id(GONE, "user", rows=True), "Everything")
+    report = "\n".join(S.report_lines(await db.find_by_id(GONE, "user", rows=True), "Everything"))
     check("2 rows of these stay after a deletion request" in report, "the export marks the rows a deletion keeps")
     second = await db.delete_by_id(GONE, "user")
     check(not second.removed and second.kept == deleted.kept, "a second deletion removes nothing and keeps the same")

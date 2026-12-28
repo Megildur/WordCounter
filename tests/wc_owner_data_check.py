@@ -7,9 +7,11 @@ Each case calls the command as Discord does and presses the button it was answer
 import asyncio
 import contextlib
 import inspect
+import io
 import json
 import os
 import sys
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -422,6 +424,54 @@ async def the_ban_is_theirs_too():
     check("a raid" in text and str(ALICE) not in text.split("== blacklist")[-1], "a banned server's export has its ban")
 
 
+async def big_exports_stop_early():
+    """An export that can't fit in an upload is given up as soon as that shows, before the rest of it is read or written out."""
+    db, conn = make_db()
+    fill(conn)
+    conn.executemany(
+        "INSERT INTO daily_keywords (guild_id, user_id, channel_id, keyword, day, count) VALUES (?, ?, ?, ?, 20261208, 1)",
+        [(G, ALICE, CHANNEL, f"{n}" + "x" * 200) for n in range(20)],
+    )
+    conn.commit()
+    bot = make_bot(db, users={ALICE})
+
+    async def asked_with(**limits):
+        """Exports with these limits, and returns the reply's text, whether it carried a file and the tables whose rows were read."""
+        with contextlib.ExitStack() as stack:
+            for name, value in limits.items():
+                stack.enter_context(patch.object(S, name, value, create=True))
+            ran = stack.enter_context(watched(db))
+            asked, text = await export(bot, "User", ALICE)
+        return asked.text, bool(text), [sql.split("`")[1] for sql, _ in ran if sql.startswith("SELECT * FROM `")]
+
+    said, sent, read = await asked_with()
+    check(sent and len(read) == 3, f"an export within the limits is read and sent ({read})")
+    said, sent, read = await asked_with(EXPORT_ROWS=23)
+    check(not sent and "Too big to upload" in said, f"one with too many rows is refused ({said})")
+    check(read == [], f"before any of them is read ({read})")
+    check("has to be exported from the database by hand" in said, "with what is left to do")
+    said, sent, read = await asked_with(EXPORT_CHARACTERS=3000, ROWS_A_READ=5)
+    check(not sent and "Too big to upload" in said, "one with too much text is refused")
+    check("server" not in read and read, f"without reading the tables after the one that passed the limit ({read})")
+    said, sent, read = await asked_with(UPLOAD_LIMIT=300)
+    check(not sent and "Too big to upload" in said, "so is one that is too big even zipped")
+
+    taken = 0
+
+    def endless():
+        nonlocal taken
+        while True:
+            taken += 1
+            yield os.urandom(50).hex()
+
+    with patch.object(S, "UPLOAD_LIMIT", 200_000):
+        check(S.pack(endless(), "x") is None and taken < 100_000, f"and it stops at the limit ({taken} lines)")
+        name, data = S.pack(("a" * 1000 for _ in range(1000)), "x")
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        lines = archive.read("x.txt").decode().splitlines()
+    check(name == "x.zip" and lines == ["a" * 1000] * 1000, "a zipped one holds every line")
+
+
 async def memory_goes_without_rows():
     """With no row left to delete, what is only in memory is dropped at once, and a cog that can't is named."""
     db, conn = make_db()
@@ -566,6 +616,7 @@ async def main() -> int:
         lists_that_change_meanwhile,
         every_cog_forgets,
         the_ban_is_theirs_too,
+        big_exports_stop_early,
         memory_goes_without_rows,
         counting_goes_on_while_it_deletes,
         what_was_written_meanwhile_goes,

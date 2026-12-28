@@ -588,7 +588,16 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         if target is None:
             await private_followup(interaction, error_view(problem, title="Can't use that ID"), public_defer=public)
             return
-        found = await self.bot.db.find_by_id(target.id, target.kind, rows=True)
+        too_big = create_v2_view(
+            "Too big to upload",
+            f"More is stored about {target.label} than fits in a file Discord lets WordCounter upload, even zipped. It has to be exported from the database by hand.",
+            color=ERROR_COLOR,
+        )
+        try:
+            found = await self.bot.db.find_by_id(target.id, target.kind, rows=True)
+        except stored_data.TooBig:
+            await private_followup(interaction, too_big, public_defer=public)
+            return
         if found.empty:
             view = create_v2_view(
                 "Nothing stored", f"WordCounter has nothing stored about {target.label}.", color=NEUTRAL_COLOR
@@ -598,14 +607,9 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         heading = f"Everything WordCounter stores about {target.plain}"
         stem = f"wordcounter-{target.what}-{target.id}"
         # Writing and zipping a large report is CPU work, so it runs in a thread. `pack` returns None when even the zip is over Discord's upload limit.
-        packed = await asyncio.to_thread(lambda: stored_data.pack(stored_data.report(found, heading), stem))
+        packed = await asyncio.to_thread(stored_data.pack, stored_data.report_lines(found, heading), stem)
         if packed is None:
-            view = create_v2_view(
-                "Too big to upload",
-                "Even zipped, the export is larger than Discord lets WordCounter upload.",
-                color=ERROR_COLOR,
-            )
-            await interaction.followup.send(view=view, allowed_mentions=NO_PINGS, ephemeral=ephemeral)
+            await private_followup(interaction, too_big, public_defer=public)
             return
         filename, data = packed
         summary = stored_data.summary(found)
