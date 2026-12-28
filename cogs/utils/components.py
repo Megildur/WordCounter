@@ -805,6 +805,27 @@ def control_rows(items: Iterable[discord.ui.Item]) -> list[discord.ui.ActionRow]
     return rows
 
 
+def pagination_row(
+    page: int,
+    max_pages: int,
+    on_previous: Callback,
+    on_next: Callback,
+    *,
+    previous_label: str = "Previous",
+    next_label: str = "Next",
+    loop: bool = False,
+) -> discord.ui.ActionRow:
+    """The row that turns the pages of a list: Previous, which page this is, and Next. `page` counts from 0. The buttons stop at the first and last page unless the list goes round (`loop`)."""
+    counter = make_button(f"{page + 1}/{max_pages}", disabled=True)
+    # Its label changes on every page, so the ID can't be made from it.
+    counter.custom_id = "page_counter"
+    return discord.ui.ActionRow(
+        make_button(previous_label, callback=on_previous, disabled=not loop and page <= 0),
+        counter,
+        make_button(next_label, callback=on_next, disabled=not loop and page >= max_pages - 1),
+    )
+
+
 def channel_family(
     guild: discord.Guild,
     channel_or_id: discord.abc.GuildChannel | discord.Thread | int,

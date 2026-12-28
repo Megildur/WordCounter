@@ -29,6 +29,7 @@ from cogs.utils.components import (
     error_view,
     make_button,
     manager_check_error,
+    pagination_row,
     place_of,
     private_followup,
     rank_prefix,
@@ -158,11 +159,8 @@ class CountView(AuthorOnlyView):
         notes = " ".join(note for note in (result.note, self.extra_note) if note)
         footer = f"{notes} · " if notes else ""
         pages = max(1, -(-len(result.rows) // PER_PAGE)) if query.view != "total" else 1
-        page_text = f"Page {self.page + 1} of {pages} · " if pages > 1 else ""
         container.add_item(discord.ui.Separator())
-        container.add_item(
-            discord.ui.TextDisplay(clip_text(f"-# {footer}{page_text}{safe_name(self.guild.name)}", 600))
-        )
+        container.add_item(discord.ui.TextDisplay(clip_text(f"-# {footer}{safe_name(self.guild.name)}", 600)))
 
         scope_buttons = [
             make_button(
@@ -220,12 +218,7 @@ class CountView(AuthorOnlyView):
             ranking.callback = self._on_view
             container.add_item(discord.ui.ActionRow(ranking))
         if pages > 1:
-            container.add_item(
-                discord.ui.ActionRow(
-                    make_button("Previous", discord.ButtonStyle.secondary, self._previous, disabled=self.page == 0),
-                    make_button("Next", discord.ButtonStyle.secondary, self._next, disabled=self.page >= pages - 1),
-                )
-            )
+            container.add_item(pagination_row(self.page, pages, self._previous, self._next))
         self.add_item(container)
 
     async def _redraw(self, interaction: discord.Interaction, query: lookup.Query | None = None) -> None:

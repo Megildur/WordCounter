@@ -990,6 +990,37 @@ async def last_presses(state):
     check(press.sent.interaction is press, "Track a Word can be greyed out through the command that opened it")
 
 
+async def page_buttons(state):
+    pages = ButtonPaginator(["One", "Two", "Three"], author_id=OWNER_ID)
+    await pages.get_page_kwargs("One")
+    guild = make_guild()
+    guild.get_member = lambda user_id: None
+    card, _ = count_cards(guild)
+    card.query = lookup.Query(GUILD_ID, view="members")
+    card.result = lookup.Result(card.query, card.result.window, total=66, rows=[(n, 1) for n in range(1, 26)])
+    card.page = 1
+    card.build()
+
+    def shown(view):
+        return [
+            (item.label, item.disabled, item.custom_id == "page_counter")
+            for item in controls(view)
+            if getattr(item, "label", None) in ("Previous", "Next") or "/" in (getattr(item, "label", None) or "")
+        ]
+
+    check(
+        shown(pages) == [("Previous", True, False), ("1/3", True, True), ("Next", False, False)],
+        f"a paged list has Previous, a page counter and Next ({shown(pages)})",
+    )
+    check(
+        shown(card) == [("Previous", False, False), ("2/3", True, True), ("Next", False, False)],
+        f"a /count ranking has the same row ({shown(card)})",
+    )
+    check("Page 2 of 3" not in words(card), "and its footer doesn't give the page a second time")
+    row = components.pagination_row(0, 2, nothing, nothing, loop=True)
+    check(not row.children[0].disabled and not row.children[2].disabled, "a list that goes round has no last page")
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -1012,6 +1043,7 @@ async def main():
         timeouts,
         confirmations,
         last_presses,
+        page_buttons,
     ):
         try:
             async with asyncio.timeout(20):

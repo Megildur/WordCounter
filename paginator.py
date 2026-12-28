@@ -29,7 +29,7 @@ from cogs.utils.components import (
     edit_shown,
     fit_container_text,
     listen_before_edit,
-    make_button,
+    pagination_row,
     send_ephemeral,
     tab_rows,
 )
@@ -113,15 +113,14 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         return control_rows(self.custom_buttons or ())
 
     def _navigation_row(self) -> discord.ui.ActionRow:
-        at_start = not self.loop and self.current_page == 0
-        at_end = not self.loop and self.current_page >= self.max_pages - 1
-        counter = make_button(f"{self.current_page + 1}/{self.max_pages}", disabled=True)
-        # Its label changes on every page, so the ID can't be made from it.
-        counter.custom_id = "page_counter"
-        return discord.ui.ActionRow(
-            make_button(self.previous_label, callback=self._previous_callback, disabled=at_start),
-            counter,
-            make_button(self.next_label, callback=self._next_callback, disabled=at_end),
+        return pagination_row(
+            self.current_page,
+            self.max_pages,
+            self._previous_callback,
+            self._next_callback,
+            previous_label=self.previous_label,
+            next_label=self.next_label,
+            loop=self.loop,
         )
 
     async def _previous_callback(self, interaction: Interaction) -> None:
