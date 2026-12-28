@@ -27,6 +27,7 @@ from cogs.utils.components import (
     create_v2_container,
     create_v2_view,
     error_view,
+    forget_name,
     is_member_timed_out,
     make_button,
     private_followup,
@@ -265,6 +266,8 @@ class DataConfirmView(AuthorOnlyView):
             analysis.forget(self.target.id)
         if voice is not None:
             voice.forget(self.target.id)
+        # The leaderboards keep the names they looked up for an hour.
+        forget_name(self.target.id)
         # The banners show members by name and avatar, so the avatars kept for this ID are dropped and every banner is looked at again on the next pass.
         banner = self.bot.get_cog("ServerBanner")
         if banner is not None:

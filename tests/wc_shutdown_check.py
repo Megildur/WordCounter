@@ -6,7 +6,7 @@
 - The analytics loop waits for the bot to be ready, then runs at once; a start that ends before the database connected opens no pool at shutdown.
 - The database's regular write of the waiting counts ends before the cogs save, so one that hangs doesn't keep the swear jar from its last save, and its batch joins the last write.
 - VoiceTime.on_ready reads nothing for a server with nobody in voice and no open stretch.
-- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The limits of its stages add up to less than SHUTDOWN_BUDGET_SECONDS and each covers the waits inside it; a whole shutdown against a database that never answers, or where nothing answers at all, keeps to them, with every count that can still be saved in the last write.
+- UNLOAD_LAST names real extension files, and MyBot.close stops the website and the gateway, lets the interaction gates' last notices go out and ends the name lookups, then unloads analytics after voice and the swear jar, so the analytics answers, the voice time, the jar's day counts and the waiting counts are all written before the pool closes. The limits of its stages add up to less than SHUTDOWN_BUDGET_SECONDS and each covers the waits inside it; a whole shutdown against a database that never answers, or where nothing answers at all, keeps to them, with every count that can still be saved in the last write.
 - The extensions of a stage unload side by side; one that never ends is named in the log and left behind, one that fails stops nothing else, and neither does an HTTP session that can't be closed.
 - A second close(), one that is cancelled and the end of `async with bot` all wait for the shutdown that is under way and change nothing about it; nor does a SIGTERM or SIGINT, and a run that failed still ends with its error.
 - With no time left a last save still queues what it holds, and one that ignores its cancel is left behind. The join log's thread is waited for off the event loop.
@@ -35,7 +35,7 @@ import aiohttp  # noqa: E402
 from aiohttp import web as aiohttp_web  # noqa: E402
 from discord.ext import commands, tasks  # noqa: E402
 
-from cogs.utils import background, blacklist, config, expired, resilience, runtime, startup  # noqa: E402
+from cogs.utils import background, blacklist, components, config, expired, resilience, runtime, startup  # noqa: E402
 
 # main.py sets up logging when it is imported, and Server_log.py has a log file too; the daily log files are swapped for nothing so the check writes no file.
 with mock.patch.object(config, "daily_log_handler", lambda name: logging.NullHandler()):
@@ -1287,6 +1287,24 @@ async def before_ready():
             )
 
 
+async def names_under_way():
+    """A lookup of a member's name that is still waiting for Discord is stopped before the HTTP session closes."""
+    bot = main.MyBot()
+    ended = []
+
+    async def fetch_user(user_id):
+        try:
+            await asyncio.sleep(30)
+        finally:
+            ended.append(not bot.is_closed())
+
+    client = types.SimpleNamespace(get_user=lambda _user_id: None, fetch_user=fetch_user)
+    async with bot:
+        with mock.patch.object(components, "NAME_WAIT", 0.02):
+            await components.display_names(client, types.SimpleNamespace(get_member=lambda _user_id: None), [1, 2])
+    check(ended == [True, True], f"a stop ends the name lookups while the HTTP session is still open ({ended})")
+
+
 async def run():
     await helpers()
     await failed_clean_up()
@@ -1314,6 +1332,7 @@ async def run():
     await late_commit()
     await full_close()
     await last_notices()
+    await names_under_way()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

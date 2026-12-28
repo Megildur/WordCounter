@@ -3,12 +3,13 @@
 import asyncio
 import os
 import sys
+import time
 import types
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 import OwnerCommands as OC
-from cogs.utils import blacklist, stored_data
+from cogs.utils import blacklist, components, stored_data
 
 FAILS = []
 
@@ -61,6 +62,8 @@ async def main():
     i1 = _make_inter()
     i2 = _make_inter()
 
+    # Someone who left every server shared with the bot has their name kept for an hour once a leaderboard looked it up.
+    components._fetched_names[target.id] = (time.monotonic(), "Alice")
     # Simulate two clicks arriving before defer() finishes.
     t1 = asyncio.create_task(view._confirm(i1))
     t2 = asyncio.create_task(view._confirm(i2))
@@ -68,6 +71,9 @@ async def main():
     check(
         len(deletes) == 1 and view.is_finished(),
         f"DataConfirmView._confirm executes delete once on double-click ({len(deletes)})",
+    )
+    check(
+        target.id not in components._fetched_names, "deleting someone's data drops the name kept for the leaderboards"
     )
     check(
         i2.response.is_done(),

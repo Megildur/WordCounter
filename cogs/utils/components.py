@@ -15,7 +15,7 @@ from typing import Any
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 import weakref
 import discord
-from cogs.utils import discord_shims
+from cogs.utils import background, discord_shims
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.rules import Author, Place
 
@@ -98,12 +98,14 @@ NAME_TTL = 3600.0
 NAME_WAIT = 1.5
 NAME_CACHE_LIMIT = 5000
 FETCH_CONCURRENCY = 4
+# The most lookups one page starts. More than this wouldn't be answered within NAME_WAIT, and would hold up the next page's.
+MAX_MISSING_FETCHES = 20
 # Names fetched from Discord for people no cache knows: user id to (time fetched, name). Entries last NAME_TTL seconds and evict oldest first beyond NAME_CACHE_LIMIT.
 _fetched_names: OrderedDict[int, tuple[float, str]] = OrderedDict()
 # In-flight user lookups keyed by user id so concurrent callers share one Discord fetch.
 _fetching: dict[int, asyncio.Task] = {}
-# Keeps the lookup tasks referenced until they finish, since asyncio only holds weak references to running tasks.
-_name_lookups: set[asyncio.Task] = set()
+# Holds the lookup tasks until they finish, and logs what one raised.
+_name_lookups = background.Background()
 _fetch_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = weakref.WeakKeyDictionary()
 
 
@@ -125,6 +127,19 @@ def _cached_name(user_id: int) -> str | None:
         return entry[1]
     _fetched_names.pop(user_id, None)
     return None
+
+
+def forget_name(user_id: int) -> None:
+    """Drops the name kept for someone whose data is deleted, and stops a lookup under way from keeping it again."""
+    _fetched_names.pop(user_id, None)
+    task = _fetching.pop(user_id, None)
+    if task is not None:
+        task.cancel()
+
+
+async def cancel_name_lookups() -> None:
+    """Stops the lookups still waiting for Discord. The shutdown calls it while the HTTP session they use is open."""
+    await _name_lookups.close_all()
 
 
 async def _fetch_name(client: discord.Client, user_id: int) -> None:
@@ -175,7 +190,7 @@ async def member_names(client: discord.Client, guild: discord.Guild, user_ids: I
 async def display_names(client: discord.Client, guild: discord.Guild, user_ids: Iterable[int]) -> dict[int, str]:
     """Returns {user id: display name} for every id.
 
-    Looks in the guild's members, then the bot's user cache, then the fetched-name cache, and fetches the rest from Discord together, waiting at most NAME_WAIT seconds in all. Anyone still unknown is called "Former member". Fetches that miss the wait keep running and fill the cache for next time.
+    Looks in the guild's members, then the bot's user cache, then the fetched-name cache, and fetches the rest from Discord together, at most MAX_MISSING_FETCHES of them, waiting at most NAME_WAIT seconds in all. Anyone still unknown is called "Former member". Fetches that miss the wait keep running and fill the cache for next time, when the ones over the limit get their turn.
     """
     names: dict[int, str] = {}
     missing: list[int] = []
@@ -186,21 +201,19 @@ async def display_names(client: discord.Client, guild: discord.Guild, user_ids: 
             names[user_id] = user.display_name
             continue
         cached = _cached_name(user_id)
-        if cached:
+        if cached is not None:
             names[user_id] = cached
         else:
             missing.append(user_id)
     if missing:
         lookups: list[asyncio.Task] = []
-        for user_id in missing:
+        for user_id in missing[:MAX_MISSING_FETCHES]:
             task = _fetching.get(user_id)
             if task is None or task.done():
-                task = asyncio.ensure_future(_fetch_name(client, user_id))
+                task = _name_lookups.spawn(_fetch_name(client, user_id))
                 _fetching[user_id] = task
-                _name_lookups.add(task)
 
                 def _done(done_task: asyncio.Task, uid: int = user_id) -> None:
-                    _name_lookups.discard(done_task)
                     if _fetching.get(uid) is done_task:
                         _fetching.pop(uid, None)
 
@@ -726,13 +739,8 @@ def place_of(
     channel = guild.get_channel_or_thread(channel_or_id) if isinstance(channel_or_id, int) else channel_or_id
     raw_id = channel_or_id if isinstance(channel_or_id, int) else channel_or_id.id
     if isinstance(channel, discord.Thread):
-        kind = (
-            "forum_post"
-            if isinstance(
-                channel.parent, (discord.ForumChannel, getattr(discord, "MediaChannel", discord.ForumChannel))
-            )
-            else "thread"
-        )
+        # discord.py's ForumChannel stands for media channels too. Discord doesn't mark a post as one, so without its parent it counts as a thread.
+        kind = "forum_post" if isinstance(channel.parent, discord.ForumChannel) else "thread"
     elif isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
         kind = "voice"
     elif channel is None and raw_id != effective_id:

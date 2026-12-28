@@ -22,7 +22,18 @@ from collections.abc import Coroutine
 from typing import Any
 import discord
 from discord.ext import commands
-from cogs.utils import background, blacklist, discord_shims, expired, nettrace, people, resilience, runtime, startup
+from cogs.utils import (
+    background,
+    blacklist,
+    components,
+    discord_shims,
+    expired,
+    nettrace,
+    people,
+    resilience,
+    runtime,
+    startup,
+)
 from cogs.utils.config import API_TOKEN, daily_log_handler
 from cogs.utils.database import WordCounterDatabase
 from cogs.utils.http import close_session, make_connector
@@ -280,7 +291,14 @@ class MyBot(commands.Bot):
                     "stopping the database's loops": self.db.begin_closing(),
                 },
             )
-            await self._stage(MODULES_SECONDS, self._unloads(others) | {"the last notices": self._end_notices()})
+            await self._stage(
+                MODULES_SECONDS,
+                self._unloads(others)
+                | {
+                    "the last notices": self._end_notices(),
+                    "stopping the name lookups": components.cancel_name_lookups(),
+                },
+            )
             await self._stage(LAST_MODULES_SECONDS, self._unloads(last))
             # Closes discord.py's HTTP client; the extensions are already gone, and a cog added without one is removed here.
             await self._stage(DISCORD_CLOSE_SECONDS, {"closing discord.py": super().close()})

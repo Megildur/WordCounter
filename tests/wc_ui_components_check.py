@@ -8,12 +8,13 @@ Run from the WordCounter repo root:
 
 import ast
 import asyncio
+import gc
 import os
 import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -26,7 +27,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 from cogs import server_banner  # noqa: E402
 from cogs.counter_cmds import AddKeywordModal, BulkEditKeywordsModal, SettingsMenuView  # noqa: E402
 from cogs.swear_jar import FormModal, JarSettingsView  # noqa: E402
-from cogs.utils import components, lookup, settings_pages  # noqa: E402
+from cogs.utils import background, components, lookup, settings_pages  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 from cogs.utils.server_banner import BannerSettings  # noqa: E402
 from cogs.utils.components import (  # noqa: E402
@@ -581,6 +582,65 @@ async def forms(state):
     check(not message.edits, "without putting buttons back that nobody listens to")
 
 
+async def name_lookups(state):
+    """Names no cache knows are fetched a few at a time, never left running at shutdown, and dropped with the rest of a person's data."""
+    asked, loose = [], []
+    held = asyncio.Event()
+
+    async def slow(user_id):
+        asked.append(user_id)
+        await held.wait()
+        return SimpleNamespace(display_name=f"User{user_id}")
+
+    async def broken(user_id):
+        raise RuntimeError("Session is closed")
+
+    def running():
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if not task.done() and getattr(task.get_coro(), "__qualname__", "") == "_fetch_name"
+        ]
+
+    guild = SimpleNamespace(get_member=lambda _user_id: None)
+    client = SimpleNamespace(get_user=lambda _user_id: None, fetch_user=slow)
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: loose.append(context["message"]))
+    with patch.object(components, "NAME_WAIT", 0.02):
+        names = await components.display_names(client, guild, range(1, 101))
+        check(set(names) == set(range(1, 101)), "everyone asked for has a name to show")
+        check(0 < len(running()) <= 20, f"one page of unknown people starts at most 20 lookups ({len(running())})")
+        await components.display_names(client, guild, range(1, 11))
+        check(len(running()) <= 20, f"asking again joins the lookups under way ({len(running())})")
+        waiting = len(running())
+        await components.cancel_name_lookups()
+        check(waiting and not running(), f"a stop ends every lookup still waiting ({len(running())} left)")
+
+        held.set()
+        await components.display_names(client, guild, [7])
+        check(components._cached_name(7) == "User7", "a name can be looked up again after that")
+        components.forget_name(7)
+        check(components._cached_name(7) is None, "a deleted person's name isn't kept")
+        held.clear()
+        await components.display_names(client, guild, [8])
+        components.forget_name(8)
+        held.set()
+        await asyncio.sleep(0.02)
+        check(components._cached_name(8) is None, "nor does a lookup under way bring it back")
+
+        with patch.object(background.log, "error") as logged:
+            await components.display_names(
+                SimpleNamespace(get_user=lambda _user_id: None, fetch_user=broken), guild, [9]
+            )
+            await asyncio.sleep(0)
+            gc.collect()
+        check(
+            not loose and logged.called,
+            f"a lookup that breaks is logged by name, not reported as an exception nobody read ({loose})",
+        )
+    loop.set_exception_handler(None)
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -592,6 +652,7 @@ async def main():
         late_and_double_answers,
         public_or_private,
         forms,
+        name_lookups,
         long_names,
         handed_over,
         every_page,
