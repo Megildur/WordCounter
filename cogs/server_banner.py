@@ -300,7 +300,6 @@ class BannerPanel(AuthorOnlyView):
     ) -> None:
         super().__init__(author_id=author_id, needs_manager=True, timeout=600)
         self.cog, self.guild, self.settings, self.uploaded_at = cog, guild, settings, uploaded_at
-        self.message: discord.WebhookMessage | None = None
         self.banner = ""
         self.build()
 
@@ -388,6 +387,7 @@ class BannerPanel(AuthorOnlyView):
             return
         self.build()
         await interaction.edit_original_response(view=self)
+        self.interaction = interaction
 
     async def _toggle(self, interaction: discord.Interaction) -> None:
         on = not self.settings.enabled

@@ -4,7 +4,6 @@ Shows pages as Components v2 containers with a Previous, page counter and Next r
 """
 
 from __future__ import annotations
-import asyncio
 import logging
 from typing import (
     Any,
@@ -21,7 +20,6 @@ from discord.ext import commands
 from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
-    SELECT_TYPES,
     AuthorOnlyView,
     acknowledge,
     control_rows,
@@ -90,12 +88,8 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         self.per_page: int = per_page
         self.loop: bool = loop
         self.custom_buttons = custom_buttons
-        # Held while a page is read, drawn and sent, because drawing awaits (names, the podium) and reads the attributes in `SHOWN` as it goes.
-        self._update_lock = asyncio.Lock()
         # Whether the page on the message came with files of its own, which the next page has to take off again. Files passed to `start` stay on every page.
         self._page_has_files = False
-        # The last press that could still edit the message. A private message can only be edited for 15 minutes after the command or press it is edited through.
-        self._last_press: Interaction | None = None
         self.pages: Any = pages
 
     @property
@@ -156,6 +150,7 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
         The press is answered first, because reading and drawing can take longer than the 3 seconds Discord gives, and then waits its turn. `read` changes nothing itself, so if it fails the message and the attributes still agree.
         """
         await acknowledge(interaction, f"a press in {type(self).__name__}")
+        # Held while a page is read, drawn and sent, because drawing awaits (names, the podium) and reads the attributes in `SHOWN` as it goes.
         async with self._update_lock:
             if self.is_finished():
                 await send_ephemeral(interaction, expired_view())
@@ -194,34 +189,11 @@ class ButtonPaginator(Generic[PageT_co], AuthorOnlyView):
             return False
         self._page_has_files = bool(files)
         if not getattr(interaction, "extras", {}).get("answered_too_late"):
-            self._last_press = interaction
+            self.interaction = interaction
         return True
 
-    async def on_timeout(self) -> None:
-        async with self._update_lock:
-            message, self.message = self.message, None
-            if message is None:
-                return
-            changed = False
-            for item in self.walk_children():
-                if isinstance(item, discord.ui.Button) and item.style != discord.ButtonStyle.link and not item.disabled:
-                    item.disabled = True
-                    changed = True
-                elif isinstance(item, SELECT_TYPES) and not item.disabled:
-                    item.disabled = True
-                    changed = True
-            if not changed:
-                return
-            try:
-                if self._last_press is not None:
-                    await self._last_press.edit_original_response(view=self)
-                else:
-                    await message.edit(view=self)
-            except DISCORD_REST_ERRORS as error:
-                log.debug("Could not grey out a paginator that timed out: %s", error)
-
     def stop(self) -> None:
-        self.message = None
+        self.message = self.interaction = None
         super().stop()
 
     def get_page(self, page_number: int) -> PageT_co | Sequence[PageT_co]:

@@ -110,7 +110,6 @@ class CountView(AuthorOnlyView):
         self.member_label, self.extra_note, self.include_left = member_label, extra_note, include_left
         self.result: lookup.Result | None = None
         self.page = 0
-        self.message: discord.Message | None = None
 
     async def load(self) -> None:
         self.result = await lookup.run(self.bot.db, self.query)
@@ -241,6 +240,7 @@ class CountView(AuthorOnlyView):
         else:
             self.build()
         await interaction.edit_original_response(view=self)
+        self.interaction = interaction
 
     async def _to_server(self, interaction: discord.Interaction) -> None:
         self.place_label = "the whole server"
@@ -268,18 +268,6 @@ class CountView(AuthorOnlyView):
     async def _next(self, interaction: discord.Interaction) -> None:
         self.page += 1
         await self._redraw(interaction)
-
-    async def on_timeout(self) -> None:
-        message, self.message = self.message, None
-        if message is None:
-            return
-        for item in self.walk_children():
-            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
-                item.disabled = True
-        try:
-            await message.edit(view=self)
-        except discord.HTTPException:
-            pass
 
 
 async def metric_choices(
@@ -324,7 +312,6 @@ class KeywordCountsView(AuthorOnlyView):
         super().__init__(author_id=author_id, denied_message="Only the person who opened this can change it.")
         self.bot, self.guild, self.member, self.here_id = bot, guild, member, here_id
         self.utc_offset, self.timeframe, self.here = utc_offset, timeframe, False
-        self.message: discord.Message | None = None
         self.rows: list = []
 
     async def load(self) -> None:
@@ -385,6 +372,7 @@ class KeywordCountsView(AuthorOnlyView):
         await acknowledge(interaction, "a press on Keyword Counts")
         await self.load()
         await interaction.edit_original_response(view=self)
+        self.interaction = interaction
 
     async def _server(self, interaction: discord.Interaction) -> None:
         self.here = False
@@ -397,18 +385,6 @@ class KeywordCountsView(AuthorOnlyView):
     async def _on_timeframe(self, interaction: discord.Interaction) -> None:
         self.timeframe = interaction.data["values"][0]
         await self._show_new_counts(interaction)
-
-    async def on_timeout(self) -> None:
-        message, self.message = self.message, None
-        if message is None:
-            return
-        for item in self.walk_children():
-            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
-                item.disabled = True
-        try:
-            await message.edit(view=self)
-        except discord.HTTPException:
-            pass
 
 
 def message_words(content: str) -> list[str]:
@@ -581,9 +557,9 @@ class Menus:
                 view=error_view("This message has no words to track."), ephemeral=True
             )
             return
-        await interaction.response.send_message(
-            view=TrackWordView(self.cog.bot, interaction.guild, interaction.user.id, words), ephemeral=True
-        )
+        view = TrackWordView(self.cog.bot, interaction.guild, interaction.user.id, words)
+        await interaction.response.send_message(view=view, ephemeral=True)
+        view.interaction = interaction
 
     async def keyword_counts_callback(
         self, interaction: discord.Interaction, member: discord.Member | discord.User

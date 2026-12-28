@@ -15,7 +15,6 @@ from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
     NEUTRAL_COLOR,
-    SELECT_TYPES,
     AuthorOnlyView,
     Callback,
     acknowledge,
@@ -304,26 +303,7 @@ class SectionMenu(AuthorOnlyView):
                 return
             message = lineage.message
             self._end()
-            if message is None and lineage.interaction is None:
-                return
-            changed = False
-            for item in self.walk_children():
-                if isinstance(item, discord.ui.Button) and item.style != discord.ButtonStyle.link and not item.disabled:
-                    item.disabled = True
-                    changed = True
-                elif isinstance(item, SELECT_TYPES) and not item.disabled:
-                    item.disabled = True
-                    changed = True
-            if not changed:
-                return
-            try:
-                if lineage.interaction is not None:
-                    # A private message can only be edited for 15 minutes after the command or press it is edited through, so the last press is used, not the command.
-                    await lineage.interaction.edit_original_response(view=self)
-                else:
-                    await message.edit(view=self)
-            except DISCORD_REST_ERRORS as error:
-                log.debug("Could not grey out a menu that timed out: %s", error)
+            await self.grey_out(message, lineage.interaction)
 
     async def _on_close_menu(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, f"a press on Close in {self.title or 'a settings menu'}")

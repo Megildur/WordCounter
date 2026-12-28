@@ -471,15 +471,28 @@ async def after_any_command(db, conn):
         first.followup.send.call_count + second.followup.send.call_count == 1,
         "two commands finishing at once send it once",
     )
-    view = UpdateNoteView(SimpleNamespace(db=db))
+    sent = first.followup.send if first.followup.send.called else second.followup.send
+    check(
+        sent.call_args.kwargs.get("wait") is True
+        and sent.call_args.kwargs["view"].message is sent.return_value
+        and sent.call_args.kwargs["view"].author_id == 38,
+        "the note keeps the message it is on, to grey its button out when nobody presses it",
+    )
+    view = UpdateNoteView(SimpleNamespace(db=db), 35)
+
+    async def hide(inter):
+        """What discord.py does with a press on the button."""
+        if await view.interaction_check(inter):
+            await buttons(view)["Got it, hide this"].callback(inter)
+
     shown = text_of(view.children[0])
     check(
         "WordCounter has changed a lot" in shown and "in `/settings`" in shown and "Only you can see this" in shown,
         "the note says where Data & resets is",
     )
     inter, _ = used(3, 35, manager=False)
-    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
-    await buttons(view)["Got it, hide this"].callback(inter)
+    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False)
+    await hide(inter)
     check(
         (await db.get_rules(3)).settings.update_notice and inter.response.send_message.called,
         "hiding it needs Manage Server",
@@ -487,7 +500,7 @@ async def after_any_command(db, conn):
     inter, _ = used(3, 35)
     inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
     inter.edit_original_response = AsyncMock()
-    await buttons(view)["Got it, hide this"].callback(inter)
+    await hide(inter)
     check(
         not (await db.get_rules(3)).settings.update_notice and "Hidden" in text_of(view.children[0]),
         "a manager hides it for the whole server",
@@ -612,7 +625,7 @@ async def reanalysis_hides_note(db, conn):
         'reanalysis_since=record["started_at"] if record["kind"] == "server" else None' in source,
         "/analyze_chat passes the start of whole-server runs only",
     )
-    shown = text_of(UpdateNoteView(SimpleNamespace(db=db)).children[0])
+    shown = text_of(UpdateNoteView(SimpleNamespace(db=db), 35).children[0])
     check("this note hides itself" in shown, "the note says a finished re-analysis hides it")
 
 

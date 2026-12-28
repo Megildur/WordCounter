@@ -22,6 +22,7 @@ from cogs.utils.components import (
     ManagerModal,
     activity_line,
     channel_name,
+    AuthorOnlyView,
     create_v2_container,
     error_view,
     format_channel_or_category,
@@ -840,11 +841,11 @@ class LeaderboardPaginator(ButtonPaginator):
         return callback
 
 
-class UpdateNoteView(discord.ui.LayoutView):
+class UpdateNoteView(AuthorOnlyView):
     """The update note (rules.UPDATE_NOTE), sent privately after a command, with a button that hides it for the whole server."""
 
-    def __init__(self, bot: commands.Bot) -> None:
-        super().__init__(timeout=600)
+    def __init__(self, bot: commands.Bot, author_id: int) -> None:
+        super().__init__(author_id=author_id, needs_manager=True, timeout=600)
         self.bot = bot
         self.draw()
 
@@ -866,10 +867,6 @@ class UpdateNoteView(discord.ui.LayoutView):
         self.add_item(container)
 
     async def _hide(self, interaction: discord.Interaction) -> None:
-        reason = manager_check_error(interaction)
-        if reason:
-            await interaction.response.send_message(view=error_view(reason), ephemeral=True)
-            return
         await interaction.response.defer()
         await self.bot.db.dismiss_update_notice(interaction.guild.id)
         self.draw("Hidden. The update note won't show again in this server, here, in /settings or on the website.")
@@ -905,8 +902,9 @@ class Counter_Cmds(commands.Cog):
                 response = getattr(interaction, "response", None)
                 if response is not None and not response.is_done():
                     return
+                note = UpdateNoteView(self.bot, interaction.user.id)
                 try:
-                    await interaction.followup.send(view=UpdateNoteView(self.bot), ephemeral=True)
+                    note.message = await interaction.followup.send(view=note, ephemeral=True, wait=True)
                 except Exception:
                     # A command answered with a form, or whose answer expired, can't take a follow-up; the member gets the note after their next command instead.
                     return

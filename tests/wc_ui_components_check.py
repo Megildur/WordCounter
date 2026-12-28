@@ -24,10 +24,17 @@ import discord  # noqa: E402
 from live_message import Message, Press, controls, http_error, words  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
-from cogs import server_banner  # noqa: E402
-from cogs.counter_cmds import AddKeywordModal, BulkEditKeywordsModal, SettingsMenuView  # noqa: E402
+import OwnerCommands  # noqa: E402
+from cogs import count, server_banner  # noqa: E402
+from cogs.analyze_chat import AnalyzeConfirmView, LiveCoverage  # noqa: E402
+from cogs.counter_cmds import (  # noqa: E402
+    AddKeywordModal,
+    BulkEditKeywordsModal,
+    SettingsMenuView,
+    UpdateNoteView,
+)
 from cogs.swear_jar import FormModal, JarSettingsView  # noqa: E402
-from cogs.utils import background, components, lookup, settings_pages  # noqa: E402
+from cogs.utils import background, blacklist, components, lookup, settings_pages, stored_data  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 from cogs.utils.server_banner import BannerSettings  # noqa: E402
 from cogs.utils.components import (  # noqa: E402
@@ -729,6 +736,141 @@ async def what_listens(state):
     )
 
 
+class Handle:
+    """A press or a message that a view edits, which keeps count of its edits and raises `error` when there is one."""
+
+    def __init__(self, error=None):
+        self.edits, self.error, self.extras, self.data = 0, error, {}, {"values": ["all"]}
+        self.guild, self.guild_id = make_guild(), GUILD_ID
+        self.user = SimpleNamespace(
+            id=OWNER_ID, guild_permissions=discord.Permissions.all(), is_timed_out=lambda: False
+        )
+        self.response = SimpleNamespace(is_done=lambda: True, send_message=self._send)
+
+    async def _send(self, *, view, ephemeral=False):
+        self.sent = view
+
+    async def edit(self, *, view, **kwargs):
+        self.edits += 1
+        if self.error is not None:
+            raise self.error
+
+    edit_original_response = edit
+
+
+def is_grey(view):
+    able = [item for item in controls(view) if getattr(item, "url", None) is None]
+    return bool(able) and all(item.disabled for item in able)
+
+
+def count_cards(guild):
+    """The two /count cards, with something to show."""
+    bot = SimpleNamespace(db=None)
+    query = lookup.Query(GUILD_ID)
+    card = count.CountView(bot, guild, OWNER_ID, query, place_label="here", here_id=5, show_global=False)
+    card.result = lookup.Result(query, lookup.window("all", 0), total=3)
+    card.build()
+    member = SimpleNamespace(id=7, mention="<@7>")
+    keywords = count.KeywordCountsView(bot, guild, OWNER_ID, member, 5, 0, "all")
+    keywords.build(lookup.window("all", 0))
+    return card, keywords
+
+
+async def timeouts(state):
+    guild = make_guild()
+    bot = SimpleNamespace(db=None)
+    target = OwnerCommands.Target(222222222222222222, blacklist.USER, "Alice")
+    pages = ButtonPaginator(["One", "Two"], author_id=OWNER_ID)
+    await pages.get_page_kwargs("One")
+    plain = AuthorOnlyView(author_id=OWNER_ID)
+    link = make_button("Site", url="https://example.com")
+    plain.add_item(discord.ui.ActionRow(make_button("Go", callback=nothing), link))
+    plain.add_item(discord.ui.ActionRow(discord.ui.UserSelect()))
+    db, _ = make_db()
+
+    def every_view():
+        yield from count_cards(guild)
+        yield plain
+        yield pages
+        yield OwnerCommands.DataConfirmView(bot, OWNER_ID, target, stored_data.Found(target.id, []))
+        yield banner_panel([], guild)
+        yield count.TrackWordView(bot, guild, OWNER_ID, ["one", "two"])
+        yield UpdateNoteView(bot, OWNER_ID)
+
+    for view in every_view():
+        name = type(view).__name__
+        sent, pressed = Handle(), Handle()
+        view.message, view.interaction = sent, pressed
+        await view.on_timeout()
+        check(
+            is_grey(view) and (pressed.edits, sent.edits) == (1, 0),
+            f"{name} is greyed out through its last press when nobody uses it ({pressed.edits}, {sent.edits})",
+        )
+        await view.on_timeout()
+        check(pressed.edits == 1 and view.message is None, f"{name} is greyed out once")
+    check(not link.disabled, "a link still opens after that")
+    check(
+        await outcome(AuthorOnlyView(author_id=1).on_timeout()) is None, "a view that was never sent has nothing to do"
+    )
+
+    for view in every_view():
+        for item in controls(view):
+            item.disabled = False
+        sent = view.message = Handle(TimeoutError())
+        came = await outcome(view.on_timeout())
+        check(
+            came is None and sent.edits == 1,
+            f"{type(view).__name__} is greyed out through its message without a press, and a slow Discord is no error ({came!r})",
+        )
+
+    view = count.TrackWordView(bot, guild, OWNER_ID, ["one"])
+    view.message = sent = Handle()
+    async with view._update_lock:
+        waiting = asyncio.create_task(view.on_timeout())
+        await asyncio.sleep(0.01)
+        check(sent.edits == 0, "a timeout waits for a change that is on its way")
+    await waiting
+    check(sent.edits == 1, "and greys the panel out after it")
+
+    menu = await jar_menu(db)
+    menu.build_ui()
+    menu.message, menu._lineage.interaction = Handle(), Handle(TimeoutError())
+    came = await outcome(menu.on_timeout())
+    check(came is None and is_grey(menu) and menu._lineage.closed, f"a settings menu does the same ({came!r})")
+
+    question = AnalyzeConfirmView(SimpleNamespace(bot=bot), OWNER_ID, ["gg"], LiveCoverage(set(), {}, 1), swears=False)
+    question.message = Handle(TimeoutError())
+    came = await outcome(question.on_timeout())
+    check(came is None and question.message is None, f"/analyze_chat's question that ran out does too ({came!r})")
+
+
+async def last_presses(state):
+    """Every view that changes its message remembers the press it did it through, and every one that is sent keeps a way to edit it."""
+    guild = make_guild()
+    card, keywords = count_cards(guild)
+
+    async def leaders(*args):
+        return []
+
+    with patch.object(lookup, "keyword_leaders", leaders):
+        for view, change in (
+            (card, card._redraw),
+            (keywords, keywords._show_new_counts),
+        ):
+            view.message, press = Handle(), Handle()
+            await change(press)
+            check(view.interaction is press, f"{type(view).__name__} is greyed out through the press it last showed")
+    panel, press = banner_panel([], guild), Handle()
+    await panel.save(press, panel.settings, "Saved.")
+    check(panel.interaction is press, "the /banner panel is as well")
+
+    press = Handle()
+    press.response = SimpleNamespace(is_done=lambda: False, send_message=press._send)
+    tools = SimpleNamespace(cog=SimpleNamespace(bot=SimpleNamespace(db=None)))
+    await count.Menus.track_word_callback(tools, press, SimpleNamespace(content="some words"))
+    check(press.sent.interaction is press, "Track a Word can be greyed out through the command that opened it")
+
+
 async def main():
     state = discord.Client(intents=discord.Intents.none())._connection
     for part in (
@@ -748,6 +890,8 @@ async def main():
         question_buttons,
         double_clicks,
         switches_say_what_they_do,
+        timeouts,
+        last_presses,
     ):
         try:
             async with asyncio.timeout(20):

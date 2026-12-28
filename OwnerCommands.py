@@ -174,8 +174,6 @@ class DataConfirmView(AuthorOnlyView):
         self.bot, self.target, self.found, self.ban, self.reason = bot, target, found, ban, reason
         # Guards against a rapid double-click firing _confirm or _cancel twice before Discord disables the button.
         self._busy = False
-        # The command sets this after sending the panel, so on_timeout can edit that response.
-        self.interaction: discord.Interaction | None = None
         who = f"{target.label[0].upper()}{target.label[1:]}"
         if ban:
             title = f"Blacklist this {target.what}?"
@@ -300,15 +298,6 @@ class DataConfirmView(AuthorOnlyView):
         await interaction.response.edit_message(
             view=create_v2_view("Cancelled", "Nothing was changed.", color=NEUTRAL_COLOR)
         )
-
-    async def on_timeout(self) -> None:
-        if self.interaction is None:
-            return
-        self.confirm_button.disabled = self.cancel_button.disabled = True
-        try:
-            await self.interaction.edit_original_response(view=self)
-        except discord.HTTPException as error:
-            log.debug("Could not disable a timed-out confirm panel: %s", error)
 
 
 def _cog_files() -> list[str]:

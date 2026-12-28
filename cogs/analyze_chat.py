@@ -655,7 +655,6 @@ class AnalyzeConfirmView(AuthorOnlyView):
         self.cog = cog
         self.target = target
         self.swears = swears
-        self.message: discord.Message | None = None
 
         if keywords:
             keyword_text = ", ".join(code_span(k) for k in keywords[:LIST_LIMIT])
@@ -743,10 +742,11 @@ class AnalyzeConfirmView(AuthorOnlyView):
         )
 
     async def on_timeout(self) -> None:
-        if self.message is None:
+        message, self.message = self.message, None
+        if message is None:
             return
-        with contextlib.suppress(discord.HTTPException):
-            await self.message.edit(
+        with contextlib.suppress(*DISCORD_REST_ERRORS):
+            await message.edit(
                 view=create_v2_view(
                     "Confirmation expired",
                     "Nothing was changed. Run the command again to start.",

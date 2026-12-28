@@ -608,7 +608,15 @@ async def edit_shown(
 
 
 class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
-    """A LayoutView that only `author_id` can press, or anyone when it is None. Anyone else gets `denied_message` as a private reply. With `needs_manager` the author must also still have Manage Server on every press, so someone who loses it while the menu is open can't go on using it."""
+    """A LayoutView that only `author_id` can press, or anyone when it is None. Anyone else gets `denied_message` as a private reply. With `needs_manager` the author must also still have Manage Server on every press, so someone who loses it while the menu is open can't go on using it.
+
+    When nobody uses it for `timeout` seconds its buttons and menus are greyed out, which needs a way to edit the message: whoever sends the view sets `message` or `interaction`, and a view that changes its message sets `interaction` to the press it did it through.
+    """
+
+    # The message the view is on.
+    message: Any = None
+    # The last command or press that showed the view, which is used before `message`: a private message can only be edited through one, and only for 15 minutes after it.
+    interaction: discord.Interaction | None = None
 
     def __init__(
         self,
@@ -622,6 +630,37 @@ class AuthorOnlyView(SteadyIds, discord.ui.LayoutView):
         self.author_id = author_id
         self.denied_message = denied_message
         self.needs_manager = needs_manager
+        # Held by whatever changes the message and by the timeout, so the two take turns.
+        self._update_lock = asyncio.Lock()
+
+    async def on_timeout(self) -> None:
+        async with self._update_lock:
+            message, self.message = self.message, None
+            interaction, self.interaction = self.interaction, None
+            await self.grey_out(message, interaction)
+
+    async def grey_out(self, message: Any, interaction: discord.Interaction | None) -> None:
+        """Disables every button and menu but the links, and shows that through `interaction`, or on `message` without one. Does nothing when there is neither, or nothing to disable."""
+        if message is None and interaction is None:
+            return
+        able = [
+            item
+            for item in self.walk_children()
+            if isinstance(item, (discord.ui.Button, *SELECT_TYPES))
+            and not item.disabled
+            and getattr(item, "style", None) != discord.ButtonStyle.link
+        ]
+        if not able:
+            return
+        for item in able:
+            item.disabled = True
+        try:
+            if interaction is not None:
+                await interaction.edit_original_response(view=self)
+            else:
+                await message.edit(view=self)
+        except DISCORD_REST_ERRORS as error:
+            log.debug("Could not grey out %s after its time ran out: %s", type(self).__name__, error)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if self.author_id is not None and interaction.user.id != self.author_id:
