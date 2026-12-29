@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import OrderedDict
+import weakref
+from collections import Counter, OrderedDict
 from collections.abc import Mapping
 
 import discord
@@ -22,6 +23,8 @@ log = logging.getLogger(__name__)
 TOTAL_SECONDS = 600.0
 # The most (server, keyword) totals and cooldowns kept at once.
 MAX_KEPT = 5000
+# The most messages of one server whose alerts run at once.
+MAX_RUNNING = 100
 
 
 class KeywordAlerts:
@@ -31,29 +34,48 @@ class KeywordAlerts:
         self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int]]] = OrderedDict()
         self.last_reply: OrderedDict[tuple[int, str], float] = OrderedDict()
         self.tasks: set[asyncio.Task] = set()
-        # One lock per server and keyword, so two messages heard together add to the total one after the other.
-        self.locks: dict[tuple[int, str], asyncio.Lock] = {}
-        # (server, keyword) to the hits, by message, of the messages heard whose turn in `_total` hasn't come. They are counted already, so a total read meanwhile holds them.
-        self.waiting: dict[tuple[int, str], dict[int, int]] = {}
+        # How many of the tasks are for each server.
+        self.running: Counter[int] = Counter()
+        self.closed = False
+        # One lock per server and keyword, so two messages heard together add to the total one after the other. A lock lives for as long as somebody holds it or waits for it.
+        self.locks: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
+        # (server, keyword) to (hits, the server's counts_version then), by message, of the messages heard whose turn in `_total` hasn't come. They are counted already, so a total read meanwhile holds them, unless the counts were deleted since.
+        self.waiting: dict[tuple[int, str], dict[int, tuple[int, tuple[int, int]]]] = {}
 
     def heard(self, message: discord.Message, rules: ServerRules, hits: Mapping[str, int]) -> None:
-        """Starts the alerts for the keywords a new message counted, if any keyword has one."""
+        """Starts the alerts for the keywords a new message counted, if any keyword has one. Nothing starts once the alerts are closed, nor while MAX_RUNNING of the server's are still running: the message then only adds to the totals kept."""
         wanted = [
             (rule, hits[rule.keyword])
             for rule in rules.keywords
             if rule.keyword in hits and (rule.alert_mode != "off" or rule.alert_reaction)
         ]
-        if not wanted:
+        if not wanted or self.closed:
             return
+        guild_id = message.guild.id
+        if self.running[guild_id] >= MAX_RUNNING:
+            for rule, count in wanted:
+                if (kept := self.totals.get((guild_id, rule.keyword))) is not None:
+                    self.totals[(guild_id, rule.keyword)] = (kept[0], kept[1] + count, kept[2])
+            return
+        version = self.bot.db.counts_version(guild_id)
         for rule, count in wanted:
             if rule.alert_mode != "off":
-                self.waiting.setdefault((message.guild.id, rule.keyword), {})[message.id] = count
+                self.waiting.setdefault((guild_id, rule.keyword), {})[message.id] = (count, version)
         task = asyncio.get_running_loop().create_task(self._run(message, wanted))
         self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        self.running[guild_id] += 1
+
+        def done(task: asyncio.Task) -> None:
+            self.tasks.discard(task)
+            self.running[guild_id] -= 1
+            if not self.running[guild_id]:
+                del self.running[guild_id]
+
+        task.add_done_callback(done)
 
     async def close(self, timeout: float | None = None) -> None:
-        """Cancels the alerts still running and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
+        """Cancels the alerts still running, lets none start any more and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
+        self.closed = True
         await background.close_all(self.tasks, "keyword alert", timeout)
 
     def forget(self, guild_id: int | None = None) -> None:
@@ -71,39 +93,41 @@ class KeywordAlerts:
                 log.warning("A keyword alert failed in one server: %s", type(error).__name__)
             finally:
                 key = (message.guild.id, rule.keyword)
-                if self._turn_taken(key, message.id):
+                if self._turn_taken(key, message.id) is not None:
                     # It failed before it was added to the total, so the total kept is short of it and has to be read again.
                     self.totals.pop(key, None)
 
-    def _turn_taken(self, key: tuple[int, str], message_id: int) -> bool:
-        """Stops waiting for a message's hits. Returns whether they were still waited for."""
+    def _turn_taken(self, key: tuple[int, str], message_id: int) -> tuple[int, int] | None:
+        """Stops waiting for a message's hits. Returns the server's counts_version when it was heard, or None when nothing waited for it."""
         messages = self.waiting.get(key, {})
-        waited = messages.pop(message_id, None) is not None
+        _, heard_at = messages.pop(message_id, (0, None))
         if not messages:
             self.waiting.pop(key, None)
-        return waited
+        return heard_at
 
     async def _total(self, guild_id: int, rule: KeywordRule, hits: int, message_id: int) -> tuple[int, int]:
-        """Returns (total before this message, total after it)."""
+        """Returns (total before this message, total after it). Both are the same when counts were deleted since it was heard, since its own may be among them."""
         key = (guild_id, rule.keyword)
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
-            self._turn_taken(key, message_id)
-            kept = self.totals.get(key)
             version = self.bot.db.counts_version(guild_id)
+            heard_at = self._turn_taken(key, message_id) or version
+            kept = self.totals.get(key)
             if kept is None or time.monotonic() - kept[0] > TOTAL_SECONDS or kept[2] != version:
                 total = await self.bot.db.get_keyword_total(guild_id, rule.keyword)
-                # The total holds every message counted until now. The ones still waiting for their turn come after this one and add their own hits then, so they are left out here: a burst that arrives before or during the read passes a milestone once and isn't counted twice.
+                # The total holds every message counted until now. The ones still waiting for their turn come after this one and add their own hits then, so they are left out here: a burst that arrives before or during the read passes a milestone once and isn't counted twice. One heard before counts were deleted adds nothing on its turn, so it isn't left out.
                 read_at = time.monotonic()
-                after = max(0, total - sum(self.waiting.get(key, {}).values()))
-                before = max(0, after - hits)
+                version = self.bot.db.counts_version(guild_id)
+                later = sum(count for count, then in self.waiting.get(key, {}).values() if then == version)
+                after = max(0, total - later)
+                before = max(0, after - hits) if heard_at == version else after
             else:
-                read_at, before, after = kept[0], kept[1], kept[1] + hits
+                read_at, before = kept[0], kept[1]
+                after = before + hits if heard_at == version else before
             self.totals[key] = (read_at, after, version)
             self.totals.move_to_end(key)
             while len(self.totals) > MAX_KEPT:
-                old_key, _ = self.totals.popitem(last=False)
-                self.locks.pop(old_key, None)
+                self.totals.popitem(last=False)
             return before, after
 
     async def _alert(self, message: discord.Message, rule: KeywordRule, hits: int) -> None:
@@ -117,6 +141,8 @@ class KeywordAlerts:
         if rule.alert_mode == "off":
             return
         before, after = await self._total(guild.id, rule, hits, message.id)
+        if before == after:
+            return
         if rule.alert_mode == "milestone":
             step = max(1, rule.alert_step)
             if before // step == after // step:

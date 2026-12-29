@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 
 from cogs import counter as CT  # noqa: E402
 from cogs.utils import activity_buffer as AB  # noqa: E402
+from cogs.utils import alerts as AL  # noqa: E402
 from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
@@ -493,8 +494,143 @@ async def written_at_once():
         check(found[0] == found[1], f"and gives the same tables as waiting counts (then {step})")
 
 
+class Alerted:
+    """Messages that say keywords with an alert at every `step`, counted and heard as the counter does, and what was posted."""
+
+    def __init__(self, db, step=100, **rule):
+        self.db, self.posted = db, []
+        self.alerts = AL.KeywordAlerts(SimpleNamespace(db=db))
+        self.rule = {"alert_mode": "milestone", "alert_step": step, **rule}
+        perms = SimpleNamespace(send_messages=True, view_channel=True, add_reactions=True, embed_links=True)
+        self.channel = mock.MagicMock(spec=discord.TextChannel, id=5)
+        self.channel.permissions_for = lambda _me: perms
+        self.channel.send = self._send
+        self.react = mock.AsyncMock()
+        self.guild = SimpleNamespace(
+            id=GUILD, me=SimpleNamespace(id=999), get_channel_or_thread=lambda _id: self.channel
+        )
+
+    async def _send(self, view, **_):
+        self.posted.append(" ".join(item.content for item in view.walk_children() if hasattr(item, "content")))
+
+    async def say(self, times=1, keyword="k"):
+        said = message(keyword)
+        said.id += len(self.alerts.tasks) + random.randrange(1 << 20)
+        said.guild, said.channel, said.add_reaction = self.guild, self.channel, self.react
+        await self.db.queue_activity(GUILD, 7, 5, 2026, 12, messages=1, keywords={keyword: times})
+        rules = SimpleNamespace(keywords=(R.KeywordRule(keyword, **self.rule),))
+        self.alerts.heard(said, rules, {keyword: times})
+
+    async def settled(self):
+        while self.alerts.tasks:
+            await asyncio.gather(*self.alerts.tasks, return_exceptions=True)
+            await asyncio.sleep(0)
+
+
+async def alert_races():
+    """Keyword alerts post each milestone once whatever overlaps: a total dropped from memory while it is read, counts deleted while a message waits for its turn, the bot stopping, and a burst."""
+    async with counting() as (_, db, conn):
+        room = Alerted(db)
+        await room.say(98)
+        await room.say(1, "other")
+        await room.settled()
+        with mock.patch.object(AL, "MAX_KEPT", 1), mock.patch.object(AL, "TOTAL_SECONDS", -1.0):
+            reading, go_on = asyncio.Event(), asyncio.Event()
+            read = db.get_keyword_total
+
+            async def slow(guild_id, keyword):
+                if keyword == "k":
+                    reading.set()
+                    await go_on.wait()
+                return await read(guild_id, keyword)
+
+            room.alerts.totals[(GUILD, "k")] = (0.0, 98, db.counts_version(GUILD))
+            with mock.patch.object(db, "get_keyword_total", slow):
+                await room.say()
+                await reading.wait()
+                await room.say(1, "other")
+                await asyncio.sleep(0.01)
+                await room.say()
+                await asyncio.sleep(0.01)
+                go_on.set()
+                await room.settled()
+        check(
+            len(room.posted) == 1 and "**100**" in room.posted[0],
+            f"a milestone passed while the total was dropped from memory is posted once ({len(room.posted)} posted)",
+        )
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db)
+        # The class and not one error, whose traceback would hold on to everything the reads used.
+        with mock.patch.object(db, "get_keyword_total", mock.AsyncMock(side_effect=OSError)):
+            for number in range(20):
+                await room.say(1, f"word{number}")
+            await room.settled()
+        kept = len(room.alerts.locks) + len(room.alerts.waiting) + len(room.alerts.totals)
+        check(kept == 0, f"totals that couldn't be read leave nothing in memory ({kept})")
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db, 5, alert_reaction="👍")
+        reacting, go_on = asyncio.Event(), asyncio.Event()
+
+        async def slow_reaction(_emoji):
+            if not reacting.is_set():
+                reacting.set()
+                await go_on.wait()
+
+        room.react = slow_reaction
+        await room.say(5)
+        await reacting.wait()
+        await db.reset_counts(GUILD)
+        await asyncio.sleep(0.005)
+        await room.say(1)
+        await asyncio.sleep(0.01)
+        go_on.set()
+        await room.settled()
+        total = room.alerts.totals[(GUILD, "k")][1]
+        check(
+            total == 1 and not room.posted,
+            f"counts deleted while a message waits for its turn aren't added to the new total ({total}, {len(room.posted)} posted)",
+        )
+        await room.say(4)
+        await room.settled()
+        check(
+            len(room.posted) == 1 and "**5**" in room.posted[0], f"and the next milestone still comes ({room.posted})"
+        )
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db)
+        await room.alerts.close()
+        await room.say()
+        check(
+            not room.alerts.tasks and not room.alerts.waiting, "nothing heard after the alerts were stopped starts one"
+        )
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db, 10_000)
+        go_on = asyncio.Event()
+        read = db.get_keyword_total
+
+        async def held_read(*args):
+            await go_on.wait()
+            return await read(*args)
+
+        with mock.patch.object(db, "get_keyword_total", held_read):
+            for _ in range(1000):
+                await room.say()
+            running = len(room.alerts.tasks)
+            go_on.set()
+            await room.settled()
+        await room.say()
+        await room.settled()
+        total = room.alerts.totals[(GUILD, "k")][1]
+        check(running <= 200, f"a burst in one server starts a limited number of alerts ({running} for 1,000 messages)")
+        check(total == 1001, f"and the total stays right ({total} of 1001)")
+
+
 async def main():
     for part in (
+        alert_races,
         full_buffer,
         deleted_counts_stay_deleted,
         following_changes,
