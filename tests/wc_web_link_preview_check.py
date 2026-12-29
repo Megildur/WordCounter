@@ -523,6 +523,10 @@ async def main() -> None:
                 f"{path}: og:image and twitter:image are the same absolute image",
             )
             check(
+                meta.get("og:image:secure_url") == meta.get("og:image"),
+                f"{path}: og:image:secure_url is that picture too ({meta.get('og:image:secure_url')})",
+            )
+            check(
                 meta.get("og:image:alt") and meta.get("og:image:alt") == meta.get("twitter:image:alt"),
                 f"{path}: og and twitter image alt agree",
             )
@@ -618,6 +622,23 @@ async def main() -> None:
             dash.status == 200 and f'href="{SITE_URL}/embed/dashboard.json"' in html and "/embed/home.json" not in html,
             f"a signed-in /dashboard links the generic dashboard preview ({dash.status})",
         )
+        plain = Head()
+        plain.feed(core.ENV.get_template("base.html").render(site_url="http://localhost:8080"))
+        check(
+            "og:image" in plain.meta and "og:image:secure_url" not in plain.meta,
+            "a site run without https claims no secure address for its picture",
+        )
+        # What an app reads for a preview names no server on any of a server's pages; only the browser's own tab title does.
+        named = []
+        under = sorted(name for name in core.ENV.list_templates() if name.startswith("server_"))
+        for name in under:
+            template = core.ENV.get_template(name)
+            for block, draw in template.blocks.items():
+                if block in ("meta_description", "og_title", "og_image", "og_image_alt"):
+                    words = "".join(draw(template.new_context({"guild": {"name": "Secret club"}})))
+                    if "Secret club" in words:
+                        named.append(f"{name} {block}")
+        check(len(under) >= 13 and not named, f"no server's name in the preview tags of its pages ({named})")
         raw = BODIES["dashboard"].decode()
         check(
             not re.search(r"\d{15,}", raw) and "guild" not in raw.lower() and "42" not in raw,
