@@ -112,12 +112,12 @@ class WebSessionQueries:
                 # INSERT IGNORE in one statement, so a commit that went through after all (or a second login on another connection) can't make it fail on the duplicate key.
                 await self.db.execute(INSERT_SESSION_IF_MISSING, row)
                 await self.db.commit()
-            log.warning("Saved a login session but couldn't tidy the old ones: %s", error)
+            log.warning("Saved a login session but couldn't tidy the old ones", exc_info=error)
             if replace_hash is not None:
                 try:
                     await self.revoke_web_session(replace_hash)
-                except Exception as still:
-                    log.warning("Couldn't end the login session a new one replaces: %s", still)
+                except Exception:
+                    log.warning("Couldn't end the login session a new one replaces", exc_info=True)
         finally:
             if replace_hash is not None:
                 self._drop_web_session(replace_hash)

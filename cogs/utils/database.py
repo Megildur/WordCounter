@@ -464,6 +464,8 @@ CREATED_TABLE = re.compile(r"^\s*CREATE TABLE IF NOT EXISTS\s+`?(\w+)`?", re.IGN
 # How long the tracking settings and keywords of a server stay in memory, and how long the totals do.
 KEPT_SECONDS = 60.0
 TOTALS_SECONDS = 120.0
+# How long after a failed read of the totals the next one is tried, so an outage doesn't keep everyone who opens the home page waiting in line for a connection.
+TOTALS_RETRY_SECONDS = 15.0
 # The most servers whose tracking settings, keywords and change counts are kept at once; the one used longest ago goes first, so a bot in many servers never grows them without end.
 MAX_KEPT_GUILDS = 5000
 
@@ -690,8 +692,9 @@ class WordCounterDatabase(
         self._counts_cleared: OrderedDict[int, int] = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: dict[tuple[str, int], tuple[tuple[int, int], asyncio.Future[Any]]] = {}
-        # The totals every status line and home page view asks for, which sum whole tables, and the lock that makes callers share one read.
+        # The totals every status line and home page view asks for, which sum whole tables, the last read that failed, and the lock that makes callers share one read.
         self._totals_kept: tuple[float, tuple[int, int]] | None = None
+        self._totals_failed: tuple[float, Exception] | None = None
         self._totals_lock = asyncio.Lock()
         # Counts waiting to be written (see activity_buffer.py), the task that writes them every few seconds, and when a loss was last logged.
         self._activity = ActivityBuffer(ACTIVITY_KEY_NAMES)
@@ -2081,13 +2084,18 @@ class WordCounterDatabase(
         ]
 
     async def get_global_totals(self) -> tuple[int, int]:
-        """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one."""
+        """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one, otherwise the error is raised, and the same goes for whoever asks within TOTALS_RETRY_SECONDS of it, without another try."""
         kept = self._totals_kept
         if kept is not None and time.monotonic() - kept[0] < TOTALS_SECONDS:
             return kept[1]
         async with self._totals_lock:
             kept = self._totals_kept
             if kept is not None and time.monotonic() - kept[0] < TOTALS_SECONDS:
+                return kept[1]
+            failed = self._totals_failed
+            if failed is not None and time.monotonic() - failed[0] < TOTALS_RETRY_SECONDS:
+                if kept is None:
+                    raise failed[1]
                 return kept[1]
             try:
                 await self.ensure_connected()
@@ -2101,11 +2109,16 @@ class WordCounterDatabase(
                     )
                 messages = messages_out.rows[0][0] if messages_out.rows and messages_out.rows[0][0] is not None else 0
                 words = words_out.rows[0][0] if words_out.rows and words_out.rows[0][0] is not None else 0
-            except DatabaseError, OSError:
+            # A RuntimeError is the connection pool while it closes.
+            except (DatabaseError, OSError, RuntimeError) as error:
+                # Before the bot has connected this says nothing about the database, which is there a moment later.
+                if not self.waiting_at_start:
+                    self._totals_failed = (time.monotonic(), error)
                 if kept is None:
                     raise
                 log.warning("Could not read the totals, so the last ones are shown", exc_info=True)
                 return kept[1]
+            self._totals_failed = None
             self._totals_kept = (time.monotonic(), (messages, words))
             return messages, words
 

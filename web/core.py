@@ -428,8 +428,8 @@ async def end_banned_logins(db: Any, user_id: int) -> None:
     db.forget_web_servers(user_id)
     try:
         await db.revoke_web_sessions(user_id)
-    except Exception as error:
-        log.warning("Couldn't end a banned person's login sessions: %s", error)
+    except Exception:
+        log.warning("Couldn't end a banned person's login sessions", exc_info=True)
 
 
 async def session_step(request: web.Request) -> bool:

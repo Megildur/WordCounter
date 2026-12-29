@@ -181,12 +181,14 @@ def command_filters(request: web.Request, reference: dict[str, list[dict[str, An
 @routes.get("/")
 async def home(request: web.Request) -> web.Response:
     bot = request.app["bot"]
-    try:
-        messages, words = await bot.db.get_global_totals()
-    # A RuntimeError is the connection pool while it closes.
-    except (DatabaseError, OSError, RuntimeError) as error:
-        log.warning("Could not load global totals for the home page: %s", error)
-        messages, words = 0, 0
+    messages, words = 0, 0
+    # While the bot is still starting there is no database to ask yet.
+    if not getattr(bot.db, "waiting_at_start", False):
+        try:
+            messages, words = await bot.db.get_global_totals()
+        # A RuntimeError is the connection pool while it closes.
+        except DatabaseError, OSError, RuntimeError:
+            log.warning("Could not load global totals for the home page", exc_info=True)
     users, _ = people.unique_users(bot)
     # A count of 0 becomes None, which the `num` filter shows as a dash.
     stats = {
@@ -359,8 +361,8 @@ async def callback(request: web.Request) -> web.Response:
             auth.SESSION_MAX_AGE,
             replace_hash=auth.session_hash(previous["sid"]) if previous is not None else None,
         )
-    except Exception as error:
-        log.warning("Couldn't save a login session: %s", error)
+    except Exception:
+        log.warning("Couldn't save a login session", exc_info=True)
         return _done(redirect("/?msg=oauth_failed"))
     if previous is not None and int(previous["id"]) != user_id:
         # Someone else was signed in here, and this signed them out, which drops their server list like logging out does.
@@ -400,10 +402,10 @@ async def logout(request: web.Request) -> web.Response:
             await db.revoke_web_sessions(int(user["id"]))
         else:
             await db.revoke_web_session(auth.session_hash(user["sid"]))
-    except Exception as error:
+    except Exception:
         # The cookie is deleted below either way, so this browser is signed out. Another session that couldn't be ended here ends by itself when it expires, and the message doesn't claim more than was done.
         ended = False
-        log.warning("Couldn't end a login session: %s", error)
+        log.warning("Couldn't end a login session", exc_info=True)
     response = redirect("/?msg=logged_out_everywhere" if everywhere and ended else "/?msg=logged_out")
     auth.drop_cookie(response, auth.SESSION_COOKIE)
     return response

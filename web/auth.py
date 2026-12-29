@@ -194,13 +194,13 @@ async def check_session(db: Any, token: str | None) -> tuple[User | None, bool, 
         if stale is not None:
             try:
                 await db.revoke_web_session(session_hash(stale["sid"]))
-            except Exception as error:
-                log.warning("Couldn't end an old login session: %s", error)
+            except Exception:
+                log.warning("Couldn't end an old login session", exc_info=True)
         return None, True, False
     try:
         owner = await db.web_session_user(session_hash(user["sid"]))
-    except Exception as error:
-        log.warning("Couldn't check a login session: %s", error)
+    except Exception:
+        log.warning("Couldn't check a login session", exc_info=True)
         return None, False, True
     if owner == int(user["id"]):
         return user, False, False

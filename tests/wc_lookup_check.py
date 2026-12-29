@@ -7,14 +7,17 @@ Counts go in through the real measure (`rules.ServerRules.measure`) and `apply_a
 import asyncio
 import os
 import sys
+import time
 import types
 from datetime import date, datetime, UTC
+from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
 from cogs.utils import components as UI  # noqa: E402
+from cogs.utils import database  # noqa: E402
 from cogs.utils import lookup as L  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 
@@ -222,6 +225,38 @@ async def end_to_end():
     db._totals_kept = None
     _, global_words = await db.get_global_totals()
     check(global_words == 7, f"the status line totals leave out servers that don't share ({global_words})")
+
+    # The totals while the database can't be reached: one try for everyone who asks within TOTALS_RETRY_SECONDS.
+    clock = [1000.0]
+    down = mock.AsyncMock(side_effect=OSError("no route"))
+    with (
+        mock.patch.object(database, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time)),
+        mock.patch.object(db, "ensure_connected", down),
+    ):
+        db._totals_kept = None
+        answers = await asyncio.gather(*(db.get_global_totals() for _ in range(5)), return_exceptions=True)
+        check(
+            all(isinstance(answer, OSError) for answer in answers) and down.await_count == 1,
+            f"five that ask for the totals during an outage make one try ({down.await_count}, {answers})",
+        )
+        clock[0] += database.TOTALS_RETRY_SECONDS + 1
+        await asyncio.gather(db.get_global_totals(), return_exceptions=True)
+        check(down.await_count == 2, f"and it is tried again a little later ({down.await_count})")
+        db._totals_kept = (clock[0] - database.TOTALS_SECONDS - 1, (3, 4))
+        clock[0] += database.TOTALS_RETRY_SECONDS + 1
+        answers = [await db.get_global_totals() for _ in range(3)]
+        check(
+            answers == [(3, 4)] * 3 and down.await_count == 3,
+            f"with older totals in memory those are shown meanwhile ({answers}, {down.await_count})",
+        )
+        db._totals_kept, db.waiting_at_start = None, True
+        clock[0] += database.TOTALS_RETRY_SECONDS + 1
+        await asyncio.gather(db.get_global_totals(), return_exceptions=True)
+        down.side_effect, db.waiting_at_start = None, False
+        check(
+            await db.get_global_totals() == (0, 7),
+            "a read while the bot was still starting doesn't delay the first one after it",
+        )
 
     # Replies: command channels confine everyone but staff, and the private setting applies elsewhere.
     bot = types.SimpleNamespace(db=db)
