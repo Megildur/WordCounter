@@ -19,7 +19,7 @@ import discord  # noqa: E402
 from discord import app_commands  # noqa: E402
 from discord.ext import commands, tasks  # noqa: E402
 
-from web import pages  # noqa: E402
+from web import link_preview, pages  # noqa: E402
 
 FAILS = []
 OWNER_GUILD = discord.Object(int(os.environ["ALLOWED_GUILDS"].split(",")[0]))
@@ -106,6 +106,13 @@ async def main():
         not any(item["module"] == "Other" for item in reference["slash"] + reference["apps"]),
         "so the /commands page puts nothing under Other",
     )
+
+    # The link preview of /commands names every command and app, under the group the page shows it in.
+    groups: dict[str, set[str]] = {"Right-click apps": {item["name"] for item in reference["apps"]}}
+    for item in reference["slash"]:
+        groups.setdefault(item["module"], set()).add(item["name"])
+    shown = {name: set(listed) for name, listed in link_preview.COMMAND_GROUPS.items()}
+    check(shown == groups, f"the /commands link preview lists the commands there are ({shown} and {groups})")
 
     # Mutations: the checks above must notice a command left out of MODULES and an over-long description.
     check(

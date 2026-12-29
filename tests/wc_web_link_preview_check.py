@@ -26,8 +26,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import web_site  # noqa: E402
 
 import web as wc_web  # noqa: E402
-from cogs.utils.config import SITE_URL, SUPPORT_URL  # noqa: E402
-from web import auth, core, link_preview  # noqa: E402
+from cogs.utils.config import SITE_URL, SOURCE_URL, SUPPORT_URL  # noqa: E402
+from web import auth, core, link_preview, pages  # noqa: E402
 from web.core import ALIASES, preview_versions  # noqa: E402
 
 FAILS = []
@@ -35,7 +35,10 @@ STATIC = Path("web/static")
 PUBLIC = {"/": "home", "/commands": "commands", "/terms": "terms", "/tos": "terms", "/privacy": "privacy"}
 IMAGE_TYPES = (".png", ".gif", ".jpg", ".jpeg", ".webp", ".avif")
 BUTTON_KEYS = {"id", "type", "url", "style", "label", "emoji", "disabled"}
-TOP_LEVEL_TYPES = {1, 9, 10, 12, 14}
+# What may sit in the Container, and in one part of a Collapsible.
+CONTAINER_CHILDREN = {1, 9, 10, 12, 14, 24}
+COLLAPSIBLE_CHILDREN = CONTAINER_CHILDREN - {24}
+MENU_ITEM_KEYS = {"id", "type", "url", "style", "label", "description", "emoji", "disabled"}
 
 
 def check(cond: bool, msg: str) -> None:
@@ -94,13 +97,62 @@ def problems(payload, raw_size: int) -> list:
         if description is not None and len(description) > 1024:
             found.append(f"{where} description over 1,024 characters")
 
-    for child in root.get("components") or []:
+    def words(value, limit) -> bool:
+        return isinstance(value, str) and 0 < len(value) <= limit
+
+    def menu(item):
+        nonlocal count
+        count += 1
+        groups = item.get("groups") or []
+        if not 1 <= len(groups) <= 8:
+            found.append(f"an Overflow Menu holds {len(groups)} groups, not 1 to 8")
+        if sum(len(group.get("components") or []) for group in groups) > 8:
+            found.append("an Overflow Menu holds more than 8 items")
+        for group in groups:
+            if "label" in group and not words(group["label"], 80):
+                found.append(f"menu group label {group['label']!r} isn't 1 to 80 characters")
+            if not group.get("components"):
+                found.append("a menu group holds no items")
+            for entry in group.get("components") or []:
+                count += 1
+                if entry.get("type") != 26 or set(entry) - MENU_ITEM_KEYS:
+                    found.append(f"a menu holds only Menu Action Items with their own keys, not {sorted(entry)}")
+                if entry.get("style") != 3:
+                    found.append(f"menu item style {entry.get('style')!r} isn't a link (3)")
+                if not url_ok(entry.get("url"), 512):
+                    found.append(f"menu item url {entry.get('url')!r} isn't https within 512 characters")
+                if not words(entry.get("label"), 80):
+                    found.append(f"menu item label {entry.get('label')!r} isn't 1 to 80 characters")
+                if "description" in entry and not words(entry["description"], 100):
+                    found.append("a menu item's description isn't 1 to 100 characters")
+
+    def collapsible(item):
+        nonlocal count
+        count += 1
+        parts = item.get("items") or []
+        if not 1 <= len(parts) <= 10:
+            found.append(f"a Collapsible holds {len(parts)} parts, not 1 to 10")
+        for part in parts:
+            if not words(part.get("label"), 100):
+                found.append(f"a Collapsible's label {part.get('label')!r} isn't 1 to 100 characters")
+            if "description" in part and not words(part["description"], 100):
+                found.append("a Collapsible's description isn't 1 to 100 characters")
+            if not isinstance(part.get("expanded", False), bool):
+                found.append("a Collapsible's expanded isn't true or false")
+            if not part.get("components"):
+                found.append("a Collapsible's part holds nothing")
+            for inside in part.get("components") or []:
+                place(inside, COLLAPSIBLE_CHILDREN, "a Collapsible")
+
+    def place(child, allowed, where):
+        nonlocal count, gallery_items
         kind = child.get("type")
-        if kind not in TOP_LEVEL_TYPES:
-            found.append(f"type {kind!r} can't sit in the Container")
+        if kind not in allowed:
+            found.append(f"type {kind!r} can't sit in {where}")
             count += 1
-            continue
-        if kind == 10:
+        elif kind == 24:
+            collapsible(child)
+        elif kind == 10:
             text(child)
         elif kind == 14:
             count += 1
@@ -108,15 +160,17 @@ def problems(payload, raw_size: int) -> list:
                 found.append("separator spacing must be 1 or 2")
         elif kind == 1:
             count += 1
-            buttons = child.get("components") or []
-            if not 1 <= len(buttons) <= 5:
-                found.append(f"an Action Row holds {len(buttons)} buttons, not 1 to 5")
-            for b in buttons:
-                if b.get("type") != 2:
-                    found.append("an Action Row holds something other than a button")
-                    count += 1
+            controls = child.get("components") or []
+            if not 1 <= len(controls) <= 5:
+                found.append(f"an Action Row holds {len(controls)} buttons and menus, not 1 to 5")
+            for control in controls:
+                if control.get("type") == 2:
+                    button(control)
+                elif control.get("type") == 25:
+                    menu(control)
                 else:
-                    button(b)
+                    found.append("an Action Row holds something other than a button or an Overflow Menu")
+                    count += 1
         elif kind == 9:
             count += 1
             texts = child.get("components") or []
@@ -130,6 +184,8 @@ def problems(payload, raw_size: int) -> list:
             elif accessory.get("type") == 11:
                 count += 1
                 media(accessory, "thumbnail")
+                if accessory.get("size", 0) not in range(5):
+                    found.append(f"thumbnail size {accessory['size']!r} isn't 0 to 4")
             else:
                 found.append("a Section's accessory must be a Button or a Thumbnail")
         elif kind == 12:
@@ -140,6 +196,9 @@ def problems(payload, raw_size: int) -> list:
             gallery_items += len(items)
             for item in items:
                 media(item, "gallery item")
+
+    for child in root.get("components") or []:
+        place(child, CONTAINER_CHILDREN, "the Container")
     if count > 40:
         found.append(f"{count} components, over 40")
     if gallery_items > 10:
@@ -147,6 +206,69 @@ def problems(payload, raw_size: int) -> list:
     if text_chars > 4000:
         found.append(f"{text_chars} characters of text, over 4,000")
     return found
+
+
+def folding_preview() -> dict:
+    """A small preview Discord takes, with a Collapsible (24), an Overflow Menu (25) of Menu Action Items (26) and a Thumbnail with a size."""
+    entry = {"type": 26, "style": 3, "label": "Roadmap", "description": "What's next", "url": "https://example.test/r"}
+    picture = {"type": 11, "size": 2, "media": {"url": "https://example.test/x.png"}, "description": "A picture"}
+    folded = {"label": "More", "description": "Folded", "expanded": False, "components": [{"type": 10, "content": "a"}]}
+    button = {"type": 2, "style": 5, "label": "Open", "url": "https://example.test/"}
+    return {
+        "component": {
+            "type": 17,
+            "components": [
+                {"type": 9, "components": [{"type": 10, "content": "## Title"}], "accessory": picture},
+                {"type": 24, "items": [folded]},
+                {
+                    "type": 1,
+                    "components": [button, {"type": 25, "groups": [{"label": "Links", "components": [entry]}]}],
+                },
+            ],
+        }
+    }
+
+
+def folding_mutations() -> dict:
+    """What Discord refuses about those components, each a change to `folding_preview`'s Section, Collapsible part or menu group."""
+    alike = {"type": 24, "items": [{"label": "x", "components": [{"type": 10, "content": "x"}]}]}
+    return {
+        "a Collapsible in a Collapsible": lambda section, part, group: part["components"].append(alike),
+        "a Container in a Collapsible": lambda section, part, group: part["components"].append(
+            {"type": 17, "components": [{"type": 10, "content": "x"}]}
+        ),
+        "a Collapsible's part with nothing in it": lambda section, part, group: part.update(components=[]),
+        "a Collapsible label over 100 characters": lambda section, part, group: part.update(label="x" * 101),
+        "a menu item with a button's link style": lambda section, part, group: group["components"][0].update(style=5),
+        "a menu item with style 1": lambda section, part, group: group["components"][0].update(style=1),
+        "a menu item with a custom_id": lambda section, part, group: group["components"][0].update(custom_id="x"),
+        "nine menu items": lambda section, part, group: group["components"].extend([dict(group["components"][0])] * 8),
+        "a menu group with no items": lambda section, part, group: group.update(components=[]),
+        "a thumbnail size past 4": lambda section, part, group: section["accessory"].update(size=5),
+    }
+
+
+def folded(raw: bytes) -> dict[str, tuple[str, str]]:
+    """The parts of a preview's Collapsibles by label, each with its description and the text inside it."""
+    return {
+        part["label"]: (part.get("description", ""), "\n".join(c.get("content", "") for c in part["components"]))
+        for child in json.loads(raw)["component"]["components"]
+        if child["type"] == 24
+        for part in child["items"]
+    }
+
+
+def in_menu(raw: bytes) -> list[dict]:
+    """The items of a preview's Overflow Menus, in order."""
+    return [
+        entry
+        for child in json.loads(raw)["component"]["components"]
+        if child["type"] == 1
+        for control in child["components"]
+        if control["type"] == 25
+        for group in control["groups"]
+        for entry in group["components"]
+    ]
 
 
 def urls_in(payload) -> list:
@@ -246,9 +368,12 @@ async def main() -> None:
             f"{page}.json opens with its banner, versioned like og:image",
         )
         for url in urls_in(payload):
-            if url == SUPPORT_URL:
+            if url in (SUPPORT_URL, SOURCE_URL):
                 continue
-            check(url.startswith(SITE_URL + "/"), f"{page}.json links only this site or the support server ({url})")
+            check(
+                url.startswith(SITE_URL + "/"),
+                f"{page}.json links only this site, the support server or the source ({url})",
+            )
             path = urlsplit(url).path
             if path.startswith("/static/"):
                 check(
@@ -258,6 +383,27 @@ async def main() -> None:
         check(payload["component"]["accent_color"] == 0xF08A3A, f"{page}.json uses the brand orange")
         # The bytes escape non-ASCII (—), so the decoded payload is what's searched.
         check("—" not in json.dumps(payload, ensure_ascii=False), f"{page}.json has no em dash")
+
+    # The folding sections: what WordCounter does on the home page's, and the commands under the /commands page's own groups on that one's (wc_docs_contract_check compares them with the command tree).
+    at_home = folded(BODIES["home"])
+    check(
+        set(at_home)
+        == {"Leaderboards", "Member and channel stats", "Past messages", "Swear jar", "Server banner", "Web dashboard"},
+        f"the home preview folds what WordCounter does ({list(at_home)})",
+    )
+    menu = [(entry["label"], entry["url"]) for entry in in_menu(BODIES["home"])]
+    check(
+        menu
+        == [
+            ("Source code", SOURCE_URL),
+            ("Terms of Service", f"{SITE_URL}/terms"),
+            ("Privacy Policy", f"{SITE_URL}/privacy"),
+        ],
+        f"the home preview's menu holds the pages its buttons don't ({[label for label, _ in menu]})",
+    )
+    groups = set(pages.MODULES.values()) | set(pages.APP_MODULES.values())
+    grouped = set(folded(BODIES["commands"])) - {"Right-click apps"}
+    check(grouped == groups, f"the commands preview folds the commands by the page's own groups ({sorted(grouped)})")
 
     # 2. The validator catches what Discord refuses (each mutation must fail it).
     home = PAYLOADS["home"]
@@ -283,6 +429,13 @@ async def main() -> None:
         mutate(broken)
         check(bool(problems(broken, len(json.dumps(broken, separators=(",", ":"))))), f"mutation caught: {name}")
     check(bool(problems(home, 3001)), "mutation caught: over 3,000 bytes")
+    check(not problems(folding_preview(), 700), f"a folding preview is fine ({problems(folding_preview(), 700)})")
+    for name, mutate in folding_mutations().items():
+        broken = folding_preview()
+        section, collapsible, row_of = broken["component"]["components"]
+        mutate(section, collapsible["items"][0], row_of["components"][1]["groups"][0])
+        caught = problems(broken, 700)
+        check(len(caught) == 1, f"mutation caught, and only it: {name} ({caught})")
 
     # 3. Paths map to the right preview; a server's dashboard page gets the generic one.
     for path, page in {
