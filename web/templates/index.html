@@ -266,7 +266,7 @@
 
       <article class="profile" {% if developer.status %}data-status="{{ developer.status }}"{% endif %} aria-label="{{ developer.name }}'s Discord profile">
         <div class="profile__banner">
-          {% if developer.banner_url %}<img src="{{ developer.banner_url }}" alt="" width="432" height="136" loading="lazy" decoding="async">{% endif %}
+          {% if developer.banner_url %}{{ cdn_picture(developer.banner_url, 432, 136, animated=True, lazy=True) }}{% endif %}
           {% if developer.status %}
             <p class="profile__presence">
               <span class="status-dot" aria-hidden="true"></span>
@@ -277,7 +277,7 @@
         <div class="profile__body">
           <div class="profile__id">
             <div class="profile__avatar">
-              <img class="avatar" src="{{ developer.avatar_url }}" alt="" width="88" height="88" loading="lazy" decoding="async">
+              {{ cdn_picture(developer.avatar_url, 88, animated=True, lazy=True, cls="avatar") }}
               {% if developer.decoration_url %}<img class="profile__decor" src="{{ developer.decoration_url }}" alt="" width="109" height="109" loading="lazy" decoding="async">{% endif %}
               {% if developer.status %}<span class="status-dot" aria-hidden="true"></span>{% endif %}
             </div>

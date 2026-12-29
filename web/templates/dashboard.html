@@ -11,7 +11,7 @@
 <div class="page">
   <div class="wrap wrap--mid">
     <section class="account" aria-label="Your account">
-      <img src="{{ user.avatar_url }}" alt="" width="56" height="56">
+      {{ cdn_picture(user.avatar_url, 56, animated=True) }}
       <div class="account__who">
         <p class="account__name">{{ user.name }}</p>
         <p class="account__meta">@{{ user.username }} &middot; ID <code>{{ user.id }}</code> &middot; Signed in with Discord</p>

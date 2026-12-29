@@ -112,6 +112,9 @@ h1, h2, h3, h4, p, ul, ol, dl, dd, figure, blockquote { margin: 0; }
 ul, ol { padding: 0; list-style: none; }
 img, svg { display: block; max-width: 100%; }
 img { height: auto; }
+/* Only says which file the image in it loads, so the image is laid out as if it stood alone. Without the second rule each source is an item of a flex row, with the row's gap after it. */
+picture { display: contents; }
+picture source { display: none; }
 a { color: inherit; }
 button, input, select, textarea { font: inherit; color: inherit; }
 code { font-family: var(--font-mono); font-weight: 500; font-size: 0.9em; }
@@ -467,7 +470,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   border-radius: var(--radius);
   background: var(--base-3);
 }
-.mascot__frame img { width: 100%; max-width: 260px; border-radius: var(--radius); }
+.mascot__frame img { width: 100%; max-width: 256px; border-radius: var(--radius); }
 .mascot figcaption {
   font-family: var(--font-mono);
   font-weight: 500;

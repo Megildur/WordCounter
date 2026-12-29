@@ -64,7 +64,7 @@
       <div class="site-header__actions">
         {% if user %}
           <div class="user-pill">
-            <img src="{{ user.avatar_url }}" alt="" width="28" height="28">
+            {{ cdn_picture(user.avatar_url, 28) }}
             <span class="user-pill__name" title="{{ user.name }}">{{ user.name }}</span>
             <a href="/dashboard" class="btn btn--sm btn--quiet" {% if active_page == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
             <form method="post" action="/logout" class="inline-form">
@@ -83,7 +83,7 @@
 
       <div class="site-header__mobile">
         {% if user %}
-          <img src="{{ user.avatar_url }}" alt="" width="32" height="32" class="avatar-sm">
+          {{ cdn_picture(user.avatar_url, 32, cls="avatar-sm") }}
         {% endif %}
         <details class="mobile-nav">
           <summary class="menu-btn">
@@ -105,7 +105,7 @@
 
               {% if user %}
                 <div class="mobile-menu__account">
-                  <img src="{{ user.avatar_url }}" alt="" width="32" height="32" class="avatar-sm">
+                  {{ cdn_picture(user.avatar_url, 32, cls="avatar-sm") }}
                   <span>{{ user.name }}</span>
                   <a href="/dashboard" class="btn btn--sm btn--quiet" {% if active_page == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
                   <form method="post" action="/logout" class="inline-form">

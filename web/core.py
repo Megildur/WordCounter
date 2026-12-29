@@ -38,6 +38,7 @@ from cogs.utils.config import (
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
 from cogs.utils.voice_time import duration
 from web import auth, link_preview
+from web.pictures import cdn_picture
 
 log = logging.getLogger("web")
 
@@ -367,6 +368,7 @@ ENV.filters["num"] = _number
 ENV.filters["duration"] = duration
 # Static globals are fixed; asset hashes and the showcase scan load lazily in load_templates() (a worker thread) or on first render(), so changed static files and new showcase images appear after a restart without stalling import time.
 ENV.globals.update(
+    cdn_picture=cdn_picture,
     site_url=SITE_URL,
     support_url=SUPPORT_URL,
     support_email=SUPPORT_EMAIL,

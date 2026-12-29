@@ -22,8 +22,8 @@
 </dl>
 {% endmacro %}
 
-{% macro server_icon(guild, size=48) %}
-{% if guild.icon_url %}<img src="{{ guild.icon_url }}" alt="" width="{{ size }}" height="{{ size }}" loading="lazy">{% else %}<span class="server__initial" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
+{% macro server_icon(guild, size=48, animated=False) %}
+{% if guild.icon_url %}{{ cdn_picture(guild.icon_url, size, animated=animated, lazy=not animated) }}{% else %}<span class="server__initial" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
 {% endmacro %}
 
 {% macro gone_channel(now) %}
@@ -160,7 +160,7 @@
 
 {% macro member_cell(guild_id, row) %}
 <span class="who">
-  {% if row.avatar_url %}<img src="{{ row.avatar_url }}" alt="" width="32" height="32" loading="lazy">{% else %}<span class="server__initial" aria-hidden="true">{{ row.name[:1] or "?" }}</span>{% endif %}
+  {% if row.avatar_url %}{{ cdn_picture(row.avatar_url, 32, lazy=True) }}{% else %}<span class="server__initial" aria-hidden="true">{{ row.name[:1] or "?" }}</span>{% endif %}
   <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}">{{ row.name }}</a>
 </span>
 {% endmacro %}
