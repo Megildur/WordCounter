@@ -243,9 +243,9 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
     return await handler(request)
 
 
-def person(guild: discord.Guild, user_id: int, bot: Any = None) -> dict[str, Any]:
-    """Name and avatar for a row in a list, checking guild cache, bot user cache, and fetched-name cache before falling back to "Former member". A banned person who isn't in the server is always "Former member". Only call it for someone in the server or with something recorded there: the last two caches know people from every server."""
-    member = guild.get_member(user_id)
+def person(guild: discord.Guild, user_id: int, bot: Any = None, member: discord.Member | None = None) -> dict[str, Any]:
+    """Name and avatar for a row in a list, checking guild cache, bot user cache, and fetched-name cache before falling back to "Former member". `member` is the one Discord was asked for, when the guild cache doesn't have them. A banned person who isn't in the server is always "Former member". Only call it for someone in the server or with something recorded there: the last two caches know people from every server."""
+    member = guild.get_member(user_id) or member
     if member is not None:
         return {
             "id": user_id,
@@ -700,8 +700,8 @@ def _member_id(request: web.Request) -> int:
 
 async def _member_record(
     bot: Any, guild: discord.Guild, member_id: int
-) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
-    """What this server holds on one person: (their stats, whether they were analyzed, their jar). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them."""
+) -> tuple[dict[str, Any], bool, dict[str, Any] | None, discord.Member | None]:
+    """What this server holds on one person: (their stats, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
         stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
@@ -713,9 +713,10 @@ async def _member_record(
         analyzed = await bot.db.is_user_analyzed(guild.id, member_id)
         jar = await jar_summary(bot, guild.id, member_id)
         recorded = analyzed or jar is not None or not stats["empty"]
-    if not recorded and guild.get_member(member_id) is None:
+    member = guild.get_member(member_id) if recorded else await find_member(guild, member_id)
+    if not recorded and member is None:
         raise web.HTTPNotFound()
-    return stats, analyzed, jar
+    return stats, analyzed, jar, member
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
@@ -726,12 +727,12 @@ async def member_page(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     member_id = _member_id(request)
     running, busy = await analysis_state(bot, guild.id)
-    stats, analyzed, jar = await _member_record(bot, guild, member_id)
+    stats, analyzed, jar, member = await _member_record(bot, guild, member_id)
     return render(
         request,
         "server_member.html",
         "dashboard",
-        person=person(guild, member_id, bot),
+        person=person(guild, member_id, bot, member),
         stats=stats,
         analyzed=analyzed,
         jar=jar,
@@ -756,7 +757,12 @@ async def member_action(request: web.Request) -> web.Response:
     member_id = _member_id(request)
     former = guild.get_member(member_id) is None
     if former:
-        await _member_record(request.app["bot"], guild, member_id)
+        try:
+            _, _, _, member = await _member_record(request.app["bot"], guild, member_id)
+        except web.HTTPNotFound:
+            # A second press of a reset that took the last thing recorded lands here too. The answer is the same for any ID, so it tells nobody who that is.
+            return done(request, guild.id, "members", "nothing_recorded", former="1")
+        former = member is None
     db = request.app["bot"].db
     form, csrf_ok = await read_form(request)
     action = form.get("action")

@@ -1,4 +1,4 @@
-r"""Checks that the member pages of a server's dashboard are only about that server's people: someone who was never in it, a banned person and an ID that can't exist get the 404 of a missing page, with no name or avatar in it, and a reset for them writes nothing. A former member with counts, an analysis or a jar there still has a page. The member list also opens while the bot has no user yet, a timed-out administrator is told about their timeout, and no reset can be for the member 0.
+r"""Checks that the member pages of a server's dashboard are only about that server's people: someone who was never in it, a banned person and an ID that can't exist get the 404 of a missing page, with no name or avatar in it, and a reset for them writes nothing. A former member with counts, an analysis or a jar there still has a page, and so does a member the bot's own list is missing. The member list also opens while the bot has no user yet, a timed-out administrator is told about their timeout, and no reset can be for the member 0.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_member_pages_check.py
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import types
 from dataclasses import replace
@@ -35,6 +36,8 @@ import web as wc_web  # noqa: E402
 FAILS = []
 MANAGER, MEMBER, STRANGER, BANNED, LEFT, ANALYZED, FINED = 42, 43, 777777, 888888, 501, 502, 503
 BANNED_HERE, TIMED_OUT_ADMIN, TIMED_OUT = 44, 45, 46
+# Someone in the server whom the bot's member list doesn't have, and a former member whose reset is pressed twice.
+UNLISTED, PRESSED_TWICE = 47, 504
 # Long enough to be read as IDs in a list of people.
 FAR_AWAY, FAR_AWAY_BANNED = 123456789012345678, 223456789012345678
 
@@ -68,6 +71,13 @@ async def main() -> None:
             ],
         ),
     )
+
+    async def ask_discord(guild_id, user_id):
+        if (int(guild_id), int(user_id)) == (1, UNLISTED):
+            return member_payload(UNLISTED, name="Not on the list")
+        raise discord.NotFound(types.SimpleNamespace(status=404, reason="x"), {"code": 10007, "message": "x"})
+
+    bot.http.get_member = ask_discord
     bot.blacklisted |= {BANNED, BANNED_HERE, FAR_AWAY_BANNED}
     bot.conn.execute("INSERT INTO message_user (guild_id, user_id, messages) VALUES (1, ?, 5)", (LEFT,))
     bot.conn.execute("INSERT INTO message_user (guild_id, user_id, messages) VALUES (1, ?, 5)", (BANNED,))
@@ -100,8 +110,56 @@ async def main() -> None:
                     data={"csrf": token, "action": action, "confirm": "yes"},
                     allow_redirects=False,
                 )
-                check(sent.status == 404, f"{action} for {label} is refused ({sent.status})")
+                if target in (STRANGER, 999999):
+                    # The same answer as for a former member whose last record a reset has just taken.
+                    refused = sent.status == 302 and "msg=nothing_recorded" in sent.headers["Location"]
+                else:
+                    refused = sent.status == 404
+                check(refused, f"{action} for {label} is refused ({sent.status}, {sent.headers.get('Location')})")
         check(wiped() == [], f"no reset is noted for any of them ({wiped()})")
+
+        page = await client.get(f"/dashboard/1/members/{UNLISTED}", headers=headers)
+        body = await page.text()
+        check(
+            page.status == 200 and "Not on the list" in body and "Former member" not in body,
+            f"a member the bot's list is missing has a page, under their name ({page.status})",
+        )
+        sent = await client.post(
+            f"/dashboard/1/members/{UNLISTED}",
+            headers=headers,
+            data={"csrf": token, "action": "reset_member", "confirm": "yes"},
+            allow_redirects=False,
+        )
+        after = await client.get(sent.headers.get("Location", "/nowhere"), headers=headers)
+        check(
+            f"members/{UNLISTED}?msg=counts_reset" in sent.headers.get("Location", "") and after.status == 200,
+            f"and can be reset ({sent.status}, {after.status})",
+        )
+        bot.conn.execute("DELETE FROM count_resets")
+        bot.conn.commit()
+
+        bot.conn.execute("INSERT INTO message_user (guild_id, user_id, messages) VALUES (1, ?, 5)", (PRESSED_TWICE,))
+        bot.conn.commit()
+        presses = [
+            await client.post(
+                f"/dashboard/1/members/{PRESSED_TWICE}",
+                headers=headers,
+                data={"csrf": token, "action": "reset_member", "confirm": "yes"},
+                allow_redirects=False,
+            )
+            for _ in range(2)
+        ]
+        told = [re.search(r"msg=(\w+)", press.headers.get("Location", "")) for press in presses]
+        told = [found and found[1] for found in told]
+        check(
+            told == ["counts_reset", "nothing_recorded"],
+            f"a second press of a former member's reset says there is nothing left ({told}, {presses[1].status})",
+        )
+        after = await client.get(presses[1].headers.get("Location", "/nowhere"), headers=headers)
+        check(
+            after.status == 200 and "Nothing is recorded about that person" in await after.text(),
+            f"on the member list ({after.status})",
+        )
 
         for label, target in (
             ("a member with nothing counted", MEMBER),

@@ -133,6 +133,10 @@ MESSAGES = {
     "preset_applied": ("success", "Quick setup applied. Every setting it changed is listed on its page."),
     "counts_reset": ("success", "Counts reset."),
     "reanalysis_ready": ("success", "Counts cleared. Run /analyze_chat in Discord to rebuild them."),
+    "nothing_recorded": (
+        "error",
+        "Nothing is recorded about that person in this server, so there was nothing to reset.",
+    ),
     "update_notice_hidden": ("success", "Hidden. The update note won't show again, here or in /settings."),
     **{f"reset_{what}": ("success", result) for what, (_, _, result) in WIPES.items()},
     "bad_reset": ("error", "Pick what to reset."),
