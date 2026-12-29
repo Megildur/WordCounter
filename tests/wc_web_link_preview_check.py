@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import json
 import os
 import re
@@ -19,13 +20,14 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 import web_site  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs.utils.config import SITE_URL, SUPPORT_URL  # noqa: E402
-from web import auth, link_preview  # noqa: E402
+from web import auth, core, link_preview  # noqa: E402
 from web.core import ALIASES, preview_versions  # noqa: E402
 
 FAILS = []
@@ -473,6 +475,28 @@ async def main() -> None:
             missing.status == 404 and "discord:component-embed" not in await missing.text(),
             "an error page links no preview",
         )
+
+    # 7b. Every picture in a preview has the version of its own file, and static/img holds only pictures that are used, saved as small as they go.
+    unversioned = [
+        u for p in PAYLOADS.values() for u in urls_in(p) if "/static/" in u and not re.search(r"\?v=[0-9a-f]{10}$", u)
+    ]
+    check(not unversioned, f"every picture in a preview has a ?v= from its file ({unversioned})")
+    users = [*Path("web/templates").glob("*.html"), *STATIC.glob("*s/*.*s"), *Path("web").glob("*.py")]
+    # core.py lists the icons to make their version, which isn't a use.
+    users.remove(Path("web/core.py"))
+    written = "".join(path.read_text(encoding="utf-8") for path in users)
+    pictures = [path for path in sorted((STATIC / "img").iterdir()) if path.is_file()]
+    unused = [path.name for path in pictures if path.name not in written]
+    check(len(pictures) > 8 and not unused, f"every picture in static/img is on a page or in a preview ({unused})")
+    gone = [name for name in core.ICON_FILES if not (STATIC / "img" / name).is_file() or name not in written]
+    check(not gone, f"the icons' version is made only from icons in use ({gone})")
+    for path in pictures:
+        if path.suffix == ".png":
+            smallest = io.BytesIO()
+            with Image.open(path) as picture:
+                picture.save(smallest, "PNG", optimize=True)
+            size, least = path.stat().st_size, len(smallest.getvalue())
+            check(size <= least * 1.05, f"{path.name} is saved as small as its PNG gets ({size:,} of {least:,} bytes)")
 
     # 8. The templates hold no script tag, except server_base.html's one file for the server dashboard pages, which have no link preview of their own.
     for path in sorted(Path("web/templates").glob("*.html")):

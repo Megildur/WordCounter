@@ -289,7 +289,6 @@ ICON_FILES = (
     "wordcounter-96.webp",
     "wordcounter-256.png",
     "wordcounter-256.webp",
-    "wordcounter-512.png",
     "wordcounter-512.webp",
     "favicon-32.png",
     "apple-touch-icon.png",
@@ -401,7 +400,7 @@ def _ensure_assets() -> None:
             asset_version=_asset_version(),
             script_version=_script_version(),
             icon_version=_icon_version(),
-            pixel_version=_files_version([*(IMG / "pixel").glob("*.png"), IMG / "game-title.png"]),
+            pixel_version=_files_version([*(IMG / "pixel").glob("*.png"), IMG / "game-title.webp"]),
             social_version=_files_version((IMG / "social").glob("*.png")),
             showcase=_showcase(),
         )
