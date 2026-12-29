@@ -429,7 +429,7 @@ async def logout(request: web.Request) -> web.Response:
         ended = False
         log.warning("Couldn't end a login session", exc_info=True)
     told = "logged_out"
-    # A banned person's logins have all been ended by the ban (`session_step`), so none of them may still work.
+    # A banned person's other logins let nobody in while the ban lasts, even when their rows couldn't be deleted (`session_step`), so they aren't told that some may still work.
     if asked_everywhere and not request.get("banned"):
         told = "logged_out_everywhere" if everywhere and ended else "logged_out_here"
     response = redirect(f"/?msg={told}")
