@@ -160,6 +160,23 @@ async def compressed_answers() -> None:
                     f"{method} {path} accepting {accept} names Accept-Encoding in Vary ({response.status}, {response.headers.get('Vary')}, {response.headers.get('Content-Encoding')})",
                 )
 
+        script = await client.get("/static/js/dashboard.js", headers={"Accept-Encoding": "gzip"})
+        check(
+            script.headers.get("Content-Encoding") == "gzip"
+            and script.headers.get("Vary") == "Accept-Encoding"
+            and "use strict" in (await script.text()),
+            f"the dashboard's script is sent compressed ({script.headers.get('Content-Encoding')})",
+        )
+        response = await client.get(
+            "/privacy", headers={"Accept-Encoding": "gzip", "Cookie": f"{core.auth.SESSION_COOKIE}=stale"}
+        )
+        check(
+            response.headers.get("Content-Encoding") == "gzip"
+            and response.headers.get("Cache-Control") == "private, no-cache"
+            and response.cookies[core.auth.SESSION_COOKIE]["max-age"] == "0",
+            f"a login cookie that counts for nothing goes, and doesn't keep the page uncompressed ({dict(response.headers)})",
+        )
+
         style = "/static/css/style.css"
         first = await client.get(style)
         etag, modified = first.headers["ETag"], first.headers["Last-Modified"]

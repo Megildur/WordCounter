@@ -68,8 +68,8 @@ SERVER_PAGE = re.compile(r"/dashboard/[0-9]+(?:/|$)")
 # Python's mimetypes reads the Windows registry, which can call .js text/plain, and nosniff would then stop the browser running it.
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8"}
 
-# The static files that shrink when compressed.
-COMPRESSED_FILES = (".css",)
+# The static files that shrink when compressed. Pictures and fonts are compressed already.
+COMPRESSED_FILES = (".css", ".js", ".svg")
 # Request headers that can make a file's answer a part of it (206) or one with no body (304, 412). FileResponse only finds out while it is sent, when compression is already on, and then a part's Content-Range is wrong and an empty answer is followed by stray bytes that the next answer on the connection is read after.
 PARTIAL_OR_EMPTY = ("Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since")
 
@@ -1054,7 +1054,8 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         auth.drop_cookie(response, auth.SESSION_COOKIE)
     # Static files are cached for a week, and the stylesheet's URL carries a `?v=` hash so a changed one is fetched again. Pages are "private, no-cache", so a shared cache never keeps one and the browser checks it again each time, and private, authenticated or 5xx responses are never stored.
     private = is_private(request.path)
-    authenticated = bool(request.cookies.get(auth.SESSION_COOKIE))
+    # A cookie that counts for nothing was dropped above, and its page is the one everybody gets.
+    authenticated = bool(request.cookies.get(auth.SESSION_COOKIE)) and not request.get("session_ended")
     is_error = isinstance(response, web.Response) and response.status >= 400
     if private or (isinstance(response, web.Response) and response.status >= 500):
         response.headers["Cache-Control"] = "no-store"
