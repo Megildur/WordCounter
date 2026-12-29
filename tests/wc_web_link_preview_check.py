@@ -20,14 +20,13 @@ from urllib.parse import urlsplit
 
 from aiohttp.test_utils import TestClient, TestServer
 
-sys.path.insert(0, os.path.abspath("."))
-os.environ.setdefault("API_TOKEN", "test-bot-token")
-os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import web_site  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs.utils.config import SITE_URL, SUPPORT_URL  # noqa: E402
 from web import auth, link_preview  # noqa: E402
-from web.core import social_version  # noqa: E402
+from web.core import ALIASES, preview_versions  # noqa: E402
 
 FAILS = []
 STATIC = Path("web/static")
@@ -186,6 +185,8 @@ class Head(HTMLParser):
 class NoDatabase:
     """A database that refuses every use, standing in for a pool that is down."""
 
+    waiting_at_start = False
+
     def __init__(self):
         self.touched = []
 
@@ -195,7 +196,7 @@ class NoDatabase:
 
 
 def make_bot(db):
-    tree = types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: [])
+    tree = web_site.commands("stats")
     return types.SimpleNamespace(
         db=db,
         guilds=[],
@@ -210,15 +211,21 @@ def make_bot(db):
 
 
 async def main() -> None:
-    version = social_version()
-    PAYLOADS = link_preview.payloads(version)
-    BODIES = {page: link_preview.body(page, version) for page in link_preview.PAGES}
+    versions = preview_versions()
+    PAYLOADS = link_preview.payloads(versions)
+    BODIES = {page: link_preview.body(page, versions) for page in link_preview.PAGES}
+    addresses = re.findall(r'"(https?://[^"]*/static/[^"]*)"', "".join(raw.decode() for raw in BODIES.values()))
+    bare = [address for address in addresses if not re.search(r"\?v=[0-9a-f]{10}$", address)]
+    check(addresses and not bare, f"every picture's address has the version of its file ({len(addresses)}, {bare})")
+    PAYLOADS["home"]["component"]["components"].clear()
+    PAYLOADS = link_preview.payloads(versions)
+    check(PAYLOADS["home"]["component"]["components"], "changing what payloads() gave out doesn't change the preview")
     # 1. Every payload against Discord's rules, and its addresses against this repo.
     check(
         set(PAYLOADS) == set(link_preview.BANNERS) == {"home", "commands", "terms", "privacy", "dashboard"},
         f"one payload and one banner per preview ({sorted(PAYLOADS)})",
     )
-    check(link_preview.body("nope", version) is None, "an unknown page has no preview")
+    check(link_preview.body("nope", versions) is None, "an unknown page has no preview")
     for page, raw in BODIES.items():
         payload = json.loads(raw)
         found = problems(payload, len(raw))
@@ -232,7 +239,7 @@ async def main() -> None:
         check(
             top.get("type") == 12
             and len(top["items"]) == 1
-            and top["items"][0]["media"]["url"] == f"{SITE_URL}/static/img/social/{name}?v={version}"
+            and top["items"][0]["media"]["url"] == f"{SITE_URL}/static/img/social/{name}?v={versions.social}"
             and top["items"][0]["description"] == alt,
             f"{page}.json opens with its banner, versioned like og:image",
         )
@@ -370,7 +377,7 @@ async def main() -> None:
                 f"{path}: title within 70 bytes and description within 350, Discord's limits",
             )
             check(
-                meta.get("og:url") == f"{SITE_URL}{path}"
+                meta.get("og:url") == f"{SITE_URL}{ALIASES.get(path, path)}"
                 and re.fullmatch(r"#[0-9A-Fa-f]{6}", meta.get("theme-color") or "") is not None,
                 f"{path}: og:url is the page and theme-color is #RRGGBB",
             )

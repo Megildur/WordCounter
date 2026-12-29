@@ -20,10 +20,10 @@ from web.core import (
     current_user,
     end_banned_logins,
     post_form,
+    preview_versions,
     redirect,
     render,
     sent_from_other_site,
-    social_version,
 )
 from web.developer import developer_profile
 
@@ -33,6 +33,9 @@ routes = web.RouteTableDef()
 
 # The pages listed in sitemap.xml. The dashboard and login routes are left out and disallowed in robots.txt.
 PUBLIC_PATHS = ("/", "/commands", "/terms", "/privacy")
+# For what is the same for everyone and changes only with a new version of the site.
+AN_HOUR = "public, max-age=3600"
+STARTING = "WordCounter is still starting up. Try again in a moment."
 
 OPTION_TYPES = {
     AppCommandOptionType.user: "member",
@@ -211,6 +214,9 @@ async def home(request: web.Request) -> web.Response:
 @routes.get("/commands")
 async def commands_page(request: web.Request) -> web.Response:
     reference = command_reference(request.app["bot"])
+    # The website is up before the bot's commands are loaded, and a list of none would be taken for the real one.
+    if not reference["slash"]:
+        raise TryAgain(text=STARTING)
     return render(request, "commands.html", "commands", **command_filters(request, reference))
 
 
@@ -238,15 +244,15 @@ async def support(request: web.Request) -> web.Response:
 
 @routes.get("/embed/{page:[a-z]+}.json")
 async def link_preview_json(request: web.Request) -> web.Response:
-    # Built from constants and the banners' version (web/link_preview.py), so it answers the same for everyone and reads no database. Discord keeps a preview about 30 minutes, so an hour here costs nothing.
-    data = link_preview.body(request.match_info["page"], social_version())
+    # Built from constants and the pictures' versions (web/link_preview.py), so it answers the same for everyone and reads no database. Discord keeps a preview about 30 minutes, so an hour here costs nothing.
+    data = link_preview.body(request.match_info["page"], preview_versions())
     if data is None:
         raise web.HTTPNotFound()
     return web.Response(
         body=data,
         content_type="application/json",
         charset="utf-8",
-        headers={"Cache-Control": "public, max-age=3600", "X-Robots-Tag": "noindex"},
+        headers={"Cache-Control": AN_HOUR, "X-Robots-Tag": "noindex"},
     )
 
 
@@ -260,20 +266,20 @@ async def robots(request: web.Request) -> web.Response:
         "Disallow: /logout\n"
         f"Sitemap: {SITE_URL}/sitemap.xml\n"
     )
-    return web.Response(text=body, content_type="text/plain")
+    return web.Response(text=body, content_type="text/plain", headers={"Cache-Control": AN_HOUR})
 
 
 @routes.get("/sitemap.xml")
 async def sitemap(request: web.Request) -> web.Response:
     urls = "".join(f"  <url><loc>{SITE_URL}{path}</loc></url>\n" for path in PUBLIC_PATHS)
     body = f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{urls}</urlset>\n'
-    return web.Response(text=body, content_type="application/xml")
+    return web.Response(text=body, content_type="application/xml", headers={"Cache-Control": AN_HOUR})
 
 
 def refuse_while_starting(bot: Any) -> None:
     """Raises a 503 while the database isn't connected and the blacklist isn't loaded, when nobody can be signed in yet."""
     if getattr(bot.db, "waiting_at_start", False):
-        raise TryAgain(text="WordCounter is still starting up. Try again in a moment.")
+        raise TryAgain(text=STARTING)
 
 
 def _to_discord(bot: Any, next_url: str, *, prompt: str, retry: bool = False) -> web.Response:

@@ -8,6 +8,8 @@ import sys
 import types
 from unittest import mock
 
+from discord import AppCommandOptionType, AppCommandType
+
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
@@ -33,6 +35,28 @@ class Guild:
 
     def get_member(self, user_id: int):
         return self.member if user_id == MANAGER else None
+
+
+def commands(*slash: str, menus: tuple[str, ...] = ()) -> types.SimpleNamespace:
+    """A command tree with these slash commands, each with one option, and these right-click menus, in this order."""
+    option = types.SimpleNamespace(
+        display_name="timeframe", type=AppCommandOptionType.string, required=False, description="How far back to look."
+    )
+    made = [
+        types.SimpleNamespace(
+            name=name,
+            qualified_name=name,
+            description=f"About {name}.",
+            root_parent=None,
+            default_permissions=None,
+            parameters=[option],
+        )
+        for name in slash
+    ]
+    apps = [types.SimpleNamespace(name=name) for name in menus]
+    return types.SimpleNamespace(
+        walk_commands=lambda: made, get_commands=lambda type: apps if type is AppCommandType.user else []
+    )
 
 
 def make_bot():

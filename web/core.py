@@ -341,17 +341,20 @@ ENV.globals.update(
 )
 _assets_lock = threading.Lock()
 _assets_loaded = False
+_showcase_version = ""
 
 
-def social_version() -> str:
-    """The ?v= of the link preview banners in static/img/social, as the og:image tags use it."""
+def preview_versions() -> link_preview.Versions:
+    """The ?v= of each kind of picture in the Discord link previews. The banners' and the icon's are the ones the pages use."""
     _ensure_assets()
-    return ENV.globals["social_version"]
+    return link_preview.Versions(
+        social=ENV.globals["social_version"], icon=ENV.globals["icon_version"], showcase=_showcase_version
+    )
 
 
 def _ensure_assets() -> None:
     """Computes static asset hashes and showcase dimensions once, deferred out of module import time."""
-    global _assets_loaded
+    global _assets_loaded, _showcase_version
     if _assets_loaded:
         return
     with _assets_lock:
@@ -365,6 +368,7 @@ def _ensure_assets() -> None:
             social_version=_files_version((IMG / "social").glob("*.png")),
             showcase=_showcase(),
         )
+        _showcase_version = _files_version(SHOWCASE_DIR.glob("*.webp"))
         _assets_loaded = True
 
 
@@ -468,6 +472,10 @@ def _alert(code: str | None, user: auth.User | None) -> dict[str, str] | None:
     return None
 
 
+# A page with a second address, and the one it names as its own, so search engines and link previews treat the two as one page.
+ALIASES = {"/tos": "/terms"}
+
+
 def render(
     request: web.Request,
     template: str,
@@ -484,7 +492,7 @@ def render(
         csrf=auth.csrf_token(user) if user else "",
         active_page=active_page,
         invite_url=invite_url(client_id(request.app["bot"])),
-        current_url=f"{SITE_URL}{request.path}" if status < 400 else None,
+        current_url=f"{SITE_URL}{ALIASES.get(request.path, request.path)}" if status < 400 else None,
         embed_url=link_preview.embed_url(link_preview.page_for(request.path)) if status < 400 else None,
         alert=notice or _alert(request.query.get("msg"), user),
         **context,
@@ -495,8 +503,8 @@ def render(
 def error_page(request: web.Request, status: int, title: str, message: str) -> web.Response:
     # Kept for a dashboard script's request, which gets this sentence back as JSON instead of the page (json_answer).
     request["problem"] = message
-    if request.path.startswith("/static/"):
-        # A page asked for this address, not a person, and what is under /static/ may be kept by caches everyone shares, so its errors are a line of text that names nobody.
+    if request.path.startswith(("/static/", "/embed/")):
+        # A page or Discord asked for this address, not a person, and what is under these folders may be kept by caches everyone shares, so their errors are a line of text that names nobody.
         return web.Response(
             status=status,
             text=HTTPStatus(status).phrase,
@@ -1084,7 +1092,10 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     # A cookie for a session that has ended, or that never counted, is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
         auth.drop_cookie(response, auth.SESSION_COOKIE)
-    # Static files are cached for a week, and the stylesheet's URL carries a `?v=` hash so a changed one is fetched again. Pages are "private, no-cache", so a shared cache never keeps one and the browser checks it again each time, and private, authenticated or 5xx responses are never stored.
+        # What takes one person's cookie away isn't for a cache that everyone shares.
+        if "public" in response.headers.get("Cache-Control", ""):
+            response.headers["Cache-Control"] = "private, no-cache"
+    # Static files are cached for a week, and the stylesheet's URL carries a `?v=` hash so a changed one is fetched again. Pages and redirects are "private, no-cache" unless they say otherwise (robots.txt, the sitemap and the link previews may be kept for an hour), so a shared cache never keeps one and the browser checks it again each time, and private, authenticated or 5xx responses are never stored.
     private = is_private(request.path)
     # A cookie that counts for nothing was dropped above, and its page is the one everybody gets.
     authenticated = bool(request.cookies.get(auth.SESSION_COOKIE)) and not request.get("session_ended")
@@ -1115,4 +1126,6 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles), nor one with no body (an answer to HEAD), which aiohttp can't compress.
         if not (private or authenticated or is_error) and request.method != "HEAD" and response.body is not None:
             response.enable_compression()
+    elif 300 <= response.status < 400:
+        response.headers.setdefault("Cache-Control", "private, no-cache")
     return response

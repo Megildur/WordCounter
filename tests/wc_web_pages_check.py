@@ -1,4 +1,4 @@
-r"""Checks the public pages and the login routes (web/pages.py), asked of the real app: the home page while the database or Discord can't answer.
+r"""Checks the public pages and the login routes (web/pages.py), asked of the real app: the home page while the database can't answer, what is logged about that, the address each page names and how long an answer may be kept, and the command list.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_pages_check.py
@@ -19,8 +19,9 @@ import web_site  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils.config import SITE_URL  # noqa: E402
 from cogs.utils.mysql import errors  # noqa: E402
-from web import auth  # noqa: E402
+from web import auth, core  # noqa: E402
 
 OperationalError = errors.OperationalError
 
@@ -53,6 +54,70 @@ async def home_without_totals() -> None:
             response.status == 200 and not bot.db.get_global_totals.await_count,
             f"the totals aren't asked for while the bot is still starting ({response.status}, {bot.db.get_global_totals.await_count})",
         )
+
+
+async def addresses_and_caches() -> None:
+    """What the public addresses say about where they live and how long an answer may be kept."""
+    bot = web_site.make_bot()
+    headers, _ = web_site.sign_in(bot)
+    core.load_templates()
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+        for path, own in (("/tos", "/terms"), ("/terms", "/terms"), ("/privacy", "/privacy")):
+            text = await (await client.get(path)).text()
+            check(
+                f'<link rel="canonical" href="{SITE_URL}{own}">' in text
+                and f'<meta property="og:url" content="{SITE_URL}{own}">' in text,
+                f"{path} names {own} as its address",
+            )
+        for path in ("/robots.txt", "/sitemap.xml"):
+            for who in ({}, headers):
+                response = await client.get(path, headers=who)
+                check(
+                    response.status == 200 and response.headers["Cache-Control"] == "public, max-age=3600",
+                    f"{path} may be kept for an hour ({response.headers.get('Cache-Control')})",
+                )
+            response = await client.get(path, headers={"Cookie": f"{auth.SESSION_COOKIE}=stale"})
+            check(
+                auth.SESSION_COOKIE in response.cookies and "public" not in response.headers["Cache-Control"],
+                f"{path} isn't kept for others when it takes a dead login cookie away ({response.headers.get('Cache-Control')})",
+            )
+        for path in ("/invite", "/support"):
+            response = await client.get(path, allow_redirects=False)
+            check(
+                response.status == 302 and response.headers.get("Cache-Control") == "private, no-cache",
+                f"{path} is asked for each time ({response.status}, {response.headers.get('Cache-Control')})",
+            )
+        for path in ("/embed/nope.json", "/embed/Not-one"):
+            response = await client.get(path, headers=headers)
+            text = await response.text()
+            check(
+                response.status == 404
+                and response.content_type == "text/plain"
+                and response.headers["Cache-Control"] == "no-store"
+                and len(text) < 50,
+                f"{path} is a line of text ({response.status}, {response.content_type}, {len(text)} characters)",
+            )
+
+
+async def command_list() -> None:
+    """The command reference, before the commands are loaded and after."""
+    bot = web_site.make_bot()
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+        response = await client.get("/commands")
+        text = await response.text()
+        check(
+            response.status == 503 and response.headers.get("Retry-After") and "All 0" not in text,
+            f"/commands says to try again while no command is loaded ({response.status})",
+        )
+        text = await (await client.get("/")).text()
+        check(
+            ">All commands</a>" in text and "All 0 commands" not in text, "and the home page's link to it has no count"
+        )
+
+        bot.tree = web_site.commands("stats", "count")
+        text = await (await client.get("/commands")).text()
+        check(text.count('<h2 class="cmd__name">') == 2, "the page lists the commands once they are loaded")
+        check(">All 2 commands</a>" in await (await client.get("/")).text(), "the home page counts the slash commands")
 
 
 class Outage(logging.Handler):
@@ -134,6 +199,8 @@ async def database_down() -> None:
 
 async def main() -> None:
     await home_without_totals()
+    await addresses_and_caches()
+    await command_list()
     await database_down()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")

@@ -35,6 +35,7 @@ from cogs.utils import resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from web import analytics as page_module  # noqa: E402
 from web import auth, core, dashboard  # noqa: E402
+import web_site  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 FAILS = []
@@ -563,7 +564,7 @@ class World:
             ws=types.SimpleNamespace(open=True),
             _connection=types.SimpleNamespace(_ready_task=None),
             is_owner=mock.AsyncMock(side_effect=lambda user: user.id == OWNER),
-            tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
+            tree=web_site.commands("stats"),
         )
         self.cog = cog_module.Analytics(self.bot)
         self.bot.cogs = {"Analytics": self.cog}

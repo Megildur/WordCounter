@@ -1,6 +1,6 @@
 """Discord's component-embed link previews for the public pages.
 
-Each page's <head> links `/embed/<page>.json` with `<link rel="discord:component-embed">`, and Discord's crawler builds the preview from that JSON: one Container with the page's banner on top (the same picture as its og:image), a header, screenshots and link buttons. A link tag, not an inline JSON script, keeps the site free of <script> tags under its `script-src 'none'` policy. The payloads are built from constants the first time each is asked for, with the banners' version for ?v= (the same one the og:image tags use, so a redrawn banner shows at once), so serving one reads no database and can't fail while MySQL is down. The Open Graph and Twitter tags in base.html stay as the fallback Discord and other apps use when a component embed can't be shown.
+Each page's <head> links `/embed/<page>.json` with `<link rel="discord:component-embed">`, and Discord's crawler builds the preview from that JSON: one Container with the page's banner on top (the same picture as its og:image), a header, screenshots and link buttons. A link tag, not an inline JSON script, keeps the site free of <script> tags under its `script-src 'none'` policy. The payloads are built from constants the first time each is asked for, with a version of each picture for its ?v= (a banner's is the one the og:image tags use), so a redrawn picture shows at once and serving one reads no database and can't fail while MySQL is down. The Open Graph and Twitter tags in base.html stay as the fallback Discord and other apps use when a component embed can't be shown.
 
 Discord's rules (docs.discord.com, Link Previews > Component Embeds): the JSON is one object whose `component` is a single Container (type 17) holding no other Container, at most 40 components in all and 3,000 bytes; buttons are link buttons only (style 5) with no keys beyond id, type, url, style, label, emoji and disabled; the JSON's address must be on the page's own host. tests/wc_web_link_preview_check.py checks every payload against them.
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from functools import cache
-from typing import Any
+from typing import Any, NamedTuple
 
 from cogs.utils.components import BRAND_COLOR
 from cogs.utils.config import SITE_URL, SUPPORT_URL
@@ -65,14 +65,22 @@ def _link(label: str, url: str) -> dict[str, Any]:
     return {"type": 2, "style": 5, "label": label, "url": url}
 
 
-def _header(title: str, lede: str) -> dict[str, Any]:
+class Versions(NamedTuple):
+    """The ?v= of the pictures in the previews: a hash of the banners (img/social), of the icon and of the screenshots (img/showcase)."""
+
+    social: str
+    icon: str
+    showcase: str
+
+
+def _header(title: str, lede: str, versions: Versions) -> dict[str, Any]:
     """The top of every preview: the title and a short line, with WordCounter's icon beside them."""
     return {
         "type": 9,
         "components": [_text(f"## {title}"), _text(lede)],
         "accessory": {
             "type": 11,
-            "media": {"url": f"{SITE_URL}/static/img/wordcounter-256.png"},
+            "media": {"url": f"{SITE_URL}/static/img/wordcounter-256.png?v={versions.icon}"},
             "description": "WordCounter, an orange pixel-art flip counter",
         },
     }
@@ -93,11 +101,15 @@ SUPPORT = ("Support server", SUPPORT_URL)
 DIVIDER = {"type": 14, "divider": True, "spacing": 1}
 
 
-def _gallery(*shots: tuple) -> dict[str, Any]:
+def _gallery(*shots: tuple, versions: Versions) -> dict[str, Any]:
     return {
         "type": 12,
         "items": [
-            {"media": {"url": f"{SITE_URL}/static/img/showcase/{name}"}, "description": alt} for name, alt in shots
+            {
+                "media": {"url": f"{SITE_URL}/static/img/showcase/{name}?v={versions.showcase}"},
+                "description": alt,
+            }
+            for name, alt in shots
         ],
     }
 
@@ -117,18 +129,18 @@ def _with_banners(payloads: dict[str, dict[str, Any]], version: str) -> dict[str
     return payloads
 
 
-@cache
-def payloads(version: str) -> dict[str, dict[str, Any]]:
-    """Every preview by page, its banner's address carrying `version` (web.core's social_version)."""
-    return _with_banners(_payloads(), version)
+def payloads(versions: Versions) -> dict[str, dict[str, Any]]:
+    """Every preview by page, its pictures' addresses carrying `versions` (web.core's preview_versions). Made anew each time, so a caller may change what it gets."""
+    return _with_banners(_payloads(versions), versions.social)
 
 
-def _payloads() -> dict[str, dict[str, Any]]:
+def _payloads(versions: Versions) -> dict[str, dict[str, Any]]:
     return {
         "home": _container(
             _header(
                 "WordCounter",
                 "See who talks the most in your Discord server. Words, messages, attachments, emojis and your own keywords, counted for every member and channel. Free.",
+                versions,
             ),
             _gallery(
                 (
@@ -143,6 +155,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
                     "analyze.webp",
                     "The result of /analyze_chat whole_server, counting messages sent before WordCounter joined",
                 ),
+                versions=versions,
             ),
             _text(
                 "- **Leaderboards** for words, messages, emojis, voice time, keywords and swears\n- **Member and channel stats** with a month-by-month history\n- **Past messages** counted from before it joined, never twice\n- **A swear jar** and a **web dashboard** for your server"
@@ -154,6 +167,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
             _header(
                 "Every WordCounter command",
                 "What each command and right-click app does, its options, who can use it and what WordCounter needs.",
+                versions,
             ),
             _text(
                 "Stats and leaderboards, keywords, settings, counting past messages and the swear jar, all in one list."
@@ -162,7 +176,11 @@ def _payloads() -> dict[str, dict[str, Any]]:
             _buttons(("Browse commands", f"{SITE_URL}/commands"), ADD, SUPPORT),
         ),
         "terms": _container(
-            _header("WordCounter Terms of Service", "The terms for using the WordCounter Discord bot and its website."),
+            _header(
+                "WordCounter Terms of Service",
+                "The terms for using the WordCounter Discord bot and its website.",
+                versions,
+            ),
             DIVIDER,
             _buttons(("Read the terms", f"{SITE_URL}/terms"), ("Privacy Policy", f"{SITE_URL}/privacy"), SUPPORT),
         ),
@@ -170,6 +188,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
             _header(
                 "WordCounter Privacy Policy",
                 "What the WordCounter Discord bot and website store, why, who can see it, and how to have it deleted.",
+                versions,
             ),
             DIVIDER,
             _buttons(("Read the policy", f"{SITE_URL}/privacy"), ("Terms of Service", f"{SITE_URL}/terms"), SUPPORT),
@@ -178,6 +197,7 @@ def _payloads() -> dict[str, dict[str, Any]]:
             _header(
                 "WordCounter dashboard",
                 "Log in with Discord to see your stats in every server you share with WordCounter. Anyone with Manage Server also gets that server's leaderboards, member stats, analytics, settings and swear jar.",
+                versions,
             ),
             DIVIDER,
             _buttons(("Open the dashboard", f"{SITE_URL}/dashboard"), ADD, SUPPORT),
@@ -186,10 +206,10 @@ def _payloads() -> dict[str, dict[str, Any]]:
 
 
 @cache
-def _body(page: str, version: str) -> bytes:
-    return json.dumps(payloads(version)[page], separators=(",", ":")).encode()
+def _body(page: str, versions: Versions) -> bytes:
+    return json.dumps(payloads(versions)[page], separators=(",", ":")).encode()
 
 
-def body(page: str, version: str) -> bytes | None:
+def body(page: str, versions: Versions) -> bytes | None:
     """The bytes /embed/<page>.json answers with, compact so they stay well under Discord's 3,000, or None for a page with no preview. Only known pages are kept, so made-up addresses can't fill the cache."""
-    return _body(page, version) if page in PAGES else None
+    return _body(page, versions) if page in PAGES else None
