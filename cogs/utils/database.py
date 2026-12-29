@@ -2084,7 +2084,7 @@ class WordCounterDatabase(
         ]
 
     async def get_global_totals(self) -> tuple[int, int]:
-        """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one, otherwise the error is raised, and the same goes for whoever asks within TOTALS_RETRY_SECONDS of it, without another try."""
+        """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one, otherwise the error is raised, and the same goes for whoever asks within TOTALS_RETRY_SECONDS of it, without another try: they get the very same error object, so a caller can tell that it has logged it."""
         kept = self._totals_kept
         if kept is not None and time.monotonic() - kept[0] < TOTALS_SECONDS:
             return kept[1]
@@ -2095,7 +2095,8 @@ class WordCounterDatabase(
             failed = self._totals_failed
             if failed is not None and time.monotonic() - failed[0] < TOTALS_RETRY_SECONDS:
                 if kept is None:
-                    raise failed[1]
+                    # The same error again, without the frames of everyone it was raised for before: they would pile up and keep those requests in memory.
+                    raise failed[1].with_traceback(None)
                 return kept[1]
             try:
                 await self.ensure_connected()

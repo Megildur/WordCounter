@@ -8,6 +8,7 @@ import asyncio
 import os
 import sys
 import time
+import traceback
 import types
 from datetime import date, datetime, UTC
 from unittest import mock
@@ -238,6 +239,16 @@ async def end_to_end():
         check(
             all(isinstance(answer, OSError) for answer in answers) and down.await_count == 1,
             f"five that ask for the totals during an outage make one try ({down.await_count}, {answers})",
+        )
+        frames = []
+        for _ in range(50):
+            try:
+                await db.get_global_totals()
+            except OSError as error:
+                frames.append(sum(1 for _ in traceback.walk_tb(error.__traceback__)))
+        check(
+            len(frames) == 50 and max(frames) <= 3 and down.await_count == 1,
+            f"the kept error doesn't grow with everyone it is raised for ({len(frames)} times, {frames[-1]} frames)",
         )
         clock[0] += database.TOTALS_RETRY_SECONDS + 1
         await asyncio.gather(db.get_global_totals(), return_exceptions=True)

@@ -49,6 +49,21 @@ async def home_without_totals() -> None:
             f"a pool that is closing leaves the home page without its totals ({response.status})",
         )
 
+        # The database's side raises one kept error to everyone who asks soon after a failed read, and a new one for the next read.
+        handler, root = Outage(), logging.getLogger()
+        root.addHandler(handler)
+        try:
+            for _ in range(2):
+                bot.db.get_global_totals = mock.AsyncMock(side_effect=RuntimeError("closing"))
+                for _ in range(5):
+                    await client.get("/")
+        finally:
+            root.removeHandler(handler)
+        check(
+            len(handler.lines) == 2,
+            f"two failed reads that ten visitors ran into are logged twice ({len(handler.lines)} lines)",
+        )
+
         bot.db.get_global_totals = mock.AsyncMock(return_value=(1, 2))
         bot.db.waiting_at_start = True
         response = await client.get("/")
