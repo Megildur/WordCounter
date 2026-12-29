@@ -243,7 +243,7 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
 
 
 def person(guild: discord.Guild, user_id: int, bot: Any = None) -> dict[str, Any]:
-    """Name and avatar for a row in a list, checking guild cache, bot user cache, and fetched-name cache before falling back to "Former member"."""
+    """Name and avatar for a row in a list, checking guild cache, bot user cache, and fetched-name cache before falling back to "Former member". A banned person who isn't in the server is always "Former member". Only call it for someone in the server or with something recorded there: the last two caches know people from every server."""
     member = guild.get_member(user_id)
     if member is not None:
         return {
@@ -251,6 +251,8 @@ def person(guild: discord.Guild, user_id: int, bot: Any = None) -> dict[str, Any
             "name": member.display_name,
             "avatar_url": member.display_avatar.with_size(64).url,
         }
+    if user_id in getattr(bot, "blacklisted", ()):
+        return {"id": user_id, "name": "Former member", "avatar_url": None}
     user = bot.get_user(user_id) if bot is not None and hasattr(bot, "get_user") else None
     if user is not None:
         return {
@@ -625,7 +627,9 @@ async def members(request: web.Request) -> web.Response:
         else:
             words = dict(await db.get_leaderboard("words", guild.id, None))
             messages = dict(await db.get_leaderboard("messages", guild.id, None))
-        former_ids = [uid for uid in words.keys() | messages.keys() if uid not in active_ids]
+        former_ids = [
+            uid for uid in words.keys() | messages.keys() if uid not in active_ids and uid not in bot.blacklisted
+        ]
         entries = []
         for uid in former_ids:
             info = person(guild, uid, bot)
@@ -635,13 +639,14 @@ async def members(request: web.Request) -> web.Response:
         rows, page, pages = paginate(entries, request.query.get("page"))
         total = len(entries)
     else:
-        # Bots are listed only where the server counts them, and never WordCounter, whose messages are never counted.
+        # Bots are listed only where the server counts them, and never WordCounter, whose messages are never counted. Banned people have no member page, so they aren't listed either.
         count_bots = (await db.get_rules(guild.id)).settings.count_bots
         found = sorted(
             (
                 m
                 for m in guild.members
                 if (not m.bot or (count_bots and m.id != bot.user.id))
+                and m.id not in bot.blacklisted
                 and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
             ),
             key=lambda m: m.display_name.casefold(),
@@ -651,7 +656,7 @@ async def members(request: web.Request) -> web.Response:
         # Numeric ID searches also surface former members who have recorded server stats.
         extra_former_id: int | None = None
         query_id = whole_number(query)
-        if not shown and query_id is not None and query_id not in active_ids:
+        if not shown and query_id and query_id not in active_ids and query_id not in bot.blacklisted:
             shown_ids = [query_id]
             extra_former_id = query_id
         if hasattr(db, "get_member_totals_for_ids"):
@@ -696,25 +701,43 @@ async def members(request: web.Request) -> web.Response:
     )
 
 
+def _member_id(request: web.Request) -> int:
+    """The person a member page's address names. An ID nobody can have (0, or one too big) and a banned person get the 404 of a page that doesn't exist."""
+    member_id = whole_number(request.match_info["member_id"])
+    if not member_id or member_id in request.app["bot"].blacklisted:
+        raise web.HTTPNotFound()
+    return member_id
+
+
+async def _member_record(
+    bot: Any, guild: discord.Guild, member_id: int
+) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
+    """What this server holds on one person: (their stats, whether they were analyzed, their jar). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them."""
+    if hasattr(bot.db, "dashboard_member_bundle"):
+        bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
+        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
+        analyzed = bundle["analyzed"]
+        jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
+        recorded = bundle["recorded"]
+    else:
+        stats = await member_stats(bot, guild, member_id)
+        analyzed = await bot.db.is_user_analyzed(guild.id, member_id)
+        jar = await jar_summary(bot, guild.id, member_id)
+        recorded = analyzed or jar is not None or not stats["empty"]
+    if not recorded and guild.get_member(member_id) is None:
+        raise web.HTTPNotFound()
+    return stats, analyzed, jar
+
+
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
 async def member_page(request: web.Request) -> web.Response:
     guild, _, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     bot = request.app["bot"]
-    member_id = whole_number(request.match_info["member_id"])
-    if member_id is None:
-        raise web.HTTPNotFound()
+    member_id = _member_id(request)
     running, busy = await analysis_state(bot, guild.id)
-    if hasattr(bot.db, "dashboard_member_bundle"):
-        bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
-        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
-        analyzed = bundle["analyzed"]
-        jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
-    else:
-        stats = await member_stats(bot, guild, member_id)
-        analyzed = await bot.db.is_user_analyzed(guild.id, member_id)
-        jar = await jar_summary(bot, guild.id, member_id)
+    stats, analyzed, jar = await _member_record(bot, guild, member_id)
     return render(
         request,
         "server_member.html",
@@ -741,9 +764,10 @@ async def member_action(request: web.Request) -> web.Response:
     guild, _, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
-    member_id = whole_number(request.match_info["member_id"])
-    if member_id is None:
-        raise web.HTTPNotFound()
+    member_id = _member_id(request)
+    former = guild.get_member(member_id) is None
+    if former:
+        await _member_record(request.app["bot"], guild, member_id)
     db = request.app["bot"].db
     form, csrf_ok = await read_form(request)
     action = form.get("action")
@@ -783,6 +807,9 @@ async def member_action(request: web.Request) -> web.Response:
                 cog.forget_member(guild.id, member_id)
             refresh_jar(request, guild.id)
             result = "jar_reset"
+    if former and result in ("counts_reset", "reanalysis_ready", "jar_reset"):
+        # The reset may have taken the last thing recorded about them, and their page with it.
+        return done(request, guild.id, "members", result, former="1")
     return done(request, guild.id, f"members/{member_id}", result or "bad_action")
 
 

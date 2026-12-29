@@ -174,9 +174,16 @@ def role_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, 
     return [{"id": role.id, "label": f"@{role.name}", "checked": role.id in chosen} for role in roles]
 
 
-def people_options(guild: discord.Guild, picked: Iterable[int], bot: Any) -> list[dict[str, Any]]:
+def people_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:
+    """The people picked, ticked. Any ID can be put in such a list, so someone who isn't in the server is shown by their ID alone, never by a name WordCounter knows from another server."""
+    found = ((user_id, guild.get_member(user_id)) for user_id in sorted(picked))
     return [
-        {"id": user_id, "label": person(guild, user_id, bot)["name"], "checked": True} for user_id in sorted(picked)
+        {
+            "id": user_id,
+            "label": member.display_name if member is not None else f"Not in this server ({user_id})",
+            "checked": True,
+        }
+        for user_id, member in found
     ]
 
 
@@ -256,7 +263,6 @@ def rules_page(
 ) -> web.Response:
     title, groups, intro, lists = PAGES[page]
     settings = rules.settings
-    bot = request.app["bot"]
     typed_ids = (
         (lambda field: [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid])
         if typed is not None
@@ -274,9 +280,7 @@ def rules_page(
     }
     if "ignored_roles" in lists:
         context["roles"] = role_options(guild, typed_ids("ignored_role") if typed_ids else settings.ignored_roles)
-        context["people"] = people_options(
-            guild, (typed_ids("ignored_user") if typed_ids else settings.ignored_users), bot
-        )
+        context["people"] = people_options(guild, typed_ids("ignored_user") if typed_ids else settings.ignored_users)
         context["people_typed"] = typed.get("add_users", "") if typed is not None else ""
     if "command_channels" in lists:
         context["channels"] = channel_options(
@@ -355,9 +359,8 @@ def keyword_url(guild_id: int, keyword: str | None) -> str:
     )
 
 
-def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule, typed=None) -> dict[str, Any]:
+def keyword_editor(guild: discord.Guild, rule: KeywordRule, typed=None) -> dict[str, Any]:
     """The rule builder's fields for one keyword, holding what was typed when the form comes back with a problem."""
-    bot = request.app["bot"]
     if typed is not None:
 
         def ids(field: str) -> list[int]:
@@ -386,7 +389,7 @@ def keyword_editor(request: web.Request, guild: discord.Guild, rule: KeywordRule
         "alert_modes": ALERT_MODES,
         "channels": channel_options(guild, rule.channels, include_categories=True),
         "roles": role_options(guild, rule.roles),
-        "people": people_options(guild, rule.users, bot),
+        "people": people_options(guild, rule.users),
         "alert_channels": [
             {"id": channel.id, "label": f"#{channel.name}", "selected": channel.id == rule.alert_channel_id}
             for channel in sorted(guild.channels, key=lambda c: (getattr(c, "position", 0), c.id))
@@ -435,7 +438,7 @@ def keywords_page(
         status=status,
         notice=notice,
         rows=rows,
-        editor=keyword_editor(request, guild, rule, typed) if rule else None,
+        editor=keyword_editor(guild, rule, typed) if rule else None,
         errors=errors or {},
         add_typed=add_typed,
         keywords_on=rules.settings.track_keywords,

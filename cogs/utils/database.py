@@ -2724,7 +2724,7 @@ class WordCounterDatabase(
         include_tracking: bool = False,
         include_analyzed: bool = False,
     ) -> dict[str, Any]:
-        """Reads all member stats, monthly breakdown, voice time, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written."""
+        """Reads all member stats, monthly breakdown, voice time, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written. `recorded` says whether anything read here is about this person in this server, also a jar that is switched off."""
         await self.ensure_connected()
         params = (guild_id, user_id)
         statements: list[tuple[str, Sequence[Any]]] = [
@@ -2792,6 +2792,8 @@ class WordCounterDatabase(
             "jar_member": jar_member,
             "tracking": tracking,
             "analyzed": analyzed,
+            # Every answer about the person themselves: the counts and months, the jar's rows (not the server's settings between them), and the voice time.
+            "recorded": analyzed or any(out.rows for out in (*outcomes[:7], *outcomes[8:10], *outcomes[voice_at:])),
         }
 
     async def get_channel_monthly_breakdown(

@@ -172,7 +172,7 @@ async def test_dashboard_lists_counted_bots() -> None:
     db.get_member_totals_for_ids = AsyncMock(
         side_effect=lambda _gid, ids: ({uid: 7 for uid in ids if uid == 50}, {uid: 3 for uid in ids if uid == 50})
     )
-    bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), get_user=lambda _uid: None)
+    bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), blacklisted=set(), get_user=lambda _uid: None)
     shown = {}
 
     def fake_render(_req, _tmpl, _active, **ctx):
