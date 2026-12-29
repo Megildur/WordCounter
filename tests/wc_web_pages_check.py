@@ -225,6 +225,23 @@ async def signing_in_and_out() -> None:
                 and (cookie is not None and cookie["max-age"] == "0") == bool(leads),
                 f"logging out {what} ({response.status}, {response.headers.get('Location')}, {done}, {cookie})",
             )
+        closed = "You've been banned from using WordCounter, so the dashboard is closed to you."
+        for method, path, leads, status in (
+            ("GET", "/dashboard", None, 403),
+            ("POST", "/logout", "/?msg=logged_out", 302),
+        ):
+            bot.db.revoke_web_sessions = mock.AsyncMock()
+            with mock.patch.object(bot, "blacklisted", {web_site.MANAGER}):
+                response = await client.request(
+                    method, path, data=everywhere if leads else None, headers=headers, allow_redirects=False
+                )
+            said = html.unescape(await response.text())
+            check(
+                (response.status, response.headers.get("Location")) == (status, leads)
+                and bot.db.revoke_web_sessions.await_count == 1
+                and (leads or ("Banned from WordCounter" in said and closed in said)),
+                f"{method} {path} by a banned person, whose logins the ban ends ({response.status}, {response.headers.get('Location')})",
+            )
         for code, words in (
             ("logged_out", "You're signed out."),
             ("logged_out_everywhere", "You're signed out on every browser and device."),

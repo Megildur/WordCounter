@@ -87,7 +87,7 @@ def require_user(request: web.Request) -> auth.User:
     """Returns the signed-in user. Someone who isn't signed in is redirected to /login and back to this page afterwards. A banned user, whose logins the middleware has just ended, gets a 403 that says so; their next visit is a signed-out one. One banned while the page is being made gets it too. Every dashboard handler goes through this, directly or through `member_access`."""
     user = current_user(request)
     if request.get("banned") or (user is not None and int(user["id"]) in request.app["bot"].blacklisted):
-        raise Banned(text="You've been banned from using WordCounter, so its dashboard is closed to you.")
+        raise Banned(text="You've been banned from using WordCounter, so the dashboard is closed to you.")
     if user is None:
         # "&" and "?" are escaped too, or the rest of this address would be read as /login's own ?force= or ?refresh=.
         raise web.HTTPFound(f"/login?next={quote(request.path_qs, safe='/')}")
