@@ -65,6 +65,11 @@ DASHBOARD_CSP = SECURITY_HEADERS["Content-Security-Policy"].replace("script-src 
 # Python's mimetypes reads the Windows registry, which can call .js text/plain, and nosniff would then stop the browser running it.
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8"}
 
+# The static files that shrink when compressed.
+COMPRESSED_FILES = (".css",)
+# Request headers that can make a file's answer a part of it (206) or one with no body (304, 412). FileResponse only finds out while it is sent, when compression is already on, and then a part's Content-Range is wrong and an empty answer is followed by stray bytes that the next answer on the connection is read after.
+PARTIAL_OR_EMPTY = ("Range", "If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since")
+
 # Pages that belong to a signed-in person, or start the login. They are never stored (so Back after signing out doesn't show them) and never indexed.
 PRIVATE_PATHS = ("/dashboard", "/login", "/callback", "/logout")
 # The X-Robots-Tag every answer on them carries, whatever its status.
@@ -79,6 +84,13 @@ def _under(path: str, *folders: str) -> bool:
 def is_private(path: str) -> bool:
     """Whether `path` belongs to PRIVATE_PATHS."""
     return _under(path, *PRIVATE_PATHS)
+
+
+def vary_by_encoding(response: web.StreamResponse) -> None:
+    """Says that the answer depends on what the browser accepts it packed as, so a shared cache never hands a compressed copy to someone who can't read it. It goes on every answer of an address that is compressed for some, compressed this time or not."""
+    named = ", ".join(response.headers.getall("Vary", ()))
+    if "accept-encoding" not in named.lower() and named.strip() != "*":
+        response.headers["Vary"] = f"{named}, Accept-Encoding" if named else "Accept-Encoding"
 
 
 # Flash messages. After a form POST the site redirects to a page with `?msg=<code>`, and `render` shows the matching (kind, text). An unknown code shows nothing.
@@ -1036,16 +1048,19 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             response.headers.setdefault("Cache-Control", f"public, max-age={STATIC_MAX_AGE}")
         else:
             response.headers.setdefault("Cache-Control", "no-cache")
-        # A part of a file (Range) is sent as it is: compressing it would make its Content-Range wrong. An answer to HEAD has no body, and aiohttp asserts (dropping the connection) when one is compressed.
-        if (
-            request.path.endswith(".css")
-            and "Range" not in request.headers
-            and request.method != "HEAD"
-            and (isinstance(response, web.FileResponse) or response.status == 200)
-        ):
-            response.enable_compression()
+        if request.path.endswith(COMPRESSED_FILES):
+            vary_by_encoding(response)
+            # An answer to HEAD has no body, and aiohttp asserts (dropping the connection) when one is compressed.
+            if (
+                request.method != "HEAD"
+                and not any(name in request.headers for name in PARTIAL_OR_EMPTY)
+                and (isinstance(response, web.FileResponse) or response.status == 200)
+            ):
+                response.enable_compression()
     elif isinstance(response, web.Response) and response.content_type in ("text/html", "text/plain", "application/xml"):
         response.headers.setdefault("Cache-Control", "private, no-cache")
+        if not private:
+            vary_by_encoding(response)
         # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles), nor one with no body (an answer to HEAD), which aiohttp can't compress.
         if not (private or authenticated or is_error) and request.method != "HEAD" and response.body is not None:
             response.enable_compression()

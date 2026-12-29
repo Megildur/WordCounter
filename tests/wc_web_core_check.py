@@ -1,4 +1,4 @@
-r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, and which site a form came from.
+r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, which site a form came from, and what is sent compressed.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_core_check.py
@@ -144,6 +144,45 @@ async def other_sites() -> None:
             check(core.sent_from_other_site(request) == refused, f"{'refused' if refused else 'let through'}: {what}")
 
 
+async def compressed_answers() -> None:
+    """A cache in front of the site is told that an address has a compressed copy, and an answer with no body or part of one is never compressed."""
+    app = wc_web.create_app(web_site.make_bot())
+    async with TestClient(TestServer(app)) as client:
+        for path in ("/static/css/style.css", "/privacy", "/robots.txt"):
+            for method, accept in (("GET", "gzip"), ("GET", "identity"), ("HEAD", "gzip")):
+                response = await client.request(method, path, headers={"Accept-Encoding": accept})
+                check(
+                    response.status == 200
+                    and response.headers.get("Vary") == "Accept-Encoding"
+                    and ("Content-Encoding" in response.headers) == (method == "GET" and accept == "gzip"),
+                    f"{method} {path} accepting {accept} names Accept-Encoding in Vary ({response.status}, {response.headers.get('Vary')}, {response.headers.get('Content-Encoding')})",
+                )
+
+        style = "/static/css/style.css"
+        first = await client.get(style)
+        etag, modified = first.headers["ETag"], first.headers["Last-Modified"]
+        for line in (f"If-None-Match: {etag}", f"If-Modified-Since: {modified}"):
+            # Read as raw bytes: a client that sees a 304 would throw away whatever followed it, or take it for the next answer.
+            data = await web_site.raw_request(
+                client.port, f"GET {style} HTTP/1.1", "Host: localhost", "Accept-Encoding: gzip", line, times=2
+            )
+            answers = data.split(b"HTTP/1.1 304 ")[1:]
+            check(
+                len(answers) == 2
+                and all(answer.endswith(b"\r\n\r\n") and answer.count(b"\r\n\r\n") == 1 for answer in answers)
+                and all(b"\r\nVary: Accept-Encoding\r\n" in answer for answer in answers)
+                and b"Content-Encoding" not in data
+                and b"Transfer-Encoding" not in data,
+                f"two requests with {line.split(':')[0]} get two bare 304s ({len(data)} bytes, {data[-60:]!r})",
+            )
+        for line in (("Range", "bytes=0-9"), ("If-Match", '"another"')):
+            response = await client.get(style, headers={"Accept-Encoding": "gzip", line[0]: line[1]})
+            check(
+                response.status in (206, 412) and "Content-Encoding" not in response.headers,
+                f"a request with {line[0]} isn't answered compressed ({response.status}, {response.headers.get('Content-Encoding')})",
+            )
+
+
 async def headers_on_anything() -> None:
     """An answer nothing in the website made still carries the security headers."""
     app = wc_web.create_app(web_site.make_bot())
@@ -171,6 +210,7 @@ async def main() -> None:
     await headers_on_anything()
     await unreadable_forms()
     await other_sites()
+    await compressed_answers()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
