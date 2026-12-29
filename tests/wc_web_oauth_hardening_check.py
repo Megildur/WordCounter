@@ -727,8 +727,12 @@ async def main() -> None:
             )
             r = await callback(st_val, retry_cookie, error="consent_required")
             check(
-                "msg=oauth_expired" in r.headers["Location"] and drops_cookie(r, auth.STATE_COOKIE),
+                "msg=oauth_expired" in r.headers["Location"] and not given_cookie(r, auth.STATE_COOKIE),
                 "the first state sent again after the retry is refused",
+            )
+            check(
+                not drops_cookie(r, auth.STATE_COOKIE),
+                "an answer to another login leaves the cookie of the one under way, so a second tab can finish",
             )
             for consent_error in ("consent_required", "interaction_required", "login_required"):
                 r = await callback(retry_state, retry_cookie, error=consent_error)
@@ -783,19 +787,20 @@ async def main() -> None:
                     check(exchange.await_count == 1, f"a callback with {what} goes on to the code")
                     exchange.reset_mock()
 
-            # Every terminal error exit deletes STATE_COOKIE
-            for qs, expected_msg in (
-                (f"error=access_denied&state={st_val}", "oauth_cancelled"),
-                (f"error=server_error&state={st_val}", "oauth_failed"),
-                (f"state={st_val}", "oauth_failed"),
-                ("code=abc&state=bad", "oauth_expired"),
+            # Every error answer to the login the cookie belongs to drops STATE_COOKIE, and one to another login leaves it
+            for qs, expected_msg, dropped in (
+                (f"error=access_denied&state={st_val}", "oauth_cancelled", True),
+                (f"error=server_error&state={st_val}", "oauth_failed", True),
+                (f"state={st_val}", "oauth_failed", True),
+                ("code=abc&state=bad", "oauth_expired", False),
+                ("code=abc", "oauth_expired", False),
             ):
                 r = await client.get(
                     f"/callback?{qs}", headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"}, allow_redirects=False
                 )
                 check(
-                    expected_msg in r.headers["Location"] and drops_cookie(r, auth.STATE_COOKIE),
-                    f"error exit {expected_msg} drops STATE_COOKIE",
+                    expected_msg in r.headers["Location"] and drops_cookie(r, auth.STATE_COOKIE) == dropped,
+                    f"error exit {expected_msg} {'drops' if dropped else 'leaves'} STATE_COOKIE",
                 )
 
             # fetch_login failure drops STATE_COOKIE & receives code_verifier

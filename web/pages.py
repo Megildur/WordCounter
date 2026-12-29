@@ -322,7 +322,9 @@ async def callback(request: web.Request) -> web.Response:
         return _done(redirect("/?msg=oauth_failed"))
     checked = auth.check_state(state, cookie_val)
     if checked is None:
-        return _done(redirect("/?msg=oauth_expired"))
+        expired = redirect("/?msg=oauth_expired")
+        # A STATE_COOKIE that can still finish a login is most likely that of a newer one in another tab, so it stays until it runs out by itself.
+        return expired if auth.state_verifier(cookie_val) else _done(expired)
     next_url, verifier, retried = checked
     # Login first tries prompt=none, so someone who has never authorized the app is sent on to the consent screen, once. A second such answer ends the login below, or a browser Discord keeps refusing would go round for good.
     if error in auth.CONSENT_ERRORS and not retried:
