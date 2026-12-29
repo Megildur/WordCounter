@@ -183,7 +183,8 @@ async def home(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     try:
         messages, words = await bot.db.get_global_totals()
-    except (DatabaseError, OSError) as error:
+    # A RuntimeError is the connection pool while it closes.
+    except (DatabaseError, OSError, RuntimeError) as error:
         log.warning("Could not load global totals for the home page: %s", error)
         messages, words = 0, 0
     users, _ = people.unique_users(bot)
