@@ -37,6 +37,7 @@ from live_site import (  # noqa: E402
 import web as wc_web  # noqa: E402
 from cogs.utils import discord_shims  # noqa: E402
 from cogs.utils.jar import utc_day  # noqa: E402
+from web import core, dashboard  # noqa: E402
 
 FAILS = []
 GUILD, OPEN = 1, 101
@@ -245,10 +246,32 @@ async def lists(site: Site) -> None:
             check(str(DESK) in offered or path == "/swearjar", f"{path} offers the channels {who} can see")
         _, text = await site.get("/analytics", user)
         check("Hidden channels" in text and "Hidden channel " not in text, f"{who} reads one row for the hidden ones")
-        _, text = await site.get("/count?view=channels", user)
-        check(f"Hidden channel {SAFE}" in text, f"a list of channels calls it hidden too ({who})")
     _, text = await site.get("/settings", MANAGER)
     check("A category you can't see" in text, "a menu says a channel is in a category the person can't see")
+
+
+async def added_up(site: Site) -> None:
+    """What was counted in the channels the person can't see is one row wherever counts are listed, so nobody reads how busy one of them is or what a member wrote in it."""
+    for who, user, rank, everyone, words, keywords in (
+        ("an administrator", ADMIN, 2, 36, 180, 3),
+        ("a manager", MANAGER, 1, 52, 260, 6),
+    ):
+        _, text = await site.get("/count?view=channels&timeframe=all", user)
+        row = f'<tr><td>{rank}</td><td>Hidden channels</td><td class="num">{everyone}</td></tr>'
+        check(row in text, f"/count ranks {who}'s hidden channels as one")
+        check("Hidden channel " not in text, f"and lists none of them ({who})")
+        _, text = await site.get(f"/members/{WRITER}", user)
+        months_say(text, words, keywords, f"a member's months for {who}")
+    _, text = await site.get("", WRITER)
+    months_say(text, 260, 6, "someone's own months")
+
+
+def months_say(text: str, words: int, keywords: int, what: str) -> None:
+    rows = re.findall(r"<tr>\s*<th scope=\"row\">(.*?)</th>\s*<td class=\"num\">([\d,]+)</td>", text, re.S)
+    hidden = [(name, count) for name, count in rows if name.startswith("Hidden")]
+    expected = [(f'Hidden channels<br><span class="muted">{KEYWORD} {keywords}</span>', str(words))]
+    check(hidden == expected, f"{what} have one row for the hidden channels ({hidden})")
+    check(any(name.startswith("#front-desk") for name, _ in rows), f"and one for each other channel ({len(rows)})")
 
 
 async def refused(site: Site) -> None:
@@ -373,6 +396,11 @@ async def keyword_back(site: Site) -> None:
     """A keyword put back on the list, in any case, shows with the counts it had."""
     db = site.bot.db
     await db.add_keywords(GUILD, [REMOVED.upper()])
+    # A keyword's list and its counts can hold two spellings, from databases that counted each one apart.
+    site.bot.conn.execute("UPDATE keyword SET keyword = ? WHERE keyword = ?", (REMOVED.upper(), REMOVED))
+    site.bot.conn.commit()
+    listed = await db.get_keywords(GUILD)
+    check(REMOVED.upper() in listed, f"(it is on the list in another case: {listed})")
     for path, user in (("", WRITER), (f"/members/{WRITER}", OWNER), ("/leaderboard?metric=keywords", OWNER)):
         _, text = await site.get(path, user)
         check(REMOVED in text, f"{path or '/'} shows a keyword that is back on the list")
@@ -389,16 +417,24 @@ async def main() -> None:
     check(
         discord_shims.is_obfuscated_channel(bot.get_guild(GUILD).get_channel(SAFE)), "the server has a hidden channel"
     )
-    async with TestClient(TestServer(wc_web.create_app(bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+    app = wc_web.create_app(bot)
+    # More pages are opened here at once than the site lets one person open.
+    with mock.patch.object(dashboard, "REQUESTS", core.RateLimit(1000, 30.0)):
+        await run(app, bot)
+    print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
+
+
+async def run(app, bot) -> None:
+    async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as client:
         site = Site(client, bot)
         await pages(site)
         await lists(site)
+        await added_up(site)
         await refused(site)
         await goal(site)
         await keyword_rule(site)
         await a_category(site)
         await keyword_back(site)
-    print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 
 
 asyncio.run(main())

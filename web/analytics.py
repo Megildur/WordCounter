@@ -24,12 +24,20 @@ from discord.ext import tasks
 
 from cogs.utils import people, resilience
 from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
-from cogs.utils.components import author_of, member_can_see, place_of
+from cogs.utils.components import author_of, place_of
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.rules import Author, GuildRules, Place, ServerRules, format_utc_offset
 from cogs.utils.voice_time import duration
 from web.core import SECURITY_HEADERS, TryAgain, render
-from web.dashboard import OWNER_PAGE, channel_label, guild_context, manager_only, member_access
+from web.dashboard import (
+    HIDDEN_CHANNELS,
+    OWNER_PAGE,
+    channel_label,
+    guild_context,
+    is_unseen,
+    manager_only,
+    member_access,
+)
 from web.health import connected
 
 routes = web.RouteTableDef()
@@ -363,14 +371,13 @@ async def server_analytics(request: web.Request) -> web.Response:
         rows = []
         deleted = hidden = 0
         for channel_id, count in per_channel[metric].items():
-            channel = guild.get_channel(channel_id)
-            if channel is None:
+            if guild.get_channel(channel_id) is None:
                 deleted += count
-            elif not member_can_see(member, channel):
+            elif is_unseen(guild, channel_id, member):
                 hidden += count
             else:
                 rows.append((channel_label(guild, channel_id, member), count))
-        return ranking([*rows, ("Hidden channels", hidden), ("Deleted channels", deleted)], text)
+        return ranking([*rows, (HIDDEN_CHANNELS, hidden), ("Deleted channels", deleted)], text)
 
     per_command: dict[str, int] = defaultdict(int)
     command_days: dict[int, int] = defaultdict(int)

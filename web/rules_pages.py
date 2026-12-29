@@ -39,10 +39,12 @@ from cogs.utils.rules import (
 from cogs.utils.server_settings import parse_keywords
 from web.core import done, post_form, problem, render
 from web.dashboard import (
+    HIDDEN_CHANNELS,
     channel_gone,
     channel_groups,
     channel_label,
     guild_context,
+    is_unseen,
     manager_only,
     member_access,
     person,
@@ -658,7 +660,7 @@ async def presets_post(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/count")
 async def count_get(request: web.Request) -> web.Response:
-    """The website's /count: any stat or keyword, in the whole server, a channel or a category, for everyone or one member, over any time frame, as a total or the top members or channels. A lookup in a category reads only the channels this manager can see in it. Read only, so it is a GET form that works without the script."""
+    """The website's /count: any stat or keyword, in the whole server, a channel or a category, for everyone or one member, over any time frame, as a total or the top members or channels. A lookup in a category reads only the channels this manager can see in it, and in a list of the server's channels the ones they can't see are one row. Read only, so it is a GET form that works without the script."""
     guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
@@ -725,8 +727,15 @@ async def count_get(request: web.Request) -> web.Response:
         found = result.rows
         if result.query.view == "members" and not settings.include_left:
             found = [(key, amount) for key, amount in found if guild.get_member(key) is not None]
+        elif result.query.view == "channels":
+            hidden = sum(amount for key, amount in found if is_unseen(guild, key, viewer))
+            found = [(key, amount) for key, amount in found if not is_unseen(guild, key, viewer)]
+            if hidden:
+                found = sorted([*found, (None, hidden)], key=lambda row: -row[1])
         for rank, (key, amount) in enumerate(found[:COUNT_ROWS], start=1):
-            if result.query.view == "members":
+            if key is None:
+                label = HIDDEN_CHANNELS
+            elif result.query.view == "members":
                 label = person(guild, key, bot)["name"]
             else:
                 label = channel_label(guild, key, viewer)

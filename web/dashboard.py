@@ -54,6 +54,8 @@ KEYWORD_TOP = 10
 # Every dashboard page reads the database, whose few pooled connections everything shares, so a signed-in person gets 90 requests per 30 seconds, much more than clicking around needs.
 REQUESTS = RateLimit(90, 30.0)
 LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
+# What a list of counts calls the channels its reader or WordCounter can't see, added up.
+HIDDEN_CHANNELS = "Hidden channels"
 
 
 def whole_number(value: Any) -> int | None:
@@ -353,6 +355,34 @@ def casefolded(keywords: Iterable[str]) -> set[str]:
     return {keyword.casefold() for keyword in keywords}
 
 
+def is_unseen(guild: discord.Guild, channel_id: int, member: discord.Member) -> bool:
+    """Whether a channel something was counted in is one `member` or WordCounter can't see. A list of counts adds all of those up in one row (`HIDDEN_CHANNELS`), so it tells nobody how busy one of them is or what somebody wrote in it."""
+    channel = guild.get_channel(channel_id)
+    return channel is not None and not components.member_can_see(member, channel)
+
+
+def _month_channels(
+    guild: discord.Guild, viewer: discord.Member, listed: set[str], channels: dict[int, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """A month's rows by channel for a page `viewer` reads, most words first, with the keywords in `listed`."""
+    rows = []
+    hidden: dict[str, Any] = {"label": HIDDEN_CHANNELS, "keywords": {}}
+    for channel_id, data in channels.items():
+        keywords = {keyword: count for keyword, count in data["keywords"].items() if keyword.casefold() in listed}
+        if not is_unseen(guild, channel_id, viewer):
+            rows.append({"label": channel_label(guild, channel_id, viewer), **data, "keywords": keywords})
+            continue
+        for name in ("words", "messages", "attachments", "emojis"):
+            hidden[name] = hidden.get(name, 0) + data[name]
+        for keyword, count in keywords.items():
+            hidden["keywords"][keyword] = hidden["keywords"].get(keyword, 0) + count
+    if "words" in hidden:
+        rows.append(hidden)
+    for row in rows:
+        row["keywords"] = sorted(row["keywords"].items())
+    return sorted(rows, key=lambda row: -row["words"])
+
+
 def _shape_member_stats(
     guild: discord.Guild,
     viewer: discord.Member,
@@ -365,7 +395,6 @@ def _shape_member_stats(
     voice_total, voice_months = voice
     months = []
     for month in with_voice_months(monthly, voice_months):
-        channels = sorted(month["channels"].items(), key=lambda item: item[1]["words"], reverse=True)
         months.append(
             {
                 **month,
@@ -373,14 +402,7 @@ def _shape_member_stats(
                     ((k, v) for k, v in month["keywords"].items() if v > 0 and k.casefold() in listed),
                     key=lambda item: -item[1],
                 ),
-                "channels": [
-                    {
-                        "label": channel_label(guild, channel_id, viewer),
-                        **data,
-                        "keywords": sorted((k, v) for k, v in data["keywords"].items() if k.casefold() in listed),
-                    }
-                    for channel_id, data in channels
-                ],
+                "channels": _month_channels(guild, viewer, listed, month["channels"]),
             }
         )
     return {
@@ -418,7 +440,7 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
 
 
 async def member_stats(bot, guild: discord.Guild, viewer: discord.Member, user_id: int) -> dict[str, Any]:
-    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page. Only the server's current keywords are shown, and `empty` is True when nothing is recorded, a removed keyword's counts included."""
+    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page (the ones they can't see are one row). Only the server's current keywords are shown, and `empty` is True when nothing is recorded, a removed keyword's counts included."""
     listed = casefolded(await bot.db.get_keywords(guild.id))
     full_stats, monthly, voice = await bot.db.get_user_stats_with_monthly(guild.id, user_id)
     return _shape_member_stats(guild, viewer, listed, full_stats, monthly, voice)
