@@ -20,17 +20,21 @@ WEB_SHUTDOWN_SECONDS = 0.5
 
 
 class ErrorAccessLogger(AbstractAccessLogger):
-    """Logs only responses with a 5xx status, so the log isn't filled by every page view."""
+    """Logs only responses with a 5xx status, so the log isn't filled by every page view. The address is written as it was sent, percent signs and all, so a line break in it can't start a line of its own."""
 
     def log(self, request, response, time) -> None:
         if response.status >= 500:
             self.logger.warning(
-                "%s %s returned %s in %.0f ms", request.method, request.path, response.status, time * 1000
+                "%s %s returned %s in %.0f ms",
+                request.method,
+                request.rel_url.raw_path,
+                response.status,
+                time * 1000,
             )
 
 
-# Anything in a log line that could be an IPv4 or IPv6 address, for ipaddress to decide.
-MAYBE_ADDRESS = re.compile(r"[0-9A-Fa-f:.]*[0-9A-Fa-f:]")
+# Anything in a log line that could be an IPv4 or IPv6 address, for ipaddress to decide. The dots inside belong to it and one after it doesn't, and nothing is read twice (possessive `++`), however long the line.
+MAYBE_ADDRESS = re.compile(r"[0-9A-Fa-f:]++(?:\.++[0-9A-Fa-f:]++)*+")
 
 
 def _without_address(text: str) -> str:

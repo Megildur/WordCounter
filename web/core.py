@@ -1092,8 +1092,8 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     except asyncio.CancelledError:
         raise
     except Exception:
-        # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500, without logging visitor IPs.
-        log.exception("Unhandled error handling %s %s", request.method, request.path)
+        # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500, without logging visitor IPs. The address is logged as it was sent, so a line break in it can't start a line of its own.
+        log.exception("Unhandled error handling %s %s", request.method, request.rel_url.raw_path)
         response = error_page(
             request,
             500,

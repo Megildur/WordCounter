@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sys
+import time
 from unittest import mock
 
 from aiohttp import web
@@ -548,6 +549,38 @@ def no_address_in_the_log() -> None:
         "aiohttp.server", logging.ERROR, "", 0, "Error", (), (ValueError, ValueError("Pause on PRI/Upgrade"), None)
     )
     check(not quiet.filter(scan), "a scanner's PRI/Upgrade request isn't logged")
+    # Read once this takes a few milliseconds, and tried again from every dot well over a second.
+    began = time.process_time()
+    quiet.filter(logging.LogRecord("aiohttp.server", logging.ERROR, "", 0, "." * 30_000, (), None))
+    took = time.process_time() - began
+    check(took < 0.5, f"a long run of dots is read once ({took:.3f} s)")
+
+
+async def one_line_each() -> None:
+    """What a visitor writes in an address can't start a line of its own in the log."""
+    bot = web_site.make_bot()
+
+    async def fails(request: web.Request) -> web.Response:
+        raise ValueError("broken")
+
+    app = wc_web.create_app(bot)
+    app.router.add_get("/broken/{rest:[^/]*}", fails)
+    path = "/broken/x%0a2026-12-28%20ERROR%20made%20up"
+    async with TestClient(TestServer(app)) as client:
+        with Records() as records:
+            answer = await web_site.raw_request(
+                client.port, f"GET {path} HTTP/1.1", "Host: localhost", "Connection: close"
+            )
+            wc_web.ErrorAccessLogger(logging.getLogger("web"), "").log(
+                make_mocked_request("GET", path), web.Response(status=503), 0.01
+            )
+    lines = [line for line in records.lines if "/broken/" in line]
+    check(
+        answer.startswith(b"HTTP/1.1 500 ")
+        and len(lines) == 2
+        and all("\n" not in line and "%0a" in line.lower() for line in lines),
+        f"a line break in an address stays written as it was sent ({lines})",
+    )
 
 
 async def headers_on_anything() -> None:
@@ -586,6 +619,7 @@ async def main() -> None:
     await nobody_banned_is_named()
     await starting_and_stopping()
     no_address_in_the_log()
+    await one_line_each()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
