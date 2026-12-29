@@ -999,10 +999,10 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
 
 
 async def add_security_headers(request: web.Request, response: web.StreamResponse) -> None:
-    """Runs as each answer's headers are sent (`on_response_prepare`), so an answer nothing here made, such as aiohttp's own 500 for an error in a middleware, has the security headers too, and no server error is stored or indexed."""
+    """Runs as each answer's headers are sent (`on_response_prepare`), so an answer nothing here made, such as aiohttp's own 500 for an error in a middleware, has the security headers too, and no server error is stored or indexed. Neither is a file's 412 or 416, which aiohttp decides on only now: a shared cache would hand it to everyone who asks for that file."""
     for name, value in SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)
-    if response.status >= 500:
+    if response.status >= 500 or response.status in (412, 416):
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Robots-Tag"] = NO_ROBOTS
 
@@ -1129,7 +1129,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         response.headers.setdefault("Cache-Control", "no-store")
     if request.path.startswith("/static/"):
         # Only a file that was found is kept for a week. error_page has marked anything else as not to be stored, so a release that adds a missing file shows up at once.
-        # A FileResponse only works out its status (200, 206, 304, 416) when it is sent, after this, but the file is known to exist because static_file raised a 404 otherwise.
+        # A FileResponse only works out its status (200, 206, 304, 412, 416) when it is sent, after this, but the file is known to exist because static_file raised a 404 otherwise. `add_security_headers` takes the week away again from a 412 or 416.
         if isinstance(response, web.FileResponse) or response.status in (200, 206, 304):
             response.headers.setdefault("Cache-Control", f"public, max-age={STATIC_MAX_AGE}")
         if request.path.endswith(COMPRESSED_FILES):

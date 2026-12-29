@@ -202,6 +202,17 @@ async def compressed_answers() -> None:
                 response.status in (206, 412) and "Content-Encoding" not in response.headers,
                 f"a request with {line[0]} isn't answered compressed ({response.status}, {response.headers.get('Content-Encoding')})",
             )
+        for line, status, kept in (
+            (("Range", "bytes=0-9"), 206, "public, max-age=604800"),
+            (("If-None-Match", etag), 304, "public, max-age=604800"),
+            (("Range", "bytes=99999999-"), 416, "no-store"),
+            (("If-Match", '"another"'), 412, "no-store"),
+        ):
+            response = await client.get(style, headers={line[0]: line[1]})
+            check(
+                response.status == status and response.headers.get("Cache-Control") == kept,
+                f"a {status} for a file is kept as {kept!r} ({response.status}, {response.headers.get('Cache-Control')})",
+            )
 
 
 def after_a_save() -> None:
