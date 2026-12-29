@@ -384,6 +384,13 @@ async def main() -> None:
             body["ok"] and body["location"] == "/dashboard/1/keywords?keyword=bruh#rule",
             f"adding keywords opens the first one's rule ({body['location']})",
         )
+        plain = await post("/dashboard/1/keywords", {"action": "add", "keywords": "gg & co"}, as_json=False)
+        check(
+            plain.status == 302
+            and plain.headers["Location"] == "/dashboard/1/keywords?keyword=gg%20%26%20co&msg=keywords_added",
+            f"without the script the page opens at its top, where the message is, not at the rule below it ({plain.headers.get('Location')})",
+        )
+        await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg & co"})
         again = await post("/dashboard/1/keywords", {"action": "add", "keywords": "BRUH"})
         check((await again.json())["ok"] is False, "a keyword already tracked in any case isn't added twice")
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()

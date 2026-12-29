@@ -24,7 +24,7 @@ from cogs.utils.server_banner import (
     refresh_label,
     status_text,
 )
-from web.core import redirect, render
+from web.core import done, render
 from web.dashboard import guild_context, manager_only, member_access, read_form, whole_number
 
 log = logging.getLogger(__name__)
@@ -117,7 +117,7 @@ async def banner_save(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     form, csrf_ok = await read_form(request)
     if not csrf_ok:
-        return redirect(f"/dashboard/{guild.id}/banner?msg=expired_form")
+        return done(request, guild.id, "banner", "expired_form")
     # Plain ASCII digits only (whole_number): a superscript digit passes str.isdigit() and a very long number is refused by int(), and either was a server error. BannerSettings clamps what is left.
     refresh = whole_number(form.get("refresh_minutes"))
     settings = BannerSettings(
@@ -132,8 +132,7 @@ async def banner_save(request: web.Request) -> web.Response:
     cog = bot.get_cog("ServerBanner")
     if cog is not None:
         cog.refresh_soon(guild.id)
-    code = "banner_saved" if settings.enabled and not gate(guild) else "banner_kept"
-    return redirect(f"/dashboard/{guild.id}/banner?msg={code}")
+    return done(request, guild.id, "banner", "banner_saved" if settings.enabled and not gate(guild) else "banner_kept")
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")

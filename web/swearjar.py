@@ -34,7 +34,7 @@ from cogs.utils.jar import (
 from cogs.utils.server_settings import analysis_state, parse_keywords
 from cogs.utils.swear_filter import DEFAULT_KEYS, Override, build_entries, languages_for
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
-from web.core import redirect, render
+from web.core import done, render
 from web.dashboard import (
     channel_groups,
     channel_label,
@@ -382,6 +382,4 @@ async def swearjar_action(request: web.Request) -> web.Response:
         # Drops the bot's cached jar state only when a recognized action ran.
         if result != "bad_action":
             refresh_jar(request, guild.id)
-    return redirect(
-        f"/dashboard/{guild.id}/swearjar?msg={result}&lang={word_tab(form.get('tab') if csrf_ok else None)}"
-    )
+    return done(request, guild.id, "swearjar", result, lang=word_tab(form.get("tab") if csrf_ok else None))

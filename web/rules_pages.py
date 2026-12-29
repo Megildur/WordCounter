@@ -36,7 +36,7 @@ from cogs.utils.rules import (
     validate_keyword_rule,
 )
 from cogs.utils.server_settings import parse_keywords
-from web.core import post_form, redirect, render, wants_json
+from web.core import done, post_form, problem, render
 from web.dashboard import (
     channel_gone,
     channel_groups,
@@ -241,32 +241,6 @@ def picked_channels(
     return channels
 
 
-def problem(request: web.Request, errors: dict[str, str], show_again) -> web.Response:
-    """Answers a form that had problems: JSON with each problem by its field for the dashboard's script, otherwise the page again (`show_again(notice)`) with what was typed."""
-    general = errors.get("_")
-    message = general or ("Check the highlighted setting." if len(errors) == 1 else "Check the highlighted settings.")
-    if wants_json(request):
-        return web.json_response(
-            {
-                "ok": False,
-                "message": message,
-                "errors": {k: v for k, v in errors.items() if k != "_"},
-                "location": None,
-                "navigate": False,
-            },
-            status=422,
-        )
-    return show_again({"type": "error", "message": message})
-
-
-def done(guild_id: int, path: str, code: str, anchor: str = "", **query: Any) -> web.Response:
-    """The redirect after a save, with the `?msg=` code. `json_answer` turns it into JSON for the script."""
-    params = urlencode(
-        {**{key: value for key, value in query.items() if value not in (None, "")}, "msg": code}, quote_via=quote
-    )
-    return redirect(f"/dashboard/{guild_id}/{path}?{params}{'#' + anchor if anchor else ''}")
-
-
 # What's counted, Who & where, Replies & display.
 
 
@@ -369,7 +343,7 @@ async def rules_post(request: web.Request) -> web.Response:
                 request, guild, rules, page, typed=form, errors=errors, notice=notice, status=400
             ),
         )
-    return done(guild.id, f"rules/{page}", "counting_saved")
+    return done(request, guild.id, f"rules/{page}", "counting_saved")
 
 
 # Keyword rules.
@@ -512,9 +486,10 @@ async def keywords_post(request: web.Request) -> web.Response:
             )
         keywords = parse_keywords(typed)
         if not keywords:
-            return done(guild.id, "keywords", "no_keywords")
+            return done(request, guild.id, "keywords", "no_keywords")
         added, _ = await db.add_keywords(guild.id, keywords)
         return done(
+            request,
             guild.id,
             "keywords",
             "keywords_added" if added else "keywords_known",
@@ -524,12 +499,12 @@ async def keywords_post(request: web.Request) -> web.Response:
     keyword = str(form.get("keyword", ""))
     current = rules_now.keyword(keyword)
     if current is None:
-        return done(guild.id, "keywords", "keyword_gone")
+        return done(request, guild.id, "keywords", "keyword_gone")
     if action == "remove":
         await db.remove_keywords(guild.id, [current.keyword])
-        return done(guild.id, "keywords", "keyword_removed")
+        return done(request, guild.id, "keywords", "keyword_removed")
     if action != "rule":
-        return done(guild.id, "keywords", "bad_action")
+        return done(request, guild.id, "keywords", "bad_action")
     errors: dict[str, str] = {}
     step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
     cooldown = whole_field(form, "alert_cooldown", *ALERT_COOLDOWN_RANGE, "The cooldown", errors)
@@ -591,7 +566,7 @@ async def keywords_post(request: web.Request) -> web.Response:
                 request, guild, rules_now, current.keyword, typed=form, errors=errors, notice=notice, status=400
             ),
         )
-    return done(guild.id, "keywords", "keyword_rule_saved", anchor="rule", keyword=current.keyword)
+    return done(request, guild.id, "keywords", "keyword_rule_saved", anchor="rule", keyword=current.keyword)
 
 
 # Quick setups.
@@ -640,9 +615,9 @@ async def presets_post(request: web.Request) -> web.Response:
     form = await post_form(request)
     key = form.get("preset")
     if key not in PRESETS:
-        return done(guild.id, "presets", "bad_action")
+        return done(request, guild.id, "presets", "bad_action")
     await request.app["bot"].db.apply_preset(guild.id, key)
-    return done(guild.id, "presets", "preset_applied")
+    return done(request, guild.id, "presets", "preset_applied")
 
 
 # Count lookup.

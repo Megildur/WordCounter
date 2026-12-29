@@ -311,8 +311,8 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                resp.status == 302 and resp.headers["Location"].endswith("msg=roles_saved&lang=pl"),
-                f"roles keep redirects with roles_saved&lang=pl (got {resp.headers.get('Location')})",
+                resp.status == 302 and resp.headers["Location"].endswith("?lang=pl&msg=roles_saved"),
+                f"roles keep redirects with lang=pl&msg=roles_saved (got {resp.headers.get('Location')})",
             )
             check(
                 jar_update.await_count == 1 and jar_update.await_args.kwargs == {"clean_role_id": clean_role.id},

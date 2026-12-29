@@ -16,7 +16,7 @@ from collections import OrderedDict, deque
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 import jinja2
 from aiohttp import web
 from aiohttp.http_exceptions import HttpProcessingError
@@ -888,6 +888,34 @@ def _accepts_json(request: web.Request) -> bool:
 def wants_json(request: web.Request) -> bool:
     """Whether a dashboard form was sent by the dashboard's script (web/static/js/dashboard.js), which asks for JSON so the page can change in place. A form sent by the browser itself never asks."""
     return request.method == "POST" and _under(request.path, "/dashboard") and _accepts_json(request)
+
+
+def done(request: web.Request, guild_id: int, path: str, code: str, *, anchor: str = "", **query: Any) -> web.Response:
+    """The answer to a form on one of a server's dashboard pages: a redirect to `path` under that server ("" is its first page) with the `?msg=` code and any `query` that isn't empty, which `json_answer` turns into JSON for the script. `anchor` is the part of the page to show. Only the script gets it: it shows the message in a corner, while a page opened by the browser has it at the top, which jumping to the anchor would scroll away."""
+    if code not in MESSAGES:
+        log.error("The dashboard has no message for %r", code)
+    page = f"/dashboard/{guild_id}/{path}".rstrip("/")
+    filled = {key: value for key, value in query.items() if value not in (None, "")}
+    mark = f"#{quote(anchor)}" if anchor and wants_json(request) else ""
+    return redirect(f"{page}?{urlencode({**filled, 'msg': code}, quote_via=quote)}{mark}")
+
+
+def problem(request: web.Request, errors: dict[str, str], show_again) -> web.Response:
+    """Answers a form that had problems: JSON with each problem by its field for the dashboard's script, otherwise the page again (`show_again(notice)`) with what was typed."""
+    general = errors.get("_")
+    message = general or ("Check the highlighted setting." if len(errors) == 1 else "Check the highlighted settings.")
+    if wants_json(request):
+        return web.json_response(
+            {
+                "ok": False,
+                "message": message,
+                "errors": {k: v for k, v in errors.items() if k != "_"},
+                "location": None,
+                "navigate": False,
+            },
+            status=422,
+        )
+    return show_again({"type": "error", "message": message})
 
 
 def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:

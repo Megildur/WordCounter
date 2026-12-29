@@ -203,6 +203,24 @@ async def compressed_answers() -> None:
             )
 
 
+def after_a_save() -> None:
+    """The redirect every dashboard form ends in (`done`)."""
+    plain = make_mocked_request("POST", "/dashboard/1/keywords")
+    script = make_mocked_request("POST", "/dashboard/1/keywords", headers={"Accept": "application/json"})
+    for request, arguments, more, expected in (
+        (plain, ("", "expired_form"), {}, "/dashboard/1?msg=expired_form"),
+        (plain, ("swearjar", "jar_on"), {"lang": "pl", "page": None}, "/dashboard/1/swearjar?lang=pl&msg=jar_on"),
+        (plain, ("keywords", "keywords_added"), {"anchor": "rule"}, "/dashboard/1/keywords?msg=keywords_added"),
+        (script, ("keywords", "keywords_added"), {"anchor": "rule"}, "/dashboard/1/keywords?msg=keywords_added#rule"),
+        (plain, ("keywords", "jar_on"), {"keyword": "a&b#c"}, "/dashboard/1/keywords?keyword=a%26b%23c&msg=jar_on"),
+    ):
+        location = core.done(request, 1, *arguments, **more).headers["Location"]
+        check(location == expected, f"done({arguments}, {more}) leads to {location}")
+    with Records() as log:
+        core.done(plain, 1, "settings", "not_a_message")
+    check(any("not_a_message" in line for line in log.lines), f"a code with no message is logged ({log.lines})")
+
+
 async def error_pages() -> None:
     """What an error page says about itself and where it leads."""
     bot = web_site.make_bot()
@@ -540,6 +558,7 @@ async def main() -> None:
     await other_sites()
     await compressed_answers()
     await what_may_run()
+    after_a_save()
     await error_pages()
     await static_misses()
     await answers_for_the_script()

@@ -29,10 +29,10 @@ from web.core import (
     Refused,
     client_id,
     current_user,
+    done,
     error_page,
     limit_write,
     post_form,
-    redirect,
     render,
     sent_from_other_site,
 )
@@ -784,7 +784,7 @@ async def member_action(request: web.Request) -> web.Response:
                 cog.forget_member(guild.id, member_id)
             refresh_jar(request, guild.id)
             result = "jar_reset"
-    return redirect(f"/dashboard/{guild.id}/members/{member_id}?msg={result or 'bad_action'}")
+    return done(request, guild.id, f"members/{member_id}", result or "bad_action")
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
@@ -903,4 +903,4 @@ async def settings_action(request: web.Request) -> web.Response:
         # Drops the swear jar cog's cached tracking config only when a recognized action ran.
         if result != "bad_action":
             refresh_jar(request, guild.id)
-    return redirect(f"/dashboard/{guild.id}/settings?msg={result}")
+    return done(request, guild.id, "settings", result)
