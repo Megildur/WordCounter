@@ -330,6 +330,29 @@ async def goal(site: Site) -> None:
         )
         saved = await db.jar_goal(GUILD)
         check((saved["label"], saved["channel_id"]) == ("Bowling", DESK), f"but not a hidden one ({action}: {saved})")
+    await db.jar_set_goal(GUILD, "Pizza party", 500, SAFE, False)
+    for who, user in (("an administrator", ADMIN), ("a manager", MANAGER)):
+        _, text = await site.get("/swearjar", user)
+        check(
+            f"Hidden channel {SAFE}" in section(text, 'id="jar-goal-title"', "</section>"),
+            f"a goal's channel that WordCounter can't see any more is still listed for {who}",
+        )
+        for action in ("goal_update", "goal_set"):
+            status, _ = await site.post(
+                "/swearjar",
+                user,
+                action=action,
+                label=f"Goal of {user}",
+                amount="500",
+                confirm="yes",
+                channel=str(SAFE),
+            )
+            saved = await db.jar_goal(GUILD)
+            check(
+                status == 200 and saved["channel_id"] == SAFE,
+                f"and the form that sends it back is saved with it ({action}: {status}, {saved})",
+            )
+        check(saved["label"] == f"Goal of {user}", f"in a goal that replaces it ({who}: {saved})")
 
 
 async def keyword_rule(site: Site) -> None:

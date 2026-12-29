@@ -135,13 +135,13 @@ def _can_mention(guild: discord.Guild, channel: Any) -> bool:
 
 
 def _goal_channel(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None, channel: Any) -> bool:
-    """Whether `member` may leave or put the goal's announcement in this channel: one they can see, or the one that is saved, and WordCounter can post in it."""
+    """Whether `member` may leave or put the goal's announcement in this channel: the one that is saved, or one they can see and WordCounter can post in."""
     saved = goal is not None and channel is not None and channel.id == goal.get("channel_id")
-    return (saved or member_can_see(member, channel)) and _can_post(guild, channel)
+    return saved or (_can_post(guild, channel) and member_can_see(member, channel))
 
 
 def goal_channels(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The channels `member` can pick for the goal's announcement. A saved one they can't see is listed by its ID, so the form can keep it."""
+    """The channels `member` can pick for the goal's announcement. The saved one is always listed, by its ID when they or WordCounter can't see it, so the form can keep it."""
     channels = [channel for channel in guild.text_channels if _goal_channel(guild, member, goal, channel)]
     return [{"id": channel.id, "label": channel_label(guild, channel.id, member)} for channel in channels]
 
