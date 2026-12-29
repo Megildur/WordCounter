@@ -16,7 +16,7 @@ from dataclasses import fields, replace
 from collections import OrderedDict, defaultdict
 from functools import cache
 from typing import Any
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 import logging
 from asyncmy import errors as asyncmy_errors
 
@@ -38,7 +38,7 @@ from cogs.utils.rules import (
     validate_keyword_rule,
     with_settings,
 )
-from cogs.utils.activity_buffer import ActivityBuffer, Taken
+from cogs.utils.activity_buffer import ActivityBuffer, Clearings, Taken
 from cogs.utils.analytics_store import (
     ANALYTICS_COUNT_TABLES,
     ANALYTICS_SCHEMA,
@@ -698,6 +698,8 @@ class WordCounterDatabase(
         self._totals_lock = asyncio.Lock()
         # Counts waiting to be written (see activity_buffer.py), the task that writes them every few seconds, and when a loss was last logged.
         self._activity = ActivityBuffer(ACTIVITY_KEY_NAMES)
+        # The latest deletions of counts, which a message being worked on meanwhile mustn't undo (`clearing`).
+        self._clearings = Clearings()
         self._flusher: asyncio.Task | None = None
         self._activity_logged = float("-inf")
         # Keeps a few connections open while the bot is quiet (keep_warm.py).
@@ -735,6 +737,20 @@ class WordCounterDatabase(
     def counts_version(self, guild_id: int) -> tuple[int, int]:
         """Changes whenever the server's counts are deleted, and now and then when another server's are; a total kept beside an older version is read again."""
         return (self._counts_cleared_all, self._counts_cleared.get(guild_id, 0))
+
+    @contextlib.contextmanager
+    def clearing(self, guild_id: int = 0, user_id: int | None = None, channel_id: int | None = None) -> Iterator[int]:
+        """Around a deletion of counts that holds `_flush_lock`: from here on nothing is counted for a message sent before this moment that the deletion covers (Clearings; a `guild_id` of 0 is every server). Yields the moment as a snowflake, for the reset marker, so memory and the marker agree on which messages were wiped. What is waiting as it begins must be written or dropped before anything else can be counted, so take it with no await in between. A deletion that fails keeps out what was being worked on all the same, since it may have been saved."""
+        scope, before = (guild_id, user_id or 0, channel_id or 0), now_snowflake()
+        self._clearings.begin(scope, before)
+        try:
+            yield before
+        finally:
+            self._clearings.end(scope)
+
+    def counting_since(self) -> int:
+        """The moment to give `queue_activity` as `since`. Ask for it before reading what decides an edit's or a delete's change, so counts deleted after that are left alone."""
+        return self._clearings.ended
 
     def _guild_lock(self, guild_id: int) -> asyncio.Lock:
         """The lock that runs one server's read-then-write blocks one at a time. Take it before `_flush_lock`, never after."""
@@ -1409,17 +1425,22 @@ class WordCounterDatabase(
             changes.append((MONTHLY_TABLE, month_key, monthly))
         await self._apply_now(changes)
 
-    async def _apply_now(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
-        """Writes changes to the counter tables in one transaction, after whatever was waiting."""
+    async def _apply_now(
+        self, changes: Sequence[tuple[str, tuple[Any, ...], Any]], too_late: Callable[[], bool] = lambda: False
+    ) -> bool:
+        """Writes changes to the counter tables in one transaction, after whatever was waiting. Returns False, with nothing written, when `too_late` says so once the flush lock is held, which every deletion of counts holds too."""
         if not changes:
-            return
+            return True
         await self.ensure_connected()
         async with self._flush_lock:
+            if too_late():
+                return False
             await self._flush_held()
             async with self.db_session:
                 for table, key, delta in changes:
                     await self._apply_change(self.db, table, key, delta)
                 await self.db.commit()
+        return True
 
     async def queue_activity(
         self,
@@ -1438,27 +1459,34 @@ class WordCounterDatabase(
         voice: int = 0,
         hour: int | None = None,
         hold: bool = False,
-    ) -> None:
-        """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away, unless `hold` is set: the changes then wait all the same, and the caller calls `flush_activity`."""
+        message_id: int | None = None,
+        since: int | None = None,
+    ) -> bool:
+        """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away, unless `hold` is set: the changes then wait all the same, and the caller calls `flush_activity`.
+
+        Pass `message_id` for what a message counts for: when counts it belongs to were deleted while it was worked on, nothing is counted and this returns False. An edit or a delete passes `since` too (`counting_since`), and a message that was just sent doesn't.
+        """
         changes, month_key, monthly = self._plan_activity(
             guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
         )
         if any(monthly):
             changes.append((MONTHLY_TABLE, month_key, monthly))
-        await self._queue(changes, hold)
+
+        def too_late() -> bool:
+            return message_id is not None and self._clearings.too_late(guild_id, user_id, channel_id, message_id, since)
+
+        if config.ACTIVITY_FLUSH_SECONDS <= 0 and not hold:
+            return await self._apply_now(changes, too_late)
+        if too_late():
+            return False
+        self._hold(changes)
+        return True
 
     async def count_events(self, events: Iterable[Event]) -> None:
         """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count. With ACTIVITY_FLUSH_SECONDS at 0 they are written before this returns; either way they are the database layer's from here on, so a caller never sends them again after an error, which could count them twice."""
         self._hold([event_change(event) for event in events])
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
             await self.flush_activity()
-
-    async def _queue(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]], hold: bool = False) -> None:
-        """Puts changes to the counter tables with the waiting counts and makes sure they are written soon, or writes them now with ACTIVITY_FLUSH_SECONDS at 0 and no `hold`."""
-        if config.ACTIVITY_FLUSH_SECONDS <= 0 and not hold:
-            await self._apply_now(changes)
-            return
-        self._hold(changes)
 
     def _hold(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
         """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0), or drops them and says so when too many wait already and these need more room."""
@@ -2498,13 +2526,14 @@ class WordCounterDatabase(
         await self.ensure_connected()
         # The counts that were waiting are written first, under the same flush lock as the clear, so none of them can land after it and bring cleared rows back.
         try:
-            async with self._guild_lock(guild_id), self._flush_lock:
-                await self._flush_held()
-                async with self.db_session:
+            async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
+                with self.clearing(guild_id, user_id, channel_id) as reset_at:
+                    await self.flush_into(self.db)
                     await self._clear_counts(
                         guild_id,
                         user_id,
                         channel_id,
+                        reset_at=reset_at,
                         extra_statements=[_notice_reset(guild_id)] if user_id is None and channel_id is None else (),
                     )
                     await self.db.commit()
@@ -2520,10 +2549,12 @@ class WordCounterDatabase(
         else:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))]
         try:
-            async with self._guild_lock(guild_id), self._flush_lock:
-                await self._flush_held()
-                async with self.db_session:
-                    await self._clear_counts(guild_id, user_id, None, extra_statements=extra, keep_voice=True)
+            async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
+                with self.clearing(guild_id, user_id) as reset_at:
+                    await self.flush_into(self.db)
+                    await self._clear_counts(
+                        guild_id, user_id, None, reset_at=reset_at, extra_statements=extra, keep_voice=True
+                    )
                     await self.db.commit()
         finally:
             # As in reset_counts: a commit that failed may have cleared them.
@@ -2535,10 +2566,11 @@ class WordCounterDatabase(
         user_id: int | None,
         channel_id: int | None,
         *,
+        reset_at: int | None = None,
         extra_statements: Sequence[tuple[str, Sequence[Any]]] = (),
         keep_voice: bool = False,
     ) -> None:
-        """Deletes counts for the given scope and writes the reset marker. With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
+        """Deletes counts for the given scope and writes the reset marker, at the snowflake `reset_at` (what `clearing` gives, or now). With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
         if user_id == 0 or channel_id == 0:
             # The marker writes 0 for "all of them", so this would note a reset of the whole server.
             raise ValueError("0 isn't a member's or a channel's ID")
@@ -2547,7 +2579,7 @@ class WordCounterDatabase(
         reset_stmt = (
             """INSERT INTO count_resets (guild_id, user_id, channel_id, reset_at) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE reset_at = VALUES(reset_at)""",
-            (guild_id, user_id or 0, channel_id or 0, now_snowflake()),
+            (guild_id, user_id or 0, channel_id or 0, now_snowflake() if reset_at is None else reset_at),
         )
         if channel_id is None:
             scope = "guild_id = ?" + (" AND user_id = ?" if user_id is not None else "")
@@ -2643,8 +2675,18 @@ class WordCounterDatabase(
                 )
             )
         statements.append((f"DELETE FROM analysis_runs WHERE guild_id = ?{kind}", [(guild_id,)]))
+        planned = _Planned()
+        for sql, rows in statements:
+            await planned.executemany(sql, rows)
+        await self.ensure_connected()
         try:
-            await self._write(statements, kept_guild=guild_id if counts else None, guild=guild_id, drain=True)
+            async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
+                with self.clearing(guild_id) if counts else contextlib.nullcontext():
+                    await self.flush_into(self.db)
+                    if counts:
+                        self.db.kept_scope = guild_id
+                    await self.db.run_many(planned.statements)
+                    await self.db.commit()
         finally:
             # As in reset_counts: a commit that failed may have deleted them.
             if counts:

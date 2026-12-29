@@ -47,6 +47,9 @@ async def test_on_message_edit_early_return() -> None:
             calls["coverage"] += 1
             return [(0, None)], {}, False, None
 
+        def counting_since(self):
+            return 0
+
         async def get_keywords(self, guild_id):
             calls["keywords"] += 1
             return []

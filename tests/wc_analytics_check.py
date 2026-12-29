@@ -114,7 +114,7 @@ async def counting_checks() -> None:
     # The live counter passes the hour of the message, in the server's zone.
     bot = types.SimpleNamespace(db=types.SimpleNamespace(queue_activity=mock.AsyncMock()))
     message = types.SimpleNamespace(
-        guild=types.SimpleNamespace(id=1), author=types.SimpleNamespace(id=7), created_at=moment
+        id=1, guild=types.SimpleNamespace(id=1), author=types.SimpleNamespace(id=7), created_at=moment
     )
     await counter.Counter._apply(
         types.SimpleNamespace(bot=bot),

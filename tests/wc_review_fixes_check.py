@@ -954,7 +954,10 @@ async def unfollowed_edits():
 
     with patch.object(CT, "MAX_COUNTED_AS", 3), patch.object(CT.Counter, "_stats", lambda *_: "stats"):
         rules = SimpleNamespace(settings=SimpleNamespace(follow_edits=False))
-        counter = CT.Counter(SimpleNamespace(tree=SimpleNamespace(add_command=lambda _: None)))
+        bot = SimpleNamespace(
+            tree=SimpleNamespace(add_command=lambda _: None), db=SimpleNamespace(counting_since=lambda: 0)
+        )
+        counter = CT.Counter(bot)
         with patch.object(counter, "_context", AsyncMock(return_value=(rules, None))):
             for number in range(5):
                 texts = (SimpleNamespace(id=number, content=text, attachments=[], stickers=[]) for text in "ab")

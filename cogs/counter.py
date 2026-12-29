@@ -295,13 +295,15 @@ class Counter(commands.Cog):
         }
         return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
 
-    async def _apply(self, message: discord.Message, rules: ServerRules, channel_id: int, **changes: Any) -> bool:
-        """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then."""
+    async def _apply(
+        self, message: discord.Message, rules: ServerRules, channel_id: int, since: int | None = None, **changes: Any
+    ) -> bool:
+        """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then, or when the counts it belongs to were deleted meanwhile (`since` is for an edit or a delete, see `queue_activity`)."""
         if blacklist.blocked_by(self.bot, (message,)):
             return False
         # The month (UTC) and the day and hour (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
         created = message.created_at
-        await self.bot.db.queue_activity(
+        return await self.bot.db.queue_activity(
             message.guild.id,
             message.author.id,
             channel_id,
@@ -309,9 +311,10 @@ class Counter(commands.Cog):
             created.month,
             day=day_number(created, rules.settings.utc_offset),
             hour=hour_number(created, rules.settings.utc_offset),
+            message_id=message.id,
+            since=since,
             **changes,
         )
-        return True
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -338,6 +341,7 @@ class Counter(commands.Cog):
     # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow deletes.
     @commands.Cog.listener()
     async def on_message_delete(self, message: discord.Message) -> None:
+        since = self.bot.db.counting_since()
         context = await self._context(message)
         if context is None:
             return
@@ -354,6 +358,7 @@ class Counter(commands.Cog):
             message,
             rules,
             place.channel_id,
+            since,
             words=-stats.words,
             messages=-stats.messages,
             attachments=-stats.attachments,
@@ -371,6 +376,7 @@ class Counter(commands.Cog):
             and [s.id for s in before.stickers] == [s.id for s in after.stickers]
         ):
             return
+        since = self.bot.db.counting_since()
         context = await self._context(before)
         if context is None:
             return
@@ -390,6 +396,7 @@ class Counter(commands.Cog):
             before,
             rules,
             place.channel_id,
+            since,
             words=new.words - old.words,
             messages=new.messages - old.messages,
             attachments=new.attachments - old.attachments,

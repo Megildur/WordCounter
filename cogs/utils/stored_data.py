@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 import asyncio
+import contextlib
 import datetime
 import io
 import json
@@ -593,15 +594,17 @@ class StoredDataQueries:
     async def delete_by_id(self, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
         """The database's part of `delete`, noted in `deleted` when one is given and returned. Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS, which stay whole (counted in `kept`). The blacklist table is not touched.
 
-        It holds the id's own lock throughout (a server's is the one its read-then-write blocks take) and `_flush_lock` only for one batch of one table at a time, so messages go on being counted while a big server's rows are counted and deleted. A batch is saved before it is noted in `deleted`, so when an error stops the rest, `deleted` says what is gone for good. The id's waiting counts are dropped under the flush lock before the first look, so none of them land after it.
+        It holds the id's own lock throughout (a server's is the one its read-then-write blocks take) and `_flush_lock` only for one batch of one table at a time, so messages go on being counted while a big server's rows are counted and deleted. A batch is saved before it is noted in `deleted`, so when an error stops the rest, `deleted` says what is gone for good. The id's waiting counts are dropped under the flush lock before the first look, and so is what messages sent before it still add, so none of them land after it.
         """
         column = id_column(target_id, kind)
         if deleted is None:
             deleted = Deleted()
         try:
             await self.ensure_connected()
-            async with self._guild_lock(target_id):
+            async with self._guild_lock(target_id), contextlib.AsyncExitStack() as held:
                 async with self._flush_lock:
+                    # Messages sent before this moment and still being worked on aren't counted either, until the last table is done.
+                    held.enter_context(self.clearing(user_id=target_id) if kind == "user" else self.clearing(target_id))
                     self.forget_activity(target_id, kind)
                 async with self.db_session:
                     id_columns = await self._id_columns()

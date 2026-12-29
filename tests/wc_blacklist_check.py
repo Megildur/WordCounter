@@ -361,7 +361,8 @@ async def what_was_under_way():
         bot.db = SimpleNamespace(
             get_guild_tracking_config=AsyncMock(return_value=({CHANNEL}, set())),
             get_rules=AsyncMock(return_value=ServerRules()),
-            queue_activity=AsyncMock(),
+            counting_since=lambda: 0,
+            queue_activity=AsyncMock(return_value=True),
             jar_record_fine=AsyncMock(return_value=(None, None, 0, False)),
         )
         message = message_in(guild, ALICE)

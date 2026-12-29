@@ -7,18 +7,28 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import contextlib
+import datetime
 import os
 import random
 import sys
+import traceback
+from types import SimpleNamespace
 from unittest import mock
+
+import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
+from cogs import counter as CT  # noqa: E402
 from cogs.utils import activity_buffer as AB  # noqa: E402
 from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
 
+GUILD = 1
 FAILS = []
 
 
@@ -136,8 +146,178 @@ async def full_buffer():
     )
 
 
+def message(content, author=7, sent=None, channel=5, message_id=None):
+    """A message sent at `sent` (now when left out), with the ID Discord would give it then."""
+    sent = sent or discord.utils.utcnow()
+    return SimpleNamespace(
+        id=message_id or discord.utils.time_snowflake(sent),
+        created_at=sent,
+        guild=SimpleNamespace(id=GUILD),
+        channel=SimpleNamespace(id=channel),
+        content=content,
+        attachments=[],
+        stickers=[],
+        webhook_id=None,
+        is_system=lambda: False,
+        author=SimpleNamespace(id=author, bot=False, roles=[], mention=f"<@{author}>"),
+    )
+
+
+def edited(before, content):
+    return SimpleNamespace(**{**vars(before), "content": content})
+
+
+@contextlib.asynccontextmanager
+async def counting(flush_seconds=5, **settings):
+    """A Counter over a new database whose server counts every channel, as (counter, db, SQLite connection). The waiting counts are only written when the check asks."""
+    db, conn = make_db()
+    await db.enable_whole_server(GUILD)
+    # The server has counted for an hour, and nothing about it changed since.
+    conn.execute("UPDATE tracking_periods SET started = ?", (ago(3600),))
+    if settings:
+        await db.save_settings(GUILD, settings)
+        conn.execute("UPDATE guild_settings SET value = ? WHERE name = 'rules_at'", (str(ago(3600)),))
+        db.forget_kept()
+    conn.commit()
+    bot = SimpleNamespace(
+        db=db, user=SimpleNamespace(id=999), blacklisted=set(), tree=SimpleNamespace(add_command=lambda _: None)
+    )
+    with (
+        mock.patch.object(
+            CT, "place_of", lambda _g, channel, *_: R.Place(channel.id, frozenset({channel.id}), "text", True, True)
+        ),
+        mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", flush_seconds),
+        mock.patch.object(db, "_flush_regularly", lambda: asyncio.sleep(0)),
+    ):
+        yield CT.Counter(bot), db, conn
+
+
+def ago(seconds):
+    """The snowflake of `seconds` ago."""
+    return discord.utils.time_snowflake(discord.utils.utcnow() - datetime.timedelta(seconds=seconds))
+
+
+def words(conn, author=7):
+    return conn.execute("SELECT COALESCE(SUM(count), 0) FROM server WHERE user_id = ?", (author,)).fetchone()[0]
+
+
+@contextlib.contextmanager
+def held(owner, name, after=False):
+    """Holds the next call of `owner.name` back, before it runs or with `after` once it has its answer. Yields (an event set when the call is held, an event that lets it go on); later calls aren't held."""
+    real, reached, go_on = getattr(owner, name), asyncio.Event(), asyncio.Event()
+
+    async def waits(*args, **kwargs):
+        if reached.is_set():
+            return await real(*args, **kwargs)
+        if after:
+            answer = await real(*args, **kwargs)
+        reached.set()
+        await go_on.wait()
+        return answer if after else await real(*args, **kwargs)
+
+    with mock.patch.object(owner, name, waits):
+        yield reached, go_on
+
+
+async def deleted_counts_stay_deleted():
+    """A message that was being worked on while its counts were deleted never brings them back, whichever way they were deleted, and what is sent afterwards counts."""
+    ways = {
+        "a member's reset": lambda db: db.reset_counts(GUILD, 7),
+        "a channel's reset": lambda db: db.reset_counts(GUILD, None, 5),
+        "a server's reset": lambda db: db.reset_counts(GUILD),
+        "a member's re-analysis": lambda db: db.allow_reanalysis(GUILD, 7),
+        "a wipe of the server": lambda db: db.reset_entire_server(GUILD, jar=False),
+        "a person's data deletion": lambda db: db.delete_by_id(7, "user"),
+        "a server's data deletion": lambda db: db.delete_by_id(GUILD, "server"),
+    }
+    for flush_seconds in (5, 0):
+        for what, delete in ways.items():
+            async with counting(flush_seconds) as (counter, db, conn):
+                await counter.on_message(message("one two"))
+                with held(db, "get_rules", after=True) as (reached, go_on):
+                    late = asyncio.create_task(counter.on_message(message("three four five")))
+                    await reached.wait()
+                    await asyncio.sleep(0.005)
+                    await delete(db)
+                    go_on.set()
+                    await late
+                await db.flush_activity()
+                left = words(conn)
+                rows = conn.execute(f"SELECT COUNT(*) FROM {D.MONTHLY_TABLE}").fetchone()[0]
+                check(
+                    left == rows == 0,
+                    f"{what} isn't undone by a message sent before it ({left} words, {rows} monthly rows, flush {flush_seconds})",
+                )
+                await db.enable_whole_server(GUILD)
+                await asyncio.sleep(0.005)
+                await counter.on_message(message("six"))
+                await db.flush_activity()
+                check(
+                    words(conn) == 1, f"and a message sent after {what} counts ({words(conn)}, flush {flush_seconds})"
+                )
+
+    async with counting() as (counter, db, conn):
+        # The settings are read beforehand: SQLite has one connection here, and the reset holds it.
+        await counter.on_message(message("counted before"))
+        with held(db, "_clear_counts") as (reached, go_on):
+            early = message("one two")
+            await asyncio.sleep(0.005)
+            reset = asyncio.create_task(db.reset_counts(GUILD))
+            await reached.wait()
+            await counter.on_message(early)
+            await asyncio.sleep(0.005)
+            await counter.on_message(message("sent during the reset"))
+            go_on.set()
+            await reset
+        await db.flush_activity()
+        marker = conn.execute("SELECT reset_at FROM count_resets").fetchone()[0]
+        check(
+            words(conn) == 4 and early.id < marker,
+            f"while a reset runs, a message from before it is left out and one sent since is kept ({words(conn)} words)",
+        )
+
+    async with counting() as (counter, db, conn):
+        first = message("one two three")
+        await counter.on_message(first)
+        with held(db, "get_member_coverage", after=True) as (reached, go_on):
+            delete = asyncio.create_task(counter.on_message_delete(first))
+            await reached.wait()
+            await asyncio.sleep(0.005)
+            await db.reset_counts(GUILD)
+            await asyncio.sleep(0.005)
+            await counter.on_message(message("four five six seven"))
+            go_on.set()
+            await delete
+        await db.flush_activity()
+        check(
+            words(conn) == 4,
+            f"deleting a message while its counts are reset takes nothing off what is counted since ({words(conn)} of 4)",
+        )
+
+    async with counting() as (counter, db, conn):
+        first = message("one two three")
+        await counter.on_message(first)
+        await asyncio.sleep(0.005)
+        await db.reset_counts(GUILD)
+        await asyncio.sleep(0.005)
+        await db.save_retroactive_results(GUILD, {7: ({(5, 2026, 12): [3, 1, 0, 0]}, {})}, [7])
+        await counter.on_message_delete(first)
+        await db.flush_activity()
+        check(
+            words(conn) == 0,
+            f"a message from before a reset that an analysis counted again can still be deleted ({words(conn)} words left)",
+        )
+
+
 async def main():
-    await full_buffer()
+    for part in (full_buffer, deleted_counts_stay_deleted):
+        try:
+            # Two steps that wait for each other fail the check instead of holding it up.
+            async with asyncio.timeout(20):
+                await part()
+        except Exception as error:
+            check(False, f"{part.__name__} ended with {type(error).__name__}: {error}")
+            traceback.print_exc()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
 

@@ -8,6 +8,7 @@ While the database is down the changes pile up, at most about ACTIVITY_LIMIT of 
 """
 
 from __future__ import annotations
+from collections import OrderedDict
 from typing import Any
 from collections.abc import Callable, Iterable, Mapping
 
@@ -24,6 +25,48 @@ def _join(first: Any, second: Any) -> Any:
     if min(parts) >= 0 or max(parts) <= 0:
         return type(first)(a + b for a, b in zip(first, second))
     return None
+
+
+# The most deletions of counts remembered at once. They only matter to the messages being worked on while one runs, so the oldest can go.
+MAX_CLEARINGS = 5000
+
+
+class Clearings:
+    """The latest deletions of counts (a reset, a re-analysis, a wipe, somebody's data), so a message that was being worked on while one ran isn't counted after it. Its counts would come back, and `/analyze_chat`, which reads what is older than a reset again, would count it twice.
+
+    What a deletion covers is (server, member, channel), with 0 for all of them.
+    """
+
+    def __init__(self) -> None:
+        # What was deleted, to (the snowflake it deleted up to, which end it was in `ended`, or None while it runs).
+        self.marks: OrderedDict[tuple[int, int, int], tuple[int, int | None]] = OrderedDict()
+        # How many deletions have ended.
+        self.ended = 0
+
+    def begin(self, scope: tuple[int, int, int], before: int) -> None:
+        self.marks[scope] = (before, None)
+        self.marks.move_to_end(scope)
+        while len(self.marks) > MAX_CLEARINGS:
+            self.marks.popitem(last=False)
+
+    def end(self, scope: tuple[int, int, int]) -> None:
+        self.ended += 1
+        if scope in self.marks:
+            self.marks[scope] = (self.marks[scope][0], self.ended)
+
+    def too_late(self, guild_id: int, user_id: int, channel_id: int, message_id: int, since: int | None) -> bool:
+        """Whether a change for this message may no longer be written. `since` is what `ended` was before the change was worked out, so only a deletion that ran after that moment counts: an analysis may have counted the message again since an older one. None is for a message that was just sent, which nothing can have counted again."""
+        for scope in (
+            (guild_id, 0, 0),
+            (guild_id, user_id, 0),
+            (guild_id, 0, channel_id),
+            (guild_id, user_id, channel_id),
+            (0, user_id, 0),
+        ):
+            before, ended = self.marks.get(scope, (0, None))
+            if message_id < before and (since is None or ended is None or ended > since):
+                return True
+        return False
 
 
 class ActivityBuffer:
