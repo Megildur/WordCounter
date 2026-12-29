@@ -348,11 +348,10 @@ def managed_servers(raw: Any) -> list[dict[str, Any]] | None:
             if isinstance(icon, str) and ICON_HASH.fullmatch(icon)
             else None
         )
-        name = entry.get("name")
         servers.append(
             {
                 "id": guild_id,
-                "name": name.strip()[:100] if isinstance(name, str) and name.strip() else "Unnamed server",
+                "name": _clean_name(entry.get("name"), 100) or "Unnamed server",
                 "icon_url": icon_url,
             }
         )
@@ -380,9 +379,11 @@ async def _ask_discord(method: str, path: str, max_bytes: int, **request: Any) -
     return answer
 
 
-def _clean_name(value: Any) -> str:
-    """A name from Discord without spaces around it, cut to MAX_NAME_LENGTH; "" when it isn't text."""
-    return value.strip()[:MAX_NAME_LENGTH].rstrip() if isinstance(value, str) else ""
+def _clean_name(value: Any, limit: int = MAX_NAME_LENGTH) -> str:
+    """A name from Discord without spaces around it, cut to `limit`; "" when it isn't text. Half of a character pair, which JSON allows, is left out, because no page or cookie can be written with it."""
+    if not isinstance(value, str):
+        return ""
+    return value.encode("utf-8", "ignore").decode().strip()[:limit].rstrip()
 
 
 async def fetch_login(

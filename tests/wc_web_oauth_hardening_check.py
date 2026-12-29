@@ -245,6 +245,18 @@ async def discord_answers() -> None:
                     len(auth.sign_session(got, auth.new_session_id())) < 3800,
                     "the longest names still fit a login cookie",
                 )
+                # Half of a character pair is allowed in JSON, but no page or cookie can be written with it.
+                half = "\ud83d"
+                got = await person({"id": "42", "username": f"b{half}ob", "global_name": f" {half} "})
+                check(
+                    isinstance(got, dict) and (got["username"], got["name"]) == ("bob", "bob"),
+                    "half a character is left out of a person's names",
+                )
+                found = await servers([{**server_row, "name": f"A{half}B"}, {**server_row, "id": "11", "name": half}])
+                check(
+                    [row["name"] for row in found or ()] == ["AB", "Unnamed server"],
+                    "half a character is left out of a server's name",
+                )
     finally:
         auth.log.removeHandler(lines)
         await http.close_session()
