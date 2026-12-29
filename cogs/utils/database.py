@@ -2539,6 +2539,9 @@ class WordCounterDatabase(
         keep_voice: bool = False,
     ) -> None:
         """Deletes counts for the given scope and writes the reset marker. With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
+        if user_id == 0 or channel_id == 0:
+            # The marker writes 0 for "all of them", so this would note a reset of the whole server.
+            raise ValueError("0 isn't a member's or a channel's ID")
         # The extra statements may note the reset in the server's settings, and only this server's kept rows are out of date then.
         self.db.kept_scope = guild_id
         reset_stmt = (

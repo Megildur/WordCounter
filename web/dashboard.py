@@ -117,7 +117,7 @@ async def find_member(guild: discord.Guild, user_id: int) -> discord.Member | No
 
 def manages(member: discord.Member) -> bool:
     """Whether a member may use the manager pages: requires Manage Server while not timed out."""
-    return not member.is_timed_out() and member.guild_permissions.manage_guild
+    return not components.is_member_timed_out(member) and member.guild_permissions.manage_guild
 
 
 def _wrong_method(request: web.Request) -> bool:
@@ -158,9 +158,11 @@ async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Me
             text="This server isn't available on Discord right now, so its dashboard can't be used. Try again in a moment."
         )
     manager = manages(member)
-    # Only for the words on the "managers only" page: someone with a role that gives Manage Server who is timed out is told why they are shut out.
+    # Only for the words on the "managers only" page: someone with a role that gives Manage Server, or everything, who is timed out is told why they are shut out.
     request["timed_out"] = (
-        not manager and member.is_timed_out() and any(role.permissions.manage_guild for role in member.roles)
+        not manager
+        and components.is_member_timed_out(member)
+        and any(role.permissions.manage_guild or role.permissions.administrator for role in member.roles)
     )
     request["access"] = guild, member, manager
     return request["access"]
@@ -626,11 +628,13 @@ async def members(request: web.Request) -> web.Response:
     else:
         # Bots are listed only where the server counts them, and never WordCounter, whose messages are never counted. Banned people have no member page, so they aren't listed either.
         count_bots = (await db.get_rules(guild.id)).settings.count_bots
+        # The bot has no user of its own until Discord's first answer.
+        own_id = bot.user.id if bot.user else None
         found = sorted(
             (
                 m
                 for m in guild.members
-                if (not m.bot or (count_bots and m.id != bot.user.id))
+                if (not m.bot or (count_bots and m.id != own_id))
                 and m.id not in bot.blacklisted
                 and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
             ),

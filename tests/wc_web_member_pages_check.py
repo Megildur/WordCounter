@@ -1,4 +1,4 @@
-r"""Checks that the member pages of a server's dashboard are only about that server's people: someone who was never in it, a banned person and an ID that can't exist get the 404 of a missing page, with no name or avatar in it, and a reset for them writes nothing. A former member with counts, an analysis or a jar there still has a page.
+r"""Checks that the member pages of a server's dashboard are only about that server's people: someone who was never in it, a banned person and an ID that can't exist get the 404 of a missing page, with no name or avatar in it, and a reset for them writes nothing. A former member with counts, an analysis or a jar there still has a page. The member list also opens while the bot has no user yet, a timed-out administrator is told about their timeout, and no reset can be for the member 0.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_member_pages_check.py
@@ -9,20 +9,32 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import types
+from dataclasses import replace
+from unittest import mock
 
 import aiohttp
+import discord
 from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
-from live_site import MANAGE_SERVER, guild_payload, live_bot, member_payload, role_payload, sign_in  # noqa: E402
+from live_site import (  # noqa: E402
+    ADMINISTRATOR,
+    MANAGE_SERVER,
+    guild_payload,
+    live_bot,
+    member_payload,
+    role_payload,
+    sign_in,
+)
 
 import web as wc_web  # noqa: E402
 
 FAILS = []
 MANAGER, MEMBER, STRANGER, BANNED, LEFT, ANALYZED, FINED = 42, 43, 777777, 888888, 501, 502, 503
-BANNED_HERE = 44
+BANNED_HERE, TIMED_OUT_ADMIN, TIMED_OUT = 44, 45, 46
 # Long enough to be read as IDs in a list of people.
 FAR_AWAY, FAR_AWAY_BANNED = 123456789012345678, 223456789012345678
 
@@ -37,8 +49,14 @@ async def main() -> None:
     bot = live_bot(
         guild_payload(
             1,
-            [member_payload(MANAGER, 11), member_payload(MEMBER), member_payload(BANNED_HERE)],
-            [role_payload(11, MANAGE_SERVER)],
+            [
+                member_payload(MANAGER, 11),
+                member_payload(MEMBER),
+                member_payload(BANNED_HERE),
+                member_payload(TIMED_OUT_ADMIN, 12, timed_out_until="2999-01-01T00:00:00+00:00"),
+                member_payload(TIMED_OUT, timed_out_until="2999-01-01T00:00:00+00:00"),
+            ],
+            [role_payload(11, MANAGE_SERVER), role_payload(12, ADMINISTRATOR)],
         ),
         guild_payload(
             2,
@@ -126,6 +144,43 @@ async def main() -> None:
                 f"/members/{BANNED}" not in body and f"/members/{BANNED_HERE}" not in body,
                 f"{address} lists no banned person",
             )
+
+        # While the bot has no user of its own yet (it starts, or a new session is on its way), in a server that counts bots.
+        rules = await bot.db.get_rules(1)
+        counting_bots = replace(rules, settings=replace(rules.settings, count_bots=True))
+        with (
+            mock.patch.object(bot.db, "get_rules", mock.AsyncMock(return_value=counting_bots)),
+            mock.patch.object(bot._connection, "user", None),
+        ):
+            page = await client.get("/dashboard/1/members", headers=headers)
+        check(page.status == 200, f"the member list opens before the bot knows its own user ({page.status})")
+
+        for label, who, words in (
+            ("a timed-out member with an administrator role", TIMED_OUT_ADMIN, "when your timeout ends"),
+            ("a timed-out member with nothing to manage", TIMED_OUT, "Managers only"),
+        ):
+            theirs, _ = sign_in(bot, who)
+            page = await client.get("/dashboard/1/settings", headers=theirs)
+            body = await page.text()
+            check(page.status == 403 and words in body, f"{label} is told what is in the way ({page.status})")
+
+    # The website asks about a timeout as the commands do, which holds for a member that can't say.
+    partial = types.SimpleNamespace(guild_permissions=discord.Permissions(manage_guild=True))
+    check(wc_web.dashboard.manages(partial), "a member that can't say whether they are timed out goes by permissions")
+
+    # An ID of 0 is how a reset for the whole server is noted, so nobody's reset may use it.
+    before = wiped()
+    for what, wipe in (
+        ("reset", bot.db.reset_counts(1, 0)),
+        ("a channel's reset", bot.db.reset_counts(1, 0, 101)),
+        ("re-analysis", bot.db.allow_reanalysis(1, 0)),
+    ):
+        try:
+            await wipe
+            refused = None
+        except Exception as error:
+            refused = type(error)
+        check(refused is ValueError and wiped() == before, f"{what} of the member 0 is refused ({refused})")
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
