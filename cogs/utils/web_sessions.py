@@ -72,7 +72,7 @@ class WebSessionQueries:
     async def create_web_session(
         self, token_hash: str, user_id: int, lifetime: int, replace_hash: str | None = None
     ) -> None:
-        """Records a new session that ends `lifetime` seconds from now, ends the one it replaces (`replace_hash`, the session the same browser came with, whoever's it was), drops someone's oldest sessions beyond SESSIONS_PER_USER, and clears out up to EXPIRED_BATCH ended rows at most once per EXPIRED_PRUNE_SECONDS, all in one round trip. Raises when the session couldn't be saved, or when sessions were ended while its save went wrong: dropping and clearing are tidying, and if they fail the login still stands."""
+        """Records a new session that ends `lifetime` seconds from now, ends the one it replaces (`replace_hash`, the session the same browser came with, whoever's it was), drops someone's oldest sessions beyond SESSIONS_PER_USER, and clears out up to EXPIRED_BATCH ended rows at most once per EXPIRED_PRUNE_SECONDS, all in one round trip. Raises when the session couldn't be saved, or when its first save went wrong while sessions were being ended (one ended during the second try isn't noticed here, only not remembered as alive): dropping and clearing are tidying, and if they fail the login still stands."""
         now = int(time.time())
         row = (token_hash, user_id, now, now + lifetime)
         statements: list[tuple[str, tuple[Any, ...]]] = [(INSERT_SESSION, row)]
@@ -103,7 +103,7 @@ class WebSessionQueries:
             if sent:
                 # The commit may have gone through without its answer arriving.
                 self._drop_web_person(user_id)
-            # Without a connection nothing was sent, and asking for another would only double the wait. When sessions were ended meanwhile (a ban, "Sign out everywhere"), this one may have been among them, so it isn't put back.
+            # Without a connection nothing was sent, and asking for another would only double the wait. When sessions were ended meanwhile (a ban, "Log out everywhere"), this one may have been among them, so it isn't put back.
             if not sent or not isinstance(error, Exception) or epoch != self._web_epoch:
                 raise
             # The batch can fail without the session being the problem: the connection dropping, or a tidying statement failing. The block was rolled back, so the session is saved by itself in a block of its own (unless the commit went through after all), and only a failure there fails the login.
