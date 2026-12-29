@@ -446,7 +446,7 @@ ACTIVITY_KEY_NAMES: dict[str, tuple[str, ...]] = {
     **{table: keys for table, (keys, _) in COUNT_TABLES.items()},
     MONTHLY_TABLE: MONTHLY_KEY_COLUMNS,
 }
-# The most changes that may wait in memory. Reaching it merges each row's additions (ActivityBuffer.make_room); past it new ones are dropped, so a database that stays down can't use up the bot's memory.
+# Once this many changes wait in memory, only messages whose changes all join waiting ones are still counted (ActivityBuffer.fits) and the others are dropped, so a database that stays down can't use up the bot's memory.
 ACTIVITY_LIMIT = 50_000
 # When the waiting counts can't be written, they are tried again after a wait that doubles from this up to ACTIVITY_RETRY_MAX_SECONDS, instead of every ACTIVITY_FLUSH_SECONDS.
 ACTIVITY_RETRY_SECONDS = 5.0
@@ -1461,10 +1461,10 @@ class WordCounterDatabase(
         self._hold(changes)
 
     def _hold(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
-        """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0), or drops them and says so when too many wait already."""
+        """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0), or drops them and says so when too many wait already and these need more room."""
         if not changes:
             return
-        if self._activity.count >= ACTIVITY_LIMIT and not self._activity.make_room(ACTIVITY_LIMIT):
+        if not self._activity.fits((((table, key), delta) for table, key, delta in changes), ACTIVITY_LIMIT):
             now = time.monotonic()
             if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:
                 self._activity_logged = now

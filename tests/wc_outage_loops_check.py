@@ -1,6 +1,6 @@
 """Checks what keeps WordCounter's background work going through an outage, quietly.
 
-Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that the server answered and that worked to its end ends a database outage; one that sent nothing or lost its connection doesn't. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. It waits longer the same way when the database refuses the write, and tries nothing while the start hasn't set the database up. The activity buffer merges each row's neighbouring additions when it is full, which writes exactly the same counts (also with subtractions and the floor of zero, over random sequences), so new counts are kept instead of dropped; it drops only when the rows alone fill it, and doesn't walk the buffer again at every message then.
+Every `tasks.loop` has `keep_running` right under it. KeepWarm ends a database outage when a ping answers, opens a connection to ask when none is idle, and counts a probe that fails without a traceback. A database block that the server answered and that worked to its end ends a database outage; one that sent nothing or lost its connection doesn't. The activity flusher keeps the counts through an outage and waits longer each time (5 s doubling to 60 s), counted on the tracker instead of logged, and goes back to its normal pace once a write works. It waits longer the same way when the database refuses the write, and tries nothing while the start hasn't set the database up. The waiting counts merge each row's neighbouring additions as they arrive, so an outage of hours drops nothing (wc_live_counting_check.py checks the merging itself and a memory that is full).
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_outage_loops_check.py
@@ -10,7 +10,6 @@ import ast
 import asyncio
 import logging
 import os
-import random
 import sys
 import time
 from pathlib import Path
@@ -342,18 +341,7 @@ async def flusher_without_a_connection():
     )
 
 
-def apply(changes, start):
-    """Applies changes one by one the way the database does: a count never goes below zero."""
-    value = start
-    for change in changes:
-        if isinstance(change, int):
-            value = max(0, value + change)
-        else:
-            value = [max(0, a + b) for a, b in zip(value, change)]
-    return value
-
-
-def compaction():
+def merging():
     buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
     key = ("counters", (1, 2, 3))
     for _ in range(10):
@@ -365,72 +353,12 @@ def compaction():
     for _ in range(5):
         buffer.add(month, [10, 1, 0, 2])
     buffer.add(month, [-3, 0, 0, 0])
-    saved = buffer.compact()
     check(
         buffer.ops[key] == [30, -4, 4] and buffer.ops[month] == [[50, 5, 0, 10], [-3, 0, 0, 0]],
         f"neighbouring additions merge and subtractions stay where they were ({buffer.ops[key]}, {buffer.ops[month]})",
     )
-    check(saved == 14 and buffer.count == 5, f"the count drops by what was merged ({saved} saved, {buffer.count} left)")
-
-    rng = random.Random(7)
-    wrong = 0
-    for _ in range(2000):
-        changes = [rng.choice([rng.randint(0, 5), rng.randint(-6, 5)]) for _ in range(rng.randint(1, 12))]
-        start = rng.randint(0, 6)
-        buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
-        for change in changes:
-            buffer.add(key, change)
-        buffer.compact()
-        wrong += apply(changes, start) != apply(buffer.ops[key], start)
-        months = [
-            [rng.randint(-3, 4) if rng.random() < 0.2 else rng.randint(0, 4) for _ in range(4)]
-            for _ in range(rng.randint(1, 8))
-        ]
-        buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
-        for change in months:
-            buffer.add(month, change)
-        buffer.compact()
-        wrong += apply(months, [2, 2, 2, 2]) != apply(buffer.ops[month], [2, 2, 2, 2])
-    check(
-        wrong == 0,
-        f"over 4,000 random sequences, the merged changes give exactly the counts the originals give ({wrong} differ)",
-    )
-
-    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
-    for i in range(100):
-        buffer.add(key, 1)
-    check(buffer.make_room(100) and buffer.count == 1, "a full buffer of one row's additions makes room")
-    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
-    for i in range(100):
-        buffer.add(("counters", (1, 2, i)), 1)
-    calls = []
-    real = buffer.compact
-    buffer.compact = lambda: calls.append(1) or real()
-    first = buffer.make_room(100)
-    buffer.add(("counters", (1, 2, 500)), 1)
-    second = buffer.make_room(100)
-    check(
-        not first and not second and len(calls) == 1,
-        f"a buffer whose rows alone fill it has no room, and isn't walked again until a tenth more arrives ({len(calls)} walks)",
-    )
-    taken = buffer.take()
-    check(buffer.compacted_at == 0 and len(taken) == 101, "taking the changes starts the count over")
-
-    # Dropping rows via forget() after a full compaction must lower compacted_at so later mergeable additions can compact again instead of being dropped.
-    buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
-    for i in range(100):
-        buffer.add(("counters", (1 if i < 50 else 2, 10, i)), 1)
-    check(
-        not buffer.make_room(100) and buffer.compacted_at == 100,
-        "100 distinct rows fill the buffer and record compacted_at",
-    )
-    buffer.forget("guild_id", 1)
-    for _ in range(50):
-        buffer.add(("counters", (2, 10, 50)), 1)
-    check(
-        buffer.make_room(100) and buffer.count == 50,
-        f"after forget() frees room, new mergeable additions compact again when the limit is hit ({buffer.count} left, compacted_at={buffer.compacted_at})",
-    )
+    check(buffer.count == 5, f"and only the merged changes count towards the limit ({buffer.count})")
+    check(len(buffer.take()) == 2 and buffer.count == 0 and not buffer, "taking the changes starts the count over")
 
 
 async def queue_keeps_counts_when_full():
@@ -458,7 +386,7 @@ async def main():
     await flusher_refused()
     await flusher_at_start()
     await flusher_without_a_connection()
-    compaction()
+    merging()
     await queue_keeps_counts_when_full()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0
