@@ -171,7 +171,7 @@ def page(request: web.Request, template: str, days: int, path: str, **context: A
         periods=[{"days": choice, "href": f"{path}?days={choice}", "active": choice == days} for choice in PERIODS],
         **context,
     )
-    # These pages load no script, so they keep the strict policy instead of the one site_middleware gives the rest of the dashboard.
+    # These pages load no script, so they keep the strict policy instead of the one site_middleware gives a server's other pages.
     response.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"]
     return response
 

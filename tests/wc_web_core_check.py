@@ -185,6 +185,29 @@ async def compressed_answers() -> None:
             )
 
 
+async def what_may_run() -> None:
+    """The Content-Security-Policy: the script only where a page loads one, and Discord's login as the one other place a form may end up."""
+    bot = web_site.make_bot()
+    headers, _ = web_site.sign_in(bot)
+
+    async def script_page(request: web.Request) -> web.Response:
+        return web.Response(text="<p>server</p>", content_type="text/html")
+
+    app = wc_web.create_app(bot)
+    app.router.add_get("/dashboard/{guild_id}/anything", script_page)
+    async with TestClient(TestServer(app)) as client:
+        for path, script in (("/privacy", "'none'"), ("/dashboard", "'none'"), ("/dashboard/1/anything", "'self'")):
+            response = await client.get(path, headers=headers)
+            text, policy = await response.text(), response.headers.get("Content-Security-Policy", "")
+            check(
+                response.status == 200
+                and f"script-src {script};" in policy
+                and "form-action 'self' https://discord.com;" in policy
+                and (script == "'self'" or "<script" not in text),
+                f"{path}: scripts {script}, and a form may be sent on to Discord's login ({response.status}, {policy})",
+            )
+
+
 @contextlib.contextmanager
 def counted_by_address(**limits: int):
     """Counts each request by the address in its X-Real-IP, as behind a trusted proxy, with new limits so nothing counted before matters."""
@@ -439,6 +462,7 @@ async def main() -> None:
     await unreadable_forms()
     await other_sites()
     await compressed_answers()
+    await what_may_run()
     await static_misses()
     await answers_for_the_script()
     await nobody_banned_is_named()

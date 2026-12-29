@@ -9,6 +9,7 @@ import calendar
 import hashlib
 import ipaddress
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -47,9 +48,9 @@ SHOWCASE_TYPES = (".webp", ".png")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 WEBP_SIZE_MASK = 0x3FFF
 
-# script-src 'none' makes the browser refuse any JavaScript, form-action 'self' keeps forms posting to this site, and frame-ancestors 'none' stops other sites framing it. Avatars come from Discord's CDN. The dashboard's own pages get DASHBOARD_CSP instead (see site_middleware).
+# script-src 'none' makes the browser refuse any JavaScript, and frame-ancestors 'none' stops other sites framing it. Forms post to this site, and form-action names Discord too because Chrome also holds a form's redirects to it: a form sent after the login has ended goes on to Discord's login page. Avatars come from Discord's CDN. A server's dashboard pages get DASHBOARD_CSP instead (see site_middleware).
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self'; script-src 'none'; font-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' https://cdn.discordapp.com data:; style-src 'self'; script-src 'none'; font-src 'self'; connect-src 'self'; form-action 'self' https://discord.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "X-Frame-Options": "DENY",
@@ -61,8 +62,9 @@ SECURITY_HEADERS = {
 if auth.SECURE:
     SECURITY_HEADERS["Strict-Transport-Security"] = "max-age=31536000"
 
-# The one difference on a dashboard page that loaded (an HTML answer under /dashboard below 400, except the analytics pages, which load no script): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, error pages included, keeps script-src 'none'.
+# The one difference on a server's dashboard page that loaded (an HTML answer below 400 at an address SERVER_PAGE matches, except the analytics page, which loads no script): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, the server list at /dashboard and error pages included, keeps script-src 'none'.
 DASHBOARD_CSP = SECURITY_HEADERS["Content-Security-Policy"].replace("script-src 'none'", "script-src 'self'")
+SERVER_PAGE = re.compile(r"/dashboard/[0-9]+(?:/|$)")
 # Python's mimetypes reads the Windows registry, which can call .js text/plain, and nosniff would then stop the browser running it.
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8"}
 
@@ -1040,12 +1042,12 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         response = json_answer(request, response)
         vary_by(response, "Accept")
     elif (
-        _under(request.path, "/dashboard")
+        SERVER_PAGE.match(request.path)
         and isinstance(response, web.Response)
         and response.content_type == "text/html"
         and response.status < 400
     ):
-        # A page that loads no script (the analytics pages) has set the stricter policy itself, and keeps it.
+        # A page that loads no script (a server's analytics) has set the stricter policy itself, and keeps it.
         response.headers.setdefault("Content-Security-Policy", DASHBOARD_CSP)
     # A cookie for a session that has ended, or that never counted, is dropped, so the header doesn't keep showing someone as logged in. A login that just set a new cookie keeps it.
     if request.get("session_ended") and auth.SESSION_COOKIE not in response.cookies:
