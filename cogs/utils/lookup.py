@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, UTC
 from typing import Any
 from collections.abc import Callable, Sequence
 
-from cogs.utils.components import safe_name
+from cogs.utils.components import member_can_see, safe_name
 from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.rules import TIMEFRAMES
 from cogs.utils.voice_time import duration
@@ -421,9 +421,9 @@ async def keyword_leaders(
 
 
 def expand_channels(
-    guild: Any, channel_id: int | None, *, escape: Callable[[str], str] = safe_name
+    guild: Any, channel_id: int | None, *, escape: Callable[[str], str] = safe_name, viewer: Any = None
 ) -> tuple[tuple[int, ...], str]:
-    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it; threads count under their channel), or ((), 'the whole server') for none. The label is for a Discord message, with a category's name escaped by `escape`; the website passes `str`, since its templates do their own escaping. The label of a category WordCounter can't see says so, since its name here is one Discord made up."""
+    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it, or only the ones `viewer` can see when one is given; threads count under their channel), or ((), 'the whole server') for none. The label is for a Discord message, with a category's name escaped by `escape`; the website passes `str`, since its templates do their own escaping. The label of a category WordCounter can't see says so, since its name here is one Discord made up."""
     if channel_id is None:
         return (), "the whole server"
     channel = guild.get_channel(channel_id)
@@ -431,5 +431,7 @@ def expand_channels(
     if children is not None:
         hidden = is_obfuscated_channel(channel)
         label = "a category WordCounter can't see" if hidden else f"the {escape(channel.name)} category"
+        if viewer is not None:
+            children = [child for child in children if member_can_see(viewer, child)]
         return tuple(child.id for child in children) or (channel_id,), label
     return (channel_id,), f"<#{channel_id}>"

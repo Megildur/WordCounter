@@ -69,6 +69,7 @@
     {% else %}
       <p class="big-number"><span class="display">{{ number(form.what, result.total) }}</span> {{ unit(form.what, result.total) }}</p>
       {% if result.servers %}<p class="form-hint">Across {{ result.servers|num }} servers that share their numbers.</p>{% endif %}
+      {% if left_out %}<p class="form-hint">Channels in this category that you or WordCounter can't see aren't counted here.</p>{% endif %}
       {% if result.note %}<p class="form-hint">{{ result.note }}</p>{% endif %}
       {% if rows %}
         <div class="table-wrap">

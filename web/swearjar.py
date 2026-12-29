@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 import discord
 from aiohttp import web
+from cogs.utils.components import member_can_see
 from cogs.utils.jar import (
     SPAM_NOTE,
     WORD_TABS,
@@ -133,9 +134,16 @@ def _can_mention(guild: discord.Guild, channel: Any) -> bool:
     return me.guild_permissions.mention_everyone
 
 
-def goal_channels(guild: discord.Guild) -> list[dict[str, Any]]:
-    channels = [channel for channel in guild.text_channels if _can_post(guild, channel)]
-    return [{"id": channel.id, "label": f"#{channel.name}"} for channel in channels]
+def _goal_channel(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None, channel: Any) -> bool:
+    """Whether `member` may leave or put the goal's announcement in this channel: one they can see, or the one that is saved, and WordCounter can post in it."""
+    saved = goal is not None and channel is not None and channel.id == goal.get("channel_id")
+    return (saved or member_can_see(member, channel)) and _can_post(guild, channel)
+
+
+def goal_channels(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The channels `member` can pick for the goal's announcement. A saved one they can't see is listed by its ID, so the form can keep it."""
+    channels = [channel for channel in guild.text_channels if _goal_channel(guild, member, goal, channel)]
+    return [{"id": channel.id, "label": channel_label(guild, channel.id, member)} for channel in channels]
 
 
 def goal_view(settings: dict[str, Any], goal: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -181,14 +189,16 @@ async def swearjar(request: web.Request) -> web.Response:
         words=words,
         unit=money(settings, 1),
         has_overrides=bool(overrides),
-        rules=[{"id": cid, "label": channel_label(guild, cid), "rule": rule} for cid, rule in sorted(rules.items())],
-        add_groups=channel_groups(guild, include_categories=True, exclude=tuple(rules)),
+        rules=[
+            {"id": cid, "label": channel_label(guild, cid, member), "rule": rule} for cid, rule in sorted(rules.items())
+        ],
+        add_groups=channel_groups(guild, member, include_categories=True, exclude=tuple(rules)),
         potty_roles=role_options(guild, member, single_holder=True),
         clean_roles=role_options(guild, member),
         potty_current=current_role_info(guild, settings["potty_role_id"], member, single_holder=True),
         clean_current=current_role_info(guild, settings["clean_role_id"], member),
         goal=goal_view(settings, goal),
-        goal_channels=goal_channels(guild),
+        goal_channels=goal_channels(guild, member, goal),
         can_delete=bool(me and me.guild_permissions.manage_messages),
         can_manage_roles=bool(me and me.guild_permissions.manage_roles),
         running=running,
@@ -263,14 +273,14 @@ async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, membe
     return "roles_saved"
 
 
-async def _goal_update(db, guild: discord.Guild, goal: dict[str, Any] | None, form) -> str:
+async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None, form) -> str:
     """Updates an active goal's announcement channel and @everyone ping without resetting progress."""
     if not goal or goal.get("completed_at"):
         return "bad_goal"
     raw_channel = form.get("channel")
     if raw_channel not in (None, ""):
         channel = guild.get_channel(whole_number(raw_channel) or 0)
-        if not _can_post(guild, channel):
+        if not _goal_channel(guild, member, goal, channel):
             return "bad_goal_channel"
         channel_id = channel.id
     else:
@@ -283,7 +293,9 @@ async def _goal_update(db, guild: discord.Guild, goal: dict[str, Any] | None, fo
     return "goal_updated"
 
 
-async def _goal(db, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any] | None, form) -> str:
+async def _goal(
+    db, guild: discord.Guild, member: discord.Member, settings: dict[str, Any], goal: dict[str, Any] | None, form
+) -> str:
     label = str(form.get("label", "")).strip()[:100]
     target = parse_amount(settings, str(form.get("amount", "")))
     if not label or target is None:
@@ -294,7 +306,7 @@ async def _goal(db, guild: discord.Guild, settings: dict[str, Any], goal: dict[s
     channel = None
     if raw_channel not in (None, ""):
         channel = guild.get_channel(whole_number(raw_channel) or 0)
-        if not _can_post(guild, channel):
+        if not _goal_channel(guild, member, goal, channel):
             return "bad_goal_channel"
     ping = form.get("ping") == "yes"
     if ping and not _can_mention(guild, channel):
@@ -348,7 +360,8 @@ async def swearjar_action(request: web.Request) -> web.Response:
             if result == "words_restored":
                 await db.jar_reset_words(guild.id)
         elif action in RULE_ACTIONS:
-            ids = [cid for cid in (valid_channel(guild, value, True) for value in form.getall("channel", [])) if cid]
+            picked = (valid_channel(guild, member, value, True) for value in form.getall("channel", []))
+            ids = [cid for cid in picked if cid]
             if ids:
                 await db.jar_set_channel_rule(guild.id, ids, RULE_ACTIONS[action])
             result = "rules_saved" if ids else "nothing_selected"
@@ -361,9 +374,9 @@ async def swearjar_action(request: web.Request) -> web.Response:
         elif action == "roles":
             result = await _roles(db, guild, settings, form, member)
         elif action == "goal_update":
-            result = await _goal_update(db, guild, await db.jar_goal(guild.id), form)
+            result = await _goal_update(db, guild, member, await db.jar_goal(guild.id), form)
         elif action == "goal_set":
-            result = await _goal(db, guild, settings, await db.jar_goal(guild.id), form)
+            result = await _goal(db, guild, member, settings, await db.jar_goal(guild.id), form)
         elif action == "goal_end":
             result = "goal_ended" if form.get("confirm") == "yes" else "confirm_needed"
             if result == "goal_ended":

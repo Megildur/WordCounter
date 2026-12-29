@@ -24,7 +24,7 @@ from discord.ext import tasks
 
 from cogs.utils import people, resilience
 from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
-from cogs.utils.components import author_of, place_of
+from cogs.utils.components import author_of, member_can_see, place_of
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.rules import Author, GuildRules, Place, ServerRules, format_utc_offset
 from cogs.utils.voice_time import duration
@@ -292,7 +292,7 @@ def keyword_totals(
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/analytics")
 async def server_analytics(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
+    guild, member, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     bot = request.app["bot"]
@@ -359,15 +359,18 @@ async def server_analytics(request: web.Request) -> web.Response:
         return chart(labels, [(name, [per_day[metric].get(number(day), 0) for day in dates])], text)
 
     def channels(metric: str, text: Callable[[int], str] = _count) -> list[dict]:
-        # By channel and not by name, since channels can share one. The deleted ones, whose names are gone, share a row.
+        # By channel and not by name, since channels can share one. The deleted ones, whose names are gone, share a row, and so do the ones this manager or WordCounter can't see.
         rows = []
-        deleted = 0
+        deleted = hidden = 0
         for channel_id, count in per_channel[metric].items():
-            if guild.get_channel(channel_id) is None:
+            channel = guild.get_channel(channel_id)
+            if channel is None:
                 deleted += count
+            elif not member_can_see(member, channel):
+                hidden += count
             else:
-                rows.append((channel_label(guild, channel_id), count))
-        return ranking([*rows, ("Deleted channels", deleted)], text)
+                rows.append((channel_label(guild, channel_id, member), count))
+        return ranking([*rows, ("Hidden channels", hidden), ("Deleted channels", deleted)], text)
 
     per_command: dict[str, int] = defaultdict(int)
     command_days: dict[int, int] = defaultdict(int)

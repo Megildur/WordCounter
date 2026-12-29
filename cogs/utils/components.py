@@ -373,12 +373,20 @@ def clip_text(text: str, limit: int) -> str:
 
 
 def summarize_channels(
-    guild: discord.Guild, channel_ids: Iterable[int], *, limit: int, sep: str, empty: str, prefix: str = ""
+    guild: discord.Guild,
+    channel_ids: Iterable[int],
+    viewer: Any = None,
+    *,
+    limit: int,
+    sep: str,
+    empty: str,
+    prefix: str = "",
 ) -> str:
+    """The first `limit` channels and categories in text, named for `viewer` (format_channel_or_category), then how many more there are."""
     sorted_ids = sorted(channel_ids)
     if not sorted_ids:
         return empty
-    shown = [f"{prefix}{format_channel_or_category(guild, cid)}" for cid in sorted_ids[:limit]]
+    shown = [f"{prefix}{format_channel_or_category(guild, cid, viewer)}" for cid in sorted_ids[:limit]]
     remaining = len(sorted_ids) - limit
     if remaining > 0:
         shown.append(f"{prefix}and {remaining} more")
@@ -1001,24 +1009,43 @@ def is_hidden(channel: Any) -> bool:
     return is_obfuscated(channel) or is_obfuscated(getattr(channel, "parent", None))
 
 
-def channel_name(guild: discord.Guild, channel_id: int) -> str:
-    """A channel's or category's name for a menu option or a web page, where a mention can't be used. One WordCounter can't see, or that is gone, is told by its ID."""
+def member_can_see(member: Any, channel: Any) -> bool:
+    """Whether Discord shows `channel` to this server member, for anything that would tell them its name or what is in it. A role can be given in place of a member: the server's @everyone role says what everybody sees.
+
+    False wherever WordCounter can't tell: someone or somewhere outside the server, a channel Discord hides from WordCounter (from the owner and administrators too), or a thread whose channel isn't in memory. A private thread is seen by who manages threads and by the people WordCounter knows are in it.
+    """
+    guild = getattr(member, "guild", None)
+    if channel is None or guild is None or channel.guild.id != guild.id or is_hidden(channel):
+        return False
+    try:
+        have = channel.permissions_for(member)
+    except discord.ClientException:
+        return False
+    if not have.view_channel:
+        return False
+    if not isinstance(channel, discord.Thread) or not channel.is_private() or have.manage_threads:
+        return True
+    return any(inside.id == member.id for inside in channel.members)
+
+
+def channel_name(guild: discord.Guild, channel_id: int, viewer: Any = None) -> str:
+    """A channel's or category's name for a menu option or a web page, where a mention can't be used. One that `viewer` or WordCounter can't see, or that is gone, is told by its ID. With no viewer it is named only when everyone in the server sees it."""
     channel = guild.get_channel(channel_id)
     if channel is None:
         return f"Deleted channel {channel_id}"
     is_category = isinstance(channel, discord.CategoryChannel)
-    if is_hidden(channel):
+    if not member_can_see(viewer or guild.default_role, channel):
         return f"Hidden {'category' if is_category else 'channel'} {channel_id}"
     return f"{channel.name} (category)" if is_category else f"#{channel.name}"
 
 
-def format_channel_or_category(guild: discord.Guild, target_id: int) -> str:
-    """A channel or category in text: a mention for a channel, which Discord hides by itself, and the name for a category, or its ID when WordCounter can't see it."""
+def format_channel_or_category(guild: discord.Guild, target_id: int, viewer: Any = None) -> str:
+    """A channel or category in text: a mention for a channel, which Discord hides by itself, and the name for a category, or its ID when `viewer` or WordCounter can't see it. With no viewer a category is named only when everyone in the server sees it."""
     if target_id == 1:
         return "**Entire server**"
     channel = guild.get_channel(target_id)
     if isinstance(channel, discord.CategoryChannel):
-        return (
-            f"**Hidden category** ({target_id})" if is_hidden(channel) else f"**{safe_name(channel.name)}** (category)"
-        )
+        if not member_can_see(viewer or guild.default_role, channel):
+            return f"**Hidden category** ({target_id})"
+        return f"**{safe_name(channel.name)}** (category)"
     return channel.mention if channel is not None else f"<#{target_id}>"

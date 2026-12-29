@@ -500,6 +500,8 @@ async def escaped_names(state):
     category.permissions_for.return_value = discord.Permissions.all()
     guild = make_guild()
     guild.get_channel = {50: category}.get
+    category.guild = guild
+    guild.default_role = SimpleNamespace(id=GUILD_ID, guild=guild)
     shown = format_channel_or_category(guild, 50)
     check(shown == f"**{safe_name(category.name)}** (category)", f"a category's name is escaped ({shown!r})")
     category.channels = []

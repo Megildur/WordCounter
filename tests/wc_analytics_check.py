@@ -470,6 +470,7 @@ def person(uid, manage=False, bot=False, roles=(), timed_out=False, admin=False)
         perms = discord.Permissions.all()
     return types.SimpleNamespace(
         id=uid,
+        guild=types.SimpleNamespace(id=GID),
         name=f"Member{uid}",
         display_name=f"Member{uid}",
         bot=bot,
@@ -483,6 +484,10 @@ def person(uid, manage=False, bot=False, roles=(), timed_out=False, admin=False)
 class Channel:
     def __init__(self, cid, name, kind=discord.ChannelType.text):
         self.id, self.name, self.type, self.category, self.category_id = cid, name, kind, None, None
+        self.guild = types.SimpleNamespace(id=GID)
+
+    def permissions_for(self, who):
+        return discord.Permissions(view_channel=True)
 
 
 class Guild:

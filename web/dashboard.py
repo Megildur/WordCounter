@@ -269,29 +269,42 @@ def person(guild: discord.Guild, user_id: int, bot: Any = None, member: discord.
     }
 
 
-def channel_label(guild: discord.Guild, channel_id: int) -> str:
+def channel_label(guild: discord.Guild, channel_id: int, member: discord.Member) -> str:
+    """A channel's or category's name for a page `member` reads, or its ID when they or WordCounter can't see it."""
     # Channel id 1 is stored in the channels table to mean the whole server.
-    return "Entire server" if channel_id == 1 else components.channel_name(guild, channel_id)
+    return "Entire server" if channel_id == 1 else components.channel_name(guild, channel_id, member)
+
+
+def category_heading(category: discord.CategoryChannel | None, member: discord.Member) -> str:
+    """What a channel picker writes above a category's channels, which can be seen when their category can't."""
+    if category is None:
+        return "No category"
+    if components.member_can_see(member, category):
+        return category.name
+    return f"A category {'WordCounter' if components.is_hidden(category) else 'you'} can't see"
 
 
 def channel_groups(
-    guild: discord.Guild, include_categories: bool, exclude: tuple[int, ...] = ()
+    guild: discord.Guild, member: discord.Member, include_categories: bool, exclude: tuple[int, ...] = ()
 ) -> list[dict[str, Any]]:
-    """Groups the server's trackable channels by category for a channel picker, as a list of {label, options}.
+    """Groups the server's trackable channels that `member` can see by category for a channel picker, as a list of {label, options}.
 
-    With `include_categories` each category also gets a "whole category" option at the top of its group. Ids in `exclude`, such as ones already listed, are left out.
+    With `include_categories` each category they can see also gets a "whole category" option at the top of its group. Ids in `exclude`, such as ones already listed, are left out.
     """
     groups = []
     for category, channels in guild.by_category():
         options = [
             {"id": channel.id, "label": f"#{channel.name}"}
             for channel in channels
-            if channel.type in TRACKABLE_CHANNEL_TYPES and channel.id not in exclude
+            if channel.type in TRACKABLE_CHANNEL_TYPES
+            and channel.id not in exclude
+            and components.member_can_see(member, channel)
         ]
         if include_categories and category is not None and category.id not in exclude:
-            options.insert(0, {"id": category.id, "label": f"{category.name} (whole category)"})
+            if components.member_can_see(member, category):
+                options.insert(0, {"id": category.id, "label": f"{category.name} (whole category)"})
         if options:
-            groups.append({"label": category.name if category else "No category", "options": options})
+            groups.append({"label": category_heading(category, member), "options": options})
     return groups
 
 
@@ -321,20 +334,23 @@ def channel_menu(
     }
 
 
-def valid_channel(guild: discord.Guild, value: Any, include_categories: bool) -> int | None:
-    """Returns the channel id when it exists in this server and is a type the dashboard allows, otherwise None. Query and form values come from the browser, so they are checked before use."""
+def valid_channel(guild: discord.Guild, member: discord.Member, value: Any, include_categories: bool) -> int | None:
+    """Returns the channel id when it exists in this server, is a type the dashboard allows and is one `member` can see, otherwise None. Query and form values come from the browser, so they are checked before use."""
     channel = guild.get_channel(whole_number(value) or 0)
     allowed = LISTABLE_TYPES if include_categories else TRACKABLE_CHANNEL_TYPES
-    return channel.id if channel is not None and channel.type in allowed else None
+    if channel is None or channel.type not in allowed or not components.member_can_see(member, channel):
+        return None
+    return channel.id
 
 
-def channel_gone(guild: discord.Guild, value: Any, include_categories: bool) -> bool:
-    """Whether a page's address picks a channel that can't be used (deleted since the link was made, say). `valid_channel` answers None for it, the same as for no channel, so the page has to say why it shows every channel."""
-    return bool(value) and valid_channel(guild, value, include_categories) is None
+def channel_gone(guild: discord.Guild, member: discord.Member, value: Any, include_categories: bool) -> bool:
+    """Whether a page's address picks a channel that can't be used (deleted since the link was made, say, or hidden from `member`). `valid_channel` answers None for it, the same as for no channel, so the page has to say why it shows every channel."""
+    return bool(value) and valid_channel(guild, member, value, include_categories) is None
 
 
 def _shape_member_stats(
     guild: discord.Guild,
+    viewer: discord.Member,
     full_stats: tuple[int, int, int, int, list[tuple[str, int]]],
     monthly: list[dict[str, Any]],
     voice: tuple[int, dict[tuple[int, int], int]] = (0, {}),
@@ -349,7 +365,11 @@ def _shape_member_stats(
                 **month,
                 "keywords": sorted(((k, v) for k, v in month["keywords"].items() if v > 0), key=lambda item: -item[1]),
                 "channels": [
-                    {"label": channel_label(guild, channel_id), **data, "keywords": sorted(data["keywords"].items())}
+                    {
+                        "label": channel_label(guild, channel_id, viewer),
+                        **data,
+                        "keywords": sorted(data["keywords"].items()),
+                    }
                     for channel_id, data in channels
                 ],
             }
@@ -388,10 +408,10 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
     }
 
 
-async def member_stats(bot, guild: discord.Guild, user_id: int) -> dict[str, Any]:
-    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words. `empty` is True when nothing is recorded."""
+async def member_stats(bot, guild: discord.Guild, viewer: discord.Member, user_id: int) -> dict[str, Any]:
+    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page. `empty` is True when nothing is recorded."""
     full_stats, monthly, voice = await bot.db.get_user_stats_with_monthly(guild.id, user_id)
-    return _shape_member_stats(guild, full_stats, monthly, voice)
+    return _shape_member_stats(guild, viewer, full_stats, monthly, voice)
 
 
 async def jar_summary(bot, guild_id: int, user_id: int) -> dict[str, Any] | None:
@@ -499,11 +519,11 @@ async def own_stats(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member.id, week_start(utc_day()), include_tracking=True)
-        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
+        stats = _shape_member_stats(guild, member, bundle["full_stats"], bundle["months"], bundle["voice"])
         tracking = bundle["tracking"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
     else:
-        stats = await member_stats(bot, guild, member.id)
+        stats = await member_stats(bot, guild, member, member.id)
         tracking = await bot.db.has_tracking_enabled(guild.id)
         jar = await jar_summary(bot, guild.id, member.id)
     return render(
@@ -519,18 +539,18 @@ async def own_stats(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/leaderboard")
 async def leaderboard(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
+    guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     bot = request.app["bot"]
     metric = request.query.get("metric") if request.query.get("metric") in LEADERBOARDS else "words"
-    channel_id = valid_channel(guild, request.query.get("channel"), include_categories=False)
+    channel_id = valid_channel(guild, viewer, request.query.get("channel"), include_categories=False)
     context: dict[str, Any] = {
         "metric": metric,
         "labels": LEADERBOARDS,
         "channel_id": channel_id,
-        "channel_gone": channel_gone(guild, request.query.get("channel"), include_categories=False),
-        "channel_label": channel_label(guild, channel_id) if channel_id else None,
+        "channel_gone": channel_gone(guild, viewer, request.query.get("channel"), include_categories=False),
+        "channel_label": channel_label(guild, channel_id, viewer) if channel_id else None,
     }
 
     if metric == "keywords":
@@ -586,7 +606,7 @@ async def leaderboard(request: web.Request) -> web.Response:
 
     context["history"] = await bot.db.get_channel_monthly_breakdown(guild.id, channel_id) if channel_id else []
     context["channel_menu"] = channel_menu(
-        channel_groups(guild, include_categories=False),
+        channel_groups(guild, viewer, include_categories=False),
         channel_id,
         lambda cid: leaderboard_url(guild.id, metric, cid),
         "Whole server",
@@ -699,17 +719,17 @@ def _member_id(request: web.Request) -> int:
 
 
 async def _member_record(
-    bot: Any, guild: discord.Guild, member_id: int
+    bot: Any, guild: discord.Guild, viewer: discord.Member, member_id: int
 ) -> tuple[dict[str, Any], bool, dict[str, Any] | None, discord.Member | None]:
-    """What this server holds on one person: (their stats, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
+    """What this server holds on one person: (their stats with channels named for `viewer`, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
-        stats = _shape_member_stats(guild, bundle["full_stats"], bundle["months"], bundle["voice"])
+        stats = _shape_member_stats(guild, viewer, bundle["full_stats"], bundle["months"], bundle["voice"])
         analyzed = bundle["analyzed"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
         recorded = bundle["recorded"]
     else:
-        stats = await member_stats(bot, guild, member_id)
+        stats = await member_stats(bot, guild, viewer, member_id)
         analyzed = await bot.db.is_user_analyzed(guild.id, member_id)
         jar = await jar_summary(bot, guild.id, member_id)
         recorded = analyzed or jar is not None or not stats["empty"]
@@ -721,13 +741,13 @@ async def _member_record(
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
 async def member_page(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
+    guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     bot = request.app["bot"]
     member_id = _member_id(request)
     running, busy = await analysis_state(bot, guild.id)
-    stats, analyzed, jar, member = await _member_record(bot, guild, member_id)
+    stats, analyzed, jar, member = await _member_record(bot, guild, viewer, member_id)
     return render(
         request,
         "server_member.html",
@@ -739,26 +759,26 @@ async def member_page(request: web.Request) -> web.Response:
         running=running,
         busy=busy,
         reset_menu=channel_menu(
-            channel_groups(guild, include_categories=False),
-            valid_channel(guild, request.query.get("channel"), include_categories=False),
+            channel_groups(guild, viewer, include_categories=False),
+            valid_channel(guild, viewer, request.query.get("channel"), include_categories=False),
             lambda cid: page_url(f"/dashboard/{guild.id}/members/{member_id}", "reset-member", channel=cid),
             "Every channel",
         ),
-        channel_gone=channel_gone(guild, request.query.get("channel"), include_categories=False),
+        channel_gone=channel_gone(guild, viewer, request.query.get("channel"), include_categories=False),
         **guild_context(guild, can_manage, "members"),
     )
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
 async def member_action(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
+    guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     member_id = _member_id(request)
     former = guild.get_member(member_id) is None
     if former:
         try:
-            _, _, _, member = await _member_record(request.app["bot"], guild, member_id)
+            _, _, _, member = await _member_record(request.app["bot"], guild, viewer, member_id)
         except web.HTTPNotFound:
             # A second press of a reset that took the last thing recorded lands here too. The answer is the same for any ID, so it tells nobody who that is.
             return done(request, guild.id, "members", "nothing_recorded", former="1")
@@ -775,15 +795,15 @@ async def member_action(request: web.Request) -> web.Response:
         # Per-member swear jar reset waits only for a running analysis (matching /swearjar and Discord), while count resets also wait for an interrupted analysis.
         result = await confirmed_and_free(request, form, guild, running_only=(action == "reset_jar"))
         if result is None and action == "reset_member":
-            # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, say) must not become None, which resets the member in the whole server.
+            # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, or hidden from this manager, say) must not become None, which resets the member in the whole server.
             picked = form.get("channel")
-            reset_channel = valid_channel(guild, picked, include_categories=False)
+            reset_channel = valid_channel(guild, viewer, picked, include_categories=False)
             if picked and reset_channel is None:
                 return error_page(
                     request,
                     422,
-                    "That channel is gone",
-                    "The channel you picked isn't in this server any more, so nothing was reset. Open the member's page again and pick another one.",
+                    "That channel can't be used",
+                    "The channel you picked isn't in this server any more, or you or WordCounter can't see it, so nothing was reset. Open the member's page again and pick another one.",
                 )
             forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
             await db.reset_counts(guild.id, member_id, reset_channel)
@@ -810,7 +830,7 @@ async def member_action(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
 async def settings(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
+    guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     bot = request.app["bot"]
@@ -825,15 +845,15 @@ async def settings(request: web.Request) -> web.Response:
         "server_settings.html",
         "dashboard",
         mode=mode,
-        listed=[{"id": cid, "label": channel_label(guild, cid)} for cid in listed],
-        add_groups=channel_groups(guild, include_categories=True, exclude=listed),
+        listed=[{"id": cid, "label": channel_label(guild, cid, viewer)} for cid in listed],
+        add_groups=channel_groups(guild, viewer, include_categories=True, exclude=listed),
         reset_menu=channel_menu(
-            channel_groups(guild, include_categories=False),
-            valid_channel(guild, request.query.get("reset_channel"), include_categories=False),
+            channel_groups(guild, viewer, include_categories=False),
+            valid_channel(guild, viewer, request.query.get("reset_channel"), include_categories=False),
             lambda cid: page_url(f"/dashboard/{guild.id}/settings", "reset-channel", reset_channel=cid),
             "Pick a channel",
         ),
-        channel_gone=channel_gone(guild, request.query.get("reset_channel"), include_categories=False),
+        channel_gone=channel_gone(guild, viewer, request.query.get("reset_channel"), include_categories=False),
         keywords=await bot.db.get_keywords(guild.id),
         running=running,
         busy=busy,
@@ -844,7 +864,7 @@ async def settings(request: web.Request) -> web.Response:
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
 async def settings_action(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
+    guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     db = request.app["bot"].db
@@ -865,7 +885,8 @@ async def settings_action(request: web.Request) -> web.Response:
             result = "mode_saved"
         elif action == "add_channels":
             # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
-            ids = [cid for cid in (valid_channel(guild, value, True) for value in form.getall("channel", [])) if cid]
+            picked = (valid_channel(guild, viewer, value, True) for value in form.getall("channel", []))
+            ids = [cid for cid in picked if cid]
             if ids:
                 await (db.add_ignored_channels(guild.id, ids) if whole else db.add_watched_channels(guild.id, ids))
             result = "channels_saved" if ids else "nothing_selected"
@@ -889,7 +910,7 @@ async def settings_action(request: web.Request) -> web.Response:
             if result == "tracking_off":
                 await db.disable_server_tracking(guild.id)
         elif action == "reset_channel":
-            channel_id = valid_channel(guild, form.get("channel"), include_categories=False)
+            channel_id = valid_channel(guild, viewer, form.get("channel"), include_categories=False)
             result = await confirmed_and_free(request, form, guild) or (
                 "counts_reset" if channel_id else "nothing_selected"
             )

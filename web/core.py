@@ -178,7 +178,7 @@ MESSAGES = {
     "bad_goal": ("error", "Give the goal a name and an amount above zero."),
     "bad_goal_channel": (
         "error",
-        "WordCounter can't post in that channel. Pick a text channel it can send messages in.",
+        "That channel can't be used. Pick a text channel that you can see and WordCounter can send messages in.",
     ),
     "need_mention_everyone": ("error", "WordCounter needs the Mention Everyone permission to ping @everyone."),
     "goal_ended": ("success", "Goal ended."),

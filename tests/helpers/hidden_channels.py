@@ -9,15 +9,19 @@ HIDDEN = 1 << 17
 CHANNEL_TYPES = {"text": 0, "voice": 2, "category": 4, "stage": 13, "forum": 15}
 
 
-def channel_payload(kind, channel_id, *, hidden=False, name=None, flags=None, **more):
-    """What Discord sends for a channel. A hidden one has the made-up name and the one made-up overwrite."""
+def overwrite(target_id, *, allow=0, deny=0, member=False):
+    return {"id": str(target_id), "type": int(member), "allow": str(int(allow)), "deny": str(int(deny))}
+
+
+def channel_payload(kind, channel_id, *, hidden=False, name=None, flags=None, overwrites=(), **more):
+    """What Discord sends for a channel. A hidden one has the made-up name and the one made-up overwrite, whatever else is asked for."""
     data = {
         "id": str(channel_id),
         "guild_id": str(GUILD),
         "type": CHANNEL_TYPES[kind],
         "name": name or ("___hidden___" if hidden else f"a-{kind}"),
         "position": 1,
-        "permission_overwrites": [{"id": str(GUILD), "type": 0, "allow": "0", "deny": str(1 << 10)}] if hidden else [],
+        "permission_overwrites": [overwrite(GUILD, deny=1 << 10)] if hidden else list(overwrites),
         "flags": HIDDEN if hidden else 0,
     }
     if flags is not None:
@@ -29,12 +33,25 @@ def channel_payload(kind, channel_id, *, hidden=False, name=None, flags=None, **
     return data | more
 
 
-def server(channels=(), permissions=8):
+def role_payload(role_id, position, permissions=0, name="x"):
+    look = {"color": 0, "hoist": False, "managed": False, "mentionable": False, "flags": 0}
+    return look | {"id": str(role_id), "name": name, "position": position, "permissions": str(int(permissions))}
+
+
+def member_payload(user_id, *role_ids, name="Someone", bot=False):
+    return {
+        "user": {"id": str(user_id), "username": name, "discriminator": "0", "avatar": None, "bot": bot},
+        "roles": [str(role_id) for role_id in role_ids],
+        "joined_at": "2026-01-01T00:00:00+00:00",
+        "flags": 0,
+    }
+
+
+def server(channels=(), permissions=8, *, everyone=0, roles=(), members=()):
     """discord.py's own ConnectionState with one server in it, where the bot is an administrator as far as the cache knows, or has just `permissions`."""
     client = discord.Client(intents=discord.Intents.all())
     state = client._connection
     state.user = types.SimpleNamespace(id=ME)
-    role = {"name": "x", "color": 0, "hoist": False, "managed": False, "mentionable": False, "flags": 0}
     guild = discord.Guild(
         state=state,
         data={
@@ -42,23 +59,11 @@ def server(channels=(), permissions=8):
             "name": "Server",
             "owner_id": "1",
             "roles": [
-                role | {"id": str(GUILD), "position": 0, "permissions": "0"},
-                role | {"id": str(ADMIN_ROLE), "position": 1, "permissions": str(permissions)},
+                role_payload(GUILD, 0, everyone),
+                role_payload(ADMIN_ROLE, 1, permissions),
+                *roles,
             ],
-            "members": [
-                {
-                    "user": {
-                        "id": str(ME),
-                        "username": "WordCounter",
-                        "discriminator": "0",
-                        "avatar": None,
-                        "bot": True,
-                    },
-                    "roles": [str(ADMIN_ROLE)],
-                    "joined_at": "2026-01-01T00:00:00+00:00",
-                    "flags": 0,
-                }
-            ],
+            "members": [member_payload(ME, ADMIN_ROLE, name="WordCounter", bot=True), *members],
             "channels": list(channels),
         },
     )

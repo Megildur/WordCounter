@@ -74,7 +74,7 @@ class FakeTextChannel(discord.TextChannel):
         self._perms_map = perms_map
 
     def permissions_for(self, member):
-        return self._perms_map.get(member.id, discord.Permissions.none())
+        return self._perms_map.get(member.id, discord.Permissions(view_channel=True))
 
 
 def make_member(uid: int, name: str, top_role: FakeRole, guild_perms: discord.Permissions, owner: bool = False):
@@ -108,6 +108,8 @@ class FakeGuild:
         self._roles = {r.id: r for r in roles}
         self._channels = {c.id: c for c in channels}
         self.members = list(self._members.values())
+        for item in (*channels, *self.members):
+            item.guild = self
 
     def get_member(self, uid: int):
         return self._members.get(uid)

@@ -14,7 +14,7 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 import discord  # noqa: E402
-from hidden_channels import channel_payload, server, thread_in  # noqa: E402
+from hidden_channels import channel_payload, member_payload, server, thread_in  # noqa: E402
 
 import Errors  # noqa: E402
 from cogs.counter_cmds import LeaderboardPaginator, SettingsMenuView  # noqa: E402
@@ -42,7 +42,9 @@ def world():
             channel_payload("text", INSIDE, name="inside", parent_id=str(CATEGORY)),
             channel_payload("text", SEEN, name="lobby"),
             channel_payload("category", SEEN_CATEGORY, name="Chat"),
-        ]
+        ],
+        everyone=discord.Permissions(view_channel=True).value,
+        members=[member_payload(1)],
     )
 
 
@@ -99,10 +101,12 @@ def remove_menus():
 
 def on_the_website():
     guild = world()[2]
+    owner = guild.get_member(1)
     for channel_id in (CATEGORY, HIDDEN, SEEN, SEEN_CATEGORY, GONE):
-        label, in_menus = channel_label(guild, channel_id), components.channel_name(guild, channel_id)
+        label, in_menus = channel_label(guild, channel_id, owner), components.channel_name(guild, channel_id, owner)
         check(label == in_menus, f"the website names {channel_id} the way the menus do ({label!r}, {in_menus!r})")
-    check(channel_label(guild, 1) == "Entire server", "and a rule for the whole server says so")
+        check(MADE_UP not in label, f"and never by the name Discord makes up ({label!r})")
+    check(channel_label(guild, 1, owner) == "Entire server", "and a rule for the whole server says so")
 
 
 async def places():

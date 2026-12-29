@@ -1,0 +1,391 @@
+r"""No page of a server's dashboard names a channel or category to someone who can't see it: not one Discord hides from the person, nor one Discord hides from WordCounter, which arrives with a made-up name. A channel like that can't be picked, looked up or reset either, and a saved one stays saved. The app, its middleware and the real database methods run, on SQLite, with discord.py's own servers, channels and members.
+
+Run from the WordCounter repo root:
+    .venv\Scripts\python.exe tests\wc_web_hidden_channels_check.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime
+from html import unescape
+from unittest import mock
+
+import aiohttp
+import discord
+from aiohttp.test_utils import TestClient, TestServer
+
+sys.path.insert(0, os.path.abspath("."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+
+from hidden_channels import channel_payload, overwrite  # noqa: E402
+from live_site import (  # noqa: E402
+    ADMINISTRATOR,
+    MANAGE_SERVER,
+    ME,
+    guild_payload,
+    live_bot,
+    member_payload,
+    role_payload,
+    sign_in,
+)
+
+import web as wc_web  # noqa: E402
+from cogs.utils import discord_shims  # noqa: E402
+from cogs.utils.jar import utc_day  # noqa: E402
+
+FAILS = []
+GUILD, OPEN = 1, 101
+OWNER, MANAGER, ADMIN, WRITER = 1, 42, 43, 44
+SEE = discord.Permissions(view_channel=True, send_messages=True).value
+# Kept from everyone but WordCounter and administrators, with one channel in it that everyone sees.
+STAFF_AREA, LOUNGE, DESK = 400, 401, 402
+# Hidden from WordCounter, with one channel in it that WordCounter sees.
+VAULT, SAFE, WINDOW = 410, 411, 412
+MADE_UP = "___hidden___"
+SECRET = ("Staff Secrets", "moderator-lounge")
+KEYWORD, REMOVED = "pizza", "codeword-raven"
+JSON = {"Accept": "application/json"}
+
+
+def check(cond: bool, msg: str) -> None:
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def server() -> dict:
+    payload = guild_payload(
+        GUILD,
+        [
+            member_payload(OWNER),
+            member_payload(MANAGER, 11),
+            member_payload(ADMIN, 12),
+            member_payload(WRITER),
+        ],
+        [role_payload(11, MANAGE_SERVER), role_payload(12, ADMINISTRATOR)],
+    )
+    payload["roles"][0]["permissions"] = str(SEE)
+    kept = [overwrite(GUILD, deny=SEE), overwrite(ME, allow=SEE, member=True)]
+    stand_in = {"hidden": True, "permission_overwrites": [overwrite(GUILD, deny=1 << 10)]}
+    payload["channels"] += [
+        channel_payload("category", STAFF_AREA, name=SECRET[0], permission_overwrites=kept),
+        channel_payload("text", LOUNGE, name=SECRET[1], permission_overwrites=kept, parent_id=str(STAFF_AREA)),
+        channel_payload("text", DESK, name="front-desk", parent_id=str(STAFF_AREA)),
+        channel_payload("category", VAULT, **stand_in),
+        channel_payload("text", SAFE, **stand_in, parent_id=str(VAULT)),
+        channel_payload("text", WINDOW, name="window", parent_id=str(VAULT)),
+    ]
+    return payload
+
+
+async def fill(bot) -> None:
+    """Counts in every channel, and each of the lists and settings that can hold a channel holding all of them."""
+    db, conn = bot.db, bot.conn
+    everywhere = (OPEN, LOUNGE, DESK, SAFE, WINDOW)
+    now = datetime.now(UTC)
+    await db.add_watched_channels(GUILD, [OPEN, LOUNGE, STAFF_AREA, SAFE, VAULT, DESK, WINDOW])
+    await db.replace_keywords(GUILD, [KEYWORD])
+    rule = (await db.get_rules(GUILD)).keyword(KEYWORD)
+    trouble = await db.save_keyword_rule(
+        GUILD,
+        replace(
+            rule,
+            channel_mode="only",
+            channels=frozenset({LOUNGE, STAFF_AREA, SAFE, VAULT, DESK}),
+            alert_mode="milestone",
+            alert_channel_id=LOUNGE,
+        ),
+    )
+    check(trouble is None, f"the keyword's rule is saved ({trouble})")
+    await db.save_settings(GUILD, {}, command_channels=[LOUNGE, SAFE, DESK])
+    # MySQL's one-row table, which SQLite doesn't have.
+    conn.executescript("CREATE TABLE DUAL (x); INSERT INTO DUAL VALUES (1)")
+    await db.jar_set_enabled(GUILD, True, utc_day(), 0)
+    await db.jar_set_channel_rule(GUILD, [LOUNGE, STAFF_AREA, SAFE, VAULT, DESK], "exclude")
+    await db.jar_set_goal(GUILD, "Movie night", 500, LOUNGE, False)
+    for channel_id in everywhere:
+        amount = channel_id % 100 + 7
+        for user_id in (WRITER, MANAGER):
+            conn.execute(
+                "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (GUILD, user_id, channel_id, now.year, now.month, amount * 10, amount),
+            )
+            for table, column in (("counters", "count"), ("message_channels", "messages")):
+                conn.execute(
+                    f"INSERT INTO {table} (guild_id, user_id, channel_id, {column}) VALUES (?, ?, ?, ?)",
+                    (GUILD, user_id, channel_id, amount),
+                )
+            for keyword in (KEYWORD, REMOVED):
+                conn.execute(
+                    "INSERT INTO monthly_user_keywords (guild_id, user_id, channel_id, keyword, year, month, count) VALUES (?, ?, ?, ?, ?, ?, 3)",
+                    (GUILD, user_id, channel_id, keyword, now.year, now.month),
+                )
+                conn.execute(
+                    "INSERT INTO keyword_channel (guild_id, channel_id, keyword, user_id, count) VALUES (?, ?, ?, ?, 3)",
+                    (GUILD, channel_id, keyword, user_id),
+                )
+            for metric in ("messages", "words", "attachments"):
+                conn.execute(
+                    "INSERT INTO daily_counts (guild_id, user_id, channel_id, day, metric, count) VALUES (?, ?, ?, ?, ?, ?)",
+                    (GUILD, user_id, channel_id, int(f"{now:%Y%m%d}"), metric, amount),
+                )
+    for user_id in (WRITER, MANAGER):
+        conn.execute("INSERT INTO message_user (guild_id, user_id, messages) VALUES (?, ?, 50)", (GUILD, user_id))
+        for keyword in (KEYWORD, REMOVED):
+            conn.execute(
+                "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, ?, ?, 15)",
+                (GUILD, user_id, keyword),
+            )
+    conn.commit()
+
+
+class Site:
+    def __init__(self, client, bot):
+        self.client, self.bot = client, bot
+        self.logins = {}
+
+    def login(self, who: int):
+        if who not in self.logins:
+            self.logins[who] = sign_in(self.bot, who)
+        return self.logins[who]
+
+    async def get(self, path: str, who: int) -> tuple[int, str]:
+        answer = await self.client.get(f"/dashboard/{GUILD}{path}", headers=self.login(who)[0], allow_redirects=False)
+        return answer.status, unescape(await answer.text())
+
+    async def post(self, path: str, who: int, **fields) -> tuple[int, str]:
+        """Sends a form as the script does. Returns (status, the answer's text)."""
+        headers, token = self.login(who)
+        answer = await self.client.post(
+            f"/dashboard/{GUILD}{path}",
+            headers=headers | JSON,
+            data={"csrf": token, **{name: value for name, value in fields.items()}},
+            allow_redirects=False,
+        )
+        return answer.status, unescape(await answer.text())
+
+    async def walk(self, who: int, *more: str) -> dict[str, str]:
+        """Every page this person reaches by its links, without what comes after a question mark, and the addresses in `more`."""
+        found, waiting = {}, ["", *more]
+        while waiting:
+            path = waiting.pop()
+            if path in found:
+                continue
+            status, text = await self.get(path, who)
+            found[path] = text if status == 200 else ""
+            for link in re.findall(rf'href="/dashboard/{GUILD}((?:/[^"#?]*)?)["#?]', text):
+                if link not in found:
+                    waiting.append(link)
+        return {path: text for path, text in found.items() if text}
+
+
+LOOKUPS = (
+    f"/members/{WRITER}",
+    f"/keywords?keyword={KEYWORD}",
+    "/leaderboard?metric=keywords",
+    "/count?view=channels",
+    f"/count?what=keyword:{KEYWORD}&view=channels",
+    f"/count?channel={DESK}",
+    "/analytics?days=30",
+    *(
+        f"/{page}={channel}"
+        for page in (
+            "leaderboard?channel",
+            "leaderboard?metric=keywords&channel",
+            "count?view=channels&channel",
+            "count?view=members&channel",
+            "settings?reset_channel",
+            f"members/{WRITER}?channel",
+        )
+        for channel in (STAFF_AREA, LOUNGE, VAULT, SAFE)
+    ),
+)
+
+
+async def pages(site: Site) -> None:
+    for who, user, never in (
+        ("the owner", OWNER, (MADE_UP,)),
+        ("an administrator", ADMIN, (MADE_UP,)),
+        ("a manager without access", MANAGER, (MADE_UP, *SECRET)),
+        ("a member without access", WRITER, (MADE_UP, *SECRET)),
+    ):
+        manager = user != WRITER
+        found = await site.walk(user, *(LOOKUPS if manager else ()))
+        check(len(found) > (30 if manager else 0), f"{who} opens the pages ({len(found)})")
+        for name in never:
+            told = [path or "/" for path, text in found.items() if name in text]
+            check(not told, f"no page tells {who} about {name!r} ({told})")
+        check(any("front-desk" in text for text in found.values()), f"{who} still finds the channels both see")
+        check(any(KEYWORD in text for text in found.values()), f"and the keyword that is counted ({who})")
+        if user in (OWNER, ADMIN):
+            check(any(SECRET[1] in text for text in found.values()), f"{who} still reads the private channel's name")
+
+
+def section(text: str, start: str, end: str) -> str:
+    return text[text.index(start) :].split(end, 1)[0]
+
+
+async def lists(site: Site) -> None:
+    """What a page says of a saved channel the person can't see: that it is hidden, by its ID, and it stays saved."""
+    for who, user, unseen in (
+        ("an administrator", ADMIN, {SAFE: "channel", VAULT: "category"}),
+        ("a manager", MANAGER, {SAFE: "channel", VAULT: "category", LOUNGE: "channel", STAFF_AREA: "category"}),
+    ):
+        for path in ("/settings", "/swearjar", f"/keywords?keyword={KEYWORD}"):
+            _, text = await site.get(path, user)
+            for channel_id, kind in unseen.items():
+                check(f"Hidden {kind} {channel_id}" in text, f"{path} calls {channel_id} a hidden {kind} for {who}")
+            check("No longer in the server" not in text, f"{path} never says a hidden one is gone ({who})")
+            offered = set(re.findall(r'value="(4\d\d)"', text))
+            check(str(DESK) in offered or path == "/swearjar", f"{path} offers the channels {who} can see")
+        _, text = await site.get("/analytics", user)
+        check("Hidden channels" in text and "Hidden channel " not in text, f"{who} reads one row for the hidden ones")
+        _, text = await site.get("/count?view=channels", user)
+        check(f"Hidden channel {SAFE}" in text, f"a list of channels calls it hidden too ({who})")
+    _, text = await site.get("/settings", MANAGER)
+    check("A category you can't see" in text, "a menu says a channel is in a category the person can't see")
+
+
+async def refused(site: Site) -> None:
+    """A channel the person can't see is refused like one that isn't there, wherever a page or a form takes one."""
+    db = site.bot.db
+    for who, user, targets in (("an administrator", ADMIN, (SAFE,)), ("a manager", MANAGER, (SAFE, LOUNGE))):
+        for target in targets:
+            for page, missing in (
+                (f"/leaderboard?channel={target}", "/leaderboard?channel=999"),
+                (f"/settings?reset_channel={target}", "/settings?reset_channel=999"),
+                (f"/members/{WRITER}?channel={target}", f"/members/{WRITER}?channel=999"),
+                (f"/count?channel={target}&view=members", "/count?channel=999&view=members"),
+            ):
+                (status, text), (gone_status, gone) = await site.get(page, user), await site.get(missing, user)
+                same = re.sub(r"\d{3,}|[\w-]{40,}", "#", text) == re.sub(r"\d{3,}|[\w-]{40,}", "#", gone)
+                check(
+                    status == gone_status == 200 and same,
+                    f"{page.split('?')[0]} treats {target} like a gone one ({who})",
+                )
+            with mock.patch.object(db, "reset_counts", mock.AsyncMock()) as reset:
+                await site.post(f"/members/{WRITER}", user, action="reset_member", channel=str(target), confirm="yes")
+                await site.post("/settings", user, action="reset_channel", channel=str(target), confirm="yes")
+            check(not reset.await_count, f"and {who} can't reset the counts in {target}")
+
+    before = await db.get_guild_tracking_config(GUILD), await db.jar_channel_rules(GUILD)
+    await db.remove_watched_channels(GUILD, [SAFE, LOUNGE])
+    await db.jar_set_channel_rule(GUILD, [SAFE, LOUNGE], None)
+    await site.post("/settings", MANAGER, action="add_channels", channel=str(LOUNGE))
+    await site.post("/settings", ADMIN, action="add_channels", channel=str(SAFE))
+    await site.post("/swearjar", MANAGER, action="rule_exclude", channel=str(LOUNGE))
+    watched, _ = await db.get_guild_tracking_config(GUILD)
+    check(not watched & {SAFE, LOUNGE}, f"nobody adds a channel they can't see to the list ({watched})")
+    check(LOUNGE not in await db.jar_channel_rules(GUILD), "nor to the swear jar's")
+    await db.add_watched_channels(GUILD, [SAFE, LOUNGE])
+    await db.jar_set_channel_rule(GUILD, [SAFE, LOUNGE], "exclude")
+    after = await db.get_guild_tracking_config(GUILD), await db.jar_channel_rules(GUILD)
+    check(before == after, "(the lists are as they were)")
+
+
+async def goal(site: Site) -> None:
+    db = site.bot.db
+    _, text = await site.get("/swearjar", MANAGER)
+    check(f"Hidden channel {LOUNGE}" in section(text, 'id="jar-goal-title"', "</section>"), "the goal's hidden channel")
+    await site.post("/swearjar", MANAGER, action="goal_update", channel=str(LOUNGE))
+    check(
+        (await db.jar_goal(GUILD))["channel_id"] == LOUNGE, "a goal's saved channel stays when the form sends it back"
+    )
+    await site.post("/swearjar", MANAGER, action="goal_set", label="Bowling", amount="20", channel=str(LOUNGE))
+    saved = await db.jar_goal(GUILD)
+    check((saved["label"], saved["channel_id"]) == ("Bowling", LOUNGE), f"in a new goal too ({saved})")
+    await site.post("/swearjar", MANAGER, action="goal_update", channel=str(DESK))
+    check((await db.jar_goal(GUILD))["channel_id"] == DESK, "one they can see can be picked")
+    for action in ("goal_update", "goal_set"):
+        await site.post(
+            "/swearjar", MANAGER, action=action, label="Sneaky", amount="20", confirm="yes", channel=str(LOUNGE)
+        )
+        saved = await db.jar_goal(GUILD)
+        check((saved["label"], saved["channel_id"]) == ("Bowling", DESK), f"but not a hidden one ({action}: {saved})")
+
+
+async def keyword_rule(site: Site) -> None:
+    db = site.bot.db
+    before = (await db.get_rules(GUILD)).keyword(KEYWORD)
+
+    async def send(channel, alert):
+        return await site.post(
+            "/keywords",
+            MANAGER,
+            action="rule",
+            keyword=KEYWORD,
+            match_mode=before.match_mode,
+            channel_mode="only",
+            people_mode="everyone",
+            alert_mode="milestone",
+            alert_step=str(before.alert_step),
+            alert_cooldown=str(before.alert_cooldown),
+            alert_channel=str(alert),
+            channel=str(channel),
+        )
+
+    _, text = await site.get(f"/keywords?keyword={KEYWORD}", MANAGER)
+    alerts = section(text, 'name="alert_channel"', "</select>")
+    check(f'value="{LOUNGE}" selected' in alerts, "the saved alert channel stays picked on the page")
+    check(str(SAFE) not in alerts, "and no other hidden channel is offered")
+    status, _ = await send(LOUNGE, LOUNGE)
+    now = (await db.get_rules(GUILD)).keyword(KEYWORD)
+    check(
+        status == 200 and now.channels == {LOUNGE} and now.alert_channel_id == LOUNGE,
+        f"a rule's hidden channels stay when the form sends them back ({status}, {now.channels})",
+    )
+    await send(DESK, DESK)
+    for channel, alert, what in ((LOUNGE, DESK, "count in"), (DESK, LOUNGE, "post alerts to")):
+        status, text = await send(channel, alert)
+        now = (await db.get_rules(GUILD)).keyword(KEYWORD)
+        check(
+            status == 422 and now.channels == {DESK} and now.alert_channel_id == DESK,
+            f"a manager can't {what} a channel they can't see ({status}, {now.channels}, {now.alert_channel_id})",
+        )
+        check(SECRET[1] not in text, "and the refusal doesn't name it")
+    await db.save_keyword_rule(GUILD, before)
+
+
+async def a_category(site: Site) -> None:
+    """A lookup in a category reads the channels the person sees in it, and says when that isn't all of them."""
+    _, text = await site.get(f"/count?what=messages&timeframe=all&channel={STAFF_AREA}&view=channels", ADMIN)
+    check("front-desk" in text and SECRET[1] in text, "an administrator counts both channels in the private category")
+    guild = site.bot.get_guild(GUILD)
+    area = guild.get_channel(STAFF_AREA)
+    with mock.patch.object(area, "_overwrites", []):
+        _, text = await site.get(f"/count?what=messages&timeframe=all&channel={STAFF_AREA}&view=channels", MANAGER)
+        shown = section(text, 'id="result-title"', "</section>")
+        check("front-desk" in shown, "a manager who sees the category counts the channel they see in it")
+        check(SECRET[1] not in shown and str(LOUNGE) not in shown, "and not the one they don't")
+        check("can't see" in shown, "and is told that some of it is left out")
+        _, text = await site.get(f"/count?what=messages&channel={DESK}", MANAGER)
+        check(
+            "can't see" not in section(text, 'id="result-title"', "</section>"), "a single channel says nothing of it"
+        )
+
+
+async def main() -> None:
+    discord_shims.install_channel_obfuscation_shim()
+    bot = live_bot(server())
+    await fill(bot)
+    check(
+        discord_shims.is_obfuscated_channel(bot.get_guild(GUILD).get_channel(SAFE)), "the server has a hidden channel"
+    )
+    async with TestClient(TestServer(wc_web.create_app(bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+        site = Site(client, bot)
+        await pages(site)
+        await lists(site)
+        await refused(site)
+        await goal(site)
+        await keyword_rule(site)
+        await a_category(site)
+    print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
+
+
+asyncio.run(main())
+sys.exit(1 if FAILS else 0)

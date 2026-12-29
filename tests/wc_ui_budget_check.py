@@ -29,10 +29,18 @@ def _total_text(container: discord.ui.Container) -> int:
 
 def _make_guild(channel_count: int) -> SimpleNamespace:
     channels = {}
+    here = SimpleNamespace(id=999)
     for idx in range(channel_count):
         cid = 10_000_000_000_000_000 + idx
-        channels[cid] = SimpleNamespace(id=cid, name=f"chan-{idx}", mention=f"<#{cid}>")
+        channels[cid] = SimpleNamespace(
+            id=cid,
+            name=f"chan-{idx}",
+            mention=f"<#{cid}>",
+            guild=here,
+            permissions_for=lambda who: discord.Permissions(view_channel=True),
+        )
     return SimpleNamespace(
+        default_role=SimpleNamespace(id=999, guild=here),
         id=999,
         name="Test Guild",
         icon=None,

@@ -15,15 +15,11 @@ from scan_channel_names import told_names  # noqa: E402
 
 FAILS = []
 
-WEBSITE = "the website doesn't ask yet"
 # What the scan finds and is let through, by file and function, and why. Each has to match something, or it is out of date.
 FINE = {
     ("cogs/utils/discord_shims.py", "is_obfuscated_channel"): "the question itself",
-    ("web/dashboard.py", "channel_groups"): WEBSITE,
     ("web/pages.py", "command_reference"): "the command at the top of a group",
-    ("web/rules_pages.py", "keyword_editor"): WEBSITE,
     ("web/rules_pages.py", "settings_json"): "a list of channel IDs",
-    ("web/swearjar.py", "goal_channels"): WEBSITE,
 }
 
 # Ways to write a name that have to be found, and ways that are fine.

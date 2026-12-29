@@ -60,6 +60,9 @@ class Channel:
         if children is not None:
             self.channels = children
 
+    def permissions_for(self, who):
+        return discord.Permissions(view_channel=True)
+
 
 class Role:
     def __init__(self, rid, name, position, default=False):
@@ -81,6 +84,8 @@ class Guild:
         self.roles = [Role(GID, "@everyone", 0, default=True), Role(301, "Bots", 1), Role(302, "Mods", 2)]
         self._members = {42: member(42, True, "boss"), 43: member(43, False, "pleb"), 44: member(44, False, "spammer")}
         self.members = list(self._members.values())
+        for item in (*self.channels, *self.members):
+            item.guild = self
 
     def get_member(self, uid):
         return self._members.get(uid)
