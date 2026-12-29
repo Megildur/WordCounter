@@ -121,6 +121,31 @@ async def wrong_methods(client: TestClient, app: web.Application, login_as) -> N
     dashboard.REQUESTS.hits.clear()
 
 
+async def another_server(client: TestClient, app: web.Application, login_as) -> None:
+    """Somebody who manages a server of their own gets the same 404 at every address of another one as at a server that isn't there, with each method the address takes and the token their own pages carry."""
+    user, headers = login_as(77)
+    token = auth.csrf_token(user)
+    own = await client.post("/dashboard/4/save-only", data={"csrf": token}, headers=headers, allow_redirects=False)
+    check(own.status == 200, f"their own server takes their forms ({own.status})")
+    told, tried = [], 0
+    for path, taken in server_pages(app).items():
+        for method in sorted(taken | {"OPTIONS"}):
+            answers = []
+            for number in (1, 555):
+                dashboard.REQUESTS.hits.clear()
+                address = path.replace("/dashboard/1", f"/dashboard/{number}", 1)
+                form = {"csrf": token} if method == "POST" else None
+                answer = await client.request(method, address, data=form, headers=headers, allow_redirects=False)
+                answers.append((answer.status, answer.content_type, "Allow" in answer.headers))
+                if "AllowedServer" in await answer.text():
+                    told.append(f"{method} {path} names the server")
+            tried += 1
+            if answers[0] != answers[1] or answers[0][0] != 404:
+                told.append(f"{method} {path} gave {answers}")
+    check(tried > 30, f"every address is tried with every method it takes ({tried})")
+    check(not told, f"another server's ID is a 404 everywhere ({len(told)} weren't, such as {told[:3]})")
+
+
 async def unavailable_server(client: TestClient, guild: FakeGuild, login_as) -> None:
     """A server Discord has an outage in has no channels or roles to go by, so its pages say so instead of showing every setting as deleted."""
     user, manager = login_as(42)
@@ -147,7 +172,8 @@ async def main() -> None:
     allowed_guild = FakeGuild(1, "AllowedServer", {42: mgr, 43: make_member(43, manage_guild=False)}, chunked=True)
     banned_guild = FakeGuild(2, "BannedServer", {42: mgr}, chunked=True)
     unchunked_guild = FakeGuild(3, "UnchunkedServer", {}, chunked=False, fetch_result=mgr)
-    guilds_map = {g.id: g for g in (allowed_guild, banned_guild, unchunked_guild)}
+    someone_elses = FakeGuild(4, "SomeoneElses", {77: make_member(77, manage_guild=True)}, chunked=True)
+    guilds_map = {g.id: g for g in (allowed_guild, banned_guild, unchunked_guild, someone_elses)}
 
     sessions = {}
     db = types.SimpleNamespace(
@@ -156,7 +182,7 @@ async def main() -> None:
     )
     bot = types.SimpleNamespace(
         db=db,
-        guilds=[allowed_guild, banned_guild, unchunked_guild],
+        guilds=list(guilds_map.values()),
         blacklisted={2},
         application_id=123456,
         user=types.SimpleNamespace(id=123456),
@@ -211,6 +237,7 @@ async def main() -> None:
             "unchunked guild resolved via bounded find_member appears on /dashboard",
         )
 
+        await another_server(client, app, login_as)
         await wrong_methods(client, app, login_as)
         await unavailable_server(client, allowed_guild, login_as)
 
