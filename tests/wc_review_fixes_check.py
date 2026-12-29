@@ -899,8 +899,6 @@ async def unfollowed_edits():
     from cogs import counter as CT
     from cogs.utils import config as CFG
 
-    when = datetime.now(UTC) + timedelta(seconds=1)
-
     async def left(*steps, followed_later=False):
         """Another message of the member's is counted (2 words), then one message goes through the texts in `steps` and is deleted. Returns the member's (words, messages, "bruh"s)."""
         db, conn = make_db()
@@ -909,6 +907,10 @@ async def unfollowed_edits():
         await db.save_settings(GUILD_ID, {"ignore_prefixes": "!", "follow_edits": False})
         bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999), tree=SimpleNamespace(add_command=lambda _: None))
         counter = CT.Counter(bot)
+        # Sent just after the settings above were saved, and before edits are followed again.
+        await asyncio.sleep(0.003)
+        when = datetime.now(UTC)
+        await asyncio.sleep(0.003)
 
         def message(content, after=0):
             return SimpleNamespace(

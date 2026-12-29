@@ -144,8 +144,15 @@ SETTINGS: tuple[Setting, ...] = (
         "who",
         max_length=40,
     ),
+    # These two say what happens to a message later, not what it counted for, so neither moves `rules_at`: messages from before the change are followed too.
     Setting(
-        "follow_edits", "bool", True, "Follow edits", "When a message is edited, its counts change to match.", "edits"
+        "follow_edits",
+        "bool",
+        True,
+        "Follow edits",
+        "When a message is edited, its counts change to match.",
+        "edits",
+        counting=False,
     ),
     Setting(
         "follow_deletes",
@@ -154,6 +161,7 @@ SETTINGS: tuple[Setting, ...] = (
         "Follow deletes",
         "When a message is deleted, its counts are taken back out.",
         "edits",
+        counting=False,
     ),
     Setting(
         "private_replies",

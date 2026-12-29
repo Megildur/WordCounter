@@ -309,8 +309,57 @@ async def deleted_counts_stay_deleted():
         )
 
 
+async def following_changes():
+    """Turning Follow edits or Follow deletes on or off changes what happens to a message later, not what it counted for, so messages from before the change are still followed."""
+    for name, act in (
+        ("follow_deletes", lambda counter, sent: counter.on_message_delete(sent)),
+        ("follow_edits", lambda counter, sent: counter.on_message_edit(sent, edited(sent, ""))),
+    ):
+        async with counting() as (counter, db, conn):
+            sent = message("one two three")
+            await counter.on_message(sent)
+            await asyncio.sleep(0.005)
+            await db.save_settings(GUILD, {name: False})
+            await db.save_settings(GUILD, {name: True})
+            await act(counter, sent)
+            await db.flush_activity()
+            check(
+                words(conn) == 0, f"{name} turned off and on again still follows an older message ({words(conn)} words)"
+            )
+
+
+async def counted_by_an_analysis():
+    """A message from a gap in the tracking was counted only by an analysis that ran after it, so an edit or a delete changes nothing otherwise."""
+    now = datetime.datetime.now(datetime.UTC)
+    for what, analyzed, left in (
+        ("after the analysis", ago(2400), 10),
+        ("before the analysis", ago(600), 4),
+        ("before an analysis with no time kept", None, 4),
+    ):
+        async with counting() as (counter, db, conn):
+            await counter.on_message(message("one two three four five six seven eight nine ten"))
+            await db.flush_activity()
+            # Tracking was off from 50 to 5 minutes ago.
+            conn.execute("UPDATE tracking_periods SET ended = ?", (ago(3000),))
+            conn.execute(
+                "INSERT INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL)", (GUILD, ago(300))
+            )
+            conn.execute(
+                "INSERT INTO analyzed_users (user_id, guild_id, analyzed_at) VALUES (7, ?, ?)", (GUILD, analyzed)
+            )
+            conn.commit()
+            db.forget_kept()
+            sent = message("a b c d e f", sent=now - datetime.timedelta(minutes=30))
+            await counter.on_message_delete(sent)
+            await db.flush_activity()
+            check(
+                words(conn) == left,
+                f"deleting a message sent while tracking was off, {what}, leaves {words(conn)} words",
+            )
+
+
 async def main():
-    for part in (full_buffer, deleted_counts_stay_deleted):
+    for part in (full_buffer, deleted_counts_stay_deleted, following_changes, counted_by_an_analysis):
         try:
             # Two steps that wait for each other fail the check instead of holding it up.
             async with asyncio.timeout(20):

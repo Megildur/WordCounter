@@ -271,7 +271,7 @@ class Counter(commands.Cog):
         )
 
     async def _was_counted(self, message: discord.Message, channel_id: int) -> bool:
-        """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member since (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages."""
+        """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages."""
         periods, resets, analyzed, analyzed_at = await self.bot.db.get_member_coverage(
             message.guild.id, message.author.id
         )
@@ -281,7 +281,8 @@ class Counter(commands.Cog):
             return analyzed_at is not None and analyzed_at > reset_marker
         if not coverage.counts(message.author.id, channel_id, message.id):
             return True
-        return analyzed
+        # A member analyzed before the time was kept has none; the analysis is then taken to be the later one.
+        return analyzed and (analyzed_at is None or analyzed_at > message.id)
 
     @staticmethod
     def _still_under_rules(rules: ServerRules, message: discord.Message, stats: MessageStats) -> MessageStats:
