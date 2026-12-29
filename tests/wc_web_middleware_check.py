@@ -87,7 +87,7 @@ async def main() -> None:
         check(resp.headers.get("X-Robots-Tag") == "noindex, nofollow", "500 sets X-Robots-Tag: noindex, nofollow")
 
         # 2. Unhandled 500 when template rendering itself fails still returns 500 with SECURITY_HEADERS + no-store
-        with mock.patch.object(core, "error_page", side_effect=RuntimeError("template boom")):
+        with mock.patch.object(core, "render", side_effect=RuntimeError("template boom")):
             resp = await client.get("/test-boom")
             check(resp.status == 500, f"fallback plain 500 returns 500 ({resp.status})")
             check(resp.headers.get("Cache-Control") == "no-store", "fallback 500 sets Cache-Control: no-store")

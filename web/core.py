@@ -87,11 +87,16 @@ def is_private(path: str) -> bool:
     return _under(path, *PRIVATE_PATHS)
 
 
+def vary_by(response: web.StreamResponse, header: str) -> None:
+    """Says that the answer depends on `header` of the request, beside any it already names."""
+    named = [name.strip() for name in ",".join(response.headers.getall("Vary", ())).split(",") if name.strip()]
+    if header.lower() not in [name.lower() for name in named] and "*" not in named:
+        response.headers["Vary"] = ", ".join([*named, header])
+
+
 def vary_by_encoding(response: web.StreamResponse) -> None:
     """Says that the answer depends on what the browser accepts it packed as, so a shared cache never hands a compressed copy to someone who can't read it. It goes on every answer of an address that is compressed for some, compressed this time or not."""
-    named = ", ".join(response.headers.getall("Vary", ()))
-    if "accept-encoding" not in named.lower() and named.strip() != "*":
-        response.headers["Vary"] = f"{named}, Accept-Encoding" if named else "Accept-Encoding"
+    vary_by(response, "Accept-Encoding")
 
 
 # Flash messages. After a form POST the site redirects to a page with `?msg=<code>`, and `render` shows the matching (kind, text). An unknown code shows nothing.
@@ -402,11 +407,16 @@ def client_id(bot) -> int:
     return getattr(bot, "application_id", None) or (bot.user.id if getattr(bot, "user", None) else DEFAULT_CLIENT_ID)
 
 
+def _cookie_user(request: web.Request) -> auth.User | None:
+    user = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
+    return None if user is not None and int(user["id"]) in request.app["bot"].blacklisted else user
+
+
 def current_user(request: web.Request) -> auth.User | None:
-    """The signed-in person, never a banned one. On the pages that act for someone (PRIVATE_PATHS) `site_middleware` has already checked that their session still exists. On a public page only the cookie is read, which is enough to show their name in the header, since nothing there changes anything."""
+    """The signed-in person, never a banned one. On the pages that act for someone (PRIVATE_PATHS) `site_middleware` has already checked that their session still exists. On a public page, and on an error page made before that check, only the cookie is read, which is enough to show their name in the header, since nothing there changes anything."""
     if "user" in request:
         return request["user"]
-    return auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
+    return _cookie_user(request)
 
 
 async def end_banned_logins(db: Any, user_id: int) -> None:
@@ -488,7 +498,11 @@ def error_page(request: web.Request, status: int, title: str, message: str) -> w
             text=HTTPStatus(status).phrase,
             headers={"Cache-Control": "no-store", "X-Robots-Tag": NO_ROBOTS},
         )
-    return render(request, "error.html", status=status, code=status, title=title, message=message)
+    try:
+        return render(request, "error.html", status=status, code=status, title=title, message=message)
+    except Exception:
+        log.exception("Couldn't make the page for a %d", status)
+        return web.Response(status=status, text=message)
 
 
 STATIC_DIR = (ROOT / "static").resolve()
@@ -855,21 +869,23 @@ def origin_allowed(request: web.Request) -> bool:
     return ORIGIN_SECRET_MODE != "enforce"
 
 
-async def _session_unchecked(request: web.Request) -> web.StreamResponse:
-    raise Unavailable()
+def _accepts_json(request: web.Request) -> bool:
+    for part in ",".join(request.headers.getall("Accept", [])).lower().split(","):
+        kind, *details = (piece.strip() for piece in part.split(";"))
+        if kind == "application/json":
+            # A weight of 0 (";q=0") means the opposite: anything but this.
+            weight = next((detail[2:] for detail in details if detail.startswith("q=")), "1")
+            return weight.strip("0.") != ""
+    return False
 
 
 def wants_json(request: web.Request) -> bool:
     """Whether a dashboard form was sent by the dashboard's script (web/static/js/dashboard.js), which asks for JSON so the page can change in place. A form sent by the browser itself never asks."""
-    return (
-        request.method == "POST"
-        and _under(request.path, "/dashboard")
-        and "application/json" in request.headers.get("Accept", "")
-    )
+    return request.method == "POST" and _under(request.path, "/dashboard") and _accepts_json(request)
 
 
 def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
-    """Turns a dashboard POST's answer into JSON for the script: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, and `location` (the page without the code) is what the script loads in place. A redirect with no known code, such as to log in again, has `navigate` set, so the script goes there as a click would. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
+    """Turns a dashboard POST's answer into JSON for the script: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, a 200 for one that worked and a 422 for one that didn't, and `location` (the page without the code) is what the script loads in place. An expired form is a 403 that also has `csrf`, the token that works now, so what was typed can be sent again. A redirect with no known code has `navigate` set, so the script goes there as a click would, with a 401 when it leads to the login. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
     if response.content_type == "application/json":
         return response
     if 300 <= response.status < 400 and "Location" in response.headers:
@@ -882,6 +898,12 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
         if codes and codes[0] in MESSAGES:
             kind, message = MESSAGES[codes[0]]
             body = {"ok": kind != "error", "message": message, "errors": {}, "location": clean, "navigate": False}
+            status = 200 if kind != "error" else 422
+            user = current_user(request) if codes[0] == "expired_form" else None
+            if user is not None:
+                # The page was opened under another login, so its token never works again. `navigate` is for a page opened before the script knew `csrf`, which gets a new token by loading again.
+                body.update(csrf=auth.csrf_token(user), location=location, navigate=True)
+                status = 403
         else:
             body = {
                 "ok": False,
@@ -890,7 +912,8 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
                 "location": location,
                 "navigate": True,
             }
-        answer = web.json_response(body)
+            status = 401 if parts.path == "/login" else 200
+        answer = web.json_response(body, status=status)
     else:
         ok = response.status < 400
         answer = web.json_response(
@@ -903,9 +926,11 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
             },
             status=response.status if response.status >= 400 else 200,
         )
-    for name in ("Retry-After", "Set-Cookie"):
+    for name in ("Allow", "Retry-After", "Set-Cookie"):
         for value in response.headers.getall(name, []):
             answer.headers.add(name, value)
+    # A cookie set with set_cookie is kept apart from the headers until the answer is sent.
+    answer.cookies.update(response.cookies)
     return answer
 
 
@@ -941,21 +966,11 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
                 moved.headers["Cache-Control"] = "no-store"
                 moved.headers["X-Robots-Tag"] = NO_ROBOTS
             return moved
-    try:
-        limit_by_address(request)
-    except web.HTTPTooManyRequests as slow:
-        response = error_page(
-            request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again."
-        )
-        response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
-        response.headers["Cache-Control"] = "no-store"
-        if is_private(request.path):
-            response.headers["X-Robots-Tag"] = NO_ROBOTS
-        return response
-    if await session_step(request) and _under(request.path, *SESSION_NEEDED_PATHS):
-        handler = _session_unchecked
     # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the cache headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
     try:
+        limit_by_address(request)
+        if await session_step(request) and _under(request.path, *SESSION_NEEDED_PATHS):
+            raise Unavailable()
         response = await handler(request)
     except web.HTTPNotFound:
         response = error_page(
@@ -973,9 +988,10 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again."
         )
         response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
+        response.headers["Cache-Control"] = "no-store"
     except Unavailable:
         # The cookie is still good, so the header shows the person signed in; nothing on this page acts for them.
-        request["user"] = auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
+        request["user"] = _cookie_user(request)
         response = error_page(
             request,
             503,
@@ -1014,17 +1030,15 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     except Exception:
         # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500, without logging visitor IPs.
         log.exception("Unhandled error handling %s %s", request.method, request.path)
-        try:
-            response = error_page(
-                request,
-                500,
-                "Something went wrong",
-                "WordCounter couldn't load this page right now. Try refreshing in a moment.",
-            )
-        except Exception:
-            response = web.Response(status=500, text="Something went wrong.", content_type="text/plain")
+        response = error_page(
+            request,
+            500,
+            "Something went wrong",
+            "WordCounter couldn't load this page right now. Try refreshing in a moment.",
+        )
     if wants_json(request):
         response = json_answer(request, response)
+        vary_by(response, "Accept")
     elif (
         _under(request.path, "/dashboard")
         and isinstance(response, web.Response)

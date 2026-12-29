@@ -1,4 +1,4 @@
-r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, which site a form came from, what is sent compressed, and a static file that isn't there.
+r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, which site a form came from, what is sent compressed, a static file that isn't there, what the dashboard's script is told, and who a page made without the database names.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_core_check.py
@@ -235,6 +235,108 @@ async def static_misses() -> None:
         check(counted, f"misses and other methods are counted ({misses}, {posts})")
 
 
+async def answers_for_the_script() -> None:
+    """What the dashboard's script gets back for a save that didn't work, and that it can carry on from there."""
+    bot = web_site.make_bot()
+    headers, token = web_site.sign_in(bot)
+    script = {**headers, "Accept": "application/json"}
+    address = f"/dashboard/{web_site.GUILD}/settings"
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+
+        async def post(path: str, sent: dict, form: dict | None = None):
+            return await client.post(path, headers=sent, data=form or {}, allow_redirects=False)
+
+        response = await post(address, script, {"csrf": "from another login"})
+        body = await response.json()
+        check(
+            response.status == 403
+            and body["ok"] is False
+            and body["message"] == core.MESSAGES["expired_form"][1]
+            and body.get("csrf") == token
+            and body["navigate"] is True
+            and body["location"] == f"{address}?msg=expired_form",
+            f"an expired form is a 403 with the token that works now ({response.status}, {body})",
+        )
+        response = await post(address, script, {"csrf": body.get("csrf", ""), "action": "nothing"})
+        body = await response.json()
+        check(
+            response.status == 422 and body["ok"] is False and "csrf" not in body and body["navigate"] is False,
+            f"saving again with it gets past the token, and a refused setting is a 422 ({response.status}, {body})",
+        )
+        response = await post(address, {"Accept": "application/json"})
+        body = await response.json()
+        check(
+            response.status == 401 and body["navigate"] is True and body["location"].startswith("/login?next="),
+            f"a save after signing out is a 401 that leads to the login ({response.status}, {body})",
+        )
+        response = await post(f"/dashboard/{web_site.GUILD}", script)
+        check(
+            response.status == 405
+            and response.content_type == "application/json"
+            and "GET" in response.headers.get("Allow", ""),
+            f"a 405 keeps its Allow header ({response.status}, {response.headers.get('Allow')})",
+        )
+        check("Accept" in response.headers.get("Vary", ""), f"Vary names Accept ({response.headers.get('Vary')})")
+
+        for accept, wanted in (
+            ("text/html, application/json;q=0", False),
+            ("application/json-patch+json", False),
+            ("Application/JSON; q=0.5, */*;q=0.1", True),
+        ):
+            response = await post(address, {**headers, "Accept": accept})
+            check(
+                (response.status == 403) == wanted and response.status in (302, 403),
+                f"Accept: {accept} is answered {'as JSON' if wanted else 'as a browser is'} ({response.status})",
+            )
+
+        visitor = {"X-Real-IP": "198.51.100.7"}
+        with counted_by_address(PAGE_LIMIT=1):
+            await client.get("/privacy", headers=visitor)
+            response = await post(address, {**script, **visitor})
+            body = await response.json() if response.content_type == "application/json" else {}
+            check(
+                response.status == 429
+                and "Wait a few seconds" in body.get("message", "")
+                and "Retry-After" in response.headers,
+                f"too many requests from one address is JSON too ({response.status}, {response.content_type}, {body})",
+            )
+            with mock.patch.object(core, "render", side_effect=RuntimeError("a template failed")), Records():
+                response = await client.get("/privacy", headers=visitor)
+            check(
+                response.status == 429
+                and "Wait a few seconds" in await response.text()
+                and "Retry-After" in response.headers,
+                f"a 429 whose page can't be made is still a 429, as a line of text ({response.status})",
+            )
+
+    made = web.Response(status=302, headers={"Location": address})
+    made.set_cookie("kept", "1")
+    answer = core.json_answer(make_mocked_request("POST", address), made)
+    kept = answer.cookies.get("kept")
+    check(kept is not None and kept.value == "1", "a cookie set on the answer stays on it")
+
+
+async def nobody_banned_is_named() -> None:
+    """The pages made without asking the database who is signed in: a banned person's name and form token stay out of them."""
+    bot = web_site.make_bot()
+    headers, token = web_site.sign_in(bot)
+    visitor = {**headers, "X-Real-IP": "198.51.100.7"}
+    bot.db.web_session_user = mock.AsyncMock(side_effect=OSError("down"))
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+        for banned in (False, True):
+            bot.blacklisted = {web_site.MANAGER} if banned else set()
+            with counted_by_address(PAGE_LIMIT=1), Records():
+                down = await client.get("/dashboard", headers=visitor)
+                slow = await client.get("/privacy", headers=visitor)
+            for response, status in ((down, 503), (slow, 429)):
+                body = await response.text()
+                named = "Manager Name" in body or token in body
+                check(
+                    response.status == status and named != banned,
+                    f"the {status} page {'names nobody' if banned else 'shows who is signed in'} when they are{'' if banned else ' not'} banned ({response.status}, {named})",
+                )
+
+
 async def headers_on_anything() -> None:
     """An answer nothing in the website made still carries the security headers."""
     app = wc_web.create_app(web_site.make_bot())
@@ -264,6 +366,8 @@ async def main() -> None:
     await other_sites()
     await compressed_answers()
     await static_misses()
+    await answers_for_the_script()
+    await nobody_banned_is_named()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

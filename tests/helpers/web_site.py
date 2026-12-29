@@ -47,6 +47,7 @@ def make_bot():
         revoke_web_session=mock.AsyncMock(),
         revoke_web_sessions=mock.AsyncMock(),
         get_global_totals=mock.AsyncMock(return_value=(10, 50)),
+        get_guild_tracking_config=mock.AsyncMock(return_value=([1], [])),
         waiting_at_start=False,
     )
     return types.SimpleNamespace(

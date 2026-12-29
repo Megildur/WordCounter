@@ -136,7 +136,10 @@
         reply = { ok: false, message: NETWORK_PROBLEM };
       }
       clearErrors(form);
-      if (reply.navigate && reply.location) {
+      if (reply.csrf) {
+        // The page was opened under another login, so its token never works again. With the new one the next press saves, and nothing that was typed is lost.
+        for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = reply.csrf;
+      } else if (reply.navigate && reply.location) {
         leaving = true;
         window.location.assign(reply.location);
         return reply;
