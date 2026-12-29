@@ -180,7 +180,11 @@ async def run_checks() -> None:
     # 7. JarSettingsView category label in remove select
     cat = MagicMock(spec=discord.CategoryChannel)
     cat.name = "General"
+    cat.is_obfuscated = lambda: False
+    cat.permissions_for = lambda who: discord.Permissions(view_channel=True)
     jar_guild = SimpleNamespace(id=1, name="G", icon=None, get_channel=lambda cid: cat if cid == 50 else None)
+    jar_guild.default_role = SimpleNamespace(id=1, guild=jar_guild)
+    cat.guild = jar_guild
     jar_view = JarSettingsView(SimpleNamespace(bot=SimpleNamespace(db=None), invalidate=lambda g: None), jar_guild, 1)
     jar_view.settings = {"skip_age_restricted": False}
     jar_view.rules = {50: "include"}
