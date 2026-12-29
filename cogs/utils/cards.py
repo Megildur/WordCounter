@@ -4,7 +4,6 @@ Draws the leaderboard podium, the /stats card, the swear jar card and the live s
 """
 
 from __future__ import annotations
-import asyncio
 from collections import OrderedDict
 import io
 import logging
@@ -13,9 +12,10 @@ import re
 import threading
 from pathlib import Path
 from collections.abc import Sequence
-import aiohttp
 import discord
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from cogs.utils import http
+from cogs.utils.discord_shims import cdn_asset_url
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +32,8 @@ ORANGE_LIT = (255, 176, 102)
 GOLD = (253, 230, 138)
 PINK = (252, 165, 165)
 AVATAR_WAIT = 1.5
+# A still avatar of 256 pixels a side is 256 KB before it is even compressed, so anything near this isn't one.
+AVATAR_MAX_BYTES = 2 * 1024 * 1024
 
 PODIUM_FILE = "wordcounter_podium.png"
 STATS_FILE = "wordcounter_stats.png"
@@ -259,13 +261,16 @@ def gallery(filename: str, description: str) -> discord.ui.MediaGallery:
 
 
 async def avatar(user: discord.abc.User | None, size: int = 128) -> bytes | None:
-    """Returns the bytes of a user's avatar image as PNG, or None when there is no user, Discord answers with an HTTP/network error, or the download takes longer than AVATAR_WAIT seconds. The card draws a plain tile when it gets None."""
+    """A user's avatar as PNG bytes, standing still even when it moves in Discord, or None when there is no user, Discord doesn't answer with a picture within AVATAR_WAIT seconds, or it is bigger than AVATAR_MAX_BYTES. The card draws a plain tile when it gets None."""
     if user is None:
         return None
-    try:
-        return await asyncio.wait_for(user.display_avatar.with_format("png").with_size(size).read(), AVATAR_WAIT)
-    except TimeoutError, discord.HTTPException, aiohttp.ClientError, OSError, ValueError:
-        return None
+    status, data = await http.get_bytes(
+        cdn_asset_url(user.display_avatar, fmt="png", size=size),
+        timeout=AVATAR_WAIT,
+        max_bytes=AVATAR_MAX_BYTES,
+        allowed_content_types=("image/",),
+    )
+    return data if status == 200 else None
 
 
 def _label(

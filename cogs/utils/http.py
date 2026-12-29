@@ -1,4 +1,4 @@
-"""One shared aiohttp session for the bot's outgoing web requests (the log webhook and the Discord login on the website), and the connector it and discord.py's own session are built on."""
+"""One shared aiohttp session for the bot's outgoing web requests (the log webhook, the Discord login on the website and the avatars on picture cards), and the connector it and discord.py's own session are built on."""
 
 from __future__ import annotations
 import asyncio
@@ -6,10 +6,13 @@ import json
 import logging
 import os
 import weakref
+from collections.abc import Sequence
 from typing import Any
 import aiohttp
 
 log = logging.getLogger(__name__)
+
+DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 
 _session: aiohttp.ClientSession | None = None
 _session_loop: asyncio.AbstractEventLoop | None = None
@@ -78,6 +81,25 @@ async def json_answer(resp: aiohttp.ClientResponse, max_bytes: int, keep_status:
         except ValueError, RecursionError:
             pass
     return (resp.status if keep_status else 0), None
+
+
+async def get_bytes(
+    url: str,
+    *,
+    timeout: float = 10.0,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    allowed_content_types: Sequence[str] | None = None,
+) -> tuple[int, bytes | None]:
+    """Returns (status, body). Status 0 means the request failed, the body is bigger than `max_bytes` (8 MB unless given; nothing past it is read), or a 200's content type starts with none of `allowed_content_types` (like "image/"). For addresses the bot chose itself, never one a person typed. Botzilla's Http.get_bytes is the same."""
+    try:
+        async with get_session().get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status == 200 and allowed_content_types is not None:
+                if not resp.content_type.startswith(tuple(allowed_content_types)):
+                    return 0, None
+            body = await _read_within(resp, max_bytes)
+            return (resp.status, body) if body is not None else (0, None)
+    except TimeoutError, aiohttp.ClientError, OSError, ValueError:
+        return 0, None
 
 
 async def close_session(*, for_good: bool = False) -> None:

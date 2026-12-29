@@ -70,16 +70,13 @@ def test_counting_and_cards() -> None:
     assert counting.count_keywords("eggs c++a foo:3", ["gg", "c++", ":3"]) == {}
 
     async def _run() -> None:
-        user = MagicMock(spec=discord.User)
-        asset = MagicMock()
-        asset.with_format.return_value = asset
-        asset.with_size.return_value = asset
-        asset.read = AsyncMock(side_effect=aiohttp.ClientError("cdn reset"))
-        user.display_avatar = asset
-        assert await cards.avatar(user) is None
-
-        asset.read = AsyncMock(side_effect=OSError("network down"))
-        assert await cards.avatar(user) is None
+        user = SimpleNamespace(display_avatar="https://cdn.discordapp.com/avatars/7/abc.png?size=1024")
+        for error in (aiohttp.ClientError("cdn reset"), OSError("network down"), TimeoutError()):
+            session = MagicMock()
+            session.get.side_effect = error
+            with patch.object(cards.http, "get_session", lambda session=session: session):
+                assert await cards.avatar(user) is None
+            assert session.get.call_count == 1
 
     asyncio.run(_run())
     print("PASS test_counting_and_cards")
