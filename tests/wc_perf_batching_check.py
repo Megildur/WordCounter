@@ -1,4 +1,4 @@
-"""Checks WordCounter Section 3 Group B query batching (round-trip and lock-hold reductions)."""
+"""Checks WordCounter Section 3 Group B query batching (round-trip and lock-hold reductions), and what the website keeps in memory about logins and server lists."""
 
 import asyncio
 import decimal
@@ -822,11 +822,64 @@ async def kept_on(steady) -> None:
     check(await db.web_session_user("s9") is None, "a session that ends within the 30 seconds isn't let in afterwards")
 
 
+async def test_server_lists() -> None:
+    """The server lists kept in memory for an hour: what drops one, and that its timer never drops a newer one."""
+    db, _ = make_sqlite_db()
+    one, two = {"id": 1}, {"id": 2}
+
+    def timer(user_id):
+        return db._web_servers[user_id][2]
+
+    check(db.web_servers(7) is None, "a list that was never loaded is None, not empty")
+    db.remember_web_servers(7, [one, two])
+    first = timer(7)
+    left = first.when() - asyncio.get_running_loop().time()
+    check(3590 < left <= W.SERVERS_SECONDS == 3600, f"a list goes by itself after an hour ({left:.0f} s)")
+    db.remember_web_servers(8, [two])
+    db.drop_web_server(2)
+    check(
+        db.web_servers(7) == [one] and db.web_servers(8) == [] and timer(7) is first and not first.cancelled(),
+        "a server that is gone leaves every list, and the lists keep their hour",
+    )
+    stamp = db._web_servers[7][0]
+    db.remember_web_servers(7, [two])
+    check(first.cancelled() and not timer(7).cancelled(), "a list loaded again has a new timer, and the old one ends")
+    db._expire_web_servers(7, stamp - 1)
+    check(db.web_servers(7) == [two], "a timer of an older list leaves the newer one")
+    second = timer(7)
+    db.forget_web_servers(7)
+    check(
+        db.web_servers(7) is None and second.cancelled() and db.web_servers(8) == [], "logging out drops only one's own"
+    )
+    with mock.patch.object(W, "SERVERS_SECONDS", 0.02):
+        db.remember_web_servers(9, [one])
+        await asyncio.sleep(0.1)
+        check(9 not in db._web_servers, "a list whose time is up leaves memory with nobody asking for it")
+    with mock.patch.object(W, "SERVERS_LIMIT", 3):
+        for user_id in (10, 11, 12):
+            db.remember_web_servers(user_id, [one])
+        check(list(db._web_servers) == [10, 11, 12], f"the oldest list makes room ({list(db._web_servers)})")
+    timers = [kept[2] for kept in db._web_servers.values()]
+    db.forget_web_sessions()
+    check(
+        not db._web_servers and all(each.cancelled() for each in timers),
+        "forgetting everyone ends every list and timer",
+    )
+    # With no event loop there is no timer, so the read itself refuses an old list.
+    clock_now = types.SimpleNamespace(now=100.0)
+    with mock.patch.object(W, "time", types.SimpleNamespace(monotonic=lambda: clock_now.now)):
+        await asyncio.to_thread(db.remember_web_servers, 13, [one])
+        check(timer(13) is None and db.web_servers(13) == [one], "a list kept outside the event loop has no timer")
+        clock_now.now += 3600
+        check(db.web_servers(13) is None and 13 not in db._web_servers, "and is refused once it is an hour old")
+
+
 async def main() -> int:
     await test_jar_record_fine_and_member_and_bundle()
     await test_database_batching()
     await test_login_sessions()
     await test_kept_sessions()
+    await test_server_lists()
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")
         return 1

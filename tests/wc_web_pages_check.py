@@ -176,6 +176,32 @@ async def signing_in_and_out() -> None:
         check(await goes_to("/logout", data={"csrf": token}) == "/?msg=logged_out", "a good one signs out")
         check(bot.db.revoke_web_session.await_count == 1, "and ends the session")
 
+        # Each way a real Log out can go: (what, the form, extra headers, whether the session still exists, whether the database answers) and (where it leads, sessions ended: this one, all of them)
+        form, everywhere = {"csrf": token}, {"csrf": token, "everywhere": "yes"}
+        elsewhere = {"Origin": "https://evil.example"}
+        for what, data, extra, alive, answers, leads, ended in (
+            ("on every device", everywhere, {}, True, True, "/?msg=logged_out_everywhere", (0, 1)),
+            ("on every device in an outage", everywhere, {}, True, False, "/?msg=logged_out", (0, 1)),
+            ("on this device in an outage", form, {}, True, False, "/?msg=logged_out", (1, 0)),
+            ("with a session that has ended", form, {}, False, True, "/?msg=logged_out", (1, 0)),
+            ("on every device with one that has ended", everywhere, {}, False, True, "/?msg=logged_out", (1, 0)),
+            ("from another site", everywhere, elsewhere, True, True, None, (0, 0)),
+        ):
+            lost = None if answers else OperationalError(2013, "Lost connection to MySQL server during query")
+            bot.db.revoke_web_session = mock.AsyncMock(side_effect=lost)
+            bot.db.revoke_web_sessions = mock.AsyncMock(side_effect=lost)
+            with mock.patch.dict(bot.db.sessions, clear=not alive):
+                response = await client.post("/logout", data=data, headers={**headers, **extra}, allow_redirects=False)
+            done = (bot.db.revoke_web_session.await_count, bot.db.revoke_web_sessions.await_count)
+            cookie = response.cookies.get(auth.SESSION_COOKIE)
+            check(
+                response.headers.get("Location") == leads
+                and response.status == (302 if leads else 403)
+                and done == ended
+                and (cookie is not None and cookie["max-age"] == "0") == bool(leads),
+                f"logging out {what} ({response.status}, {response.headers.get('Location')}, {done}, {cookie})",
+            )
+
 
 class Outage(logging.Handler):
     """Every record that gets past the outage filter, which is on this handler as it is on the log file's."""

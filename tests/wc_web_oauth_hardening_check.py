@@ -137,14 +137,15 @@ BAD_CALLBACKS = (
 
 
 class Lines(logging.Handler):
-    """Everything logged while it is attached, as text."""
+    """Everything logged while it is attached, as text. A check may empty `text` before it looks for one line."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.text = ""
+        self.text = self.everything = ""
 
     def emit(self, record: logging.LogRecord) -> None:
         self.text += record.getMessage() + "\n"
+        self.everything += self.format(record) + "\n"
 
 
 async def discord_answers() -> None:
@@ -152,7 +153,7 @@ async def discord_answers() -> None:
     full = "guilds identify"
     server_row = {"id": "10", "name": "A", "owner": True, "permissions": "0"}
     good = {
-        "/oauth2/token": (200, {"access_token": "tok", "scope": full}, None),
+        "/oauth2/token": (200, {"access_token": "the-token", "scope": full}, None),
         "/users/@me": (200, {"id": "42", "username": "u"}, None),
         "/users/@me/guilds": (200, [server_row], None),
     }
@@ -198,7 +199,7 @@ async def discord_answers() -> None:
         async with TestServer(app) as site:
             with (
                 mock.patch.object(auth, "API", str(site.make_url("")).rstrip("/")),
-                mock.patch.object(auth, "DISCORD_CLIENT_SECRET", "cs"),
+                mock.patch.object(auth, "DISCORD_CLIENT_SECRET", "the-secret"),
             ):
                 check(isinstance(await token({"access_token": "tok", "scope": full}), dict), "every scope granted")
                 check(isinstance(await token({"access_token": "tok"}), dict), "no scope named means all of them")
@@ -230,6 +231,45 @@ async def discord_answers() -> None:
                         f"{what}: a rate limit's wait and scope are logged",
                     )
 
+                    for status in (400, 401, 403, 500, 503):
+                        lines.text = ""
+                        got = await ask({"message": "no"}, status)
+                        check(got is None and str(status) in lines.text, f"{what}: a {status} is no answer, logged")
+                for bad in ({}, {"access_token": ""}, {"access_token": 5}, ["tok"], "null", 7):
+                    check(await token(bad) is None, f"a token answer of {bad!r} refuses the login")
+                for bad in ({}, {"id": "0"}, {"id": "-1"}, {"id": "x"}, {"id": str(2**63)}, {"id": True}, ["42"], 42):
+                    check(await person(bad) is None, f"a person of {bad!r} refuses the login")
+                for bad in ({}, "null", 7, {"message": "no"}):
+                    check(await servers(bad) is None, f"a server list of {bad!r} counts as not loaded")
+                check(await servers([]) == [], "and an empty one as managing nothing")
+                asked = []
+                session = http.get_session()
+
+                class Slow:
+                    """The website's session, which writes down what is asked for and never hears back about `silent`."""
+
+                    def request(self, method, address, **options):
+                        asked.append(address.removeprefix(auth.API))
+                        if asked[-1] == silent:
+                            raise TimeoutError
+                        return session.request(method, address, **options)
+
+                answers.clear()
+                answers.update(good)
+                with mock.patch.object(auth, "get_session", Slow):
+                    silent = None
+                    user, found = await auth.fetch_login("the-code", 1, {42})
+                    check(
+                        user["id"] == "42" and found is None and asked == ["/oauth2/token", "/users/@me"],
+                        f"a banned person's servers aren't asked for ({asked})",
+                    )
+                    for silent in good:
+                        user, found = await auth.fetch_login("the-code", 1)
+                        check(
+                            found is None and (user is None) == (silent != "/users/@me/guilds"),
+                            f"no answer in time from {silent} ({user}, {found})",
+                        )
+
                 got = await person({"id": "42", "username": " bob ", "global_name": "  "})
                 check(
                     isinstance(got, dict) and (got["username"], got["name"]) == ("bob", "bob"),
@@ -257,9 +297,57 @@ async def discord_answers() -> None:
                     [row["name"] for row in found or ()] == ["AB", "Unnamed server"],
                     "half a character is left out of a server's name",
                 )
+        secrets = [secret for secret in ("the-code", "the-token", "the-secret") if secret in lines.everything]
+        check(lines.everything and not secrets, f"none of these logins left a secret in the log ({secrets})")
     finally:
         auth.log.removeHandler(lines)
         await http.close_session()
+
+
+def what_discord_lists() -> None:
+    """The server list and the avatar Discord sends, cut down to what the website keeps."""
+    icon = "a" * 32
+    cdn = "https://cdn.discordapp.com"
+    for what, change, kept in (
+        ("its owner's", {"owner": True, "permissions": "0"}, True),
+        ("one with Manage Server", {"permissions": "32"}, True),
+        ("one with Administrator", {"permissions": "8"}, True),
+        ("one with both and more", {"permissions": str(2**50 + 40)}, True),
+        ("one with every permission but those", {"permissions": str(2**50 - 1 - 40)}, False),
+        ("one with no permissions given", {"permissions": None}, False),
+        ("an owner that isn't true but looks it", {"owner": "yes", "permissions": "0"}, False),
+        ("permissions that aren't a number", {"owner": True, "permissions": "all"}, False),
+        ("permissions over 64 bits", {"permissions": str(2**64 + 32)}, False),
+        ("negative permissions", {"permissions": "-1"}, False),
+        ("an id of 0", {"id": "0", "owner": True}, False),
+        ("an id over 63 bits", {"id": str(2**63), "owner": True}, False),
+        ("an id that isn't a number", {"id": "10/../x", "owner": True}, False),
+    ):
+        found = auth.managed_servers([{"id": "10", "name": "A", **change}])
+        check([row["id"] for row in found] == ([10] if kept else []), f"{what} is {'kept' if kept else 'left out'}")
+    rows = auth.managed_servers(
+        [
+            None,
+            "text",
+            {"id": "3", "name": "beta", "owner": True, "icon": icon},
+            {"id": "2", "name": "Alpha", "owner": True, "icon": "../../evil"},
+            {"id": "1", "name": 5, "owner": True, "icon": 5},
+        ]
+    )
+    check(
+        [(row["name"], row["icon_url"]) for row in rows]
+        == [("Alpha", None), ("beta", f"{cdn}/icons/3/{icon}.png?size=128"), ("Unnamed server", None)],
+        f"sorted by name, with an icon only for a hash that is one ({rows})",
+    )
+    for raw, expected in (
+        ({"id": "42", "avatar": icon}, f"{cdn}/avatars/42/{icon}.png?size=128"),
+        ({"id": "42", "avatar": f"a_{icon}"}, f"{cdn}/avatars/42/a_{icon}.gif?size=128"),
+        ({"id": "42", "avatar": "x/../../y"}, f"{cdn}/embed/avatars/0.png"),
+        ({"id": str(7 << 22), "avatar": None}, f"{cdn}/embed/avatars/1.png"),
+        ({}, f"{cdn}/embed/avatars/0.png"),
+    ):
+        got = auth.avatar_url(raw)
+        check(got == expected, f"the avatar of {raw} is {got}")
 
 
 def settings() -> None:
@@ -504,6 +592,7 @@ async def cookie_flags() -> None:
 
 async def main() -> None:
     await discord_answers()
+    what_discord_lists()
     settings()
     await dead_and_banned()
     await cookie_flags()
