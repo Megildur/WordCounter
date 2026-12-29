@@ -30,6 +30,7 @@ from cogs.utils.rules import Author, GuildRules, Place, ServerRules, format_utc_
 from cogs.utils.voice_time import duration
 from web.core import SECURITY_HEADERS, TryAgain, render
 from web.dashboard import OWNER_PAGE, channel_label, guild_context, manager_only, member_access
+from web.health import connected
 
 routes = web.RouteTableDef()
 log = logging.getLogger(__name__)
@@ -539,7 +540,7 @@ async def owner_analytics(request: web.Request) -> web.Response:
             for key, name in ADOPTION_NAMES.items()
         ],
         health={
-            "discord": bool(bot.is_ready()) if callable(getattr(bot, "is_ready", None)) else False,
+            "discord": connected(bot),
             # NaN before the first heartbeat.
             "latency": round(latency * 1000) if latency == latency and latency < 1000 else None,
             "up": duration(int(time.time() - started)) if started else None,

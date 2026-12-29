@@ -560,6 +560,8 @@ class World:
             latency=0.042,
             started_at=None,
             is_ready=lambda: True,
+            ws=types.SimpleNamespace(open=True),
+            _connection=types.SimpleNamespace(_ready_task=None),
             is_owner=mock.AsyncMock(side_effect=lambda user: user.id == OWNER),
             tree=types.SimpleNamespace(walk_commands=lambda: [], get_commands=lambda **_: []),
         )

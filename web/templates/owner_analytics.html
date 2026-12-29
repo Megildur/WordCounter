@@ -55,7 +55,7 @@
     <section class="an-section" aria-labelledby="ow-health">
       <h2 id="ow-health" class="display">Health now</h2>
       <ul class="an-facts">
-        <li>Discord: {% if health.discord %}connected{% if health.latency is not none %}, {{ health.latency|num }} ms{% endif %}{% else %}not ready yet{% endif %}{% if health.up %}. Up for {{ health.up }}{% endif %}.</li>
+        <li>Discord: {% if health.discord %}connected{% if health.latency is not none %}, {{ health.latency|num }} ms{% endif %}{% else %}not connected, or still loading its servers{% endif %}{% if health.up %}. Up for {{ health.up }}{% endif %}.</li>
         <li>{% if health.out %}In an outage: {{ health.out|join(", ") }}.{% else %}No outage going on.{% endif %}</li>
         <li>{{ health.extensions|num }} extensions loaded, {{ health.running|num }} background loops running{% if health.stopped %}, not running: {{ health.stopped|join(", ") }}{% endif %}.</li>
         <li>{{ health.waiting|num }} counts waiting in memory to be saved.</li>

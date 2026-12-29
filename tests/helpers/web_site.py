@@ -60,6 +60,9 @@ def make_bot():
         get_guild=lambda guild_id: guild if guild_id == guild.id else None,
         get_user=lambda _: None,
         get_cog=lambda _: None,
+        is_ready=lambda: True,
+        ws=types.SimpleNamespace(open=True),
+        _connection=types.SimpleNamespace(_ready_task=None),
     )
 
 
