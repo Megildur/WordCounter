@@ -10,7 +10,7 @@ import math
 import time
 from datetime import datetime, UTC
 from typing import Any
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
@@ -348,9 +348,15 @@ def channel_gone(guild: discord.Guild, member: discord.Member, value: Any, inclu
     return bool(value) and valid_channel(guild, member, value, include_categories) is None
 
 
+def casefolded(keywords: Iterable[str]) -> set[str]:
+    """The keywords on a server's list, compared without regard to case as `add_keywords` does. A keyword taken off the list keeps its counts, so a page asks this before it names one."""
+    return {keyword.casefold() for keyword in keywords}
+
+
 def _shape_member_stats(
     guild: discord.Guild,
     viewer: discord.Member,
+    listed: set[str],
     full_stats: tuple[int, int, int, int, list[tuple[str, int]]],
     monthly: list[dict[str, Any]],
     voice: tuple[int, dict[tuple[int, int], int]] = (0, {}),
@@ -363,12 +369,15 @@ def _shape_member_stats(
         months.append(
             {
                 **month,
-                "keywords": sorted(((k, v) for k, v in month["keywords"].items() if v > 0), key=lambda item: -item[1]),
+                "keywords": sorted(
+                    ((k, v) for k, v in month["keywords"].items() if v > 0 and k.casefold() in listed),
+                    key=lambda item: -item[1],
+                ),
                 "channels": [
                     {
                         "label": channel_label(guild, channel_id, viewer),
                         **data,
-                        "keywords": sorted(data["keywords"].items()),
+                        "keywords": sorted((k, v) for k, v in data["keywords"].items() if k.casefold() in listed),
                     }
                     for channel_id, data in channels
                 ],
@@ -382,7 +391,7 @@ def _shape_member_stats(
             "emojis": emojis,
             "voice": voice_total,
         },
-        "keywords": sorted(keywords, key=lambda item: -item[1]),
+        "keywords": sorted((item for item in keywords if item[0].casefold() in listed), key=lambda item: -item[1]),
         "months": months,
         "empty": not (words or messages or attachments or emojis or keywords or voice_total),
     }
@@ -409,9 +418,10 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
 
 
 async def member_stats(bot, guild: discord.Guild, viewer: discord.Member, user_id: int) -> dict[str, Any]:
-    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page. `empty` is True when nothing is recorded."""
+    """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page. Only the server's current keywords are shown, and `empty` is True when nothing is recorded, a removed keyword's counts included."""
+    listed = casefolded(await bot.db.get_keywords(guild.id))
     full_stats, monthly, voice = await bot.db.get_user_stats_with_monthly(guild.id, user_id)
-    return _shape_member_stats(guild, viewer, full_stats, monthly, voice)
+    return _shape_member_stats(guild, viewer, listed, full_stats, monthly, voice)
 
 
 async def jar_summary(bot, guild_id: int, user_id: int) -> dict[str, Any] | None:
@@ -519,7 +529,8 @@ async def own_stats(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member.id, week_start(utc_day()), include_tracking=True)
-        stats = _shape_member_stats(guild, member, bundle["full_stats"], bundle["months"], bundle["voice"])
+        listed = casefolded(bundle["keywords"])
+        stats = _shape_member_stats(guild, member, listed, bundle["full_stats"], bundle["months"], bundle["voice"])
         tracking = bundle["tracking"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
     else:
@@ -554,6 +565,7 @@ async def leaderboard(request: web.Request) -> web.Response:
     }
 
     if metric == "keywords":
+        listed = casefolded(await bot.db.get_keywords(guild.id))
         context["keyword_leaders"] = [
             {
                 "keyword": keyword,
@@ -564,6 +576,7 @@ async def leaderboard(request: web.Request) -> web.Response:
                 "total": len(users),
             }
             for keyword, users in await bot.db.get_keyword_leaders(guild.id, channel_id)
+            if keyword.casefold() in listed
         ]
     else:
         if metric == lookup.OVERALL:
@@ -724,7 +737,8 @@ async def _member_record(
     """What this server holds on one person: (their stats with channels named for `viewer`, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
-        stats = _shape_member_stats(guild, viewer, bundle["full_stats"], bundle["months"], bundle["voice"])
+        listed = casefolded(bundle["keywords"])
+        stats = _shape_member_stats(guild, viewer, listed, bundle["full_stats"], bundle["months"], bundle["voice"])
         analyzed = bundle["analyzed"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
         recorded = bundle["recorded"]

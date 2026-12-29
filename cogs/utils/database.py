@@ -2727,7 +2727,7 @@ class WordCounterDatabase(
         include_tracking: bool = False,
         include_analyzed: bool = False,
     ) -> dict[str, Any]:
-        """Reads all member stats, monthly breakdown, voice time, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written. `recorded` says whether anything read here is about this person in this server, also a jar that is switched off."""
+        """Reads all member stats, monthly breakdown, voice time, the server's current keywords, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written. `recorded` says whether anything read here is about this person in this server, also a jar that is switched off."""
         await self.ensure_connected()
         params = (guild_id, user_id)
         statements: list[tuple[str, Sequence[Any]]] = [
@@ -2749,6 +2749,8 @@ class WordCounterDatabase(
             statements.append(
                 ("SELECT 1 FROM analyzed_users WHERE user_id = ? AND guild_id = ? LIMIT 1", (user_id, guild_id))
             )
+        keywords_at = len(statements)
+        statements.append(("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)))
         voice_at = len(statements)
         statements += [(sql, params) for sql in USER_VOICE_SQL]
 
@@ -2791,6 +2793,7 @@ class WordCounterDatabase(
             "full_stats": full_stats,
             "months": months,
             "voice": voice,
+            "keywords": [row[0] for row in outcomes[keywords_at].rows],
             "jar_settings": jar_settings,
             "jar_member": jar_member,
             "tracking": tracking,

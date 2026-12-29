@@ -112,6 +112,8 @@ async def main() -> int:
             return Outcome(1, [(3,)], 0)
         if "FROM keyword_user" in sql:
             return Outcome(1, [("python", 5)], 0)
+        if "FROM keyword " in sql:
+            return Outcome(1, [("python",)], 0)
         if "FROM monthly_user_stats" in sql:
             return Outcome(1, [(2026, 11, 501, 250, 12, 3, 3)], 0)
         if "FROM monthly_user_keywords" in sql:

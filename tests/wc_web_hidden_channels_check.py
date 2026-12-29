@@ -1,4 +1,4 @@
-r"""No page of a server's dashboard names a channel or category to someone who can't see it: not one Discord hides from the person, nor one Discord hides from WordCounter, which arrives with a made-up name. A channel like that can't be picked, looked up or reset either, and a saved one stays saved. The app, its middleware and the real database methods run, on SQLite, with discord.py's own servers, channels and members.
+r"""No page of a server's dashboard names a channel or category to someone who can't see it: not one Discord hides from the person, nor one Discord hides from WordCounter, which arrives with a made-up name. A channel like that can't be picked, looked up or reset either, and a saved one stays saved. A keyword taken off the server's list shows on no page either, though its counts are kept. The app, its middleware and the real database methods run, on SQLite, with discord.py's own servers, channels and members.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_hidden_channels_check.py
@@ -209,10 +209,10 @@ LOOKUPS = (
 
 async def pages(site: Site) -> None:
     for who, user, never in (
-        ("the owner", OWNER, (MADE_UP,)),
-        ("an administrator", ADMIN, (MADE_UP,)),
-        ("a manager without access", MANAGER, (MADE_UP, *SECRET)),
-        ("a member without access", WRITER, (MADE_UP, *SECRET)),
+        ("the owner", OWNER, (MADE_UP, REMOVED)),
+        ("an administrator", ADMIN, (MADE_UP, REMOVED)),
+        ("a manager without access", MANAGER, (MADE_UP, REMOVED, *SECRET)),
+        ("a member without access", WRITER, (MADE_UP, REMOVED, *SECRET)),
     ):
         manager = user != WRITER
         found = await site.walk(user, *(LOOKUPS if manager else ()))
@@ -369,6 +369,19 @@ async def a_category(site: Site) -> None:
         )
 
 
+async def keyword_back(site: Site) -> None:
+    """A keyword put back on the list, in any case, shows with the counts it had."""
+    db = site.bot.db
+    await db.add_keywords(GUILD, [REMOVED.upper()])
+    for path, user in (("", WRITER), (f"/members/{WRITER}", OWNER), ("/leaderboard?metric=keywords", OWNER)):
+        _, text = await site.get(path, user)
+        check(REMOVED in text, f"{path or '/'} shows a keyword that is back on the list")
+    await db.replace_keywords(GUILD, [])
+    _, text = await site.get("/leaderboard?metric=keywords", OWNER)
+    check("No keywords to show." in text, "with no keyword on the list, the leaderboard says there is none to show")
+    check(KEYWORD not in text and REMOVED not in text, "and names none")
+
+
 async def main() -> None:
     discord_shims.install_channel_obfuscation_shim()
     bot = live_bot(server())
@@ -384,6 +397,7 @@ async def main() -> None:
         await goal(site)
         await keyword_rule(site)
         await a_category(site)
+        await keyword_back(site)
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 
 
