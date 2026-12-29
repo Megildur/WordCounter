@@ -7,6 +7,7 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import re
@@ -203,10 +204,11 @@ async def signing_in_and_out() -> None:
         elsewhere = {"Origin": "https://evil.example"}
         for what, data, extra, alive, answers, leads, ended in (
             ("on every device", everywhere, {}, True, True, "/?msg=logged_out_everywhere", (0, 1)),
-            ("on every device in an outage", everywhere, {}, True, False, "/?msg=logged_out", (0, 1)),
+            ("on every device in an outage", everywhere, {}, True, False, "/?msg=logged_out_here", (0, 1)),
             ("on this device in an outage", form, {}, True, False, "/?msg=logged_out", (1, 0)),
             ("with a session that has ended", form, {}, False, True, "/?msg=logged_out", (1, 0)),
-            ("on every device with one that has ended", everywhere, {}, False, True, "/?msg=logged_out", (1, 0)),
+            ("on every device with one that has ended", everywhere, {}, False, True, "/?msg=logged_out_here", (1, 0)),
+            ("on every device, nothing known of it", everywhere, {}, False, False, "/?msg=logged_out_here", (1, 0)),
             ("from another site", everywhere, elsewhere, True, True, None, (0, 0)),
         ):
             lost = None if answers else OperationalError(2013, "Lost connection to MySQL server during query")
@@ -223,6 +225,17 @@ async def signing_in_and_out() -> None:
                 and (cookie is not None and cookie["max-age"] == "0") == bool(leads),
                 f"logging out {what} ({response.status}, {response.headers.get('Location')}, {done}, {cookie})",
             )
+        for code, words in (
+            ("logged_out", "You're signed out."),
+            ("logged_out_everywhere", "You're signed out on every browser and device."),
+            (
+                "logged_out_here",
+                "You're signed out on this browser, but your other logins couldn't be ended, so they may still work. Log in again and press Log out everywhere to try once more.",
+            ),
+            ("login_banned", "You've been banned from using WordCounter, so the dashboard is closed to you."),
+        ):
+            shown = html.unescape(await (await client.get(f"/?msg={code}")).text())
+            check(words in shown, f"?msg={code} says what happened, in the words Botzilla uses too")
 
 
 class Outage(logging.Handler):

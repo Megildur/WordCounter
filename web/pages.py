@@ -413,7 +413,8 @@ async def logout(request: web.Request) -> web.Response:
         # The page was opened under another login. They are still signed in, so they are told to press the button again.
         return redirect("/?msg=expired_form")
     # Ending every session of a person takes a session that still exists. A cookie from one that has ended can still sign this browser out, but its form token must not reach the person's newer logins.
-    everywhere = form.get("everywhere") == "yes" and live is not None
+    asked_everywhere = form.get("everywhere") == "yes"
+    everywhere = asked_everywhere and live is not None
     db = request.app["bot"].db
     ended = True
     # The server list is kept for the person, not for the session, and is dropped first, so it goes even if the database can't be reached below or the session has already ended. A valid cookie with its form token is enough: the worst a stray logout does is ask the person to load the list again.
@@ -424,9 +425,12 @@ async def logout(request: web.Request) -> web.Response:
         else:
             await db.revoke_web_session(auth.session_hash(user["sid"]))
     except Exception:
-        # The cookie is deleted below either way, so this browser is signed out. Another session that couldn't be ended here ends by itself when it expires, and the message doesn't claim more than was done.
+        # The cookie is deleted below either way, so this browser is signed out. A session that couldn't be ended here ends by itself when it expires, and someone who asked to log out everywhere is told that their other logins may still work.
         ended = False
         log.warning("Couldn't end a login session", exc_info=True)
-    response = redirect("/?msg=logged_out_everywhere" if everywhere and ended else "/?msg=logged_out")
+    told = "logged_out"
+    if asked_everywhere:
+        told = "logged_out_everywhere" if everywhere and ended else "logged_out_here"
+    response = redirect(f"/?msg={told}")
     auth.drop_cookie(response, auth.SESSION_COOKIE)
     return response

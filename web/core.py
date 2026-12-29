@@ -110,7 +110,11 @@ MESSAGES = {
     "oauth_cancelled": ("error", "Login cancelled. Nothing was shared with WordCounter."),
     "oauth_expired": ("error", "That login link expired. Press Log in to try again."),
     "login_banned": ("error", "You've been banned from using WordCounter, so the dashboard is closed to you."),
-    "logged_out_everywhere": ("success", "You're signed out on every device."),
+    "logged_out_everywhere": ("success", "You're signed out on every browser and device."),
+    "logged_out_here": (
+        "error",
+        "You're signed out on this browser, but your other logins couldn't be ended, so they may still work. Log in again and press Log out everywhere to try once more.",
+    ),
     "mode_saved": ("success", "Tracking mode saved."),
     "tracking_off": ("success", "Tracking is off. Existing stats stay."),
     "channels_saved": ("success", "Channel list saved."),
