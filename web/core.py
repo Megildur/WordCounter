@@ -514,8 +514,8 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _origin_tuple(raw: str) -> tuple[str, str, int] | None:
-    """Normalizes an http/https URL or Origin header to (scheme, lowercase host, port), or None if invalid."""
+def _origin_tuple(raw: str, bare: bool = False) -> tuple[str, str, int] | None:
+    """Normalizes an http/https URL to (scheme, lowercase host, port), or None if it can't be read. With `bare`, as for an Origin header, it may hold nothing but those three: no name or password, path, query or fragment."""
     if not raw:
         return None
     try:
@@ -526,6 +526,8 @@ def _origin_tuple(raw: str) -> tuple[str, str, int] | None:
     scheme = (parts.scheme or "").lower()
     host = (parts.hostname or "").lower().rstrip(".")
     if scheme not in ("http", "https") or not host:
+        return None
+    if bare and ("@" in parts.netloc or raw.lower() != f"{scheme}://{parts.netloc}".lower()):
         return None
     if port is None:
         port = 443 if scheme == "https" else 80
@@ -738,16 +740,25 @@ def asked_host(request: web.Request) -> str | None:
 
 
 def sent_from_other_site(request: web.Request) -> bool:
-    """Whether the browser says another site started this request. `Sec-Fetch-Site` is set by the browser and a page can't change it, and `Origin` is checked by exact normalized (scheme, hostname, port) against SITE_URL. Loopback origins are permitted only when SITE_URL itself is local HTTP."""
-    if request.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
+    """Whether the browser says another site started this request. `Sec-Fetch-Site` is set by the browser and a page can't change it, and `Origin`, or the page named in `Referer` when there is no `Origin` or it is "null", is checked by exact normalized (scheme, hostname, port) against SITE_URL, or against the address asked for when SITE_URL can't be read. A request with none of these is let through, since the form's own token still guards it. Loopback origins are permitted only when SITE_URL itself is local HTTP."""
+    sites = request.headers.getall("Sec-Fetch-Site", [])
+    if any(site.strip().lower() in ("cross-site", "same-site") for site in sites):
         return True
-    origin = request.headers.get("Origin")
+    origins = request.headers.getall("Origin", [])
+    if len(origins) > 1:
+        return True
+    origin = origins[0].strip() if origins else ""
     # "null" is what a browser sends after some redirects and from some privacy settings, so it says nothing about the site.
-    if not origin or origin == "null":
-        return False
-    origin_parts = _origin_tuple(origin)
+    if origin and origin.lower() != "null":
+        origin_parts = _origin_tuple(origin, bare=True)
+    else:
+        referer = request.headers.get("Referer")
+        if not referer:
+            return False
+        origin_parts = _origin_tuple(referer)
     if origin_parts is None:
         return True
+    # The address asked for is put together by hand because `request.url` raises for a Host whose port can't exist.
     expected = _origin_tuple(SITE_URL) or _origin_tuple(f"{request.scheme}://{request.host}")
     if expected is None:
         return True

@@ -1,4 +1,4 @@
-r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, and the security headers on whatever is sent.
+r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, and which site a form came from.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_core_check.py
@@ -13,7 +13,8 @@ import sys
 from unittest import mock
 
 from aiohttp import web
-from aiohttp.test_utils import TestClient, TestServer
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+from multidict import CIMultiDict
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 import web_site  # noqa: E402
@@ -92,6 +93,57 @@ async def malformed_hosts() -> None:
         )
 
 
+async def unreadable_forms() -> None:
+    """A body that can't be read is a form without its token, so it is refused like a forged one."""
+    bot = web_site.make_bot()
+    headers, _ = web_site.sign_in(bot)
+    logging.getLogger("aiohttp.server").disabled = True
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+        for encoding in ("gzip", "deflate"):
+            with Records() as log:
+                response = await client.post(
+                    f"/dashboard/{web_site.GUILD}/settings",
+                    # Without a form's own Content-Type the body is never read, and nothing is tested. The server closes the connection after a body like this, so the client mustn't keep it for the next request.
+                    headers={
+                        **headers,
+                        "Connection": "close",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Content-Encoding": encoding,
+                    },
+                    data=b"not-compressed-bytes",
+                    allow_redirects=False,
+                )
+            check(
+                response.status == 302 and "msg=expired_form" in response.headers.get("Location", "") and not log.lines,
+                f"a form sent as {encoding} that isn't is an expired form, not a server error ({response.status}, {log.lines})",
+            )
+    logging.getLogger("aiohttp.server").disabled = False
+
+
+async def other_sites() -> None:
+    """Which form posts count as sent from another site, asked with the headers a browser may send."""
+    site = "https://wordcounter.dev"
+    cases = [
+        ([], False, "none of the three headers (the form's token still guards it)"),
+        ([("Origin", site)], False, "this site's Origin"),
+        ([("Origin", "HTTPS://WordCounter.dev")], False, "this site's Origin in capitals"),
+        ([("Sec-Fetch-Site", "Cross-Site")], True, "Sec-Fetch-Site in capitals"),
+        ([("Sec-Fetch-Site", "same-origin"), ("Sec-Fetch-Site", "cross-site")], True, "a second Sec-Fetch-Site line"),
+        ([("Origin", site), ("Origin", "https://evil.example")], True, "two Origin lines"),
+        ([("Origin", f"{site}/page")], True, "an Origin with a path"),
+        ([("Origin", "https://someone@wordcounter.dev")], True, "an Origin with a name in it"),
+        ([("Origin", "null"), ("Referer", "https://evil.example/")], True, "a null Origin with another site's page"),
+        ([("Referer", "https://evil.example/form")], True, "no Origin with another site's page"),
+        ([("Referer", "not an address")], True, "no Origin with a Referer that can't be read"),
+        ([("Origin", "null"), ("Referer", f"{site}/dashboard")], False, "a null Origin with this site's page"),
+        ([("Referer", f"{site}/dashboard/1?tab=2")], False, "no Origin with this site's page"),
+    ]
+    with mock.patch.object(core, "SITE_URL", site):
+        for headers, refused, what in cases:
+            request = make_mocked_request("POST", "/logout", headers=CIMultiDict(headers))
+            check(core.sent_from_other_site(request) == refused, f"{'refused' if refused else 'let through'}: {what}")
+
+
 async def headers_on_anything() -> None:
     """An answer nothing in the website made still carries the security headers."""
     app = wc_web.create_app(web_site.make_bot())
@@ -117,6 +169,8 @@ async def headers_on_anything() -> None:
 async def main() -> None:
     await malformed_hosts()
     await headers_on_anything()
+    await unreadable_forms()
+    await other_sites()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
