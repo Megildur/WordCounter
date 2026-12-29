@@ -20,6 +20,7 @@ from cogs.utils.server_banner import (
     TITLE_MAX,
     TURN_ON_NOTE,
     BannerSettings,
+    gate,
     refresh_label,
     status_text,
 )
@@ -131,7 +132,8 @@ async def banner_save(request: web.Request) -> web.Response:
     cog = bot.get_cog("ServerBanner")
     if cog is not None:
         cog.refresh_soon(guild.id)
-    return redirect(f"/dashboard/{guild.id}/banner?msg=banner_saved")
+    code = "banner_saved" if settings.enabled and not gate(guild) else "banner_kept"
+    return redirect(f"/dashboard/{guild.id}/banner?msg={code}")
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")

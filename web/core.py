@@ -1,6 +1,6 @@
 """Shared website plumbing.
 
-The Jinja environment and its globals, `render` and `error_page`, the signed-in user lookup, the flash messages shown from a `?msg=` code, the security headers, and `site_middleware`, which every request passes through. Pages in `web/pages.py`, `web/dashboard.py`, `web/analytics.py` and `web/swearjar.py` build on it.
+The Jinja environment and its globals, `render` and `error_page`, the signed-in user lookup, the flash messages shown from a `?msg=` code, the security headers, and `site_middleware`, which every request passes through. Every module with pages of its own (`web/pages.py` and the dashboard's modules) builds on it.
 """
 
 from __future__ import annotations
@@ -120,6 +120,8 @@ MESSAGES = {
     "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
     "counting_saved": ("success", "Settings saved."),
     "banner_saved": ("success", "Banner settings saved. A change shows on the banner within a minute or two."),
+    # For a banner that is off or that Discord won't take yet. The page says which.
+    "banner_kept": ("success", "Banner settings saved."),
     "keywords_added": ("success", "Keywords added."),
     "no_keywords": ("error", "Type at least one keyword first."),
     "keywords_known": ("error", "Those keywords are already tracked, or too long."),
@@ -474,7 +476,7 @@ def render(
     notice: dict[str, str] | None = None,
     **context: Any,
 ) -> web.Response:
-    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the flash message (`notice` when given, such as a form's error shown again with what was typed, otherwise the one for `?msg=`), the invite link, the page's URL and, unless it is an error, the address of its Discord link preview (web/link_preview.py)."""
+    """Renders a template into an HTML response. Every template also gets the signed-in user (or None), their CSRF token, the flash message (`notice` when given, such as a form's error shown again with what was typed, otherwise the one for `?msg=`), the invite link and, unless it is an error, the page's URL and the address of its Discord link preview (web/link_preview.py)."""
     _ensure_assets()
     user = current_user(request)
     page = ENV.get_template(template).render(
@@ -482,7 +484,7 @@ def render(
         csrf=auth.csrf_token(user) if user else "",
         active_page=active_page,
         invite_url=invite_url(client_id(request.app["bot"])),
-        current_url=f"{SITE_URL}{request.path}",
+        current_url=f"{SITE_URL}{request.path}" if status < 400 else None,
         embed_url=link_preview.embed_url(link_preview.page_for(request.path)) if status < 400 else None,
         alert=notice or _alert(request.query.get("msg"), user),
         **context,
@@ -501,7 +503,9 @@ def error_page(request: web.Request, status: int, title: str, message: str) -> w
             headers={"Cache-Control": "no-store", "X-Robots-Tag": NO_ROBOTS},
         )
     try:
-        return render(request, "error.html", status=status, code=status, title=title, message=message)
+        # A form's address opened again wouldn't send the form, so only a page that was asked for offers another try.
+        again = status in (429, 500, 503) and request.method in ("GET", "HEAD")
+        return render(request, "error.html", status=status, code=status, title=title, message=message, again=again)
     except Exception:
         log.exception("Couldn't make the page for a %d", status)
         return web.Response(status=status, text=message)

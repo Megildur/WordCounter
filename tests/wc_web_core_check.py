@@ -11,6 +11,7 @@ import contextlib
 import ipaddress
 import logging
 import os
+import re
 import sys
 from unittest import mock
 
@@ -200,6 +201,65 @@ async def compressed_answers() -> None:
                 response.status in (206, 412) and "Content-Encoding" not in response.headers,
                 f"a request with {line[0]} isn't answered compressed ({response.status}, {response.headers.get('Content-Encoding')})",
             )
+
+
+async def error_pages() -> None:
+    """What an error page says about itself and where it leads."""
+    bot = web_site.make_bot()
+    headers, token = web_site.sign_in(bot)
+    core.load_templates()
+
+    async def fails(request: web.Request) -> web.Response:
+        if "later" in request.path:
+            raise core.TryAgain(text="Not just yet.")
+        raise web.HTTPTooManyRequests() if "fast" in request.path else ValueError("broken")
+
+    app = wc_web.create_app(bot)
+    for path in ("/broken", "/later", "/fast"):
+        app.router.add_route("*", path, fails)
+    async with TestClient(TestServer(app)) as client:
+        home = await (await client.get("/")).text()
+        for path, who, status in (
+            ("/nowhere", {}, 404),
+            ("/nowhere", headers, 404),
+            ("/dashboard/9/settings", headers, 404),
+            ("/broken", headers, 500),
+            ("/later?a=1", headers, 503),
+            ("/fast", {}, 429),
+        ):
+            with Records():
+                response = await client.get(path, headers=who)
+            text = await response.text()
+            name = f"{path} {'signed in' if who else 'signed out'}"
+            description = re.search(r'<meta name="description" content="([^"]*)"', text)[1]
+            check(
+                response.status == status
+                and 'rel="canonical"' not in text
+                and "og:url" not in text
+                and description not in home
+                and re.search(r'property="og:title" content="([^"]*)"', text)[1] not in home,
+                f"{name}: names no address of its own and doesn't describe the home page ({response.status}, {description})",
+            )
+            check(
+                ('<a href="/dashboard" class="btn' in text) == bool(who)
+                and ('<a href="" class="btn' in text) == (status != 404),
+                f"{name}: leads to the dashboard when signed in, and offers another try when one may help",
+            )
+        missing = await (await client.get("/dashboard/9/settings", headers=headers)).text()
+        check("or you don&#39;t have access to it" in missing, "a 404 says that the page may be closed to you")
+        with Records():
+            sent = await client.post("/later", data={"csrf": token}, headers=headers)
+        check(
+            sent.status == 503 and '<a href="" class="btn' not in await sent.text(),
+            f"a form that failed has no such link, as opening its address again wouldn't send it ({sent.status})",
+        )
+        bot.blacklisted.add(web_site.MANAGER)
+        banned = await client.get("/dashboard", headers=headers)
+        text = await banned.text()
+        check(
+            banned.status == 403 and '<a href="/dashboard" class="btn' not in text and "Manager Name" not in text,
+            f"a banned person isn't sent back to the dashboard ({banned.status})",
+        )
 
 
 async def what_may_run() -> None:
@@ -480,6 +540,7 @@ async def main() -> None:
     await other_sites()
     await compressed_answers()
     await what_may_run()
+    await error_pages()
     await static_misses()
     await answers_for_the_script()
     await nobody_banned_is_named()

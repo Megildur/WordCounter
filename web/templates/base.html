@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}WordCounter, see who talks the most in your Discord server{% endblock %}</title>
   <meta name="description" content="{% block meta_description %}See who talks the most in your server. WordCounter counts words, messages, attachments, emojis and your own keywords for every member and channel, keeps a monthly history, can count messages sent before it joined, and can run a swear jar. Free.{% endblock %}">
-  <link rel="canonical" href="{{ current_url }}">
+  {% if current_url %}<link rel="canonical" href="{{ current_url }}">{% endif %}
 
   <meta name="theme-color" content="#F08A3A">
   <meta property="og:site_name" content="WordCounter">
   <meta property="og:type" content="website">
-  <meta property="og:url" content="{{ current_url }}">
+  {% if current_url %}<meta property="og:url" content="{{ current_url }}">{% endif %}
+
   <meta property="og:title" content="{% block og_title %}WordCounter, see who talks the most in your Discord server{% endblock %}">
   <meta property="og:description" content="{{ self.meta_description() }}">
   <meta property="og:image" content="{% block og_image %}{{ site_url }}/static/img/social/home.png?v={{ social_version }}{% endblock %}">

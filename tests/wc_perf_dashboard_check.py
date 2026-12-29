@@ -268,12 +268,23 @@ async def main() -> int:
             saved = db.save_banner_settings.await_args.args[1] if db.save_banner_settings.await_args else None
             check(
                 r9.status == 302
-                and r9.headers["Location"].endswith("msg=banner_saved")
+                and r9.headers["Location"].endswith("msg=banner_kept")
                 and saved is not None
                 and (saved.enabled, saved.show_text, saved.show_voice, saved.timeframe, saved.accent, saved.title)
                 == (True, False, True, "30d", "pink", "Hi"),
                 f"saving the banner form keeps what was ticked and picked (status={r9.status})",
             )
+            guild.features = ["BANNER"]
+            guild.me = types.SimpleNamespace(guild_permissions=types.SimpleNamespace(manage_guild=True))
+            codes = []
+            for sent in (form, {name: value for name, value in form.items() if name != "enabled"}):
+                saved_to = await client.post("/dashboard/77/banner", data=sent, cookies=cookies, allow_redirects=False)
+                codes.append(saved_to.headers["Location"].rpartition("=")[2])
+            check(
+                codes == ["banner_saved", "banner_kept"],
+                f"only a banner that is on and that Discord takes is said to change in a minute or two ({codes})",
+            )
+            guild.features = []
             pictures = types.SimpleNamespace(
                 picture=mock.AsyncMock(return_value=b"\x89PNGfake"), refresh_soon=lambda gid: None
             )
