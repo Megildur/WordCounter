@@ -389,6 +389,7 @@ async def website_before_discord():
 async def setup_order():
     order = []
     installs = []
+    said_all_loaded = []
     bot = main.MyBot()
     loaded = bot._BotBase__extensions
     # As login() leaves it before Discord has answered.
@@ -396,6 +397,7 @@ async def setup_order():
 
     async def load_extension(name):
         order.append(name)
+        said_all_loaded.append(bot.all_loaded)
         # A real extension that waits for something as it loads is when the database's connect goes on.
         await asyncio.sleep(0)
         order.append(f"{name} loaded")
@@ -430,6 +432,10 @@ async def setup_order():
         and all(first.count(name) == 1 for name in main.CORE_EXTENSIONS if name != "web")
         and any(name.startswith("cogs.") for name in first),
         "every core extension and cog loads once, without the website, which login() has loaded",
+    )
+    check(
+        said_all_loaded and not any(said_all_loaded) and bot.all_loaded,
+        f"the website is told that every command is there only after the last extension ({said_all_loaded.count(True)} of {len(said_all_loaded)} too early)",
     )
     check(
         order == ["database-start", "database"] and installs == ["hidden channels", "blacklist", "startup", "expired"],

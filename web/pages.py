@@ -209,16 +209,18 @@ async def home(request: web.Request) -> web.Response:
         "index.html",
         "home",
         stats=stats,
-        command_count=len(commands["slash"]),
+        # No count while the commands are still loading, as for a list of none.
+        command_count=len(commands["slash"]) if getattr(bot, "all_loaded", True) else 0,
         developer=await developer_profile(bot),
     )
 
 
 @routes.get("/commands")
 async def commands_page(request: web.Request) -> web.Response:
-    reference = command_reference(request.app["bot"])
-    # The website is up before the bot's commands are loaded, and a list of none would be taken for the real one.
-    if not reference["slash"]:
+    bot = request.app["bot"]
+    reference = command_reference(bot)
+    # The website is up before the bot's commands are loaded, and none or half of them would be taken for the real list.
+    if not reference["slash"] or not getattr(bot, "all_loaded", True):
         raise TryAgain(text=STARTING)
     return render(request, "commands.html", "commands", **command_filters(request, reference))
 

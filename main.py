@@ -126,6 +126,8 @@ class MyBot(commands.Bot):
         self.stopping: asyncio.Event | None = None
         # Whether setup_hook has installed the interaction gates; it runs again when a failed login is retried.
         self._installed = False
+        # Whether every extension has loaded, so the website, which is up before them, doesn't show half of the commands as all of them.
+        self.all_loaded = False
 
     def dispatch(self, event_name: str, /, *args: Any, **kwargs: Any) -> None:
         """Drops an event that involves a banned user or server before any cog sees it. Cogs with `acts_on_blacklisted` still get a banned user's events, and every cog hears of WordCounter leaving a banned server, see `blacklist.screen`."""
@@ -269,6 +271,7 @@ class MyBot(commands.Bot):
         for filename in sorted(await asyncio.to_thread(os.listdir, COGS_DIR)):
             if filename.endswith(".py"):
                 await self._load(f"cogs.{filename[:-3]}")
+        self.all_loaded = True
 
     async def __aexit__(self, *exc: object) -> None:
         # discord.py's own waits only for its part of a close that has already begun, which ends before the database has closed.

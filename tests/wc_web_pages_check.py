@@ -132,6 +132,13 @@ async def command_list() -> None:
         )
 
         bot.tree = web_site.commands("stats", "count", menus=("User Stats", "Keyword Counts"))
+        bot.all_loaded = False
+        response, home = await client.get("/commands"), await (await client.get("/")).text()
+        check(
+            response.status == 503 and ">All commands</a>" in home,
+            f"a list that is still growing isn't shown or counted as the whole one ({response.status})",
+        )
+        bot.all_loaded = True
         text = await (await client.get("/commands")).text()
         names = re.findall(r'<h2 class="cmd__name">([^<]+)</h2>', text)
         check(
