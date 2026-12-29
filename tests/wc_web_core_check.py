@@ -337,6 +337,80 @@ async def nobody_banned_is_named() -> None:
                 )
 
 
+async def starting_and_stopping() -> None:
+    """A start that fails, is cut off or runs twice leaves no half-made website behind."""
+    made = []
+
+    class Runner(web.AppRunner):
+        def __init__(self, *args, **options):
+            super().__init__(*args, **options)
+            self.cleaned = False
+            made.append(self)
+
+        async def cleanup(self):
+            self.cleaned = True
+            await super().cleanup()
+
+    class Refuses:
+        error: BaseException = OSError("the port is taken")
+
+        def __init__(self, *_):
+            pass
+
+        async def start(self):
+            raise self.error
+
+    bot = web_site.make_bot()
+    with mock.patch.object(web, "AppRunner", Runner), mock.patch.object(wc_web, "WEB_PORT", 0), Records():
+        for error, passed_on in (
+            (OSError("the port is taken"), False),
+            (OverflowError("port must be 0-65535"), True),
+            (asyncio.CancelledError(), True),
+        ):
+            Refuses.error = error
+            raised = None
+            with mock.patch.object(web, "TCPSite", Refuses):
+                try:
+                    await wc_web.setup(bot)
+                except BaseException as problem:
+                    raised = problem
+            check(
+                made[-1].cleaned and (raised is error) == passed_on and getattr(bot, "web_runner", None) is None,
+                f"a start that ends in {type(error).__name__} is cleaned up{' and passes it on' if passed_on else ', and the bot goes on without a website'} ({raised!r})",
+            )
+        with mock.patch.object(wc_web, "WEB_HOST", "127.0.0.1"):
+            await wc_web.setup(bot)
+            first = bot.web_runner
+            await wc_web.setup(bot)
+            check(
+                first.cleaned and bot.web_runner is not first and not bot.web_runner.cleaned,
+                "a second start ends the website of the first",
+            )
+            await wc_web.teardown(bot)
+            check(made[-1].cleaned and bot.web_runner is None, "and stopping ends the second")
+
+
+def no_address_in_the_log() -> None:
+    """aiohttp's own server log never says who visited, whatever its lines look like."""
+    quiet = wc_web.ProbeFilter()
+    for text, args, wanted in (
+        ("Error handling request from %s", ("203.0.113.5",), "Error handling request from [address]"),
+        ("Error handling request from %s: %s", ("203.0.113.5", "bad"), "Error handling request from [address]: bad"),
+        ("Unhandled error from %s:%d", ("2001:db8::7", 443), "Unhandled error from [address]:443"),
+        ("Lost 203.0.113.5 early", (), "Lost [address] early"),
+        ("Peer [2001:db8::7]:5123 and ::ffff:203.0.113.5", (), "Peer [[address]]:5123 and [address]"),
+        ("Took %.2f s at 12:30:45 on %s", (1.5, "aiohttp 3.14.5"), "Took 1.50 s at 12:30:45 on aiohttp 3.14.5"),
+        ("Unhandled exception", (), "Unhandled exception"),
+    ):
+        record = logging.LogRecord("aiohttp.server", logging.ERROR, "", 0, text, args, None)
+        kept = quiet.filter(record)
+        check(kept and record.getMessage() == wanted, f"{text!r} is logged as {record.getMessage()!r}")
+    scan = logging.LogRecord(
+        "aiohttp.server", logging.ERROR, "", 0, "Error", (), (ValueError, ValueError("Pause on PRI/Upgrade"), None)
+    )
+    check(not quiet.filter(scan), "a scanner's PRI/Upgrade request isn't logged")
+
+
 async def headers_on_anything() -> None:
     """An answer nothing in the website made still carries the security headers."""
     app = wc_web.create_app(web_site.make_bot())
@@ -368,6 +442,8 @@ async def main() -> None:
     await static_misses()
     await answers_for_the_script()
     await nobody_banned_is_named()
+    await starting_and_stopping()
+    no_address_in_the_log()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 import asyncio
+import ipaddress
 import logging
+import re
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from cogs.utils.config import SITE_URL, WEB_HOST, WEB_PORT
@@ -27,15 +29,32 @@ class ErrorAccessLogger(AbstractAccessLogger):
             )
 
 
+# Anything in a log line that could be an IPv4 or IPv6 address, for ipaddress to decide.
+MAYBE_ADDRESS = re.compile(r"[0-9A-Fa-f:.]*[0-9A-Fa-f:]")
+
+
+def _without_address(text: str) -> str:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return text
+    return "[address]"
+
+
 class ProbeFilter(logging.Filter):
-    """Cleans up aiohttp's own server log. It drops the "Pause on PRI/Upgrade" error, so scanner requests that trigger it aren't logged as errors, and it takes the visitor's address out of lines like "Error handling request from <address>", because the Privacy Policy says the log doesn't record who visited."""
+    """Cleans up aiohttp's own server log. It drops the "Pause on PRI/Upgrade" error, so scanner requests that trigger it aren't logged as errors, and it takes every address out of its lines, whatever they say (such as "Error handling request from <address>"), because the Privacy Policy says the log doesn't record who visited."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         error = record.exc_info[1] if record.exc_info else None
         if "Pause on PRI/Upgrade" in str(error):
             return False
-        if isinstance(record.msg, str) and record.msg.endswith(" from %s") and len(record.args or ()) == 1:
-            record.msg, record.args = record.msg[: -len(" from %s")], ()
+        # The values first, while each stands alone: an IPv6 address with a port written after it can't be told apart.
+        if isinstance(record.args, tuple):
+            record.args = tuple(_without_address(arg) if isinstance(arg, str) else arg for arg in record.args)
+        said = record.getMessage()
+        clean = MAYBE_ADDRESS.sub(lambda found: _without_address(found[0]), said)
+        if clean != said:
+            record.msg, record.args = clean, ()
         return True
 
 
@@ -62,15 +81,20 @@ async def setup(bot) -> None:
     # Matched by class name, because reloading this extension makes a new ProbeFilter class and isinstance would no longer see the filter the first load added.
     if not any(type(existing).__name__ == "ProbeFilter" for existing in server_log.filters):
         server_log.addFilter(ProbeFilter())
+    # A website already running holds the port, and nothing would stop it once another took its place on the bot.
+    await teardown(bot)
     runner = web.AppRunner(create_app(bot), access_log_class=ErrorAccessLogger, shutdown_timeout=WEB_SHUTDOWN_SECONDS)
-    await runner.setup()
     try:
+        await runner.setup()
         await web.TCPSite(runner, WEB_HOST, WEB_PORT).start()
     except OSError as error:
         # If the port is taken the bot keeps running without its website.
         log.error("Website couldn't start on %s:%s: %s", WEB_HOST, WEB_PORT, error)
         await runner.cleanup()
         return
+    except BaseException:
+        await runner.cleanup()
+        raise
     bot.web_runner = runner
     log.info("Website running on %s:%s for %s", WEB_HOST, WEB_PORT, SITE_URL)
     log.info("%s", origin_status())
