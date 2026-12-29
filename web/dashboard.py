@@ -27,6 +27,8 @@ from web.core import (
     Banned,
     RateLimit,
     Refused,
+    TryAgain,
+    _under,
     client_id,
     current_user,
     done,
@@ -142,16 +144,29 @@ def manages(member: discord.Member) -> bool:
     return not member.is_timed_out() and member.guild_permissions.manage_guild
 
 
+def _wrong_method(request: web.Request) -> bool:
+    """Whether the address exists but doesn't take this method, so aiohttp's own 405 is what would answer."""
+    return isinstance(request.match_info.http_exception, web.HTTPMethodNotAllowed)
+
+
+def _server_named(request: web.Request) -> int | None:
+    """The server ID in a dashboard address, or None for one too big to be an ID. A request with the wrong method has no match to read it from, so there it comes from the address itself."""
+    named = request.match_info.get("guild_id")
+    if named is None and _wrong_method(request):
+        parts = request.path.split("/")
+        named = parts[2] if len(parts) > 2 and parts[1] == "dashboard" else None
+    return whole_number(named)
+
+
 async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Member, bool]:
     """Checks the signed-in person may see this server's dashboard, and returns (guild, their member, whether they may use the manager pages).
 
-    The bot not being in the server, or the person not being in it, gives the same 404 as any missing page. A banned server gives a 403. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and keeps the answer on the request, so a handler that calls it again gets the same answer without another look-up, and the manager-only pages then check the flag themselves too.
+    The bot not being in the server, or the person not being in it, gives the same 404 as any missing page. A banned server gives a 403, and one Discord has an outage in a 503. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and keeps the answer on the request, so a handler that calls it again gets the same answer without another look-up, and the manager-only pages then check the flag themselves too.
     """
     if "access" in request:
         return request["access"]
     user = require_user(request)
-    # The route only matches 1 to 19 ASCII digits, and this keeps a number that big from being turned into an ID that doesn't exist.
-    guild_id = whole_number(request.match_info["guild_id"])
+    guild_id = _server_named(request)
     guild = request.app["bot"].get_guild(guild_id) if guild_id else None
     if guild is None:
         raise web.HTTPNotFound()
@@ -161,6 +176,11 @@ async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Me
         raise web.HTTPNotFound()
     if guild.id in request.app["bot"].blacklisted:
         raise Banned(text="This server has been banned from using WordCounter, so its dashboard is closed.")
+    if getattr(guild, "unavailable", False):
+        # Its channels, roles and members are old or missing until Discord is back, so every setting would look as if what it names were deleted.
+        raise TryAgain(
+            text="This server isn't available on Discord right now, so its dashboard can't be used. Try again in a moment."
+        )
     manager = manages(member)
     # Only for the words on the "managers only" page: someone with a role that gives Manage Server who is timed out is told why they are shut out.
     request["timed_out"] = (
@@ -210,11 +230,13 @@ def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
 async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
     """Runs before every handler under /dashboard, so none of them can forget the checks: the person is signed in and not banned, a mutating request sent from another site is refused, the person is in the server and (for every page but their own stats) may manage it, and a mutating request carries their CSRF token. One with a bad token is sent back to a safe GET page with the "form expired" message and changes nothing.
 
-    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. The one page with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist.
+    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. The one page with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist. A method the address doesn't take passes the same checks on the person before it gets its 405.
     """
     resource = request.match_info.route.resource
     pattern = resource.canonical if resource is not None else ""
-    if pattern != "/dashboard" and not pattern.startswith("/dashboard/"):
+    # aiohttp answers a method the address doesn't take with a route of its own, which has no pattern. It goes through the checks too, or its 405 and Allow header would tell anyone which addresses exist.
+    wrong_method = _wrong_method(request) and _under(request.path, "/dashboard")
+    if not wrong_method and pattern != "/dashboard" and not pattern.startswith("/dashboard/"):
         return await handler(request)
     if pattern == OWNER_PAGE:
         # Checked before anything that answers differently from an address that doesn't exist (the login redirect, the ban page, the request limit, a 405), so none of them tells anyone the page is there.
@@ -223,19 +245,20 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
         require_user(request)
         return await handler(request)
     user = require_user(request)
-    if pattern != "/dashboard" and "guild_id" not in request.match_info:
+    on_a_server = _server_named(request) is not None
+    if not on_a_server and pattern != "/dashboard" and not (wrong_method and request.path == "/dashboard"):
         # A page under /dashboard with no server in its address is one the guard doesn't know how to protect, so it is closed to everyone until the guard is taught about it.
         raise web.HTTPNotFound()
     mutating = request.method not in ("GET", "HEAD", "OPTIONS")
     if mutating and sent_from_other_site(request):
         raise Refused(text="That form was sent from another site, so it was refused.")
     guild_id = None
-    if "guild_id" in request.match_info:
+    if on_a_server:
         guild, _, manager = await member_access(request)
         if not manager and pattern not in MEMBER_PAGES:
             return manager_only(request)
         guild_id = guild.id
-    if mutating:
+    if mutating and not wrong_method:
         if not auth.check_csrf(user, sent_token(request, await post_form(request))):
             raise web.HTTPFound(_csrf_fallback_path(request, guild_id))
         limit_write(int(user["id"]), guild_id)

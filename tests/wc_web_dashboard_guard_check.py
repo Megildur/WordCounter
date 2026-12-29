@@ -7,7 +7,9 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
+import html
 import os
+import re
 import sys
 import types
 from unittest import mock
@@ -65,9 +67,84 @@ class FakeGuild:
         raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
 
 
+def server_pages(app: web.Application):
+    """Every address under /dashboard/<server>, as one in server 1, with the methods it takes."""
+    taken: dict[str, set[str]] = {}
+    for resource in app.router.resources():
+        if resource.canonical.startswith("/dashboard/{guild_id}"):
+            # A part that takes only certain words gets the first of them.
+            path = re.sub(
+                r"\(\?P<\w+>([^)]*)\)",
+                lambda part: "1" if "[0-9]" in part[1] else part[1].split("|")[0],
+                resource.get_info()["pattern"].pattern,
+            )
+            taken.setdefault(path.replace("\\", ""), set()).update(route.method for route in resource)
+    return taken
+
+
+async def wrong_methods(client: TestClient, app: web.Application, login_as) -> None:
+    """An address asked for with a method it doesn't take goes through the guard like any other, so it never tells someone outside the server that the page exists."""
+    manager, plain, stranger = (login_as(uid)[1] for uid in (42, 43, 99))
+    pages = server_pages(app)
+    check(len(pages) > 10, f"the dashboard's own addresses are tried ({len(pages)})")
+    wrong = []
+    for path, taken in pages.items():
+        for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"):
+            if method in taken:
+                continue
+            for who, headers, expected in (
+                ("signed out", {}, 302),
+                ("a stranger", stranger, 404),
+                ("a member without Manage Server", plain, 403),
+                ("a manager", manager, 405),
+            ):
+                dashboard.REQUESTS.hits.clear()
+                answer = await client.request(method, path, headers=headers, allow_redirects=False)
+                if answer.status != expected or (expected != 405 and "Allow" in answer.headers):
+                    wrong.append(f"{who}: {method} {path} gave {answer.status} {answer.headers.get('Allow', '')}")
+    check(not wrong, f"a wrong method never passes the guard ({len(wrong)} did, such as {wrong[:3]})")
+    nowhere = [
+        (await client.put(f"/dashboard/{number}/members", headers=manager)).status for number in (0, 555, "9" * 19)
+    ]
+    check(nowhere == [404] * 3, f"nor does it for an ID that is no server here ({nowhere})")
+    lists = [(await client.put("/dashboard", headers=who, allow_redirects=False)).status for who in ({}, manager)]
+    check(lists == [302, 405], f"the server list asks for a login first ({lists})")
+    owner_page = set()
+    for method in ("GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"):
+        for headers in ({}, manager):
+            answer = await client.request(method, dashboard.OWNER_PAGE, headers=headers, allow_redirects=False)
+            owner_page.add((answer.status, "Allow" in answer.headers))
+    check(owner_page == {(404, False)}, f"the owner's page is a 404 for every method ({owner_page})")
+    dashboard.REQUESTS.hits.clear()
+    tries = [(await client.put("/dashboard/1/members", headers=manager)).status for _ in range(91)]
+    check(tries[-1] == 429, f"wrong methods count toward the request limit ({tries[-1]})")
+    dashboard.REQUESTS.hits.clear()
+
+
+async def unavailable_server(client: TestClient, guild: FakeGuild, login_as) -> None:
+    """A server Discord has an outage in has no channels or roles to go by, so its pages say so instead of showing every setting as deleted."""
+    user, manager = login_as(42)
+    _, stranger = login_as(99)
+    guild.unavailable = True
+    try:
+        for method, path in (("GET", "/dashboard/1"), ("HEAD", "/dashboard/1"), ("POST", "/dashboard/1/save-only")):
+            form = {"csrf": auth.csrf_token(user)} if method == "POST" else None
+            told = await client.request(method, path, data=form, headers=manager, allow_redirects=False)
+            check(
+                told.status == 503 and told.headers.get("Retry-After"),
+                f"{method} {path} in an unavailable server is a 503 ({told.status})",
+            )
+        words = html.unescape(await (await client.get("/dashboard/1", headers=manager)).text())
+        check("isn't available on Discord" in words, "and it says that Discord is why")
+        told = await client.get("/dashboard/1", headers=stranger, allow_redirects=False)
+        check(told.status == 404, f"someone outside the server still gets a 404 ({told.status})")
+    finally:
+        guild.unavailable = False
+
+
 async def main() -> None:
     mgr = make_member(42, manage_guild=True)
-    allowed_guild = FakeGuild(1, "AllowedServer", {42: mgr}, chunked=True)
+    allowed_guild = FakeGuild(1, "AllowedServer", {42: mgr, 43: make_member(43, manage_guild=False)}, chunked=True)
     banned_guild = FakeGuild(2, "BannedServer", {42: mgr}, chunked=True)
     unchunked_guild = FakeGuild(3, "UnchunkedServer", {}, chunked=False, fetch_result=mgr)
     guilds_map = {g.id: g for g in (allowed_guild, banned_guild, unchunked_guild)}
@@ -133,6 +210,9 @@ async def main() -> None:
             r_dash.status == 200 and "UnchunkedServer" in dash_body and "/dashboard/3" in dash_body,
             "unchunked guild resolved via bounded find_member appears on /dashboard",
         )
+
+        await wrong_methods(client, app, login_as)
+        await unavailable_server(client, allowed_guild, login_as)
 
         # 4. Write rate limit enforced on POSTs
         core.USER_WRITE_LIMIT.hits.clear()
