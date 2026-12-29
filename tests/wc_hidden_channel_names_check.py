@@ -198,6 +198,7 @@ async def panels():
             await start(opened)
             menu = opened.sent
             text = shown(menu)
+            check(menu.viewer is member, f"{what} knows who opened it before anything is pressed")
             check(MADE_UP not in text and ("Staff" in text) <= named, f"{what} opens for {who} ({named})")
             pressed = Press(guild, member)
             await menu.refresh_and_edit(pressed, active_tab="channels")
