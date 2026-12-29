@@ -126,7 +126,8 @@ async def stats_panel():
 
 
 async def dashboard_lookup():
-    for error in NETWORK:
+    # A RuntimeError is discord.py's HTTP session while it is closed: before the login, between two tries of it, and as the bot stops.
+    for error in (*NETWORK, RuntimeError("Session is closed")):
 
         async def fetch_member(user_id, error=error):
             raise error

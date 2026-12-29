@@ -131,8 +131,8 @@ async def find_member(guild: discord.Guild, user_id: int) -> discord.Member | No
         except discord.HTTPException as error:
             log.warning("Discord didn't answer a server member lookup (status %s)", error.status)
             raise web.HTTPServiceUnavailable() from error
-        except NETWORK_ERRORS as error:
-            # discord.py raises a dropped connection or a timeout as it is; the visitor gets the same "try again" page.
+        except (*NETWORK_ERRORS, RuntimeError) as error:
+            # discord.py raises a dropped connection or a timeout as it is, and a RuntimeError while its session is closed (before the login and as the bot stops); the visitor gets the same "try again" page.
             log.warning("Discord couldn't be reached for a server member lookup (%s)", type(error).__name__)
             raise web.HTTPServiceUnavailable() from error
     return member
