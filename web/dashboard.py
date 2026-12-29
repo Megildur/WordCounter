@@ -85,8 +85,13 @@ def paginate(items: list[Any], requested: Any) -> tuple[list[Any], int, int]:
     return items[start : start + PAGE_SIZE], page, pages
 
 
+def signed_out(request: web.Request) -> bool:
+    """Whether nobody is signed in. The request on which a ban ends someone's logins isn't a signed-out one yet: `require_user` tells them about the ban."""
+    return current_user(request) is None and not request.get("banned")
+
+
 def require_user(request: web.Request) -> auth.User:
-    """Returns the signed-in user. Someone who isn't signed in is redirected to /login and back to this page afterwards. A banned user, whose logins the middleware has just ended, gets a 403 that says so; their next visit is a signed-out one. One banned while the page is being made gets it too. Every dashboard handler goes through this, directly or through `member_access`."""
+    """Returns the signed-in user. Someone who isn't signed in is redirected to /login and back to this page afterwards (/dashboard itself shows them a login button instead, so it asks `signed_out` first). A banned user, whose logins the middleware has just ended, gets a 403 that says so; their next visit is a signed-out one. One banned while the page is being made gets it too. Every dashboard handler goes through this, directly or through `member_access`."""
     user = current_user(request)
     if request.get("banned") or (user is not None and int(user["id"]) in request.app["bot"].blacklisted):
         raise Banned(text="You've been banned from using WordCounter, so the dashboard is closed to you.")
@@ -210,7 +215,7 @@ def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
 async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
     """Runs before every handler under /dashboard, so none of them can forget the checks: the person is signed in and not banned, a mutating request sent from another site is refused, the person is in the server and (for every page but their own stats) may manage it, and a mutating request carries their CSRF token. One with a bad token is sent back to a safe GET page with the "form expired" message and changes nothing.
 
-    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. The one page with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist. A method the address doesn't take passes the same checks on the person before it gets its 405.
+    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. /dashboard itself is let through signed out, for its login button. The one page under it with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist. A method the address doesn't take passes the same checks on the person before it gets its 405.
     """
     resource = request.match_info.route.resource
     pattern = resource.canonical if resource is not None else ""
@@ -223,6 +228,9 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
         if request.method not in ("GET", "HEAD") or not await is_bot_owner(request):
             raise web.HTTPNotFound()
         require_user(request)
+        return await handler(request)
+    if pattern == "/dashboard" and signed_out(request):
+        # The one page here that says something to anyone: what the dashboard is for, with a login button.
         return await handler(request)
     user = require_user(request)
     on_a_server = _server_named(request) is not None
@@ -497,12 +505,15 @@ async def read_form(request: web.Request) -> tuple[Any, bool]:
 
 @routes.get("/dashboard")
 async def dashboard(request: web.Request) -> web.Response:
-    """The person's servers: the ones they share with the bot, and the ones they manage that the bot isn't in yet, with a link to add it.
+    """The person's servers: the ones they share with the bot, and the ones they manage that the bot isn't in yet, with a link to add it. Signed out, a page that says what the dashboard is for, with a login button.
 
     The second list comes from the server list Discord sent at login (kept in memory for an hour, `loaded` is False when there isn't one). It only decides what the page offers. Opening a server and every setting is still checked against the bot's own view of the member in `member_access`.
 
     Discord is asked about the servers whose member list doesn't have the person when that login list names them, then about the others whose member list isn't complete, LIST_LOOKUPS at most within LIST_LOOKUP_SECONDS. One the login named that Discord isn't asked or doesn't answer about is listed on the login's word.
     """
+    if signed_out(request):
+        # A page and not a redirect, because Discord and other apps ask for a shared link without a login, and following one into Discord's login would leave them nothing to preview.
+        return render(request, "dashboard_login.html", "dashboard")
     user = require_user(request)
     user_id = int(user["id"])
     bot = request.app["bot"]

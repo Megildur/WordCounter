@@ -265,6 +265,8 @@ async def link_preview_json(request: web.Request) -> web.Response:
 async def robots(request: web.Request) -> web.Response:
     body = (
         "User-agent: *\n"
+        # The one private page that says something to anyone, so an app that follows robots.txt can preview a shared link to it. It asks search engines itself not to list it. The $ ends the address: nothing under it is allowed.
+        "Allow: /dashboard$\n"
         "Disallow: /dashboard\n"
         "Disallow: /login\n"
         "Disallow: /callback\n"

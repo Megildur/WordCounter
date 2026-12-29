@@ -179,10 +179,10 @@ async def main() -> None:
         asked = down.db.web_session_user.await_count
         resp = await client3.get("/dashboard", allow_redirects=False)
         check(
-            resp.status == 302
-            and resp.headers.get("Location", "").startswith("/login")
+            resp.status == 200
+            and 'href="/login?next=/dashboard"' in await resp.text()
             and down.db.web_session_user.await_count == asked,
-            f"/dashboard without a cookie still goes to /login and the database isn't asked ({resp.status})",
+            f"/dashboard without a cookie still shows its login button and the database isn't asked ({resp.status})",
         )
 
     # 5. asyncio.CancelledError propagates instead of being swallowed into a 500

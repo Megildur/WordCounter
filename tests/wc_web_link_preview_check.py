@@ -394,6 +394,62 @@ async def main() -> None:
                 f"{path}: CSP keeps script-src 'none'",
             )
 
+        # 6b. The dashboard, asked for without a login the way every link preview crawler asks: a page with its preview and a login button, never a redirect to Discord's login.
+        for path in ("/dashboard", "/dashboard?server=123456789012345678"):
+            db.touched.clear()
+            resp = await client.get(
+                path,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"},
+                allow_redirects=False,
+            )
+            html = await resp.text()
+            head = Head()
+            head.feed(html)
+            check(
+                resp.status == 200 and resp.content_type == "text/html",
+                f"{path} signed out answers 200 text/html ({resp.status} {resp.headers.get('Location')})",
+            )
+            embeds = [link.get("href") for link in head.links if link.get("rel") == "discord:component-embed"]
+            check(
+                embeds == [f"{SITE_URL}/embed/dashboard.json"], f"{path} signed out links its preview once ({embeds})"
+            )
+            banner = PAYLOADS["dashboard"]["component"]["components"][0]["items"][0]
+            check(
+                head.meta.get("og:image") == head.meta.get("twitter:image") == banner["media"]["url"]
+                and head.meta.get("og:image:alt") == banner["description"],
+                f"{path} signed out has the preview's banner as its og:image",
+            )
+            check(
+                head.meta.get("og:url") == f"{SITE_URL}/dashboard"
+                and head.meta.get("robots") == "noindex, nofollow"
+                and head.scripts == 0,
+                f"{path} signed out names its one address, stays out of search engines and has no script",
+            )
+            check(
+                resp.headers.get("Cache-Control") == "no-store"
+                and resp.headers.get("X-Robots-Tag") == "noindex, nofollow"
+                and "script-src 'none'" in resp.headers.get("Content-Security-Policy", "")
+                and "Set-Cookie" not in resp.headers
+                and not db.touched,
+                f"{path} signed out is never stored, starts no login and reads no database ({db.touched})",
+            )
+            check(
+                'href="/login?next=/dashboard"' in html and 'action="/logout"' not in html and "123456789" not in html,
+                f"{path} signed out has a login button and repeats nothing from its address",
+            )
+        # A page about one server still asks for a login first, so it can't tell anyone the server exists.
+        for path in ("/dashboard/123456789012345678", "/dashboard/123456789012345678/settings"):
+            resp = await client.get(path, allow_redirects=False)
+            check(
+                resp.status == 302 and resp.headers["Location"] == f"/login?next={path}",
+                f"{path} signed out still goes to the login ({resp.status})",
+            )
+        robots = (await (await client.get("/robots.txt")).text()).splitlines()
+        check(
+            {"Allow: /dashboard$", "Disallow: /dashboard"} <= set(robots),
+            "robots.txt lets a preview crawler read that page and nothing under it",
+        )
+
         # 7. Private and error pages: a signed-in dashboard (with a database that answers, since a session can't be checked without one) links only the generic preview, and an error page links none.
         working = types.SimpleNamespace(
             web_session_user=mock.AsyncMock(return_value=42),
@@ -430,4 +486,5 @@ async def main() -> None:
     sys.exit(1 if FAILS else 0)
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
