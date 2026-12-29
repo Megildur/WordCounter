@@ -76,10 +76,11 @@ async def main() -> None:
         body = await resp.text()
         check(resp.status == 500, f"unhandled exception returns 500 ({resp.status})")
         check(
-            "Something went wrong" in body
-            and "WordCounter couldn&#39;t load this page right now" not in body
-            or "Something went wrong" in body,
-            "500 returns themed HTML error page",
+            body.lower().startswith("<!doctype html>")
+            and "Something went wrong" in body
+            and "WordCounter couldn&#39;t load this page right now" in body
+            and "transient db error" not in body,
+            "500 returns the themed HTML error page, without the error's own words",
         )
         for header, expected in core.SECURITY_HEADERS.items():
             check(resp.headers.get(header) == expected, f"500 carries {header}")

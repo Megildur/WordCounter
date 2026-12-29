@@ -343,6 +343,27 @@ async def static_misses() -> None:
                 and (status != 405 or "GET" in response.headers.get("Allow", "")),
                 f"{method} {path} is a plain, unstored {status} that names nobody ({response.status}, {response.content_type}, {response.headers.get('Cache-Control')}, {len(body)} characters)",
             )
+        # Sent as written, because an HTTP client would tidy these up first. The last one is a file that exists, so the request itself is right.
+        for path, status in (
+            ("/static/../core.py", 404),
+            ("/static/css/../../core.py", 404),
+            ("/static/%2e%2e/core.py", 404),
+            ("/static/..%2fcore.py", 404),
+            ("/static/css/%2e%2e%2f%2e%2e%2fcore.py", 404),
+            ("/static/..\\core.py", 404),
+            ("/static/..%5ccore.py", 404),
+            ("/static/css/style.css%00.png", 404),
+            ("/static/%2ehidden", 404),
+            ("/static//C:/Windows/win.ini", 404),
+            ("/static/css/style.css", 200),
+        ):
+            answer = await web_site.raw_request(
+                client.port, f"GET {path} HTTP/1.1", "Host: localhost", "Connection: close"
+            )
+            check(
+                answer.startswith(f"HTTP/1.1 {status} ".encode()) and b"site_middleware" not in answer,
+                f"GET {path} gives {status} and nothing from outside the folder ({answer[:20]})",
+            )
         with counted_by_address(PAGE_LIMIT=3):
             visitor = {"X-Real-IP": "198.51.100.7"}
             files = [(await client.get("/static/css/style.css", headers=visitor)).status for _ in range(8)]
