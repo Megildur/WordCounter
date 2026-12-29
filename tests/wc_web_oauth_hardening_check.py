@@ -786,6 +786,16 @@ async def main() -> None:
                     )
                     check(exchange.await_count == 1, f"a callback with {what} goes on to the code")
                     exchange.reset_mock()
+                r = await client.head(
+                    "/callback",
+                    params=sent,
+                    headers={"Cookie": f"{auth.STATE_COOKIE}={sc_val}"},
+                    allow_redirects=False,
+                )
+                check(
+                    r.status == 405 and not exchange.await_count,
+                    "a request for the headers alone doesn't use the code up",
+                )
 
             # Every error answer to the login the cookie belongs to drops STATE_COOKIE, and one to another login leaves it
             for qs, expected_msg, dropped in (

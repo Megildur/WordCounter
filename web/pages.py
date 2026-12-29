@@ -296,7 +296,8 @@ async def login(request: web.Request) -> web.Response:
     return _to_discord(request.app["bot"], next_url, prompt="none")
 
 
-@routes.get("/callback")
+# Never for HEAD, which would use up the login's one code for an answer nobody sees.
+@routes.get("/callback", allow_head=False)
 async def callback(request: web.Request) -> web.Response:
     state = request.query.get("state")
     error = request.query.get("error")
