@@ -573,6 +573,16 @@ async def test_login_sessions() -> None:
         f"a login ended while its save went wrong isn't saved again ({failed!r}, {lock.acquires})",
     )
 
+    # The same while the answer arrives: the login's save went well, and memory must not say that the ended session is alive.
+    def ended_after(sql, params):
+        if sql == W.KEEP_NEWEST:
+            db.forget_web_sessions(7)
+        return Outcome(1, [], 0)
+
+    db, lock = make_db(ended_after)
+    await db.create_web_session("one", 7, 3600)
+    check("one" not in db._web_kept, "a session ended just after it was saved isn't remembered as alive")
+
     # The tidying that fails is made up for: the session this one replaces is still ended, and when even that fails the login stands.
     for name, breaks in (("", False), (" even when that fails", True)):
 
@@ -728,6 +738,19 @@ async def kept_on(steady) -> None:
             await asyncio.wait_for(under_way, 5)
         check(await db.web_session_user("s4") is None, f"a look-up {what} overtakes isn't kept")
         steady.now += 301
+        # A request that comes in after the session began to end and before its row is gone
+        await db.create_web_session("s4", 9, 3600)
+        write, during = db._write, []
+
+        async def asked_meanwhile(work, write=write, during=during):
+            during.append(await asked(db.web_session_user("s4")))
+            return await write(work)
+
+        with mock.patch.object(db, "_write", asked_meanwhile):
+            await ends()
+        check(during == [(9, 1)], f"memory no longer answers for a session once {what} began ({during})")
+        check(await db.web_session_user("s4") is None, f"and what was read during {what} is forgotten after it")
+        steady.now += 301
 
     for token, owner in (("s5", 10), ("s6", 11)):
         await db.create_web_session(token, owner, 3600)
@@ -750,6 +773,19 @@ async def kept_on(steady) -> None:
     check(
         [await db.web_session_user(f"t{number}") for number in (0, 1, W.SESSIONS_PER_USER)] == [None, 14, 14],
         "nor is one that the limit on sessions dropped",
+    )
+    # The same at a login that clears ended rows too
+    steady.now += W.EXPIRED_PRUNE_SECONDS
+    await db.create_web_session("p0", 18, 3600)
+    steady.now += W.EXPIRED_PRUNE_SECONDS - W.SESSIONS_PER_USER
+    for number in range(1, W.SESSIONS_PER_USER + 2):
+        start = len(sent)
+        await db.create_web_session(f"p{number}", 19, 3600)
+        cleared = any("WHERE expires <" in sql for sql in sent[start:])
+        steady.now += 1
+    check(
+        cleared and [await db.web_session_user(token) for token in ("p1", "p2")] == [None, 19],
+        f"nor is one that it dropped at a login that also cleared ended sessions (cleared: {cleared})",
     )
 
     # Someone else's login changes nothing for a look-up under way, and nobody's login drops a server list.

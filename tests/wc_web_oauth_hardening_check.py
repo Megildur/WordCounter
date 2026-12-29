@@ -600,6 +600,11 @@ async def main() -> None:
     cval, st = auth.new_state("/dashboard", now=t0)
     check(path_of(auth.check_state(st, cval, now=t0 + 599)) == "/dashboard", "state valid within 600s")
     check(auth.check_state(st, cval, now=t0 + 601) is None, "state rejected server-side after 600s")
+    check(
+        path_of(auth.check_state(st, cval, now=t0 - 29)) == "/dashboard"
+        and auth.check_state(st, cval, now=t0 - 31) is None,
+        "a state from the future is accepted for a clock set back by up to 30 seconds, and refused beyond it",
+    )
     check(auth.check_state(st.replace("/dashboard", "/commands"), cval, now=t0 + 10) is None, "tampered state rejected")
     check(auth.check_state("raw:/dashboard", "raw") is None, "unsigned legacy state rejected")
     nonce, _, verifier = cval.partition(".")

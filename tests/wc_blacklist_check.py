@@ -134,6 +134,23 @@ async def a_ban_whose_answer_is_lost():
     check(await db.web_session_user(f"token{ALICE}") is None, "and their login ended")
     check(pressed.text.startswith("### Blacklisted"), f"which is what it says ({pressed.text})")
 
+    # The ban's own write ends their logins, before anything of theirs is deleted
+    for lost in (False, True):
+        db, conn = make_db()
+        fill(conn)
+        await log_in(db, ALICE)
+        with losing_the_answer(saved=True) if lost else contextlib.nullcontext():
+            try:
+                await db.add_to_blacklist(ALICE, "user", None, ADMIN)
+                raised = False
+            except Exception:
+                raised = True
+        check(raised is lost, f"the ban's write raises only when its answer was lost ({raised}, {lost})")
+        check(
+            await db.web_session_user(f"token{ALICE}") is None,
+            f"the ban's write ends their login by itself (answer lost: {lost})",
+        )
+
     db, conn = make_db()
     fill(conn)
     before = rows_of(conn, ALICE)
