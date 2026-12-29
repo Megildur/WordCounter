@@ -9,6 +9,7 @@ import calendar
 import hashlib
 import ipaddress
 import logging
+import math
 import re
 import threading
 import time
@@ -206,23 +207,29 @@ class RateLimit:
         self.hits: OrderedDict[Any, deque[float]] = OrderedDict()
         self._swept = float("-inf")
 
-    def wait(self, key: Any, now: float | None = None) -> float:
+    def left(self, key: Any, now: float | None = None) -> float:
+        """Seconds until `key` may ask again, 0 when it may now. Counts nothing."""
         now = time.monotonic() if now is None else now
-        if key in self.hits:
-            self.hits.move_to_end(key)
-            recent = self.hits[key]
-        else:
+        recent = self.hits.get(key)
+        if recent is None:
+            return 0.0
+        self.hits.move_to_end(key)
+        while recent and now - recent[0] >= self.window:
+            recent.popleft()
+        return self.window - (now - recent[0]) if len(recent) >= self.limit else 0.0
+
+    def wait(self, key: Any, now: float | None = None) -> float:
+        """The same, and counts this request when it may go on."""
+        now = time.monotonic() if now is None else now
+        if left := self.left(key, now):
+            return left
+        if key not in self.hits:
             if len(self.hits) >= self.max_keys:
                 self._sweep(now)
                 while len(self.hits) >= self.max_keys:
                     self.hits.popitem(last=False)
-            recent = deque()
-            self.hits[key] = recent
-        while recent and now - recent[0] >= self.window:
-            recent.popleft()
-        if len(recent) >= self.limit:
-            return self.window - (now - recent[0])
-        recent.append(now)
+            self.hits[key] = deque()
+        self.hits[key].append(now)
         if len(self.hits) > 5000:
             self._sweep(now)
         return 0.0
@@ -234,6 +241,19 @@ class RateLimit:
         self._swept = now
         for stale in [other for other, hits in self.hits.items() if not hits or now - hits[-1] >= self.window]:
             del self.hits[stale]
+
+
+def slow_down(wait: float) -> web.HTTPTooManyRequests:
+    """The 429 to raise for a wait of `wait` seconds, which Retry-After gives rounded up."""
+    return web.HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+
+
+def limit_all(*budgets: tuple[RateLimit, Any]) -> None:
+    """Counts the request in every budget (a limit and its key), or in none of them: over any one it raises HTTPTooManyRequests, so a try refused for a busy server doesn't use up the person's own budget, or the other way round."""
+    if wait := max(limit.left(key) for limit, key in budgets):
+        raise slow_down(wait)
+    for limit, key in budgets:
+        limit.wait(key)
 
 
 def _asset_version() -> str:
@@ -656,6 +676,11 @@ def _ip(text: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | Non
     return address
 
 
+def _entries(request: web.Request, header: str) -> list[str]:
+    """What every line of `header` together lists, the last one first. A proxy adds its own entry (or a line of its own) after what the visitor sent, so the first here is what our proxy saw. An empty entry, such as after a comma at the end, isn't one."""
+    return [entry for entry in reversed(",".join(request.headers.getall(header, [])).split(",")) if entry.strip()]
+
+
 def _grouped(address) -> str:
     """The key a visitor is counted under. An IPv6 visitor usually controls a whole /64, so counting by the single address would let one person rotate through billions of them, and so the /64 is the key."""
     if address.version == 6:
@@ -684,7 +709,7 @@ def origin_verified(request: web.Request) -> bool:
 
 
 def client_address(request: web.Request) -> str | None:
-    """The visitor's address, or None when it can't be trusted, and nothing is limited by address then. In `cloudflare` mode CF-Connecting-IP counts on a connection from Cloudflare's ranges or one carrying the verified X-Origin-Secret in `enforce` mode (a host such as Wispbyte connects through its own front, so the connecting address is the same for every visitor); a custom header name counts only from peers in TRUSTED_PROXY_RANGES. Anything else is None rather than the connecting address, because that address can be one shared by every visitor, and counting by it would lock them all out together."""
+    """The visitor's address, or None when it can't be trusted, and nothing is limited by address then. In `cloudflare` mode CF-Connecting-IP counts on a connection from Cloudflare's ranges or one carrying the verified X-Origin-Secret in `enforce` mode (a host such as Wispbyte connects through its own front, so the connecting address is the same for every visitor); a custom header name counts only from peers in TRUSTED_PROXY_RANGES, and the trusted proxies it lists are passed over. Anything else is None rather than the connecting address, because that address can be one shared by every visitor, and counting by it would lock them all out together."""
     if not CLIENT_IP_HEADER:
         return None
     mode = CLIENT_IP_HEADER.lower()
@@ -693,18 +718,23 @@ def client_address(request: web.Request) -> str | None:
         return _grouped(peer) if peer is not None and peer.is_global else None
     if mode == "cloudflare":
         if _from_cloudflare(peer) or origin_verified(request):
-            forwarded = _ip(",".join(request.headers.getall("CF-Connecting-IP", [])).split(",")[-1])
+            entries = _entries(request, "CF-Connecting-IP")
+            forwarded = _ip(entries[0]) if entries else None
             return _grouped(forwarded) if forwarded is not None else None
         return None
     if _from_trusted_proxy(peer):
-        # A proxy may add its own line of the same header after the visitor's, so every line is read and the last entry of all is the one our proxy saw.
-        forwarded = _ip(",".join(request.headers.getall(CLIENT_IP_HEADER, [])).split(",")[-1])
+        # Each trusted proxy names whoever connected to it, so the visitor is the last one that isn't a trusted proxy itself. What stands before it, or before an entry that can't be read, is what the visitor wrote.
+        forwarded = None
+        for entry in _entries(request, CLIENT_IP_HEADER):
+            forwarded = _ip(entry)
+            if not _from_trusted_proxy(forwarded):
+                break
         return _grouped(forwarded) if forwarded is not None else None
     return None
 
 
 def _tell_about_proxy(request: web.Request) -> None:
-    """Says in the log, a few times, why a request isn't limited by address, with what is needed to decide how to fix it: whether the address that connected is private (or, with `cloudflare`, inside Cloudflare's ranges), whether CLIENT_IP_HEADER is set and present, and the names of the headers that could carry the visitor's address. No address is ever logged."""
+    """Says in the log, a few times, why a request isn't limited by address, with what is needed to decide how to fix it: whether the address that connected is private (or, with `cloudflare`, whether the request came through Cloudflare), whether CLIENT_IP_HEADER is set and present, and the names of the headers that could carry the visitor's address. No address is ever logged."""
     global _told
     if _told >= TELL_LIMIT:
         return
@@ -712,7 +742,7 @@ def _tell_about_proxy(request: web.Request) -> None:
     peer = _ip(request.remote)
     kind = "unknown" if peer is None else ("public" if peer.is_global else "private")
     if CLIENT_IP_HEADER.lower() == "cloudflare":
-        if _from_cloudflare(peer):
+        if _from_cloudflare(peer) or origin_verified(request):
             log.info(
                 "A request from Cloudflare isn't limited by visitor address, because it has no usable CF-Connecting-IP (the header is %s).",
                 "present but isn't an address" if "CF-Connecting-IP" in request.headers else "missing",
@@ -754,20 +784,15 @@ def limit_by_address(request: web.Request) -> None:
         _confirmed = True
         log.info("Requests are limited by visitor address (CLIENT_IP_HEADER is %s).", CLIENT_IP_HEADER)
     norm_path = request.path.rstrip("/") or "/"
-    wait = (AUTH_LIMIT if _under(norm_path, *AUTH_PATHS) else PAGE_LIMIT).wait(address)
-    if wait:
-        raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, int(wait) + 1))})
+    limit_all((AUTH_LIMIT if _under(norm_path, *AUTH_PATHS) else PAGE_LIMIT, address))
 
 
 def limit_write(user_id: int, guild_id: int | None = None) -> None:
-    """Enforces per-user (30/60s) and per-guild (60/60s) budgets on mutating dashboard POSTs."""
-    wait = USER_WRITE_LIMIT.wait(user_id)
-    if wait:
-        raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, int(wait) + 1))})
+    """Counts a mutating dashboard POST in the person's budget (30/60s) and the server's (60/60s), or raises HTTPTooManyRequests and counts it in neither."""
+    budgets: list[tuple[RateLimit, Any]] = [(USER_WRITE_LIMIT, user_id)]
     if guild_id is not None:
-        guild_wait = GUILD_WRITE_LIMIT.wait(guild_id)
-        if guild_wait:
-            raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, int(guild_wait) + 1))})
+        budgets.append((GUILD_WRITE_LIMIT, guild_id))
+    limit_all(*budgets)
 
 
 def asked_host(request: web.Request) -> str | None:

@@ -31,6 +31,7 @@ from web.core import (
     current_user,
     done,
     error_page,
+    limit_all,
     limit_write,
     post_form,
     render,
@@ -93,9 +94,7 @@ def require_user(request: web.Request) -> auth.User:
     # A handler that checks again, such as read_form after member_access, doesn't count the request twice.
     if not request.get("rate_checked"):
         request["rate_checked"] = True
-        wait = REQUESTS.wait(int(user["id"]))
-        if wait:
-            raise web.HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
+        limit_all((REQUESTS, int(user["id"])))
     return user
 
 
