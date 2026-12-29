@@ -5,7 +5,6 @@ Everyone sees their own stats in the servers they share with the bot, and the se
 
 from __future__ import annotations
 import asyncio
-from collections import OrderedDict
 import logging
 import math
 import time
@@ -15,9 +14,8 @@ from collections.abc import Callable
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
-from cogs.utils import components, lookup
+from cogs.utils import components, lookup, member_lookup
 from cogs.utils.config import guild_invite_url
-from cogs.utils.resilience import NETWORK_ERRORS
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
 from cogs.utils.voice_time import forget_voice, with_voice_months
 from cogs.utils.server_settings import LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
@@ -104,39 +102,17 @@ def icon_url(guild: discord.Guild) -> str | None:
     return guild.icon.with_size(128).url if guild.icon else None
 
 
-# (server id, user id) to when Discord answered that they aren't in the server, asked because its member list isn't fully cached. A refresh, or a link to many server ids, then doesn't ask Discord each time. Only that answer is kept: a found member could have lost a permission, and an error could be passing.
-_asked: OrderedDict[tuple[int, int], float] = OrderedDict()
-ASKED_SECONDS = 20.0
-ASKED_LIMIT = 2000
+# How many servers the server list asks Discord about for one visit, and how long it waits for all of them together.
+LIST_LOOKUPS = 12
+LIST_LOOKUP_SECONDS = 3.0
 
 
 async def find_member(guild: discord.Guild, user_id: int) -> discord.Member | None:
-    member = guild.get_member(user_id)
-    # Only ask Discord when the member list isn't fully cached. A fully cached list already shows the person isn't in the server.
-    if member is None and not guild.chunked:
-        key = (guild.id, user_id)
-        asked = _asked.get(key)
-        if asked is not None:
-            if time.monotonic() - asked < ASKED_SECONDS:
-                _asked.move_to_end(key)
-                return None
-            _asked.pop(key, None)
-        try:
-            member = await guild.fetch_member(user_id)
-        except discord.NotFound:
-            if key not in _asked:
-                while len(_asked) >= ASKED_LIMIT:
-                    _asked.popitem(last=False)
-            _asked[key] = time.monotonic()
-            _asked.move_to_end(key)
-        except discord.HTTPException as error:
-            log.warning("Discord didn't answer a server member lookup (status %s)", error.status)
-            raise web.HTTPServiceUnavailable() from error
-        except (*NETWORK_ERRORS, RuntimeError) as error:
-            # discord.py raises a dropped connection or a timeout as it is, and a RuntimeError while its session is closed (before the login and as the bot stops); the visitor gets the same "try again" page.
-            log.warning("Discord couldn't be reached for a server member lookup (%s)", type(error).__name__)
-            raise web.HTTPServiceUnavailable() from error
-    return member
+    """Someone's member in the server, or None when they aren't in it (`member_lookup.find_member`). A Discord that can't say is the 503 "try again" page."""
+    try:
+        return await member_lookup.find_member(guild, user_id)
+    except member_lookup.Unanswered as error:
+        raise web.HTTPServiceUnavailable() from error
 
 
 def manages(member: discord.Member) -> bool:
@@ -470,49 +446,35 @@ async def dashboard(request: web.Request) -> web.Response:
     """The person's servers: the ones they share with the bot, and the ones they manage that the bot isn't in yet, with a link to add it.
 
     The second list comes from the server list Discord sent at login (kept in memory for an hour, `loaded` is False when there isn't one). It only decides what the page offers. Opening a server and every setting is still checked against the bot's own view of the member in `member_access`.
+
+    Discord is asked about the servers whose member list doesn't have the person when that login list names them, then about the others whose member list isn't complete, LIST_LOOKUPS at most within LIST_LOOKUP_SECONDS. One the login named that Discord isn't asked or doesn't answer about is listed on the login's word.
     """
     user = require_user(request)
     user_id = int(user["id"])
     bot = request.app["bot"]
     managed = bot.db.web_servers(user_id)
     managed_ids = {server["id"] for server in managed or ()}
-    resolved_members = {}
-    unchunked_candidates = []
-    for guild in sorted(bot.guilds, key=lambda g: g.name.lower()):
+    # Each server they are in, and whether they may use its manager pages.
+    shared: list[tuple[discord.Guild, bool]] = []
+    named, partial = [], []
+    for guild in bot.guilds:
         if guild.id in bot.blacklisted:
             continue
         member = guild.get_member(user_id)
         if member is not None:
-            resolved_members[guild.id] = member
-        elif not getattr(guild, "chunked", True) and guild.id in managed_ids:
-            unchunked_candidates.append(guild)
-    if unchunked_candidates:
-        sem = asyncio.Semaphore(4)
-
-        async def _lookup(g):
-            async with sem:
-                try:
-                    return g.id, await find_member(g, user_id)
-                except web.HTTPServiceUnavailable:
-                    return g.id, None
-
-        for gid, member in await asyncio.gather(*(_lookup(g) for g in unchunked_candidates)):
-            if member is not None:
-                resolved_members[gid] = member
-    servers = []
-    for guild in sorted(bot.guilds, key=lambda g: g.name.lower()):
-        if guild.id in bot.blacklisted:
-            continue
-        member = resolved_members.get(guild.id)
-        if member is not None:
-            servers.append(
-                {
-                    "id": guild.id,
-                    "name": guild.name,
-                    "icon_url": icon_url(guild),
-                    "manager": manages(member),
-                }
-            )
+            shared.append((guild, manages(member)))
+        elif guild.id in managed_ids:
+            named.append(guild)
+        elif not guild.chunked:
+            partial.append(guild)
+    if named or partial:
+        answers = await member_lookup.look_in((named + partial)[:LIST_LOOKUPS], user_id, LIST_LOOKUP_SECONDS)
+        shared += [(guild, manages(answers[guild.id])) for guild in named + partial if answers.get(guild.id)]
+        shared += [(guild, True) for guild in named if guild.id not in answers]
+    servers = [
+        {"id": guild.id, "name": guild.name, "icon_url": icon_url(guild), "manager": manager}
+        for guild, manager in sorted(shared, key=lambda found: found[0].name.lower())
+    ]
     invitable = [
         {**server, "invite_url": guild_invite_url(server["id"], client_id(bot))}
         for server in managed or ()

@@ -24,7 +24,7 @@ from aiohttp import web  # noqa: E402
 import Errors  # noqa: E402
 import Server_log  # noqa: E402
 from cogs import stats_panel as P  # noqa: E402
-from cogs.utils import blacklist, expired, resilience, startup  # noqa: E402
+from cogs.utils import blacklist, expired, member_lookup, resilience, startup  # noqa: E402
 from web import dashboard  # noqa: E402
 
 FAILS = []
@@ -133,9 +133,9 @@ async def dashboard_lookup():
             raise error
 
         guild = SimpleNamespace(id=1, chunked=False, get_member=lambda uid: None, fetch_member=fetch_member)
-        dashboard._asked.clear()
+        member_lookup.forget()
         try:
-            with mock.patch.object(dashboard.log, "warning"):
+            with mock.patch.object(member_lookup.log, "warning"):
                 await dashboard.find_member(guild, 9)
             raised = None
         except BaseException as caught:

@@ -30,7 +30,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 import Server_log  # noqa: E402
 from cogs import help as help_cog  # noqa: E402
 from cogs import swear_jar  # noqa: E402
-from cogs.utils import cards, components, http, swear_filter  # noqa: E402
+from cogs.utils import cards, components, http, member_lookup, swear_filter  # noqa: E402
 from cogs.utils.database import WordCounterDatabase  # noqa: E402
 from web import core, dashboard  # noqa: E402
 
@@ -201,10 +201,9 @@ async def test_web_sessions_dashboard_and_static() -> None:
     finally:
         web_sessions.KEPT_LIMIT = orig_kept
 
-    dashboard._asked.clear()
-    check(isinstance(dashboard._asked, OrderedDict), "dashboard._asked is an OrderedDict")
-    orig_asked = dashboard.ASKED_LIMIT
-    dashboard.ASKED_LIMIT = 2
+    member_lookup.forget()
+    orig_kept_members = member_lookup.KEPT_LIMIT
+    member_lookup.KEPT_LIMIT = 2
 
     class MissingGuild:
         id = 777
@@ -223,12 +222,12 @@ async def test_web_sessions_dashboard_and_static() -> None:
         await dashboard.find_member(mg, 1)  # touch (777, 1)
         await dashboard.find_member(mg, 3)  # evict (777, 2)
         check(
-            list(dashboard._asked.keys()) == [(777, 1), (777, 3)],
-            f"dashboard._asked uses LRU eviction ({list(dashboard._asked.keys())})",
+            list(member_lookup._kept) == [(777, 1), (777, 3)],
+            f"the kept member lookups drop the one used longest ago ({list(member_lookup._kept)})",
         )
     finally:
-        dashboard.ASKED_LIMIT = orig_asked
-        dashboard._asked.clear()
+        member_lookup.KEPT_LIMIT = orig_kept_members
+        member_lookup.forget()
 
     core.load_templates()
     check("css/style.css" in core._STATIC_FILES, "static manifest contains css/style.css")

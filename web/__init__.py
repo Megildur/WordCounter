@@ -8,8 +8,10 @@ import asyncio
 import ipaddress
 import logging
 import re
+from collections.abc import AsyncIterator
 from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
+from cogs.utils import member_lookup
 from cogs.utils.config import SITE_URL, WEB_HOST, WEB_PORT
 from web import analytics, auth, banner, dashboard, health, pages, rules_pages, swearjar
 from web.core import add_security_headers, load_templates, origin_status, site_middleware, static_file
@@ -75,7 +77,15 @@ def create_app(bot) -> web.Application:
     app.router.add_routes(banner.routes)
     app.router.add_routes(analytics.routes)
     health.install(app)
+    app.cleanup_ctx.append(_watch_members)
     return app
+
+
+async def _watch_members(app: web.Application) -> AsyncIterator[None]:
+    """While the website runs, what it keeps about who is in a server is dropped as soon as Discord says it changed."""
+    member_lookup.watch(app["bot"])
+    yield
+    member_lookup.unwatch(app["bot"])
 
 
 async def setup(bot) -> None:

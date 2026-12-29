@@ -15,6 +15,7 @@ import zipfile
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from cogs.utils import member_lookup
 from cogs.utils.analytics_store import member_hours_delete
 from cogs.utils.components import forget_name
 from cogs.utils.mysql import TABLE_OPTIONS
@@ -219,11 +220,15 @@ class Deleted:
 
 
 async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
-    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed or didn't end within COG_FORGET_SECONDS (logged)."""
+    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, what Discord said about who is in a server, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed or didn't end within COG_FORGET_SECONDS (logged)."""
     unstopped = []
     bot.db.forget_activity(target_id, kind)
     bot.db.forget_copies(target_id, kind)
     forget_name(target_id)
+    if kind == "user":
+        member_lookup.forget(user_id=target_id)
+    else:
+        member_lookup.forget(target_id)
     for name, cog in list(bot.cogs.items()):
         forget_target = getattr(cog, "forget_target", None)
         if forget_target is None:
