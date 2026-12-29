@@ -242,7 +242,7 @@ async def discord_answers() -> None:
                 for bad in ({}, "null", 7, {"message": "no"}):
                     check(await servers(bad) is None, f"a server list of {bad!r} counts as not loaded")
                 check(await servers([]) == [], "and an empty one as managing nothing")
-                asked = []
+                asked, waits = [], []
                 session = http.get_session()
 
                 class Slow:
@@ -250,6 +250,7 @@ async def discord_answers() -> None:
 
                     def request(self, method, address, **options):
                         asked.append(address.removeprefix(auth.API))
+                        waits.append(getattr(options.get("timeout"), "total", None))
                         if asked[-1] == silent:
                             raise TimeoutError
                         return session.request(method, address, **options)
@@ -269,6 +270,7 @@ async def discord_answers() -> None:
                             found is None and (user is None) == (silent != "/users/@me/guilds"),
                             f"no answer in time from {silent} ({user}, {found})",
                         )
+                    check(set(waits) == {8}, f"each waits 8 seconds for Discord, as Botzilla's login does ({waits})")
 
                 got = await person({"id": "42", "username": " bob ", "global_name": "  "})
                 check(

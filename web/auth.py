@@ -47,6 +47,8 @@ NEEDED_SCOPES = {"identify", "guilds"}
 # The biggest answers read from Discord during a login. A person can be in 200 servers, so their list gets more room than a token or a profile.
 MAX_ANSWER_BYTES = 256 * 1024
 MAX_SERVERS_BYTES = 4 * 1024 * 1024
+# How long each of a login's calls waits for Discord, as in Botzilla's oauth.py.
+HTTP_TIMEOUT = aiohttp.ClientTimeout(total=8)
 # A name goes into the login cookie, and browsers drop a cookie over 4 KB. Discord's own limit is 32.
 MAX_NAME_LENGTH = 64
 # What Discord answers to prompt=none when the person has never authorized the app, or isn't logged in to Discord.
@@ -367,7 +369,7 @@ def managed_servers(raw: Any) -> list[dict[str, Any]] | None:
 async def _ask_discord(method: str, path: str, max_bytes: int, **request: Any) -> Any:
     """The JSON Discord answers a login's call with, or None (and a line in the log) when it refuses, can't be reached, or sends something that isn't JSON or is over `max_bytes`."""
     try:
-        async with get_session().request(method, f"{API}{path}", **request) as resp:
+        async with get_session().request(method, f"{API}{path}", timeout=HTTP_TIMEOUT, **request) as resp:
             if resp.status == 429:
                 wait, scope = resp.headers.get("Retry-After"), resp.headers.get("X-RateLimit-Scope")
                 log.warning("Discord %s is rate limited (429): retry after %s s, scope %s", path, wait, scope)
