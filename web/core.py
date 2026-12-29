@@ -759,12 +759,12 @@ def sent_from_other_site(request: web.Request) -> bool:
 
 
 async def post_form(request: web.Request) -> MultiDictProxy:
-    """Returns the POSTed form, keeping only its text fields and caching the result on the request so middleware and handlers parse the body once. A body that can't be read, such as a raw byte that isn't UTF-8, an unknown charset or a broken multipart upload, gives an empty form, so the CSRF check fails and the request is refused like a forged one instead of ending in a server error."""
+    """Returns the POSTed form, keeping only its text fields and caching the result on the request so middleware and handlers parse the body once. A body that can't be read, such as a raw byte that isn't UTF-8, an unknown charset, a broken multipart upload or a body sent as gzip that isn't, gives an empty form, so the CSRF check fails and the request is refused like a forged one instead of ending in a server error."""
     if "post_form" in request:
         return request["post_form"]
     try:
         form = await request.post()
-    except ValueError, LookupError, RuntimeError, HttpProcessingError:
+    except ValueError, LookupError, RuntimeError, HttpProcessingError, web.RequestPayloadError:
         parsed: MultiDictProxy = MultiDictProxy(MultiDict())
         request["post_form"] = parsed
         return parsed
