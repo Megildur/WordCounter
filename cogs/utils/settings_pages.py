@@ -724,7 +724,7 @@ class RulesPages:
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        menu = JarSettingsView(cog, self.guild, interaction.user.id)
+        menu = JarSettingsView(cog, self.guild, interaction.user.id, viewer=interaction.user)
         await menu.load_state()
         menu.build_ui()
         menu.message = await interaction.followup.send(view=menu, ephemeral=True, wait=True)

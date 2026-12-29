@@ -55,18 +55,29 @@ class SectionMenu(AuthorOnlyView):
     """A menu in one message that puts up a new panel on every change.
 
     `build_ui` draws the header, an optional status banner, the section select, the active section and the bottom buttons. A handler passes what changes (`active_tab`, `pending_confirmation`, `status_banner` or anything else the menu keeps) to `refresh_and_edit` and never sets it on the panel, because the panel stays as it was drawn: it goes on answering until the next one is up, and stays if Discord refuses the next one. Only `author_id` can use it.
+
+    `viewer` is the member who opened the menu, and after a press the one the press came from, with the roles they have by then. Every channel or category a panel names goes through `components.channel_name` and its siblings with it, so a manager isn't told the name of one they can't see. Without a viewer only what everyone in the server sees is named.
     """
 
     sections: Sequence[Section] = ()
     title = ""
     closed_hint = ""
 
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, *, denied_message: str) -> None:
+    def __init__(
+        self,
+        bot: commands.Bot,
+        guild: discord.Guild,
+        author_id: int,
+        *,
+        denied_message: str,
+        viewer: discord.Member | None = None,
+    ) -> None:
         if not self.sections:
             raise ValueError(f"{type(self).__name__} lists no sections")
         super().__init__(author_id=author_id, denied_message=denied_message, needs_manager=True)
         self.bot = bot
         self.guild = guild
+        self.viewer = viewer
         self.active_tab = self.sections[0][0]
         self.pending_confirmation: str | None = None
         self.status_banner: Banner | None = None
@@ -212,7 +223,7 @@ class SectionMenu(AuthorOnlyView):
         """Returns the ids picked in a channel, user or role select, taken from the raw interaction data because the select itself is out of reach of the view's callbacks."""
         return [int(value) for value in interaction.data.get("values", [])]
 
-    def _next_panel(self, guild: discord.Guild | None, changes: dict[str, Any]) -> Self:
+    def _next_panel(self, guild: discord.Guild | None, viewer: discord.Member | None, changes: dict[str, Any]) -> Self:
         """A new panel that has everything this one keeps, with `changes` made. It isn't built with the subclass's constructor, so a subclass can take whatever arguments it likes."""
         panel = type(self).__new__(type(self))
         discord.ui.LayoutView.__init__(panel, timeout=self.timeout)
@@ -222,8 +233,9 @@ class SectionMenu(AuthorOnlyView):
             if name not in of_discord_py:
                 setattr(panel, name, value)
         panel._answered = False
-        # A new gateway session replaces every Guild object, so the one from the press is the newest.
+        # A new gateway session replaces every Guild object, so the one from the press is the newest. The member comes from the press for the roles they have now.
         panel.guild = guild or self.guild
+        panel.viewer = viewer or self.viewer
         for name, value in changes.items():
             if not hasattr(panel, name):
                 raise AttributeError(f"{type(self).__name__} keeps nothing named {name!r}")
@@ -242,7 +254,7 @@ class SectionMenu(AuthorOnlyView):
                 await self._tell_ended(interaction, changes.get("status_banner"))
                 return
             old = lineage.shown
-            panel = old._next_panel(getattr(interaction, "guild", None), changes)
+            panel = old._next_panel(getattr(interaction, "guild", None), getattr(interaction, "user", None), changes)
             try:
                 await panel.load_state()
                 panel.build_ui()

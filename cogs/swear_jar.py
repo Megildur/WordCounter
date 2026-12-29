@@ -259,9 +259,15 @@ class JarSettingsView(SectionMenu):
     title = "Swear jar settings"
     closed_hint = "Run /swearjar settings to open them again."
 
-    def __init__(self, cog: SwearJar, guild: discord.Guild, author_id: int) -> None:
+    def __init__(
+        self, cog: SwearJar, guild: discord.Guild, author_id: int, *, viewer: discord.Member | None = None
+    ) -> None:
         super().__init__(
-            cog.bot, guild, author_id, denied_message="Only the admin who opened these settings can use them."
+            cog.bot,
+            guild,
+            author_id,
+            denied_message="Only the admin who opened these settings can use them.",
+            viewer=viewer,
         )
         self.cog = cog
         self.settings: dict[str, Any] = {}
@@ -454,7 +460,7 @@ class JarSettingsView(SectionMenu):
         includes, excludes = self._rule_ids("include"), self._rule_ids("exclude")
 
         def listed(ids: list[int]) -> str:
-            return summarize_channels(self.guild, ids, limit=40, sep=", ", empty="None")
+            return summarize_channels(self.guild, ids, self.viewer, limit=40, sep=", ", empty="None")
 
         container.add_item(
             discord.ui.TextDisplay(
@@ -478,7 +484,7 @@ class JarSettingsView(SectionMenu):
         if self.rules:
             options = [
                 discord.SelectOption(
-                    label=channel_name(self.guild, cid)[:100],
+                    label=channel_name(self.guild, cid, self.viewer)[:100],
                     value=str(cid),
                     description="Also listens" if self.rules[cid] == "include" else "Never listens",
                 )
@@ -809,7 +815,7 @@ class JarSettingsView(SectionMenu):
             await interaction.response.defer()
             ids = self._selected_ids(interaction)
             await self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule)
-            listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in ids)
+            listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in ids)
             done = self._done(
                 {
                     "include": f"Also listening in {listed}.",
@@ -1613,7 +1619,7 @@ class SwearJar(commands.Cog):
             return
         # Reading the settings can take longer than the 3 seconds Discord gives a first reply, so defer first. The menu is private either way.
         await interaction.response.defer(ephemeral=True)
-        menu = JarSettingsView(self, interaction.guild, interaction.user.id)
+        menu = JarSettingsView(self, interaction.guild, interaction.user.id, viewer=interaction.user)
         await menu.load_state()
         menu.build_ui()
         menu.message = await interaction.followup.send(view=menu, ephemeral=True, wait=True)

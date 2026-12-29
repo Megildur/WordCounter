@@ -1,4 +1,4 @@
-"""Checks that no menu, answer or log passes off the name Discord makes up for a channel WordCounter can't see as the channel's own. The servers are built by discord.py's own ConnectionState.
+"""Checks that no menu, answer or log passes off the name Discord makes up for a channel WordCounter can't see as the channel's own, and that the settings menus name a channel or category only to someone who can see it. The servers are built by discord.py's own ConnectionState.
 
 Run from the WordCounter repo root:
     python tests/wc_hidden_channel_names_check.py
@@ -9,21 +9,35 @@ import logging
 import os
 import sys
 import types
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 import discord  # noqa: E402
-from hidden_channels import channel_payload, member_payload, server, thread_in  # noqa: E402
+from hidden_channels import (  # noqa: E402
+    ADMIN_ROLE,
+    GUILD,
+    channel_payload,
+    member_payload,
+    overwrite,
+    role_payload,
+    server,
+    thread_in,
+)
 
 import Errors  # noqa: E402
-from cogs.counter_cmds import LeaderboardPaginator, SettingsMenuView  # noqa: E402
-from cogs.swear_jar import JarSettingsView  # noqa: E402
+from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator, SettingsMenuView  # noqa: E402
+from cogs.swear_jar import JarSettingsView, SwearJar  # noqa: E402
 from cogs.utils import components, discord_shims, lookup  # noqa: E402
+from cogs.utils.rules import ServerRules  # noqa: E402
+from cogs.utils.swear_store import JAR_DEFAULTS  # noqa: E402
 from web.dashboard import channel_label  # noqa: E402
 
 FAILS = []
 CATEGORY, HIDDEN, INSIDE, SEEN, SEEN_CATEGORY, GONE = 40, 41, 42, 43, 44, 49
+STAFF, LOUNGE = 60, 61
+VIEW = discord.Permissions(view_channel=True).value
 MADE_UP = "___hidden___"
 
 
@@ -65,6 +79,7 @@ def labels(container):
         for item in container.walk_children()
         if isinstance(item, discord.ui.Select)
         for option in item.options
+        if option.value.isdecimal()
     }
 
 
@@ -97,6 +112,117 @@ def remove_menus():
         panel._populate_channels_tab(container)
         check(labels(container) == expected, f"the remove menu in {what} names each channel ({labels(container)})")
         check(MADE_UP not in shown(container), f"the channels page in {what} never shows Discord's stand-in name")
+
+
+def private_world():
+    """A server with a category and a channel only administrators see, a hidden channel, and a channel everyone sees. Member 2 is an administrator and member 3 has only Manage Server."""
+    private = (overwrite(GUILD, deny=VIEW),)
+    return server(
+        [
+            channel_payload("category", STAFF, name="Staff", overwrites=private),
+            channel_payload("text", LOUNGE, name="lounge", parent_id=str(STAFF), overwrites=private),
+            channel_payload("text", HIDDEN, hidden=True),
+            channel_payload("text", SEEN, name="lobby"),
+        ],
+        everyone=VIEW,
+        roles=[role_payload(301, 2, discord.Permissions(manage_guild=True).value)],
+        members=[member_payload(1), member_payload(2, ADMIN_ROLE), member_payload(3, 301)],
+    )
+
+
+class Press:
+    """A command or a press by `member`: what it sends goes into `sent`, a private message, which presses then edit."""
+
+    def __init__(self, guild, member, values=()):
+        self.guild, self.user, self.sent = guild, member, None
+        self.data = {"values": [str(value) for value in values]}
+        self.extras, self.answered = {}, False
+        self.response = types.SimpleNamespace(is_done=lambda: self.answered, defer=self.defer)
+        self.followup = types.SimpleNamespace(send=self.edit_original_response)
+
+    async def defer(self, **_):
+        self.answered = True
+
+    async def edit_original_response(self, *, view, **_):
+        self.sent = view
+        return types.SimpleNamespace(id=1)
+
+
+async def panels():
+    """Both settings menus tell each person the channels Discord shows them, and only those."""
+    client, _, guild = private_world()
+    ids = {STAFF, LOUNGE, HIDDEN, SEEN}
+    client.db = types.SimpleNamespace(
+        get_guild_tracking_config=AsyncMock(return_value=(set(ids), set())),
+        get_keywords=AsyncMock(return_value=[]),
+        get_rules=AsyncMock(return_value=ServerRules()),
+        add_watched_channels=AsyncMock(),
+        remove_watched_channels=AsyncMock(),
+        jar_bundle=AsyncMock(
+            return_value={
+                "settings": dict(JAR_DEFAULTS),
+                "overrides": [],
+                "rules": dict.fromkeys(ids, "exclude"),
+                "goal": None,
+            }
+        ),
+        jar_set_channel_rule=AsyncMock(),
+    )
+    jar_cog = types.SimpleNamespace(bot=client, invalidate=lambda guild_id: None)
+    client.get_cog = lambda name: jar_cog if name == "SwearJar" else None
+    settings_cog = types.SimpleNamespace(bot=client)
+    unseen = {STAFF: f"Hidden category {STAFF}", LOUNGE: f"Hidden channel {LOUNGE}"}
+    both_see = {HIDDEN: f"Hidden channel {HIDDEN}", SEEN: "#lobby"}
+    for who, member, expected in (
+        ("an administrator", guild.get_member(2), both_see | {STAFF: "Staff (category)", LOUNGE: "#lounge"}),
+        ("a manager without access", guild.get_member(3), both_see | unseen),
+    ):
+        named = member.id == 2
+
+        async def settings(opened):
+            await Counter_Cmds.settings_command.callback(settings_cog, opened)
+
+        async def jar(opened):
+            await SwearJar.settings.callback(jar_cog, opened)
+
+        async def jar_from_settings(opened):
+            await settings(opened)
+            await opened.sent._open_swear_jar(opened)
+
+        for what, start, add, remove in (
+            ("/settings", settings, "_on_channels_added", "_on_channels_removed"),
+            ("/swearjar settings", jar, None, None),
+            ("the swear jar's menu in /settings", jar_from_settings, None, None),
+        ):
+            opened = Press(guild, member)
+            await start(opened)
+            menu = opened.sent
+            text = shown(menu)
+            check(MADE_UP not in text and ("Staff" in text) <= named, f"{what} opens for {who} ({named})")
+            pressed = Press(guild, member)
+            await menu.refresh_and_edit(pressed, active_tab="channels")
+            text = shown(pressed.sent)
+            check(labels(pressed.sent) == expected, f"{what} names what {who} sees in its menu")
+            check(("**Staff**" in text) == named, f"{what} names the private category in its list for {who}: {named}")
+            for name in (add, remove) if add else ("include", "exclude", None):
+                handler = getattr(menu.current, name) if add else menu.current._on_rule(name)
+                pressed = Press(guild, member, [STAFF, LOUNGE])
+                await handler(pressed)
+                banner = menu.current.status_banner[0]
+                check(
+                    ("**Staff**" in banner) == named and (str(STAFF) in banner) != named,
+                    f"{what} says what it changed by the names {who} sees ({banner!r})",
+                )
+    opened = Press(guild, guild.get_member(2))
+    await settings(opened)
+    later = private_world()[2]
+    pressed = Press(later, later.get_member(2))
+    later.get_member(2)._roles = discord.utils.SnowflakeList([])
+    await opened.sent.refresh_and_edit(pressed, active_tab="channels")
+    check(
+        labels(pressed.sent)[STAFF] == f"Hidden category {STAFF}",
+        "a menu goes by what the person may see at the press, not when it was opened",
+    )
 
 
 def on_the_website():
@@ -176,6 +302,7 @@ async def main():
     discord_shims.install_channel_obfuscation_shim()
     named_in_text()
     remove_menus()
+    await panels()
     on_the_website()
     await places()
     await error_log()

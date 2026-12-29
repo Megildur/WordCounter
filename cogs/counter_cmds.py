@@ -140,8 +140,16 @@ class SettingsMenuView(RulesPages, SectionMenu):
     title = "Settings"
     closed_hint = "Run /settings to open them again."
 
-    def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int) -> None:
-        super().__init__(bot, guild, author_id, denied_message="Only the admin who opened these settings can use them.")
+    def __init__(
+        self, bot: commands.Bot, guild: discord.Guild, author_id: int, *, viewer: discord.Member | None = None
+    ) -> None:
+        super().__init__(
+            bot,
+            guild,
+            author_id,
+            denied_message="Only the admin who opened these settings can use them.",
+            viewer=viewer,
+        )
         self.selected_reset_user_id: int | None = None
         self.selected_reset_channel_id: int | None = None
         self.watched_ids: set[int] = set()
@@ -174,14 +182,24 @@ class SettingsMenuView(RulesPages, SectionMenu):
             mode = "Whole server. Every channel is counted except ignored ones."
             scope_title = "Ignored"
             scope_value = _summarize_channels(
-                self.guild, self.ignored_ids, limit=OVERVIEW_CHANNEL_LIMIT, sep=", ", empty="Nothing ignored"
+                self.guild,
+                self.ignored_ids,
+                self.viewer,
+                limit=OVERVIEW_CHANNEL_LIMIT,
+                sep=", ",
+                empty="Nothing ignored",
             )
         else:
             mode = "Specific channels. Only the channels and categories you pick are counted."
             scope_title = "Tracked channels and categories"
             specific_ids = [cid for cid in self.watched_ids if cid != 1]
             scope_value = _summarize_channels(
-                self.guild, specific_ids, limit=OVERVIEW_CHANNEL_LIMIT, sep=", ", empty="None picked yet"
+                self.guild,
+                specific_ids,
+                self.viewer,
+                limit=OVERVIEW_CHANNEL_LIMIT,
+                sep=", ",
+                empty="None picked yet",
             )
 
         keyword_preview = ", ".join(code_span(k) for k in self.keywords[:20]) or "None"
@@ -282,7 +300,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             remove_placeholder = "Remove from the tracked list"
 
         listed = _summarize_channels(
-            self.guild, active_list, limit=CHANNELS_TAB_LIMIT, sep="\n", prefix="- ", empty="None yet."
+            self.guild, active_list, self.viewer, limit=CHANNELS_TAB_LIMIT, sep="\n", prefix="- ", empty="None yet."
         )
         container.add_item(discord.ui.TextDisplay(f"{header}\n\n**{list_label} ({len(active_list)}):**\n{listed}"))
 
@@ -302,7 +320,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         if active_list:
             # A select holds at most 25 options, so only the first 25 can be removed one by one. Clear list covers the rest.
             options = [
-                discord.SelectOption(label=channel_name(self.guild, cid)[:100], value=str(cid))
+                discord.SelectOption(label=channel_name(self.guild, cid, self.viewer)[:100], value=str(cid))
                 for cid in active_list[:25]
             ]
             remove_select = discord.ui.Select(
@@ -512,7 +530,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
     async def _on_channels_added(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         selected = self._selected_ids(interaction)
-        listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in selected)
+        listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
         if self.is_whole_server:
             await self.bot.db.add_ignored_channels(self.guild.id, selected)
@@ -527,7 +545,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
     async def _on_channels_removed(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         selected = self._selected_ids(interaction)
-        listed = ", ".join(format_channel_or_category(self.guild, cid) for cid in selected)
+        listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         if self.is_whole_server:
             await self.bot.db.remove_ignored_channels(self.guild.id, selected)
             done = f"No longer ignoring: {listed}"
@@ -935,7 +953,7 @@ class Counter_Cmds(commands.Cog):
 
         # Reading the settings can take longer than the 3 seconds Discord gives a first reply, so defer first. The menu is private either way.
         await interaction.response.defer(ephemeral=True)
-        menu = SettingsMenuView(self.bot, interaction.guild, interaction.user.id)
+        menu = SettingsMenuView(self.bot, interaction.guild, interaction.user.id, viewer=interaction.user)
         await menu.load_state()
         menu.build_ui()
         menu.message = await interaction.followup.send(view=menu, ephemeral=True, wait=True)
