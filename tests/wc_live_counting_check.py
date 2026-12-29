@@ -26,7 +26,7 @@ from cogs.utils import activity_buffer as AB  # noqa: E402
 from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
-from wc_sqlite_db import make_db  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 GUILD = 1
 FAILS = []
@@ -358,8 +358,150 @@ async def counted_by_an_analysis():
             )
 
 
+@contextlib.contextmanager
+def refusing(db, conn, *members):
+    """The database refuses every batch that holds the words of one of these members. Yields the round trips that writing the waiting counts takes, by name."""
+    trips = []
+    write, commit = db._write_activity, db._commit_batch
+
+    async def refuse(session, taken):
+        trips.append("write")
+        if any(table == "server" and key[1] in members for table, key in taken):
+            raise D.asyncmy_errors.DataError(1264, "Out of range value")
+        await write(session, taken)
+
+    async def committed(session):
+        trips.append("commit")
+        await commit(session)
+
+    async def rolled_back(session):
+        trips.append("rollback")
+        conn.rollback()
+
+    with (
+        mock.patch.object(SqliteSession, "connection", None, create=True),
+        mock.patch.object(D.sql_batch, "connection_closed", lambda _: False),
+        mock.patch.object(db, "_write_activity", refuse),
+        mock.patch.object(db, "_commit_batch", committed),
+        mock.patch.object(db, "_rollback", rolled_back),
+    ):
+        yield trips
+
+
+async def refused_rows():
+    """A row the database refuses costs only itself: every other count is saved, in few round trips, and stays waiting when the writing is cut off anywhere."""
+    members = range(1, 101)
+    for bad in ((1,), (50,), (3, 97), ()):
+        async with counting() as (_, db, conn):
+            for member in members:
+                await db.queue_activity(GUILD, member, 5, 2026, 12, words=1, messages=1)
+            rows = len(db._activity.ops)
+            with refusing(db, conn, *bad) as trips:
+                await db.flush_activity()
+            saved = conn.execute("SELECT COUNT(*) FROM server").fetchone()[0]
+            others = conn.execute("SELECT SUM(messages) FROM message_user").fetchone()[0]
+            check(
+                saved == 100 - len(bad) and others == 100 and not db._activity,
+                f"{len(bad)} refused rows of {rows} leave every other one saved ({saved} words, {others} messages, {db._activity.count} waiting)",
+            )
+            check(
+                # Two tries of two round trips for each time the batch is cut in half, nine times here.
+                len(trips) <= 2 + 4 * 9 * len(bad),
+                f"and {len(bad)} refused of {rows} take few round trips ({len(trips)})",
+            )
+
+    for stop_at in (1, 2, 4):
+        async with counting() as (_, db, conn):
+            for member in members:
+                await db.queue_activity(GUILD, member, 5, 2026, 12, words=1)
+            with refusing(db, conn, 50):
+                undo, seen = db._rollback, []
+                stuck = asyncio.Event()
+
+                async def rollback(session):
+                    seen.append(1)
+                    if len(seen) == stop_at:
+                        stuck.set()
+                        await asyncio.sleep(30)
+                    await undo(session)
+
+                with mock.patch.object(db, "_rollback", rollback):
+                    task = asyncio.create_task(db.flush_activity())
+                    await asyncio.wait_for(stuck.wait(), 2)
+                    task.cancel()
+                    ended = await asyncio.gather(task, return_exceptions=True)
+            # The rollback that was cut off never ran here; the real one closes the connection.
+            conn.rollback()
+            await db.flush_activity()
+            check(
+                isinstance(ended[0], asyncio.CancelledError) and words(conn, 49) + words(conn, 51) == 2,
+                f"the writing cut off in rollback {stop_at} ends as cancelled and loses nothing",
+            )
+            total = conn.execute("SELECT SUM(count) FROM server").fetchone()[0]
+            check(total == 100, f"every count is saved once after rollback {stop_at} was cut off ({total} of 100)")
+
+
+async def written_at_once():
+    """With ACTIVITY_FLUSH_SECONDS at 0 a message's counts go to the database in one round trip and a commit, with the same result as counts that waited."""
+    asked = []
+    run, execute = SqliteSession.run_many, SqliteSession.execute
+
+    async def counted_run(session, statements):
+        asked.append("run_many")
+        with mock.patch.object(SqliteSession, "execute", execute):
+            return await run(session, statements)
+
+    async def counted_execute(session, *args):
+        asked.append("execute")
+        return await execute(session, *args)
+
+    for step in (1, -1):
+        found = []
+        for flush_seconds in (0, 5):
+            async with counting(flush_seconds) as (_, db, conn):
+                for sign in (1, step):
+                    asked.clear()
+                    with (
+                        mock.patch.object(SqliteSession, "run_many", counted_run),
+                        mock.patch.object(SqliteSession, "execute", counted_execute),
+                    ):
+                        await db.queue_activity(
+                            GUILD,
+                            7,
+                            5,
+                            2026,
+                            12,
+                            words=3 * sign,
+                            messages=sign,
+                            emojis=sign,
+                            keywords={"k": sign},
+                            day=20261229,
+                            hour=4,
+                        )
+                    if not flush_seconds:
+                        check(
+                            asked == ["run_many"],
+                            f"a message written at once takes one round trip ({len(asked)}: {asked[:4]})",
+                        )
+                await db.flush_activity()
+                found.append(
+                    {
+                        table: sorted(map(tuple, conn.execute(f"SELECT * FROM `{table}`")))
+                        for table in (*D.COUNT_TABLES, D.MONTHLY_TABLE)
+                    }
+                )
+        check(found[0] == found[1], f"and gives the same tables as waiting counts (then {step})")
+
+
 async def main():
-    for part in (full_buffer, deleted_counts_stay_deleted, following_changes, counted_by_an_analysis):
+    for part in (
+        full_buffer,
+        deleted_counts_stay_deleted,
+        following_changes,
+        counted_by_an_analysis,
+        refused_rows,
+        written_at_once,
+    ):
         try:
             # Two steps that wait for each other fail the check instead of holding it up.
             async with asyncio.timeout(20):

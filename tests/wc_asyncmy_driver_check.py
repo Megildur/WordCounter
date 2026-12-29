@@ -684,7 +684,7 @@ async def refused_counts():
 
 
 async def refused_commits():
-    """What happens to waiting counts when their COMMIT fails: they go on waiting when it surely wasn't carried out, and are let go only when it may have been, so none is added twice. With one row of the batch refused, the rows are written one at a time, and the same holds for the row whose COMMIT failed; the ones after it always wait."""
+    """What happens to waiting counts when their COMMIT fails: they go on waiting when it surely wasn't carried out, and are let go only when it may have been, so none is added twice. With one row of the batch refused, its halves are written on their own, and the same holds for the half whose COMMIT failed; the ones after it always wait."""
     for name, trouble, kept in (
         ("refused (1213)", errors.OperationalError(1213, "Deadlock"), True),
         ("never sent (2006)", errors.OperationalError(2006, "gone away"), True),
@@ -692,16 +692,13 @@ async def refused_commits():
         ("sent and never answered (2013)", errors.OperationalError(2013, "Lost connection"), False),
         ("cut off", asyncio.CancelledError(), False),
     ):
-        for way, answer, left_when_lost, all_left in (
-            ("at once", None, 0, 3),
-            ("row by row", refusing(1690, "777"), 1, 2),
-        ):
+        for way, answer, left_when_lost in (("at once", None, 0), ("in halves", refusing(1690, "777"), 2)):
             conn = W.make_connection(answer)
             failing_ok(conn, "COMMIT", trouble)
             layer = D.WordCounterDatabase(bot=None)
             layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)
             layer.db_session.mark_used(conn)
-            for user, amount in ((2, 777), (3, 4), (4, 5)):
+            for user, amount in ((2, 4), (3, 5), (4, 777)):
                 layer._activity.add(("server", (1, user)), amount)
             logged = mock.Mock()
             raised = None
@@ -715,7 +712,7 @@ async def refused_commits():
             unsure = any("outcome isn't known" in str(call.args[0]) for call in logged.call_args_list)
             check(
                 raised is not None
-                and left == (all_left if kept else left_when_lost)
+                and left == (3 if kept else left_when_lost)
                 and unsure is (not kept and isinstance(trouble, Exception))
                 and conn.wire.trips.count("COMMIT") == 1,
                 f"counts written {way} whose COMMIT was {name}: {left} rows still waiting, {'said to be unsure' if unsure else 'no word of doubt'} ({raised!r})",

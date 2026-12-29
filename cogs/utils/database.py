@@ -1436,9 +1436,11 @@ class WordCounterDatabase(
             if too_late():
                 return False
             await self._flush_held()
+            planned = _Planned()
+            for table, key, delta in changes:
+                await self._apply_change(planned, table, key, delta)
             async with self.db_session:
-                for table, key, delta in changes:
-                    await self._apply_change(self.db, table, key, delta)
+                await self.db.run_many(planned.statements)
                 await self.db.commit()
         return True
 
@@ -1561,32 +1563,55 @@ class WordCounterDatabase(
         """Writes what is waiting into `session` and commits it on its own, so a block that fails afterwards can't roll it back. If it can't be written the error is raised, and a reset or deletion waiting on it doesn't run, because running it first would put it ahead of changes that happened before it."""
         if not self._activity:
             return
-        taken = self._activity.take()
-        committing = False
-        try:
-            await self._write_activity(session, taken)
-            committing = True
-            await self._commit_batch(session)
-        except BaseException as error:
-            unknown = committing and _commit_unknown(error)
-            waits = not unknown and (committing or _counts_wait(error))
-            if waits:
-                # Nothing is wrong with the counts and none were saved, so put them back before any rollback await that could itself be cancelled.
-                self._activity.restore(taken)
-            if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
-                await self._rollback(session)
-            if unknown:
-                # The server may have committed before this failed, and putting the batch back could count it twice. Writing each message on its own never wrote one twice either, so it is dropped and said so.
-                if isinstance(error, Exception):
+        # What is still to be written, in parts that are each written and committed on their own; the last one is next.
+        parts = [self._activity.take()]
+        while parts:
+            part = parts.pop()
+            committing = refused = False
+            try:
+                await self._write_activity(session, part)
+                committing = True
+                await self._commit_batch(session)
+            except BaseException as error:
+                unknown = committing and _commit_unknown(error)
+                refused = not committing and not _counts_wait(error)
+                if refused and len(part) > 1:
+                    # The database refused something in the part (a value out of range, or a mistake in the code). Holding it all back would make every database block fail until the bot restarts, so its halves are written on their own, down to the row that is refused.
+                    rows = list(part.items())
+                    parts += (dict(rows[len(rows) // 2 :]), dict(rows[: len(rows) // 2]))
+                elif refused:
+                    # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
+                    log.warning(
+                        "Waiting counts for one row of %s were refused by the database and dropped: %s",
+                        next(iter(part))[0],
+                        _error_summary(error),
+                    )
+                elif not unknown:
+                    # Nothing is wrong with the counts and none of the part were saved.
+                    parts.append(part)
+                elif isinstance(error, Exception):
+                    # The server may have committed before this failed, and putting the part back could count it twice, so it is dropped and said so.
                     log.error(
                         "Waiting counts may not have been saved: the commit failed and its outcome isn't known, so they are not written again: %s",
                         _error_summary(error),
                     )
-                raise
-            if waits:
-                raise
-            # The database refused something in the batch (a value out of range, or a mistake in the code). Holding the whole batch back would make every database block fail until the bot restarts, so the rows are written one at a time and only the one that is refused is dropped.
-            await self._write_activity_by_row(session, taken)
+                if not refused:
+                    self._keep_waiting(parts)
+                if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
+                    try:
+                        await self._rollback(session)
+                    except BaseException:
+                        # Cut off while rolling back: what is left waits for the next batch.
+                        if refused:
+                            self._keep_waiting(parts)
+                        raise
+                if not refused:
+                    raise
+
+    def _keep_waiting(self, parts: Iterable[Taken]) -> None:
+        """Puts parts of a batch that weren't written back with the waiting counts."""
+        for part in parts:
+            self._activity.restore(part)
 
     @staticmethod
     async def _commit_batch(session) -> None:
@@ -1624,43 +1649,8 @@ class WordCounterDatabase(
 
     @staticmethod
     async def _rollback(session) -> None:
-        """Rolls back the batch. After a rollback that failed or got no answer the half-written batch may still be open, so `roll_back` closes the connection: the server then discards it, and the row-by-row retry fails on the closed connection and keeps the counts waiting instead of committing the rest of the batch along with its first row."""
+        """Rolls back the batch. After a rollback that failed or got no answer the half-written batch may still be open, so `roll_back` closes the connection: the server then discards it, and writing the batch's halves fails on the closed connection and keeps the counts waiting instead of committing the rest of the batch along with the first half."""
         await roll_back(session.connection)
-
-    async def _write_activity_by_row(self, session, taken: Taken) -> None:
-        rows = list(taken.items())
-        for position, (key, changes) in enumerate(rows):
-            committing = False
-            try:
-                await self._write_activity(session, {key: changes})
-                committing = True
-                await self._commit_batch(session)
-            except BaseException as error:
-                unknown = committing and _commit_unknown(error)
-                waits = not unknown and (committing or _counts_wait(error))
-                if unknown:
-                    # As in flush_into: the rows after this one wait, this one isn't written twice.
-                    self._activity.restore(dict(rows[position + 1 :]))
-                elif waits:
-                    self._activity.restore(dict(rows[position:]))
-                if isinstance(error, Exception) and not sql_batch.connection_closed(session.connection):
-                    await self._rollback(session)
-                if unknown:
-                    if isinstance(error, Exception):
-                        log.error(
-                            "Waiting counts for one row of %s may not have been saved: the commit failed and its outcome isn't known, so it is not written again: %s",
-                            key[0],
-                            _error_summary(error),
-                        )
-                    raise
-                if waits:
-                    raise
-                # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
-                log.warning(
-                    "Waiting counts for one row of %s were refused by the database and dropped: %s",
-                    key[0],
-                    _error_summary(error),
-                )
 
     async def _write_activity(self, session, taken: Taken) -> None:
         """Writes a batch, every statement of it in one round trip (`Session.run_many`). A row whose changes are all additions gets one summed upsert, in bulk, and one whose changes are all subtractions gets one summed decrement. A row with both gets its changes applied one by one in the order they arrived, which is what writing each message on its own did."""
