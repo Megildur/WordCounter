@@ -211,6 +211,24 @@ async def the_list() -> None:
         check("5" in listed and whole.asked + silent.asked <= 1, f"one visit asks about a few at most ({asked})")
 
 
+async def closed_page() -> None:
+    """Someone who closes the page while Discord is asked doesn't end the wait for anyone else."""
+    bot = make_bot()
+    place = Discord(bot, HOME)
+    place.members[SAM] = member_payload(SAM, STAFF_ROLE)
+    place.gate = asyncio.Event()
+    leaving, staying = (asyncio.create_task(member_lookup.find_member(place.guild, SAM)) for _ in range(2))
+    await until_asked(place)
+    leaving.cancel()
+    await asyncio.gather(leaving, return_exceptions=True)
+    place.gate.set()
+    (found,) = await asyncio.gather(staying, return_exceptions=True)
+    check(
+        getattr(found, "id", None) == SAM and leaving.cancelled() and place.asked == 1,
+        f"one closed page doesn't end the lookup another waits for ({found!r}, asked {place.asked})",
+    )
+
+
 async def kept_in_bounds() -> None:
     """What is kept is limited, ends by itself, and goes with a person's or a server's data."""
     bot = make_bot()
@@ -246,6 +264,7 @@ async def main() -> None:
     await changed_while_asking()
     await asked_once()
     await the_list()
+    await closed_page()
     await kept_in_bounds()
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)
