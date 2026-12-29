@@ -10,7 +10,7 @@ from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from cogs.utils.config import SITE_URL, WEB_HOST, WEB_PORT
 from web import analytics, auth, banner, dashboard, health, pages, rules_pages, swearjar
-from web.core import load_templates, origin_status, site_middleware, static_file
+from web.core import add_security_headers, load_templates, origin_status, site_middleware, static_file
 
 log = logging.getLogger("web")
 # How long shutdown waits for the requests being answered before it cancels them, and then again for the cancelled ones to end before it closes their connections (aiohttp gives each step this long). Twice this fits in the first stage of main.py's shutdown (CONNECTIONS_SECONDS).
@@ -40,8 +40,9 @@ class ProbeFilter(logging.Filter):
 
 
 def create_app(bot) -> web.Application:
-    # count_answers is outermost, so it sees every answer as it goes out. site_middleware comes next, so the errors the guard raises become themed pages with the security headers.
+    # count_answers is outermost, so it sees every answer as it goes out. site_middleware comes next, so the errors the guard raises become themed pages. The security headers are added as an answer is sent, whoever made it.
     app = web.Application(middlewares=[analytics.count_answers, site_middleware, dashboard.dashboard_guard])
+    app.on_response_prepare.append(add_security_headers)
     app["bot"] = bot
     app.router.add_get(r"/static/{filename:.+}", static_file, name="static")
     app.router.add_routes(pages.routes)

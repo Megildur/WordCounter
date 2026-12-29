@@ -14,7 +14,6 @@ import types
 
 from aiohttp import web
 from multidict import CIMultiDict
-from yarl import URL
 
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
@@ -30,8 +29,8 @@ def check(cond: bool, msg: str) -> None:
         FAILS.append(msg)
 
 
-def fake_req(remote="127.0.0.1", path="/", url="https://wordcounter.dev/", **headers):
-    return types.SimpleNamespace(remote=remote, path=path, url=URL(url), headers=CIMultiDict(headers), cookies={})
+def fake_req(remote="127.0.0.1", path="/", **headers):
+    return types.SimpleNamespace(remote=remote, path=path, headers=CIMultiDict(headers), cookies={})
 
 
 async def main() -> None:

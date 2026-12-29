@@ -189,7 +189,7 @@ async def main() -> None:
         method="GET",
         path="/cancelled",
         path_qs="/cancelled",
-        url=types.SimpleNamespace(host="localhost"),
+        host="localhost",
         headers={},
         cookies={},
         remote="127.0.0.1",

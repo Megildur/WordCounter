@@ -727,9 +727,14 @@ def limit_write(user_id: int, guild_id: int | None = None) -> None:
             raise web.HTTPTooManyRequests(headers={"Retry-After": str(max(1, int(guild_wait) + 1))})
 
 
-def _old_address(request: web.Request) -> bool:
-    """Returns True for a request to a domain name other than SITE_URL's, which `site_middleware` redirects to SITE_URL."""
-    return _other_domain(request.url.host or "")
+def asked_host(request: web.Request) -> str | None:
+    """The host name in the request's Host header, without its port, or None when the header can't be an address (a port that isn't a number up to 65535, an unclosed bracket). `request.url` raises for those, and the visitor writes the header, so it is read here instead."""
+    try:
+        parts = urlsplit(f"//{request.host}")
+        _ = parts.port
+        return parts.hostname or ""
+    except ValueError:
+        return None
 
 
 def sent_from_other_site(request: web.Request) -> bool:
@@ -743,14 +748,9 @@ def sent_from_other_site(request: web.Request) -> bool:
     origin_parts = _origin_tuple(origin)
     if origin_parts is None:
         return True
-    expected = _origin_tuple(SITE_URL)
+    expected = _origin_tuple(SITE_URL) or _origin_tuple(f"{request.scheme}://{request.host}")
     if expected is None:
-        req_scheme = (request.url.scheme or "http").lower()
-        req_host = (request.url.host or "").lower().rstrip(".")
-        req_port = request.url.port or (443 if req_scheme == "https" else 80)
-        if not req_host:
-            return True
-        expected = (req_scheme, req_host, req_port)
+        return True
     if origin_parts == expected:
         return False
     if expected[0] == "http" and _is_loopback_host(expected[1]):
@@ -882,19 +882,38 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
     return answer
 
 
+async def add_security_headers(request: web.Request, response: web.StreamResponse) -> None:
+    """Runs as each answer's headers are sent (`on_response_prepare`), so an answer nothing here made, such as aiohttp's own 500 for an error in a middleware, has the security headers too, and no server error is stored or indexed."""
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if response.status >= 500:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Robots-Tag"] = NO_ROBOTS
+
+
+def _plain_refusal(request: web.Request, status: int, text: str) -> web.Response:
+    """A refusal made before anything about the request is trusted, so it is one line of text and no themed page."""
+    refusal = web.Response(status=status, text=text, headers={"Cache-Control": "no-store"})
+    if is_private(request.path):
+        refusal.headers["X-Robots-Tag"] = NO_ROBOTS
+    return refusal
+
+
 @web.middleware
 async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     if not origin_allowed(request):
-        refusal = web.Response(status=403, text="Forbidden", headers={"Cache-Control": "no-store", **SECURITY_HEADERS})
-        if is_private(request.path):
-            refusal.headers["X-Robots-Tag"] = NO_ROBOTS
-        return refusal
-    if _old_address(request) and request.path != "/health":
-        moved = web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}", **SECURITY_HEADERS})
-        if is_private(request.path):
-            moved.headers["Cache-Control"] = "no-store"
-            moved.headers["X-Robots-Tag"] = NO_ROBOTS
-        return moved
+        return _plain_refusal(request, 403, "Forbidden")
+    # An uptime monitor may ask for /health by the server's own address.
+    if request.path != "/health":
+        host = asked_host(request)
+        if host is None:
+            return _plain_refusal(request, 400, "Bad request")
+        if _other_domain(host):
+            moved = web.Response(status=301, headers={"Location": f"{SITE_URL}{request.path_qs}"})
+            if is_private(request.path):
+                moved.headers["Cache-Control"] = "no-store"
+                moved.headers["X-Robots-Tag"] = NO_ROBOTS
+            return moved
     try:
         limit_by_address(request)
     except web.HTTPTooManyRequests as slow:
@@ -905,12 +924,10 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         response.headers["Cache-Control"] = "no-store"
         if is_private(request.path):
             response.headers["X-Robots-Tag"] = NO_ROBOTS
-        for name, value in SECURITY_HEADERS.items():
-            response.headers.setdefault(name, value)
         return response
     if await session_step(request) and _under(request.path, *SESSION_NEEDED_PATHS):
         handler = _session_unchecked
-    # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
+    # Handlers raise these exceptions, for example the dashboard's ban check, and they become themed pages here. A raised redirect becomes a plain redirect response, so it gets the cache headers below. Anything else aiohttp raises on its own, such as a 405, gets a themed page, and a 405 keeps its Allow header.
     try:
         response = await handler(request)
     except web.HTTPNotFound:
@@ -968,7 +985,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     except asyncio.CancelledError:
         raise
     except Exception:
-        # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500 with full security and no-store headers, without logging visitor IPs.
+        # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500, without logging visitor IPs.
         log.exception("Unhandled error handling %s %s", request.method, request.path)
         try:
             response = error_page(
@@ -1021,6 +1038,4 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         # Never compress private, authenticated, or error dynamic responses (BREACH protection against CSRF token length oracles), nor one with no body (an answer to HEAD), which aiohttp can't compress.
         if not (private or authenticated or is_error) and request.method != "HEAD" and response.body is not None:
             response.enable_compression()
-    for name, value in SECURITY_HEADERS.items():
-        response.headers.setdefault(name, value)
     return response
