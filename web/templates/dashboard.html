@@ -87,16 +87,16 @@
           {% endif %}
         </div>
         <div class="callout__actions">
-          {% if not loaded %}<a href="/login?next=/dashboard&amp;force=1" class="btn btn--primary">Load my servers</a>{% endif %}
+          {% if not loaded %}<a href="/login?next=/dashboard&amp;refresh=1" class="btn btn--primary">Load my servers</a>{% endif %}
           <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn {{ 'btn--primary' if loaded else 'btn--ghost' }}">Add WordCounter</a>
         </div>
       </div>
     {% endif %}
 
     {% if loaded %}
-      <p class="servers__note">Added WordCounter somewhere just now? <a href="/login?next=/dashboard&amp;force=1">Refresh the list</a>. Discord's server list is read when you sign in and kept in memory for an hour.</p>
+      <p class="servers__note">Added WordCounter somewhere just now? <a href="/login?next=/dashboard&amp;refresh=1">Refresh the list</a>. Discord's server list is read when you sign in and kept in memory for an hour.</p>
     {% elif servers %}
-      <p class="servers__note">The servers you manage that don't have WordCounter yet aren't shown. <a href="/login?next=/dashboard&amp;force=1">Load my servers</a>.</p>
+      <p class="servers__note">The servers you manage that don't have WordCounter yet aren't shown. <a href="/login?next=/dashboard&amp;refresh=1">Load my servers</a>.</p>
     {% endif %}
   </div>
 </div>

@@ -94,19 +94,17 @@ def extras_of(item) -> dict[str, str]:
 
 
 def command_reference(bot) -> dict[str, list[dict[str, Any]]]:
-    """Builds the /commands data from the live command tree: slash commands (subcommands included, groups skipped) and the right-click menus. A command is manager-only when it or its root group requires Manage Server."""
+    """Builds the /commands data from the live command tree: slash commands (subcommands included, groups skipped) and the right-click menus, each in alphabetical order."""
     slash = []
     for command in bot.tree.walk_commands():
         if isinstance(command, app_commands.Group):
             continue
         root = command.root_parent or command
-        permissions = command.default_permissions or root.default_permissions
         module = MODULES.get(root.name, "Other")
         slash.append(
             {
                 "name": f"/{command.qualified_name}",
                 "description": command.description,
-                "managers_only": bool(permissions and permissions.manage_guild),
                 "reach": "anywhere" if works_anywhere(command, root) else "server",
                 "module": module,
                 "module_key": module_key(module),
@@ -137,7 +135,7 @@ def command_reference(bot) -> dict[str, list[dict[str, Any]]]:
                     **extras_of(menu),
                 }
             )
-    return {"slash": sorted(slash, key=lambda item: item["name"]), "apps": apps}
+    return {kind: sorted(items, key=lambda item: item["name"]) for kind, items in (("slash", slash), ("apps", apps))}
 
 
 def command_filters(request: web.Request, reference: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
@@ -159,8 +157,10 @@ def command_filters(request: web.Request, reference: dict[str, list[dict[str, An
             return False
         if anywhere and item["reach"] != "anywhere":
             return False
-        haystack = " ".join((item["name"], item["description"], item["details"])).casefold()
-        return not needle or needle in haystack
+        texts = [item["name"], item["description"], item["details"]]
+        for option in item.get("options", ()):
+            texts += [option["name"], option["description"]]
+        return not needle or needle in " ".join(texts).casefold()
 
     slash = [item for item in reference["slash"] if shown(item)]
     apps = [item for item in reference["apps"] if shown(item)]
@@ -297,12 +297,13 @@ async def login(request: web.Request) -> web.Response:
     if not DISCORD_CLIENT_SECRET or not auth.secret_keys():
         return redirect("/?msg=oauth_missing_secret")
     next_url = auth.safe_next(request.query.get("next"))
-    # Someone already signed in goes straight on, unless ?force=1 asks to sign in again.
-    if current_user(request) and request.query.get("force") != "1":
+    # Someone already signed in goes straight on, unless ?refresh=1 asks to read their server list again or ?force=1 to sign in again on Discord's own screen, which can switch accounts.
+    force = request.query.get("force") == "1"
+    if current_user(request) and not force and request.query.get("refresh") != "1":
         return redirect(next_url)
     refuse_while_starting(request.app["bot"])
-    # Discord skips its consent screen when it can. When it can't, /callback asks once more with the screen shown.
-    return _to_discord(request.app["bot"], next_url, prompt="none")
+    # Otherwise Discord skips its screen when it can. When it can't, /callback asks once more with the screen shown.
+    return _to_discord(request.app["bot"], next_url, prompt="consent" if force else "none")
 
 
 # Never for HEAD, which would use up the login's one code for an answer nobody sees.
@@ -387,6 +388,12 @@ async def callback(request: web.Request) -> web.Response:
     return _done(response)
 
 
+@routes.get("/logout")
+async def logout_opened(request: web.Request) -> web.Response:
+    """Someone who types the address, or refreshes it, goes home still signed in: only the Log out button, which posts a form, signs out."""
+    return redirect("/")
+
+
 @routes.post("/logout")
 async def logout(request: web.Request) -> web.Response:
     # A POST with the CSRF token, so another site can't sign someone out with a link or an image. The cookie is read, not checked against the table: logging out has to work when the session has already ended or the database can't be read.
@@ -395,8 +402,11 @@ async def logout(request: web.Request) -> web.Response:
     live = current_user(request)
     user = live or auth.read_session(request.cookies.get(auth.SESSION_COOKIE))
     form = await post_form(request)
-    if user is None or not auth.check_csrf(user, form.get("csrf")):
+    if user is None:
         return redirect("/")
+    if not auth.check_csrf(user, form.get("csrf")):
+        # The page was opened under another login. They are still signed in, so they are told to press the button again.
+        return redirect("/?msg=expired_form")
     # Ending every session of a person takes a session that still exists. A cookie from one that has ended can still sign this browser out, but its form token must not reach the person's newer logins.
     everywhere = form.get("everywhere") == "yes" and live is not None
     db = request.app["bot"].db

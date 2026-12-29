@@ -84,6 +84,11 @@ def secret_keys() -> tuple[str, ...]:
     return (SESSION_SECRET,)
 
 
+def client_secret_status() -> str | None:
+    """Startup warning when DISCORD_CLIENT_SECRET is unset. Visitors are only told that login isn't set up."""
+    return None if DISCORD_CLIENT_SECRET else "DISCORD_CLIENT_SECRET isn't set: logging in with Discord is turned off."
+
+
 def secret_status() -> str | None:
     """Startup warning when SESSION_SECRET is unset or shorter than MIN_SECRET_LENGTH characters."""
     if not SESSION_SECRET_RAW:

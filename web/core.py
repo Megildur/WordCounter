@@ -104,10 +104,7 @@ def vary_by_encoding(response: web.StreamResponse) -> None:
 # Flash messages. After a form POST the site redirects to a page with `?msg=<code>`, and `render` shows the matching (kind, text). An unknown code shows nothing.
 MESSAGES = {
     "logged_out": ("success", "You're signed out."),
-    "oauth_missing_secret": (
-        "error",
-        "Discord login isn't set up on this server yet (DISCORD_CLIENT_SECRET or SESSION_SECRET is missing).",
-    ),
+    "oauth_missing_secret": ("error", "Discord login isn't set up on this site yet."),
     "oauth_failed": ("error", "Discord login didn't go through. Please try again."),
     "oauth_cancelled": ("error", "Login cancelled. Nothing was shared with WordCounter."),
     "oauth_expired": ("error", "That login link expired. Press Log in to try again."),

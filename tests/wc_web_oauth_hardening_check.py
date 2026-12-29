@@ -569,6 +569,12 @@ async def main() -> None:
         )
     with mock.patch.object(auth, "SESSION_SECRET_RAW", "s" * 40):
         check(auth.secret_status() is None, "silent when SESSION_SECRET >= 32 chars")
+    for value, says in (("", True), ("cs", False)):
+        with mock.patch.object(auth, "DISCORD_CLIENT_SECRET", value):
+            check(
+                ("DISCORD_CLIENT_SECRET isn't set" in (auth.client_secret_status() or "")) is says,
+                f"the start-up log {'names' if says else 'has no line about'} a client secret that is {'missing' if says else 'set'}",
+            )
 
     # 2. Subkey separation + dual-key rotation
     old_secret = "1" * 40

@@ -1,4 +1,4 @@
-r"""Checks the public pages and the login routes (web/pages.py), asked of the real app: the home page while the database can't answer, what is logged about that, the address each page names and how long an answer may be kept, and the command list.
+r"""Checks the public pages and the login routes (web/pages.py), asked of the real app: the home page while the database can't answer, what is logged about that, the address each page names and how long an answer may be kept, the command list, and where /login and /logout send people.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_pages_check.py
@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -21,7 +23,7 @@ import web as wc_web  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 from cogs.utils.config import SITE_URL  # noqa: E402
 from cogs.utils.mysql import errors  # noqa: E402
-from web import auth, core  # noqa: E402
+from web import auth, core, pages  # noqa: E402
 
 OperationalError = errors.OperationalError
 
@@ -114,10 +116,65 @@ async def command_list() -> None:
             ">All commands</a>" in text and "All 0 commands" not in text, "and the home page's link to it has no count"
         )
 
-        bot.tree = web_site.commands("stats", "count")
+        bot.tree = web_site.commands("stats", "count", menus=("User Stats", "Keyword Counts"))
         text = await (await client.get("/commands")).text()
-        check(text.count('<h2 class="cmd__name">') == 2, "the page lists the commands once they are loaded")
+        names = re.findall(r'<h2 class="cmd__name">([^<]+)</h2>', text)
+        check(
+            names == ["/count", "/stats", "Keyword Counts", "User Stats"],
+            f"commands and right-click apps are in alphabetical order ({names})",
+        )
         check(">All 2 commands</a>" in await (await client.get("/")).text(), "the home page counts the slash commands")
+        for query, found in (("TIMEFRAME", 2), ("how far back", 2), ("about count", 1), ("nothing like it", 0)):
+            text = await (await client.get("/commands", params={"q": query})).text()
+            count = text.count('<h2 class="cmd__name">')
+            check(count == found, f"searching {query!r} finds {count} (options are searched too)")
+
+
+async def signing_in_and_out() -> None:
+    """The answers of /login and /logout that a person can end up looking at."""
+    bot = web_site.make_bot()
+    headers, token = web_site.sign_in(bot)
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+
+        async def goes_to(path: str, headers=headers, data=None) -> str:
+            method = "GET" if data is None else "POST"
+            response = await client.request(method, path, data=data, headers=headers, allow_redirects=False)
+            return response.headers.get("Location") or f"({response.status})"
+
+        with mock.patch.object(pages, "DISCORD_CLIENT_SECRET", ""):
+            place = await goes_to("/login")
+            text = await (await client.get(place)).text()
+            check(
+                "Discord login isn&#39;t set up on this site yet." in text and "SECRET" not in text,
+                "a site with no login set up says so, without the names of its settings",
+            )
+        with mock.patch.object(pages, "DISCORD_CLIENT_SECRET", "secret"):
+            for query, expected in (("", None), ("&refresh=1", "none"), ("&force=1", "consent")):
+                place = await goes_to(f"/login?next=/dashboard{query}")
+                prompt = parse_qs(urlsplit(place).query).get("prompt", [None])[0]
+                check(
+                    prompt == expected and (expected or place == "/dashboard"),
+                    f"/login?next=/dashboard{query} for someone signed in: prompt {prompt}",
+                )
+            place = await goes_to("/login?next=/dashboard", headers={})
+            check(parse_qs(urlsplit(place).query).get("prompt") == ["none"], "a first login asks Discord for no screen")
+        text = await (await client.get("/dashboard", headers=headers)).text()
+        check(
+            "/login?next=/dashboard&amp;refresh=1" in text and "force=1" not in text,
+            "the server list is loaded again without Discord's consent screen",
+        )
+
+        check(await goes_to("/logout") == "/", "opening /logout goes to the home page, and signs nobody out")
+        check(not bot.db.revoke_web_session.await_count, "and no session was ended")
+        place = await goes_to("/logout", data={"csrf": "old"})
+        check(place == "/?msg=expired_form", f"an old Log out button says that it expired ({place})")
+        check(not bot.db.revoke_web_session.await_count, "and it ended no session")
+        check(
+            "That form expired" in await (await client.get(place, headers=headers)).text(), "the home page shows that"
+        )
+        check(await goes_to("/logout", headers={}, data={"csrf": "old"}) == "/", "someone signed out just goes home")
+        check(await goes_to("/logout", data={"csrf": token}) == "/?msg=logged_out", "a good one signs out")
+        check(bot.db.revoke_web_session.await_count == 1, "and ends the session")
 
 
 class Outage(logging.Handler):
@@ -201,6 +258,7 @@ async def main() -> None:
     await home_without_totals()
     await addresses_and_caches()
     await command_list()
+    await signing_in_and_out()
     await database_down()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")

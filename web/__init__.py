@@ -98,9 +98,9 @@ async def setup(bot) -> None:
     bot.web_runner = runner
     log.info("Website running on %s:%s for %s", WEB_HOST, WEB_PORT, SITE_URL)
     log.info("%s", origin_status())
-    secret_warning = auth.secret_status()
-    if secret_warning:
-        log.warning("%s", secret_warning)
+    for warning in (auth.client_secret_status(), auth.secret_status()):
+        if warning:
+            log.warning("%s", warning)
 
 
 async def teardown(bot) -> None:
