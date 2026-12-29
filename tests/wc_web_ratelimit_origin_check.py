@@ -30,7 +30,7 @@ def check(cond: bool, msg: str) -> None:
 
 
 def fake_req(remote="127.0.0.1", path="/", **headers):
-    return types.SimpleNamespace(remote=remote, path=path, headers=CIMultiDict(headers), cookies={})
+    return types.SimpleNamespace(method="GET", remote=remote, path=path, headers=CIMultiDict(headers), cookies={})
 
 
 async def main() -> None:

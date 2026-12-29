@@ -239,7 +239,7 @@ async def main():
             core.PAGE_LIMIT.hits.clear()
             for _ in range(core.PAGE_LIMIT.limit + 5):
                 core.PAGE_LIMIT.wait("8.8.8.8")
-            limited_req = types.SimpleNamespace(path="/health", remote="8.8.8.8", headers={})
+            limited_req = types.SimpleNamespace(method="GET", path="/health", remote="8.8.8.8", headers={})
             try:
                 core.limit_by_address(limited_req)
                 bypassed_limit = True
@@ -249,7 +249,7 @@ async def main():
             near_misses_limited = []
             for near in ("/healthz", "/health/x", "/Health"):
                 try:
-                    core.limit_by_address(types.SimpleNamespace(path=near, remote="8.8.8.8", headers={}))
+                    core.limit_by_address(types.SimpleNamespace(method="GET", path=near, remote="8.8.8.8", headers={}))
                     near_misses_limited.append(False)
                 except core.web.HTTPTooManyRequests:
                     near_misses_limited.append(True)

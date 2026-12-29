@@ -1,4 +1,4 @@
-r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, which site a form came from, and what is sent compressed.
+r"""Checks what every request to the website goes through (web/core.py), asked of the real app: a Host that can't be one, the security headers on whatever is sent, a form that can't be read, which site a form came from, what is sent compressed, and a static file that isn't there.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_web_core_check.py
@@ -7,6 +7,8 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ipaddress
 import logging
 import os
 import sys
@@ -183,6 +185,56 @@ async def compressed_answers() -> None:
             )
 
 
+@contextlib.contextmanager
+def counted_by_address(**limits: int):
+    """Counts each request by the address in its X-Real-IP, as behind a trusted proxy, with new limits so nothing counted before matters."""
+    fresh = {name: core.RateLimit(limit, 60.0) for name, limit in limits.items()}
+    proxy = {
+        "CLIENT_IP_HEADER": "X-Real-IP",
+        "TRUSTED_PROXY_RANGES": (ipaddress.ip_network("127.0.0.0/8"),),
+    }
+    with mock.patch.multiple(core, **proxy, **fresh):
+        yield
+
+
+async def static_misses() -> None:
+    """An address under /static/ with no file behind it."""
+    bot = web_site.make_bot()
+    headers, token = web_site.sign_in(bot)
+    core.load_templates()
+    async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+        for method, path, status in (
+            ("GET", "/static/css/gone.css", 404),
+            ("GET", "/static/css", 404),
+            ("GET", "/static/css/style.css/", 404),
+            ("GET", "/static//css/style.css", 404),
+            ("GET", "/static/css//style.css", 404),
+            ("GET", "/static/.hidden", 404),
+            ("POST", "/static/css/style.css", 405),
+        ):
+            response = await client.request(method, path, headers=headers)
+            body = await response.text()
+            check(
+                response.status == status
+                and response.content_type == "text/plain"
+                and response.headers.get("Cache-Control") == "no-store"
+                and response.headers.get("X-Robots-Tag") == core.NO_ROBOTS
+                and "Content-Encoding" not in response.headers
+                and "Manager Name" not in body
+                and token not in body
+                and (status != 405 or "GET" in response.headers.get("Allow", "")),
+                f"{method} {path} is a plain, unstored {status} that names nobody ({response.status}, {response.content_type}, {response.headers.get('Cache-Control')}, {len(body)} characters)",
+            )
+        with counted_by_address(PAGE_LIMIT=3):
+            visitor = {"X-Real-IP": "198.51.100.7"}
+            files = [(await client.get("/static/css/style.css", headers=visitor)).status for _ in range(8)]
+            misses = [(await client.get("/static/css/gone.css", headers=visitor)).status for _ in range(5)]
+            posts = (await client.post("/static/css/style.css", headers=visitor)).status
+        check(files == [200] * 8, f"a file that exists is never counted against a visitor ({files})")
+        counted = misses == [404] * 3 + [429] * 2 and posts == 429
+        check(counted, f"misses and other methods are counted ({misses}, {posts})")
+
+
 async def headers_on_anything() -> None:
     """An answer nothing in the website made still carries the security headers."""
     app = wc_web.create_app(web_site.make_bot())
@@ -211,6 +263,7 @@ async def main() -> None:
     await unreadable_forms()
     await other_sites()
     await compressed_answers()
+    await static_misses()
 
     print("\nALL PASSED" if not FAILS else f"\n{len(FAILS)} FAILED")
     sys.exit(1 if FAILS else 0)

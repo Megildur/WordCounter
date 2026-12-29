@@ -12,6 +12,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict, deque
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -480,6 +481,13 @@ def render(
 def error_page(request: web.Request, status: int, title: str, message: str) -> web.Response:
     # Kept for a dashboard script's request, which gets this sentence back as JSON instead of the page (json_answer).
     request["problem"] = message
+    if request.path.startswith("/static/"):
+        # A page asked for this address, not a person, and what is under /static/ may be kept by caches everyone shares, so its errors are a line of text that names nobody.
+        return web.Response(
+            status=status,
+            text=HTTPStatus(status).phrase,
+            headers={"Cache-Control": "no-store", "X-Robots-Tag": NO_ROBOTS},
+        )
     return render(request, "error.html", status=status, code=status, title=title, message=message)
 
 
@@ -489,16 +497,10 @@ _static_manifest_ready = False
 
 
 async def static_file(request: web.Request) -> web.StreamResponse:
-    """Serves a file from web/static using the startup static manifest, with the ETag, Range and conditional-request handling of aiohttp's FileResponse. aiohttp's own static route decides a missing file's 404 only after the middleware has run, so that 404 had no themed page and was cached for a week. Here a missing file, a dotfile segment, an invalid path, a folder and a path that leaves the folder (even through a link) are all a plain 404 raised before any response exists."""
-    raw = request.match_info["filename"]
-    if "\x00" in raw or "\\" in raw:
-        raise web.HTTPNotFound()
-    parts = [part for part in raw.split("/") if part]
-    if not parts or any(part in (".", "..") or part.startswith(".") for part in parts):
-        raise web.HTTPNotFound()
+    """Serves a file from web/static using the startup static manifest, with the ETag, Range and conditional-request handling of aiohttp's FileResponse. aiohttp's own static route decides a missing file's 404 only after the middleware has run, when that answer would already be set to be cached for a week. The manifest holds each file under its one exact path, so a missing file, a dotfile, a folder, an extra slash and a path that leaves the folder (even through a link) are all a 404 raised before any response exists."""
     if not _static_manifest_ready:
         await asyncio.to_thread(_ensure_static_manifest)
-    target = _STATIC_FILES.get("/".join(parts))
+    target = _STATIC_FILES.get(request.match_info["filename"])
     if target is None:
         raise web.HTTPNotFound()
     content_type = STATIC_TYPES.get(target.suffix.lower())
@@ -562,7 +564,7 @@ def _parse_networks(raw: str) -> tuple[Any, ...]:
 TRUSTED_PROXY_RANGES = _parse_networks(TRUSTED_PROXY_CIDRS)
 
 
-# Requests are limited by the visitor's address. The login pages are limited harder than the rest because each one costs a round trip to Discord or a database write, and 30 in 5 minutes is far more than a person needs. Static files aren't counted, and the dashboard adds per-user read/write and per-guild write budgets on top of this.
+# Requests are limited by the visitor's address. The login pages are limited harder than the rest because each one costs a round trip to Discord or a database write, and 30 in 5 minutes is far more than a person needs. Static files that exist aren't counted, and the dashboard adds per-user read/write and per-guild write budgets on top of this.
 AUTH_PATHS = ("/login", "/callback", "/logout")
 AUTH_LIMIT = RateLimit(30, 300.0)
 PAGE_LIMIT = RateLimit(240, 60.0)
@@ -713,8 +715,10 @@ def _tell_about_proxy(request: web.Request) -> None:
 
 
 def limit_by_address(request: web.Request) -> None:
-    """Raises HTTPTooManyRequests when this visitor has asked for too many pages lately. Does nothing for static files, `/health`, and a visitor whose address can't be trusted."""
-    if request.path.startswith("/static/") or request.path == "/health":
+    """Raises HTTPTooManyRequests when this visitor has asked for too many pages lately. Does nothing for a static file that exists (one page asks for several), `/health`, and a visitor whose address can't be trusted."""
+    if request.path == "/health":
+        return
+    if request.method in ("GET", "HEAD") and request.path.removeprefix("/static/") in _STATIC_FILES:
         return
     address = client_address(request)
     if address is None:
@@ -1042,12 +1046,10 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     elif authenticated and not request.path.startswith("/static/"):
         response.headers.setdefault("Cache-Control", "no-store")
     if request.path.startswith("/static/"):
-        # Only a file that was found is kept for a week. A missing one is asked for again next time, so adding it later shows up at once.
+        # Only a file that was found is kept for a week. error_page has marked anything else as not to be stored, so a release that adds a missing file shows up at once.
         # A FileResponse only works out its status (200, 206, 304, 416) when it is sent, after this, but the file is known to exist because static_file raised a 404 otherwise.
         if isinstance(response, web.FileResponse) or response.status in (200, 206, 304):
             response.headers.setdefault("Cache-Control", f"public, max-age={STATIC_MAX_AGE}")
-        else:
-            response.headers.setdefault("Cache-Control", "no-cache")
         if request.path.endswith(COMPRESSED_FILES):
             vary_by_encoding(response)
             # An answer to HEAD has no body, and aiohttp asserts (dropping the connection) when one is compressed.
