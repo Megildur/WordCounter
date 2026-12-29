@@ -204,6 +204,16 @@ async def main() -> None:
             source.index("await swap(reply.location)") < source.index("setBusy(form, false)"),
             "the script keeps the form busy until the in-place swap finishes",
         )
+        expired = source.find("if (reply.csrf) {")
+        check(
+            0
+            <= expired
+            < source.find(
+                """for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = reply.csrf;"""
+            )
+            < source.find("else if (reply.navigate && reply.location)"),
+            "a form refused for its old token gets the new one in place, before the script would leave the page",
+        )
         switch_back = source[
             source.index("function syncPeopleSwitch") : source.index('document.addEventListener("change"')
         ]
