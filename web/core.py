@@ -248,6 +248,16 @@ def slow_down(wait: float) -> web.HTTPTooManyRequests:
     return web.HTTPTooManyRequests(headers={"Retry-After": str(math.ceil(wait))})
 
 
+def wait_words(seconds: int) -> str:
+    """A wait as the "Slow down" page says it, never shorter than it is: "a few seconds", "about 30 seconds", "about a minute", "about 5 minutes"."""
+    if seconds <= 10:
+        return "a few seconds"
+    if seconds <= 50:
+        return f"about {math.ceil(seconds / 10) * 10} seconds"
+    minutes = math.ceil(seconds / 60)
+    return "about a minute" if minutes == 1 else f"about {minutes} minutes"
+
+
 def limit_all(*budgets: tuple[RateLimit, Any]) -> None:
     """Counts the request in every budget (a limit and its key), or in none of them: over any one it raises HTTPTooManyRequests, so a try refused for a busy server doesn't use up the person's own budget, or the other way round."""
     if wait := max(limit.left(key) for limit, key in budgets):
@@ -1048,10 +1058,14 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
         # Raised by aiohttp itself, for example for a folder under /static/. Its text is the framework's, so it isn't shown.
         response = error_page(request, 403, "Not allowed", "You can't open that page.")
     except web.HTTPTooManyRequests as slow:
+        seconds = slow.headers.get("Retry-After", "10")
         response = error_page(
-            request, 429, "Slow down", "That's a lot of requests in a short time. Wait a few seconds and try again."
+            request,
+            429,
+            "Slow down",
+            f"That's a lot of requests in a short time. Wait {wait_words(int(seconds))} and try again.",
         )
-        response.headers["Retry-After"] = slow.headers.get("Retry-After", "10")
+        response.headers["Retry-After"] = seconds
         response.headers["Cache-Control"] = "no-store"
     except Unavailable:
         # The cookie is still good, so the header shows the person signed in; nothing on this page acts for them.
@@ -1075,6 +1089,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             "Try again in a moment",
             "Discord didn't answer in time, so we couldn't check your server access. Try refreshing the page.",
         )
+        response.headers["Retry-After"] = "30"
     except web.HTTPRedirection as moved:
         # Built again instead of returning the exception, which aiohttp has deprecated. MultiDict keeps duplicate headers such as multiple Set-Cookie lines while dropping body headers.
         headers = MultiDict(

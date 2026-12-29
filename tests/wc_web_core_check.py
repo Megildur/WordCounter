@@ -242,10 +242,14 @@ async def error_pages() -> None:
     async def fails(request: web.Request) -> web.Response:
         if "later" in request.path:
             raise core.TryAgain(text="Not just yet.")
+        if "discord" in request.path:
+            raise web.HTTPServiceUnavailable()
+        if "wait" in request.match_info:
+            raise core.slow_down(float(request.match_info["wait"]))
         raise web.HTTPTooManyRequests() if "fast" in request.path else ValueError("broken")
 
     app = wc_web.create_app(bot)
-    for path in ("/broken", "/later", "/fast"):
+    for path in ("/broken", "/later", "/fast", "/fast/{wait}", "/discord"):
         app.router.add_route("*", path, fails)
     async with TestClient(TestServer(app)) as client:
         home = await (await client.get("/")).text()
@@ -274,6 +278,19 @@ async def error_pages() -> None:
                 ('<a href="/dashboard" class="btn' in text) == bool(who)
                 and ('<a href="" class="btn' in text) == (status != 404),
                 f"{name}: leads to the dashboard when signed in, and offers another try when one may help",
+            )
+        for path, words, seconds in (
+            ("/fast", "Wait a few seconds and try again", "10"),
+            ("/fast/8", "Wait a few seconds and try again", "8"),
+            ("/fast/23", "Wait about 30 seconds and try again", "23"),
+            ("/fast/60", "Wait about a minute and try again", "60"),
+            ("/fast/299.2", "Wait about 5 minutes and try again", "300"),
+            ("/discord", "Discord didn&#39;t answer in time", "30"),
+        ):
+            response = await client.get(path)
+            check(
+                words in await response.text() and response.headers.get("Retry-After") == seconds,
+                f"{path}: the page and Retry-After give the same wait ({response.headers.get('Retry-After')})",
             )
         missing = await (await client.get("/dashboard/9/settings", headers=headers)).text()
         check("or you don&#39;t have access to it" in missing, "a 404 says that the page may be closed to you")
@@ -447,7 +464,7 @@ async def answers_for_the_script() -> None:
             body = await response.json() if response.content_type == "application/json" else {}
             check(
                 response.status == 429
-                and "Wait a few seconds" in body.get("message", "")
+                and "Wait about a minute" in body.get("message", "")
                 and "Retry-After" in response.headers,
                 f"too many requests from one address is JSON too ({response.status}, {response.content_type}, {body})",
             )
@@ -455,7 +472,7 @@ async def answers_for_the_script() -> None:
                 response = await client.get("/privacy", headers=visitor)
             check(
                 response.status == 429
-                and "Wait a few seconds" in await response.text()
+                and "Wait about a minute" in await response.text()
                 and "Retry-After" in response.headers,
                 f"a 429 whose page can't be made is still a 429, as a line of text ({response.status})",
             )
