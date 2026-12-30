@@ -2410,7 +2410,8 @@ class WordCounterDatabase(
             }
         updated = replace(with_settings(current, changes), **lists)
         if counting_changed(current, updated):
-            updated = replace(updated, rules_at=now_snowflake())
+            # Never earlier than the last change, even when the clock was set back in between.
+            updated = replace(updated, rules_at=max(current.rules_at, now_snowflake()))
         statements: list[tuple[str, Sequence[Sequence[Any]]]] = [
             ("DELETE FROM guild_settings WHERE guild_id = ?", [(guild_id,)])
         ]
@@ -2479,7 +2480,7 @@ class WordCounterDatabase(
         elif current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
             return "Someone this keyword leaves out can't be moved straight onto its list of members it only counts. Pick other members, or set it to count everyone, save, and then pick them."
         if matching_changed(current, rule):
-            rule = replace(rule, rules_at=now_snowflake())
+            rule = replace(rule, rules_at=max(current.rules_at, now_snowflake()))
         columns = rule_fields()
         values = tuple(
             int(value) if isinstance(value, bool) else value for value in (getattr(rule, name) for name in columns)
@@ -2517,7 +2518,7 @@ class WordCounterDatabase(
                 await self._write(
                     [
                         (
-                            "UPDATE keyword SET channel_mode = ?, rules_at = ? WHERE guild_id = ? AND channel_mode <> ?",
+                            "UPDATE keyword SET channel_mode = ?, rules_at = GREATEST(rules_at, ?) WHERE guild_id = ? AND channel_mode <> ?",
                             [(channel_mode, now_snowflake(), guild_id, channel_mode)],
                         )
                     ],
@@ -2638,7 +2639,7 @@ class WordCounterDatabase(
         extra_statements: Sequence[tuple[str, Sequence[Any]]] = (),
         keep_voice: bool = False,
     ) -> None:
-        """Deletes counts for the given scope and writes the reset marker, at the snowflake `reset_at` (what `clearing` gives, or now). With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
+        """Deletes counts for the given scope and writes the reset marker, at the snowflake `reset_at` (what `clearing` gives, or now), or leaves the marker where it is when the clock was set back since the last one. With `keep_voice` (a re-analysis, which is never for one channel) voice time is left as it is. The caller has a block open, holds the server's lock and `_flush_lock`, and commits."""
         if user_id == 0 or channel_id == 0:
             # The marker writes 0 for "all of them", so this would note a reset of the whole server.
             raise ValueError("0 isn't a member's or a channel's ID")
@@ -2646,7 +2647,7 @@ class WordCounterDatabase(
         self.db.kept_scope = guild_id
         reset_stmt = (
             """INSERT INTO count_resets (guild_id, user_id, channel_id, reset_at) VALUES (?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE reset_at = VALUES(reset_at)""",
+            ON DUPLICATE KEY UPDATE reset_at = GREATEST(reset_at, VALUES(reset_at))""",
             (guild_id, user_id or 0, channel_id or 0, now_snowflake() if reset_at is None else reset_at),
         )
         if channel_id is None:
