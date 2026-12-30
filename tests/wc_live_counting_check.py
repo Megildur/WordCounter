@@ -718,8 +718,51 @@ async def alert_channels():
             check(again.await_count == 1, "and later it is tried again")
 
 
+async def events_in_turn():
+    """What happens to one message is counted in the order it happened, however long each step's reads take, and other messages don't wait for it."""
+    longer = "one two three four five"
+    for name, held_step in (("follow_edits", "get_member_coverage"), (None, "get_guild_tracking_config")):
+        async with counting(**({} if name else {"follow_edits": False})) as (counter, db, conn):
+            # Following edits, the member has no other words: a change that comes too late then stays on top of zero.
+            others = 0 if name else 10
+            if others:
+                await counter.on_message(message("a b c d e f g h i j"))
+                await asyncio.sleep(0.003)
+            sent = message("one")
+            await counter.on_message(sent)
+            with held(db, held_step) as (reached, go_on):
+                edit = asyncio.create_task(counter.on_message_edit(sent, edited(sent, longer)))
+                await reached.wait()
+                delete = asyncio.create_task(counter.on_message_delete(edited(sent, longer)))
+                await asyncio.sleep(0.01)
+                async with asyncio.timeout(1):
+                    await counter.on_message(message("k l", author=8))
+                go_on.set()
+                await asyncio.gather(edit, delete)
+            await db.flush_activity()
+            check(
+                words(conn) == others and not counter.counted_as,
+                f"a message edited and deleted at once leaves the member's other words (follow edits {bool(name)}: {words(conn)} of {others}, {len(counter.counted_as)} kept)",
+            )
+
+    async with counting() as (counter, db, conn):
+        await db.get_rules(GUILD)
+        with held(db, "get_guild_tracking_config") as (reached, go_on):
+            sent = message("one two")
+            new = asyncio.create_task(counter.on_message(sent))
+            await reached.wait()
+            delete = asyncio.create_task(counter.on_message_delete(sent))
+            await asyncio.sleep(0.01)
+            go_on.set()
+            await asyncio.gather(new, delete)
+        await db.flush_activity()
+        check(words(conn) == 0, f"a message deleted while it is being counted leaves nothing ({words(conn)} words)")
+        check(not counter.turns, "and nothing is kept for a message that is done")
+
+
 async def main():
     for part in (
+        events_in_turn,
         alert_channels,
         alert_races,
         full_buffer,

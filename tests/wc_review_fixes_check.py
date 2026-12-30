@@ -504,6 +504,7 @@ async def own_messages():
     conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", (GUILD_ID,))
     await db.save_settings(GUILD_ID, {"count_bots": True})
     counter = Counter.__new__(Counter)
+    counter.turns = {}
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     guild = SimpleNamespace(id=GUILD_ID, get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None)
     channel = SimpleNamespace(id=5, category_id=None)
@@ -750,7 +751,7 @@ async def edits_and_deletes():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
-    counter.counted_as = {}
+    counter.counted_as, counter.turns = {}, {}
     guild = SimpleNamespace(id=GUILD_ID)
     sent = [0]
 
@@ -821,7 +822,7 @@ async def prefix_edits():
         counter = CT.Counter.__new__(CT.Counter)
         counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
         counter.alerts = SimpleNamespace(heard=lambda *a: None)
-        counter.counted_as = {}
+        counter.counted_as, counter.turns = {}, {}
 
         def message(content, author=7, after=0):
             sent = when + timedelta(milliseconds=after)
@@ -1084,7 +1085,7 @@ async def daily_floor_after_time_zone_change():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
-    counter.counted_as = {}
+    counter.counted_as, counter.turns = {}, {}
     sent = [0]
     now = datetime.now(UTC)
     minutes = now.hour * 60 + now.minute

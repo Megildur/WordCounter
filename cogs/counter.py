@@ -7,7 +7,10 @@ from __future__ import annotations
 import asyncio
 import calendar
 import datetime
+import functools
+import weakref
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from typing import Any
 import discord
 from discord import app_commands
@@ -43,6 +46,17 @@ MonthRecord = dict[str, Any]
 MAX_COUNTED_AS = 1000
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
 OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
+
+
+def in_turn(listener: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
+    """For a listener whose first argument is a message: what happens to one message is worked through one event at a time, in the order Discord sent it. Each event runs in a task of its own and waits for the database, so a delete could otherwise finish before the edit it came after, and leave the edit's counts behind."""
+
+    @functools.wraps(listener)
+    async def run(self: Counter, message: discord.Message, *rest: Any) -> None:
+        async with self.turns.setdefault(message.id, asyncio.Lock()):
+            await listener(self, message, *rest)
+
+    return run
 
 
 class UserStatsPaginator(ButtonPaginator):
@@ -157,6 +171,8 @@ class Counter(commands.Cog):
         self.alerts = KeywordAlerts(bot)
         # Message id to what the message counted for when it was sent, for the ones edited while their server doesn't follow edits: their text no longer says it, and a delete or a later edit has to start from it.
         self.counted_as: OrderedDict[int, MessageStats] = OrderedDict()
+        # Message id to the lock its events take their turn with (`in_turn`), for as long as one of them runs.
+        self.turns: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
     async def cog_load(self) -> None:
         self.prune_daily.start()
@@ -318,6 +334,7 @@ class Counter(commands.Cog):
         )
 
     @commands.Cog.listener()
+    @in_turn
     async def on_message(self, message: discord.Message) -> None:
         context = await self._context(message)
         if context is None:
@@ -341,6 +358,7 @@ class Counter(commands.Cog):
 
     # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow deletes.
     @commands.Cog.listener()
+    @in_turn
     async def on_message_delete(self, message: discord.Message) -> None:
         since = self.bot.db.counting_since()
         context = await self._context(message)
@@ -369,6 +387,7 @@ class Counter(commands.Cog):
 
     # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`), so a delete takes out that and not the new text's counts.
     @commands.Cog.listener()
+    @in_turn
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # Embed unfurls and pin toggles fire MESSAGE_UPDATE with unchanged text, attachments, and stickers.
         if (
