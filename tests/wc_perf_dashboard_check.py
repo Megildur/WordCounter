@@ -210,11 +210,22 @@ async def main() -> int:
 
             lock.acquires = 0
             lock.sessions.clear()
-            r5 = await client.get("/dashboard/77/leaderboard?page=99", cookies=cookies)
-            check(
-                r5.status == 200 and lock.acquires == 2,
-                f"/leaderboard clamps out-of-range page 99 to last page (status={r5.status}, locks={lock.acquires})",
-            )
+            for page in (99, 2**63 - 1):
+                lock.acquires = 0
+                lock.sessions.clear()
+                r5 = await client.get(f"/dashboard/77/leaderboard?page={page}", cookies=cookies)
+                text5 = await r5.text()
+                offsets = [
+                    params[-1] for batch in lock.sessions[-1].batches for sql, params in batch if "OFFSET" in sql
+                ]
+                check(
+                    r5.status == 200
+                    and lock.acquires == 1
+                    and "page 2 of 2" in text5
+                    and offsets[-1] == 25
+                    and max(offsets) < 2**63,
+                    f"/leaderboard shows the last page for page {page}, in one database block (status={r5.status}, locks={lock.acquires}, offsets={offsets})",
+                )
 
             # 5. the voice time leaderboard pages in SQL like the others and shows durations
             lock.sessions.clear()

@@ -624,12 +624,9 @@ async def leaderboard(request: web.Request) -> web.Response:
             shown, total = await bot.db.get_leaderboard_page(
                 metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE
             )
+            # Past the end, the rows are the last page's.
             pages = max(1, math.ceil(total / PAGE_SIZE))
-            if page > pages:
-                page = pages
-                shown, total = await bot.db.get_leaderboard_page(
-                    metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE
-                )
+            page = min(page, pages)
         else:
             rows = await bot.db.get_leaderboard(metric, guild.id, channel_id)
             shown, page, pages = paginate(rows, request.query.get("page"))
