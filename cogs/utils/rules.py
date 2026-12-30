@@ -5,8 +5,10 @@ Pure, with no Discord objects and no database, so the live counter, `/analyze_ch
 
 from __future__ import annotations
 import re
+from collections import Counter
 from dataclasses import dataclass, field, fields, replace
-from functools import lru_cache
+from datetime import timedelta
+from functools import cached_property, lru_cache
 from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
@@ -287,10 +289,10 @@ ALERT_MODES: dict[str, str] = {
     "milestone": "Post when the server total reaches a milestone",
     "every": "Reply every time (with a cooldown)",
 }
-# The most `*` a pattern may hold, so no pattern can make matching slow.
+# The most `*` a pattern may hold.
 MAX_WILDCARDS = 3
-# What one `*` may stand for: up to this many letters, digits or underscores.
-WILDCARD_SPAN = 32
+# What one `*` may stand for: up to this many letters, digits or underscores, more than any real word has.
+WILDCARD_SPAN = 100
 # A milestone step and a reply cooldown, at the least and the most.
 ALERT_STEP_RANGE = (1, 1_000_000)
 ALERT_COOLDOWN_RANGE = (0, 86_400)
@@ -483,10 +485,26 @@ class KeywordRule:
     def pattern(self) -> re.Pattern[str]:
         return keyword_pattern(self.keyword, self.match_mode, self.case_sensitive)
 
-    def count(self, text: str, lowered: str) -> int:
-        """How many times the keyword is in the text (`lowered` is the same text lowercased, done once per message), as this rule counts it."""
-        hits = len(self.pattern().findall(text if self.case_sensitive else lowered))
-        return min(hits, 1) if self.once_per_message else hits
+    @cached_property
+    def sought(self) -> tuple[str, bool]:
+        """(text that has to be in a message for the keyword to be, whether the keyword is that text as one whole word). Kept with the rule, so most keywords never need their pattern."""
+        text = self.keyword if self.case_sensitive else folded(self.keyword)
+        if self.match_mode == "wildcard":
+            return max(re.split(r"[*?]+", text), key=len), False
+        return text, self.match_mode == "word" and WORD.fullmatch(text) is not None
+
+    def count(self, said: Said) -> int:
+        """How many times the keyword is in the message, as this rule counts it."""
+        text, words = said.spelled(self.case_sensitive)
+        needle, whole_word = self.sought
+        if whole_word:
+            hits = words.get(needle, 0)
+            return min(hits, 1) if self.once_per_message else hits
+        if needle not in text:
+            return 0
+        if self.once_per_message:
+            return 0 if self.pattern().search(text) is None else 1
+        return len(self.pattern().findall(text))
 
     def in_scope(self, place: Place) -> bool:
         if self.channel_mode == "everywhere":
@@ -669,22 +687,52 @@ def folded(keyword: str) -> str:
     return keyword.lower()
 
 
+# A word, as keywords are matched: a run of letters, digits and underscores.
+WORD = re.compile(r"\w+")
+
+
+class Said:
+    """What one message says, as keywords are looked for in it: worked out once, however many keywords the server has."""
+
+    __slots__ = ("content", "spellings")
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.spellings: dict[bool, tuple[str, dict[str, int]]] = {}
+
+    def spelled(self, exact: bool) -> tuple[str, dict[str, int]]:
+        """(the text, how often each of its words is in it), as typed for a keyword that goes by exact case, and folded for the others."""
+        if exact not in self.spellings:
+            text = self.content if exact else folded(self.content)
+            self.spellings[exact] = text, Counter(WORD.findall(text))
+        return self.spellings[exact]
+
+
+def _wildcard_source(text: str) -> str:
+    """The regular expression for a pattern's `*` and `?`, which match only letters, digits and underscores. `re` holds the whole bot while it matches, so nothing here may try the splits of a word between two `*`: a row of them is one count, and what stands after a `*` is taken at the first place it fits and never again (an atomic group), which finds the same words, since a later `*` can always stand for what the earlier one left. Only what stands after the last `*` has to be tried further on, because the word must end with it."""
+    parts: list[str] = [""]
+    for piece in re.split(r"([*?]+)", text):
+        if "*" in piece:
+            least = piece.count("?")
+            parts += [rf"\w{{{least},{least + WILDCARD_SPAN}}}", ""]
+        elif piece.startswith("?"):
+            parts[-1] += rf"\w{{{len(piece)}}}"
+        else:
+            parts[-1] += re.escape(piece)
+    first, *rest = parts
+    stars = list(zip(rest[::2], rest[1::2], strict=True))
+    between = "".join(rf"(?>{star}?{then})" for star, then in stars[:-1])
+    return first + between + "".join(star + then for star, then in stars[-1:])
+
+
 @lru_cache(maxsize=4096)
 def keyword_pattern(keyword: str, match_mode: str = "word", case_sensitive: bool = False) -> re.Pattern[str]:
-    """The compiled pattern for a keyword, cached because every message is checked against every keyword. A whole-word match puts `\\b` at an edge that is a word character and a whitespace boundary at one that is a symbol (so `c++` and `:3` match on their own but not inside other words). A pattern's `*` and `?` match only letters, digits and underscores, at most WILDCARD_SPAN for a `*`, so matching stays fast whatever is typed."""
+    """The compiled pattern for a keyword, for the messages that hold its text (KeywordRule.count). A whole-word match puts `\\b` at an edge that is a word character and a whitespace boundary at one that is a symbol (so `c++` and `:3` match on their own but not inside other words)."""
     text = keyword if case_sensitive else folded(keyword)
     if match_mode == "contains":
         return re.compile(re.escape(text))
     if match_mode == "wildcard":
-        body = re.sub(r"\*+", "*", text)
-        pieces = [re.escape(piece) for piece in re.split(r"([*?])", body)]
-        source = "".join(
-            {"\\*": rf"\w{{0,{WILDCARD_SPAN}}}", "\\?": r"\w", "*": rf"\w{{0,{WILDCARD_SPAN}}}", "?": r"\w"}.get(
-                piece, piece
-            )
-            for piece in pieces
-        )
-        return re.compile(rf"(?<!\w){source}(?!\w)")
+        return re.compile(rf"(?<!\w){_wildcard_source(text)}(?!\w)")
     left = r"\b" if re.match(r"\w", text[0]) else r"(?<!\S)"
     right = r"\b" if re.match(r"\w", text[-1]) else r"(?!\S)"
     return re.compile(left + re.escape(text) + right)
@@ -725,6 +773,11 @@ class ServerRules:
         """Whether a message can add anything by these rules. Counting only keywords adds nothing while there are none."""
         return self.settings.counts_anything() and (bool(self.keywords) or not self.settings.counts_only_keywords())
 
+    @cached_property
+    def reaches_further(self) -> bool:
+        """Whether any keyword can count in a channel the server doesn't count."""
+        return any(rule.channel_mode in ("everywhere", "only") for rule in self.keywords)
+
     @property
     def uses_roles(self) -> bool:
         """Whether any rule goes by the roles a message's author has."""
@@ -756,11 +809,11 @@ class ServerRules:
         settings = self.settings
         keywords: dict[str, int] = {}
         # A post of only files or stickers has no text to search.
-        if content and settings.track_keywords and self.keywords:
-            lowered = content.lower()
+        if content and settings.track_keywords and self.keywords and (place.tracked or self.reaches_further):
+            said = Said(content)
             for rule in self.keywords:
                 if rule.in_scope(place) and rule.counts_author(author):
-                    hits = rule.count(content, lowered)
+                    hits = rule.count(said)
                     if hits:
                         keywords[rule.keyword] = hits
         if not place.tracked:
@@ -933,8 +986,6 @@ def rules_from_rows(
 
 def day_number(moment: Any, utc_offset: int = 0) -> int:
     """The day a moment falls on in a time zone `utc_offset` minutes from UTC, as YYYYMMDD, the `day` of the daily tables."""
-    from datetime import timedelta
-
     local = moment + timedelta(minutes=utc_offset)
     return local.year * 10000 + local.month * 100 + local.day
 

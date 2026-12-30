@@ -7,6 +7,7 @@ Parity is checked on thousands of generated messages against the old measure (`M
 import asyncio
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import replace
@@ -258,6 +259,80 @@ def keyword_rules():
         and not R.matching_changed(R.KeywordRule("x"), R.KeywordRule("x", alert_mode="every")),
         "only matching changes move a keyword's rules_at",
     )
+
+
+def quickest(work, tries=3):
+    """The fewest milliseconds the work took, so a busy machine doesn't make it look slow."""
+    times = []
+    for _ in range(tries):
+        started = time.perf_counter()
+        work()
+        times.append((time.perf_counter() - started) * 1000)
+    return min(times)
+
+
+def one_message_is_quick():
+    """However many keywords a server has and whatever they are, one message holds the bot up for a moment at most: nothing else runs while a message is searched. The limits are several times what each takes here, and far under what a pattern that tries every split of a word takes."""
+
+    def takes(keywords, text, place=TRACKED, **fields):
+        rules = R.ServerRules(R.GuildRules(), tuple(R.KeywordRule(keyword, **fields) for keyword in keywords))
+        assert not [problem for rule in rules.keywords for problem in R.validate_keyword_rule(rule)]
+        return quickest(lambda: rules.measure(text, 0, 0, place, HUMAN))
+
+    long_words = ("a" * 105 + " ") * 37
+    text = " ".join(f"w{n % 311}x" for n in range(700))[:4000]
+    for name, keywords, content, fields, limit in (
+        ("one *?*?*?a", ["*?*?*?a"], long_words, {"match_mode": "wildcard"}, 8),
+        ("100 like *?*?*?z1", [f"*?*?*?z{n}" for n in range(100)], long_words, {"match_mode": "wildcard"}, 60),
+        ("100 like a*a*a*z1", [f"a*a*a*z{n}" for n in range(100)], long_words, {"match_mode": "wildcard"}, 60),
+        (
+            "100 like a*a*a*z1 whose letters are all there",
+            [f"a*a*a*z{n}" for n in range(100)],
+            long_words + " ".join(f"z{n}" for n in range(100)),
+            {"match_mode": "wildcard"},
+            150,
+        ),
+        ("4,500 words", [f"kw{n}" for n in range(4500)], text, {}, 40),
+        ("500 phrases", [f"kw{n} more" for n in range(500)], text, {}, 8),
+    ):
+        took = takes(keywords, content, **fields)
+        check(took < limit, f"{name} on a message of {len(content)} characters: {took:.1f} ms, at most {limit}")
+    phrases = ["a b" + " a b" * more for more in range(40)]
+    nothing = takes(["z z"], "a b " * 1000)
+    once, every = (takes(phrases, "a b " * 1000, once_per_message=once) - nothing for once in (True, False))
+    check(once < every / 3, f"keywords counted once per message stop at the first ({once:.3f} and {every:.3f} ms)")
+    place = R.Place(6, frozenset({6}), "text", False, True)
+    outside = takes([f"kw{n}" for n in range(500)], text, place)
+    check(outside < 0.1, f"where no keyword counts none is looked for ({outside:.3f} ms)")
+
+
+def same_as_defined():
+    """Every keyword is counted as its definition says, found here the slow and simple way."""
+
+    def defined(keyword, mode, text):
+        if mode == "contains":
+            return len(re.findall(re.escape(keyword), text))
+        source = re.escape(keyword).replace(r"\*", r"\w*").replace(r"\?", r"\w")
+        if mode == "wildcard":
+            return len(re.findall(rf"(?<!\w)(?:{source})(?!\w)", text))
+        return len(re.findall(rf"\b{source}\b", text))
+
+    rng = random.Random(33)
+    differ = []
+    for _ in range(6000):
+        mode = rng.choice(("word", "contains", "wildcard"))
+        letters = "aab -" + ("**?" if mode == "wildcard" else "")
+        keyword = "".join(rng.choice(letters) for _ in range(rng.randint(1, 7)))
+        if mode == "word":
+            keyword = f"a{keyword}b"
+        elif not keyword.strip("*? "):
+            continue
+        text = "".join(rng.choice("aaabb -") for _ in range(rng.randint(0, 30)))
+        rule = R.KeywordRule(keyword, match_mode=mode)
+        found = R.ServerRules(R.GuildRules(), (rule,)).measure(text, 0, 0, TRACKED, HUMAN).keywords.get(keyword, 0)
+        if found != defined(keyword, mode, text):
+            differ.append((mode, keyword, text, found, defined(keyword, mode, text)))
+    check(not differ, f"6,000 random keywords are found as they are defined ({len(differ)} differ, {differ[:3]})")
 
 
 def settings_values():
@@ -783,6 +858,8 @@ async def main():
     words()
     who_and_where()
     keyword_rules()
+    one_message_is_quick()
+    same_as_defined()
     settings_values()
     planner()
     await database_round_trip()
