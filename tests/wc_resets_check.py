@@ -164,6 +164,7 @@ async def channel_reset():
 
 async def main():
     await markers_never_go_back()
+    await channel_reset()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

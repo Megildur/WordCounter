@@ -442,6 +442,24 @@ def _decrement_sql(table: str) -> tuple[str, str]:
     )
 
 
+def _channel_off_totals(
+    channel_table: str, user_table: str, guild_id: int, channel_id: int, user_id: int | None = None
+) -> list[tuple[str, tuple[int, ...]]]:
+    """Returns the pair of statements that take one channel's counts (everyone's, or one member's) off the totals per member, floored at 0, and delete the totals that reached it. They run before the channel's own rows are deleted. The database does the matching: one statement for each row would hold everyone's counting up while a busy channel is reset."""
+    keys, total = COUNT_TABLES[user_table]
+    column, own = COUNT_TABLES[channel_table][1], keys[1:]
+    member = " AND user_id = ?" if user_id is not None else ""
+    picked = (user_id,) if user_id is not None else ()
+    held = " AND ".join(f"held.{key} = {user_table}.{key}" for key in own)
+    return [
+        (
+            f"UPDATE {user_table} SET {total} = GREATEST(0, {total} - (SELECT held.{column} FROM {channel_table} held WHERE held.guild_id = ? AND held.channel_id = ? AND {held})) WHERE guild_id = ?{member} AND ({', '.join(own)}) IN (SELECT {', '.join(own)} FROM {channel_table} WHERE guild_id = ? AND channel_id = ?{member})",
+            (guild_id, channel_id, guild_id, *picked, guild_id, channel_id, *picked),
+        ),
+        (f"DELETE FROM {user_table} WHERE guild_id = ?{member} AND {total} <= 0", (guild_id, *picked)),
+    ]
+
+
 def _key_values(table: str, values: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(values[key] for key in COUNT_TABLES[table][0])
 
@@ -2672,52 +2690,25 @@ class WordCounterDatabase(
 
         scope = "guild_id = ? AND channel_id = ?" + (" AND user_id = ?" if user_id is not None else "")
         params = (guild_id, channel_id) + ((user_id,) if user_id is not None else ())
-        # The per-user tables have no channel column, so read what the channel held in 1 RT, then delete and subtract in 1 RT.
-        metric_pairs = list(METRIC_TABLES.values())
-        selects: list[tuple[str, Sequence[Any]]] = [
-            (f"SELECT user_id, {COUNT_TABLES[channel_table][1]} FROM {channel_table} WHERE {scope}", params)
-            for channel_table, _ in metric_pairs
-        ]
-        selects.append((f"SELECT user_id, keyword, count FROM keyword_channel WHERE {scope}", params))
-        outcomes = await self.db.run_many(selects)
-
-        planned = _Planned()
-        for (channel_table, user_table), outcome in zip(metric_pairs, outcomes[:-1]):
-            removed = [{"guild_id": guild_id, "user_id": uid, "amount": amount} for uid, amount in outcome.rows]
-            await planned.execute(f"DELETE FROM {channel_table} WHERE {scope}", params)
-            await self._subtract(user_table, removed, target=planned)
-
-        kw_removed = [
-            {"guild_id": guild_id, "user_id": uid, "keyword": kw, "amount": n} for uid, kw, n in outcomes[-1].rows
-        ]
-        await planned.execute(f"DELETE FROM keyword_channel WHERE {scope}", params)
-        await self._subtract("keyword_user", kw_removed, target=planned)
-
+        # The per-user tables have no channel column, so what the channel held is taken off them before its rows go.
+        statements = []
+        for channel_table, user_table in (*METRIC_TABLES.values(), ("keyword_channel", "keyword_user")):
+            statements += _channel_off_totals(channel_table, user_table, guild_id, channel_id, user_id)
+            statements.append((f"DELETE FROM {channel_table} WHERE {scope}", params))
         # Before daily_counts below, which is where a member's days are found.
-        await planned.execute(
-            *(
-                member_hours_delete(user_id, guild_id, channel_id)
-                if user_id
-                else (f"DELETE FROM hourly_counts WHERE {scope}", params)
-            )
+        statements.append(
+            member_hours_delete(user_id, guild_id, channel_id)
+            if user_id
+            else (f"DELETE FROM hourly_counts WHERE {scope}", params)
         )
-        for table in ("monthly_user_stats", "monthly_user_keywords", "voice_monthly", *DAILY_TABLES):
-            await planned.execute(f"DELETE FROM `{table}` WHERE {scope}", params)
-
+        statements += [
+            (f"DELETE FROM `{table}` WHERE {scope}", params)
+            for table in ("monthly_user_stats", "monthly_user_keywords", "voice_monthly", *DAILY_TABLES)
+        ]
         # A marker of 0 for the user or the channel means all of them. The analysis reads these to count the wiped messages again.
-        await planned.execute(*reset_stmt)
-        for sql, extra_params in extra_statements:
-            await planned.execute(sql, extra_params)
-        await self.db.run_many(planned.statements)
-
-    async def _subtract(self, table: str, removed: list[dict[str, Any]], target: Any = None) -> None:
-        """Takes each row's `amount` off a counter table and deletes rows that reach zero. Each row holds the table's key columns and `amount`."""
-        if not removed:
-            return
-        runner = target or self.db
-        decrement, prune = _decrement_sql(table)
-        await runner.executemany(decrement, [(row["amount"], *_key_values(table, row)) for row in removed])
-        await runner.executemany(prune, [_key_values(table, row) for row in removed])
+        statements.append(reset_stmt)
+        statements.extend(extra_statements)
+        await self.db.run_many(statements)
 
     async def reset_entire_server(self, guild_id: int, counts: bool = True, jar: bool = True) -> None:
         """Deletes one server's data: with `counts` the tracking side (counts, who was analyzed, tracked and ignored channels, keywords, tracking periods, reset markers and a saved member or server analysis), with `jar` the whole swear jar (settings, words, channel rules, goal, balances, fines, swear counts, coverage and a saved swears analysis). Both is a reset of everything."""

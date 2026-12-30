@@ -241,16 +241,9 @@ async def test_database_batching() -> None:
     await db.reset_counts(1)
     check(lock.sessions[-1].round_trips == 1, f"reset_counts(guild) runs in 1 RT ({lock.sessions[-1].round_trips})")
 
-    def ch_handler(sql, params):
-        if "SELECT user_id" in sql and "keyword_channel" not in sql:
-            return Outcome(1, [(10, 5)], 0)
-        if "FROM keyword_channel" in sql:
-            return Outcome(1, [(10, "word", 2)], 0)
-        return Outcome(1, [], 0)
-
-    db, lock = make_db(ch_handler)
+    db, lock = make_db()
     await db.reset_counts(1, channel_id=55)
-    check(lock.sessions[-1].round_trips == 2, f"reset_counts(channel) runs in 2 RTs ({lock.sessions[-1].round_trips})")
+    check(lock.sessions[-1].round_trips == 1, f"reset_counts(channel) runs in 1 RT ({lock.sessions[-1].round_trips})")
 
     # 4. _write_results -> 1 RT
     db, lock = make_db()
