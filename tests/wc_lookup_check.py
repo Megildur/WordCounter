@@ -414,13 +414,14 @@ async def end_to_end():
         not (await L.run(db, query(scope="global"))).refused,
         "the shared count is kept in memory before a server stops sharing",
     )
+    conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (5, 1, 1000), (2, 1, 7)")
+    conn.commit()
+    check((await db.get_global_totals())[1] == 1007, "the status line totals are kept in memory as well")
     await db.save_settings(5, {"contribute_global": False})
     hidden = await L.run(db, query(scope="global"))
     check(
         hidden.refused and hidden.servers == 4, "a server that doesn't share is left out (and the floor applies again)"
     )
-    conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (5, 1, 1000), (2, 1, 7)")
-    db._totals_kept = None
     _, global_words = await db.get_global_totals()
     check(global_words == 7, f"the status line totals leave out servers that don't share ({global_words})")
 
