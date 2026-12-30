@@ -1,4 +1,4 @@
-"""The small helpers /settings, the swear jar settings and the website share (cogs/utils/server_settings.py): typed keyword lists, and the channel types that are offered for counting.
+"""The small helpers /settings, the swear jar settings and the website share (cogs/utils/server_settings.py): typed keyword lists, the reset choices, the leaderboards, and the channel types that are offered for counting.
 
 Typed lists go through the real `add_keywords`, `replace_keywords` and `save_keyword_rule` on SQLite, as the forms send them. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_server_settings_check.py
@@ -20,7 +20,9 @@ from cogs.utils import jar as J  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import server_settings as S  # noqa: E402
 from cogs.utils import settings_pages  # noqa: E402
-from web import dashboard, rules_pages  # noqa: E402
+from cogs.utils import database as D  # noqa: E402
+from cogs.utils import lookup  # noqa: E402
+from web import core, dashboard, rules_pages  # noqa: E402
 
 FAILS = []
 
@@ -121,9 +123,25 @@ def channel_kinds():
         check(alerts == {kinds.text, kinds.news, kinds.voice}, f"and alerts only where a message can go ({alerts})")
 
 
+def choices():
+    """The reset choices and the leaderboards are each one list that Discord and the website both read, so what it says has to be what is done."""
+    for what, (counts, jar, text) in S.WIPES.items():
+        words = {"stats": (True, False), "jar": (False, True), "both": (True, True)}[what]
+        check((counts, jar) == words, f"the reset {what!r} is stats {counts} and swear jar {jar}")
+        kept = [name for name, reset in (("Stats", counts), ("swear jar", jar)) if not reset]
+        said = [name for name in ("Stats", "swear jar") if f"{name} was kept" in text or f"{name} and tracking" in text]
+        check(said == kept and "cleared" in text, f"and it says that it keeps {kept or 'nothing'} ({text!r})")
+        check(core.MESSAGES[f"reset_{what}"] == ("success", text), "in Discord and on the website alike")
+    ranked = {*D.LEADERBOARD_TABLES, lookup.OVERALL, "keywords"}
+    check(set(S.LEADERBOARDS) == ranked, f"every ranking there is has a tab, and no other ({set(S.LEADERBOARDS)})")
+    labels = {**lookup.METRIC_LABELS, lookup.OVERALL: lookup.OVERALL_LABEL}
+    check({key: S.LEADERBOARDS[key] for key in labels} == labels, "which is called what /count and the website call it")
+
+
 async def main():
     typed_lists()
     jar_words()
+    choices()
     channel_kinds()
     await exact_case()
     print()

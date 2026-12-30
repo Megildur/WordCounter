@@ -852,6 +852,31 @@ def unreadable_rows():
     check(len(warned) == 1, f"which the log says once as well ({len(warned)} lines)")
     check(not stored_rules([("bruh", {})], [("track_words", "1")], [(70,)])[1], "and rows that are fine aren't logged")
 
+    pick = random.Random(20261230)
+    junk = (None, "", " ", "0", "1", "²", "x", "-1", -1, 0, 1, 2, 7, 2**64, 1.5, "9" * 5000, "\0", "*", "**", "\u200b")
+    junk += tuple(mode for modes in (R.MATCH_MODES, R.CHANNEL_MODES, R.PEOPLE_MODES, R.ALERT_MODES) for mode in modes)
+    names = (*R.SETTING_BY_NAME, "rules_at", R.UPDATE_NOTICE, "nobody_knows")
+    texts = ("", "bruh gg * x 0 1", "\u200b \0", "_x_ 😀😀 <@1>, `x` [a](https://b.c)", "९ ß İ ς")
+    sound = dict.fromkeys((setting.name for setting in R.SETTINGS if setting.name.startswith("track_")), "1")
+    failed = []
+    for _ in range(400):
+        # A keyword is a text column, so it is text or nothing; every other value is anything at all.
+        words = [*pick.sample([value for value in junk if value is None or isinstance(value, str)], 4), "bruh"]
+        keywords = [(word, {name: pick.choice(junk) for name in R.rule_fields()}) for word in words]
+        settings = [(name, pick.choice(junk)) for name in names if name not in sound]
+        ids = [(pick.choice(junk),) for _ in range(3)]
+        listed = [(pick.choice(words), pick.choice(junk)) for _ in range(6)]
+        rules, _ = stored_rules(keywords, [*settings, *sound.items()], ids, listed, listed, listed)
+        try:
+            for text in texts:
+                rules.measure(text, 1, 0, TRACKED, HUMAN)
+                R.not_counted_reason(rules, HUMAN, text, UNTRACKED)
+            for rule in rules.keywords:
+                R.rule_badges(rule)
+        except Exception as error:
+            failed.append((keywords, settings, type(rules).__name__, error))
+    check(not failed, f"400 servers with nothing but broken rows go on counting ({len(failed)} don't: {failed[:1]})")
+
 
 def planner():
     changes, _, _ = D.WordCounterDatabase._plan_activity(1, 7, 5, 2026, 12, 3, 1, 0, 2, {"hi": 2}, 20261208)
@@ -1247,6 +1272,26 @@ async def presets_all_or_nothing():
         and {(r.channel_mode, r.channels) for r in rules.keywords} == {("everywhere", frozenset())}
         and conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0,
         "a keyword counted everywhere by a quick setup doesn't keep the channels it had",
+    )
+    tracker = {name: value for name, value in R.PRESETS["keywords_only"][2].items()}
+    saved = await db.apply_preset(1, "silent")
+    kept = {name: getattr(saved, name) for name in tracker}
+    check(
+        saved.private_replies and kept == tracker and (await db.get_rules(1)).keywords == rules.keywords,
+        f"Silent tracking after the Keyword tracker leaves what is counted as it was ({kept})",
+    )
+    await db.apply_preset(1, "full")
+    rules = await db.get_rules(1)
+    check(
+        rules.settings.private_replies
+        and all(getattr(rules.settings, name) for name in tracker)
+        and {rule.channel_mode for rule in rules.keywords} == {"everywhere"},
+        "and Full analytics counts everything again, and leaves replies and keywords alone",
+    )
+    known = set(R.SETTING_BY_NAME)
+    check(
+        all(set(changes) <= known and mode in (None, *R.CHANNEL_MODES) for _, _, changes, mode in R.PRESETS.values()),
+        "a quick setup sets only settings there are",
     )
 
 
