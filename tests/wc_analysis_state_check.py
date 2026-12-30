@@ -62,10 +62,11 @@ class Card:
     """A message in a channel that keeps every view it was edited to show."""
 
     def __init__(self, card_id=5000, channel_id=GENERAL):
-        self.id, self.channel, self.shown = card_id, SimpleNamespace(id=channel_id), []
+        self.id, self.channel, self.shown, self.views = card_id, SimpleNamespace(id=channel_id), [], []
 
     async def edit(self, *, view):
         self.shown.append(text_of(view))
+        self.views.append(view)
 
     @property
     def last(self):

@@ -36,6 +36,8 @@ NOV = datetime(2026, 11, 3, tzinfo=UTC)
 OCT = datetime(2026, 10, 3, tzinfo=UTC)
 HIDDEN_KINDS = {511: "text", 512: "voice", 513: "stage", 514: "forum"}
 NO_HISTORY = {"id": str(GUILD), "type": 0, "allow": "0", "deny": str(1 << 16)}
+# The member a manager picks in /analyze_chat single_user.
+PICKED = SimpleNamespace(id=1, mention="<@1>", roles=(), display_avatar=SimpleNamespace(url="https://x.test/a.png"))
 
 
 def check(cond, msg):
@@ -527,7 +529,7 @@ async def threads_search_leaves_out():
             mock.patch.object(A.asyncio, "sleep", no_wait),
         ):
             coverage = coverage or A.LiveCoverage([], {}, 10**19)
-            await cog._search_window(guild, 1, 10**19, set(), tally, coverage, scope, [], progress)
+            await cog._search_window(guild, R.Author(1), 10**19, set(), tally, coverage, scope, [], progress)
         return {key[0]: counts[0] for key, counts in tally.monthly.items()}, progress, asked, waits
 
     found = {thread.id: [thread] for thread in threads.values()}
@@ -848,9 +850,10 @@ async def deleted_before_the_fallback():
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member, cog._run_crawl = search, mock.AsyncMock()
         cog._live_status = lambda *_args: contextlib.nullcontext()
-        interaction = SimpleNamespace(guild=SimpleNamespace(id=77), message=None, created_at=NOV)
+        guild = SimpleNamespace(id=77, get_member=lambda user_id: None)
+        interaction = SimpleNamespace(guild=guild, message=None, created_at=NOV)
         with mock.patch.object(A.StatusMessage, "show", show), mock.patch.object(A.log, "exception") as broke:
-            await cog.run_member(interaction, SimpleNamespace(id=1, mention="<@1>"))
+            await cog.run_member(interaction, PICKED)
         if when == "never":
             check(
                 saved == [77] and cog._run_crawl.await_count == 1 and not broke.called,
@@ -974,7 +977,7 @@ async def deleted_during_the_search_write():
         guild = SimpleNamespace(id=77, get_member=lambda user_id: None)
         interaction = SimpleNamespace(guild=guild, message=None, created_at=NOV)
         with mock.patch.object(A.StatusMessage, "show", show), mock.patch.object(A.log, "exception") as broke:
-            await cog.run_member(interaction, SimpleNamespace(id=1, mention="<@1>"))
+            await cog.run_member(interaction, PICKED)
         expected = "is now marked as analyzed" if when == "never" else "data was deleted"
         check(
             len(cards) == 1

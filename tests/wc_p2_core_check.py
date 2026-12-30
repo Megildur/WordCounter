@@ -16,7 +16,7 @@ from cogs.analyze_chat import AnalysisCancelled, AnalyzeChat, AnalyzeConfirmView
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils.components import code_span  # noqa: E402
-from cogs.utils.rules import KeywordChange  # noqa: E402
+from cogs.utils.rules import Author, KeywordChange  # noqa: E402
 from web.dashboard import settings_action  # noqa: E402
 
 
@@ -189,7 +189,7 @@ async def test_analyze_chat_fixes() -> None:
     cog._search = AsyncMock()
     try:
         await cog._search_window(
-            guild, 42, 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), [], Progress()
+            guild, Author(42), 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), [], Progress()
         )
         raise AssertionError("Expected AnalysisCancelled")
     except AnalysisCancelled:

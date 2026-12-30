@@ -725,6 +725,8 @@ class CrawlRun:
             cid: status for cid, (_, status) in record["channels"].items() if status != "reading"
         }
         self.matcher: SwearMatcher | None = None
+        # The member a manager just picked, with their roles, for when the server's cache doesn't have them. A resumed run knows only their ID.
+        self.target: discord.Member | None = None
         self.swears: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self.swear_total = int(state.get("swears", 0))
         self.swear_members: set[int] = set(state.get("swear_members", []))
@@ -751,6 +753,13 @@ class CrawlRun:
     @property
     def counts_swears(self) -> bool:
         return self.kind == "swears"
+
+    def author(self, message: discord.Message) -> Author:
+        """Who sent a message, for the counting rules. Discord doesn't say the roles, so they are known only for a member in the cache and for `target`."""
+        sender = message.author
+        if self.target is not None and sender.id == self.target.id and not isinstance(sender, discord.Member):
+            sender = self.target
+        return author_of(sender, message.webhook_id is not None)
 
     def add_swears(self, user_id: int, channel_id: int, content: str) -> None:
         found = self.matcher.find(content) if self.matcher else []
@@ -1434,10 +1443,11 @@ class AnalyzeChat(commands.Cog):
         """Returns {message_id: payload} for the real hits in a search response that were written by `author_id` and are older than `before`."""
         author = str(author_id)
         hits: dict[int, dict[str, Any]] = {}
-        # Each group can hold context messages around a hit, and those are marked hit False.
+        # Each group can hold messages from around a hit, marked hit False or not marked at all. One taken for a hit would move the search past everything sent between the two, so in a group where anything is marked only what is marked True counts.
         for group in data.get("messages") or []:
+            marked = any("hit" in payload for payload in group)
             for payload in group:
-                if payload.get("hit") is False or payload.get("author", {}).get("id") != author:
+                if (marked and payload.get("hit") is not True) or payload.get("author", {}).get("id") != author:
                     continue
                 message_id = int(payload["id"])
                 if message_id < before:
@@ -1447,7 +1457,7 @@ class AnalyzeChat(commands.Cog):
     async def _search_window(
         self,
         guild: discord.Guild,
-        author_id: int,
+        author: Author,
         before: int,
         seen: set[int],
         tally: Tally,
@@ -1456,7 +1466,8 @@ class AnalyzeChat(commands.Cog):
         keywords: list[str],
         progress: Progress,
     ) -> tuple[dict[int, dict[str, Any]], int]:
-        """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
+        """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `author` is the member with the roles they have now, because a search result doesn't say them. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
+        author_id = author.user_id
         if author_id in self._forgotten(guild.id) or self._guild_blocked(guild.id):
             raise AnalysisCancelled()
         data = await self._search(guild.id, author_id, before, progress)
@@ -1488,8 +1499,6 @@ class AnalyzeChat(commands.Cog):
                 continue
             files = len(payload.get("attachments") or [])
             stickers = len(payload.get("sticker_items") or payload.get("stickers") or [])
-            member = guild.get_member(author_id)
-            author = author_of(member) if member is not None else Author(author_id)
             heard = message_id if coverage.heard(author_id, channel_id, message_id, sent_in=found_in) else 0
             stats = scope.measure(payload.get("content") or "", files, stickers, found_in, author, heard)
             sent = discord.utils.snowflake_time(message_id)
@@ -1500,7 +1509,7 @@ class AnalyzeChat(commands.Cog):
     async def _search_member(
         self,
         guild: discord.Guild,
-        author_id: int,
+        author: Author,
         coverage: LiveCoverage,
         tally: Tally,
         scope: ChannelScope,
@@ -1515,7 +1524,7 @@ class AnalyzeChat(commands.Cog):
             for cursor in starts:
                 while True:
                     hits, new = await self._search_window(
-                        guild, author_id, cursor, seen, tally, coverage, scope, keywords, progress
+                        guild, author, cursor, seen, tally, coverage, scope, keywords, progress
                     )
                     # Remember where this window started, capping recheck breadth.
                     missing = progress.total - len(seen)
@@ -1666,7 +1675,7 @@ class AnalyzeChat(commands.Cog):
                                 len(message.attachments),
                                 len(message.stickers),
                                 channel,
-                                author_of(message.author, message.webhook_id is not None),
+                                run.author(message),
                                 message.id
                                 if run.coverage.heard(author_id, effective_id, message.id, sent_in=channel.id)
                                 else 0,
@@ -1834,12 +1843,14 @@ class AnalyzeChat(commands.Cog):
         credited: int,
         progress: Progress,
         swears: tuple[int, int] | None = None,
+        target: discord.Member | None = None,
     ) -> discord.ui.LayoutView:
+        """The card shown while a run goes on. `target` is the member of a one-member run as the command gave them, for when the cache doesn't have them."""
         lines: list[str] = []
         thumbnail = None
         if kind == "member":
             member_id = next(iter(authors))
-            member = guild.get_member(member_id)
+            member = guild.get_member(member_id) or target
             thumbnail = member.display_avatar.url if member else None
             lines.append(f"<@{member_id}>")
 
@@ -1881,14 +1892,16 @@ class AnalyzeChat(commands.Cog):
         keywords: list[str],
         progress: Progress,
         swears: tuple[int, int] | None = None,
+        target: discord.Member | None = None,
     ) -> discord.ui.LayoutView:
+        """The card of a finished run. `target` is as in `_progress_view`."""
         thumbnail = None
         if swears is not None:
             description = f"Added **{swears[0]:,}** past swears from {swears[1]:,} member(s) to the Swears leaderboard. Nobody was fined."
             fields = []
         elif kind == "member":
             member_id = next(iter(authors))
-            member = guild.get_member(member_id)
+            member = guild.get_member(member_id) or target
             thumbnail = member.display_avatar.url if member else None
             description = f"<@{member_id}> is now marked as analyzed."
         else:
@@ -1951,9 +1964,13 @@ class AnalyzeChat(commands.Cog):
 
     @tracked
     async def _run_crawl(
-        self, guild: discord.Guild, status: StatusMessage, record: dict[str, Any] | None = None
+        self,
+        guild: discord.Guild,
+        status: StatusMessage,
+        record: dict[str, Any] | None = None,
+        target: discord.Member | None = None,
     ) -> None:
-        """Runs the saved analysis for a server to the end and shows the result. Everything comes from the saved run's `record`, read here unless the caller has just read it, so a new run and a resume after a restart take the same path."""
+        """Runs the saved analysis for a server to the end and shows the result. What it counts comes from the saved run's `record`, read here unless the caller has just read it, so a new run and a resume after a restart take the same path. `target` is the member of a new one-member run, as the command gave them."""
         self._reserve(guild.id)
         # Whether the run stopped for something Discord will say when it is over, and whether the server was already out of reach then.
         waits = was_gone = False
@@ -1982,6 +1999,7 @@ class AnalyzeChat(commands.Cog):
             forgotten = self._forgotten(guild.id)
             forgotten |= record["members"] & blacklist.ids(self.bot)
             run = CrawlRun(guild.id, record, coverage, forgotten)
+            run.target = target
             # A deletion takes the member out of the saved run too, so a run resumed after one has nobody left in it.
             who = f"<@{next(iter(run.authors))}>" if run.authors else "This member"
             if run.kind == "member" and not run.kept_authors():
@@ -2008,7 +2026,7 @@ class AnalyzeChat(commands.Cog):
             def render() -> discord.ui.LayoutView:
                 swears = run.live_swears() if run.counts_swears else None
                 return self._progress_view(
-                    guild, run.kind, run.authors, run.live_totals(), run.credited_count(), progress, swears
+                    guild, run.kind, run.authors, run.live_totals(), run.credited_count(), progress, swears, target
                 )
 
             async with self._live_status(status, render):
@@ -2080,6 +2098,7 @@ class AnalyzeChat(commands.Cog):
                     keywords,
                     progress,
                     swears,
+                    target,
                 )
             )
         except AnalysisCancelled:
@@ -2139,14 +2158,17 @@ class AnalyzeChat(commands.Cog):
             scope, keywords = await self._load_scope(guild)
             coverage = await self._coverage(scope, discord.utils.time_snowflake(interaction.created_at), members)
             tally, progress = Tally(), Progress()
+            author = author_of(guild.get_member(target.id) or target)
             log.info("Searching past messages of a member in guild %s", guild.id)
 
             def render() -> discord.ui.LayoutView:
-                return self._progress_view(guild, "member", members, tally, int(tally.has_counts), progress)
+                return self._progress_view(
+                    guild, "member", members, tally, int(tally.has_counts), progress, target=target
+                )
 
             try:
                 async with self._live_status(status, render):
-                    await self._search_member(guild, target.id, coverage, tally, scope, keywords, progress)
+                    await self._search_member(guild, author, coverage, tally, scope, keywords, progress)
             except AnalysisCancelled:
                 if target.id in forgotten and not self._guild_blocked(guild.id):
                     await status.show(member_deleted_view(target.mention))
@@ -2162,7 +2184,7 @@ class AnalyzeChat(commands.Cog):
                     if not await self._start_run(status, guild.id, "member", coverage.cutoff, members):
                         return
                     if target.id not in forgotten:
-                        await self._run_crawl(guild, status)
+                        await self._run_crawl(guild, status, target=target)
                         return
                     # Their data was deleted while the run was being saved, so the run goes too: resumed after a restart, which knows nothing of the deletion, it would count them again.
                     await self.bot.db.finish_analysis_run(guild.id, {}, ())
@@ -2189,7 +2211,9 @@ class AnalyzeChat(commands.Cog):
                 return
             saved = True
             await status.show(
-                self._summary_view(guild, "member", members, tally, int(tally.has_counts), keywords, progress)
+                self._summary_view(
+                    guild, "member", members, tally, int(tally.has_counts), keywords, progress, target=target
+                )
             )
         except Exception as error:
             log.exception("Analysis of %s in guild %s failed", target.id, guild.id)
