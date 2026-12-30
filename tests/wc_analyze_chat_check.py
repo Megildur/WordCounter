@@ -235,6 +235,68 @@ async def a_slow_search_holds_up_only_its_own_server():
     check(min(gaps) >= 0.03, f"and the requests stay SEARCH_INTERVAL apart ({[round(gap, 3) for gap in gaps]})")
 
 
+# WC-C07-03
+
+
+class Slow(Fake):
+    """A channel whose read takes until it is stopped, and then a moment more, which can `end_with` an error."""
+
+    stopped, end_with = False, None
+
+    async def history(self, **_options):
+        try:
+            await asyncio.sleep(30)
+            yield
+        finally:
+            await asyncio.sleep(0.02)
+            self.stopped = True
+            if self.end_with is not None:
+                raise self.end_with
+
+
+@scenario
+async def a_crawl_that_stops_leaves_nothing_reading():
+    cog, log = World().cog, []
+    slow = Slow(2, log)
+    task, _ = crawl(cog, 1, [Fake(1, log, errors=[RuntimeError("boom")]), slow])
+    (error,) = await asyncio.gather(task, return_exceptions=True)
+    check(str(error) == "boom", f"an error in one channel ends the crawl ({error!r})")
+    check(slow.stopped, "after the other channels' reads have stopped too")
+
+    slow = Slow(2, log)
+    slow.end_with = RuntimeError("late")
+    stop = mock.AsyncMock(side_effect=A.AnalysisCancelled)
+    with mock.patch.object(cog, "_checkpoint", stop), mock.patch.object(A, "CHECKPOINT_INTERVAL", 0.01):
+        task, _ = crawl(cog, 1, [slow])
+        (error,) = await asyncio.gather(task, return_exceptions=True)
+    check(isinstance(error, A.AnalysisCancelled), f"what stopped a crawl is what it ends with ({error!r})")
+    check(slow.stopped, "also after the reads have stopped")
+
+
+@scenario
+async def a_card_that_cant_be_drawn_stops_nothing():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    draws, draw = [], world.cog._progress_view
+
+    def broken_once(*args, **kwargs):
+        draws.append(1)
+        if len(draws) == 1:
+            raise RuntimeError("render boom")
+        return draw(*args, **kwargs)
+
+    async def on_read(_channel):
+        await asyncio.sleep(0.03)
+
+    world.cog._progress_view, world.on_read = broken_once, on_read
+    with mock.patch.object(A, "PROGRESS_INTERVAL", 0.01), mock.patch.object(A.log, "exception") as logged:
+        interaction = await world.start()
+    check(world.words == {ANN: 2} and not world.runs, f"the run is counted and over ({world.words}, {world.runs})")
+    check("Past messages added" in interaction.card.last, f"the card says so ({interaction.card.last[:60]!r})")
+    check(logged.call_count == 1 and len(draws) > 1, f"the error is logged and the card is drawn again ({len(draws)})")
+
+
 async def main():
     for method in SCENARIOS:
         try:

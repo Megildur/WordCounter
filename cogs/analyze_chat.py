@@ -1371,11 +1371,17 @@ class AnalyzeChat(commands.Cog):
     async def _live_status(
         self, status: StatusMessage, render: Callable[[], discord.ui.LayoutView]
     ) -> AsyncGenerator[None]:
-        """Edits the progress message every PROGRESS_INTERVAL seconds while the block runs. `render` builds a fresh view each time. The refresh task is stopped however the block ends."""
+        """Edits the progress message every PROGRESS_INTERVAL seconds while the block runs. `render` builds a fresh view each time. The refresh task is stopped however the block ends. A card that can't be drawn is logged once and tried again at the next edit, because the numbers it shows are only for looking at: an error raised here would make a run that was saved look failed."""
 
         async def refresh() -> None:
+            logged = False
             while True:
-                await status.refresh(render())
+                try:
+                    await status.refresh(render())
+                except Exception:
+                    if not logged:
+                        log.exception("Could not show the progress of an analysis")
+                    logged = True
                 await asyncio.sleep(PROGRESS_INTERVAL)
 
         task = asyncio.create_task(refresh())
@@ -1383,8 +1389,7 @@ class AnalyzeChat(commands.Cog):
             yield
         finally:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _search_turn(self) -> None:
         """Waits for this request's turn to search. The turns of all servers are SEARCH_INTERVAL apart and given out in the order they are asked for, with no lock held, so a request that takes long or waits out a rate limit holds up only its own server."""
@@ -1831,22 +1836,22 @@ class AnalyzeChat(commands.Cog):
                 await self._crawl_channel(channel, run, keywords, scope, progress)
 
         tasks = [asyncio.create_task(read_on()) for _ in range(min(CRAWL_CONCURRENCY, len(remaining)))]
-        crawl = asyncio.gather(*tasks)
+        reading = set(tasks)
         try:
-            # Wake every CHECKPOINT_INTERVAL seconds to save. Unlike wait_for, asyncio.wait doesn't cancel the crawl when its timeout passes.
-            while not crawl.done():
-                await asyncio.wait({crawl}, timeout=CHECKPOINT_INTERVAL)
-                if not crawl.done():
+            while reading:
+                # Wakes every CHECKPOINT_INTERVAL seconds to save, and at once when a task fails.
+                ended, reading = await asyncio.wait(
+                    reading, timeout=CHECKPOINT_INTERVAL, return_when=asyncio.FIRST_EXCEPTION
+                )
+                for task in ended:
+                    task.result()
+                if reading:
                     await self._checkpoint(run, progress)
-            crawl.result()
         finally:
-            # When a checkpoint raises, such as AnalysisCancelled, or the run itself is cancelled, the channel tasks still reading are stopped here.
+            # When a task or a checkpoint raises, such as AnalysisCancelled, or the run itself is cancelled, the tasks still reading are stopped and waited for, so none goes on counting into a run that is over. An error one of them ends with then doesn't take the place of what stopped the crawl.
             for task in tasks:
                 task.cancel()
-            if not crawl.done():
-                crawl.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await crawl
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def _progress_view(
         self,
