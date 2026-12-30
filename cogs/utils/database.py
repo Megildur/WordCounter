@@ -1798,7 +1798,9 @@ class WordCounterDatabase(
         hours = self._activity.drop(lambda table, key: table == "hourly_counts" and key[:3] in cells) if cells else 0
         return hours + self._activity.forget(column, target_id)
 
-    async def _write_results(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
+    async def _write_results(
+        self, session: Session | _Planned, guild_id: int, results: Mapping[int, UserActivity]
+    ) -> None:
         """Adds analysis results, a `UserActivity` per user, to the counter tables, the daily ones included when it has them. It adds to what is already stored instead of replacing it, so a checkpoint's partial results can be saved one after another. The caller has a block open, holds `_flush_lock` and commits."""
         rows: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
         monthly_rows: list[tuple[int, ...]] = []
@@ -1854,17 +1856,14 @@ class WordCounterDatabase(
                 rows["keyword_user"].append((guild_id, user_id, keyword, count))
 
         # executemany only fills the VALUES list, which is why both of these add with VALUES(col) in their UPDATE part.
-        planned = _Planned()
         for table, table_rows in rows.items():
-            await planned.executemany(_increment_sql(table), table_rows)
-        await planned.executemany(MONTHLY_BULK_UPSERT, monthly_rows)
-        if planned.statements:
-            await self.db.run_many(planned.statements)
+            await session.executemany(_increment_sql(table), table_rows)
+        await session.executemany(MONTHLY_BULK_UPSERT, monthly_rows)
 
-    async def _mark_analyzed(self, guild_id: int, user_ids: Iterable[int]) -> None:
+    async def _mark_analyzed(self, session: Session | _Planned, guild_id: int, user_ids: Iterable[int]) -> None:
         """Marks members as analyzed, which stops `/analyze_chat` from counting them a second time, and records when. Members already marked are ignored, so their time stays the first one."""
         now = now_snowflake()
-        await self.db.executemany(
+        await session.executemany(
             "INSERT IGNORE INTO analyzed_users (user_id, guild_id, analyzed_at) VALUES (?, ?, ?)",
             [(user_id, guild_id, now) for user_id in user_ids],
         )
@@ -1883,8 +1882,10 @@ class WordCounterDatabase(
             async with self.db_session:
                 if should_skip is not None and should_skip():
                     return False
-                await self._write_results(guild_id, results)
-                await self._mark_analyzed(guild_id, analyzed_user_ids)
+                planned = _Planned()
+                await self._write_results(planned, guild_id, results)
+                await self._mark_analyzed(planned, guild_id, analyzed_user_ids)
+                await self.db.run_many(planned.statements)
                 await self.db.commit()
                 return True
 
@@ -1978,14 +1979,13 @@ class WordCounterDatabase(
         self,
         guild_id: int,
         results: Mapping[int, UserActivity],
-        cursors: Mapping[int, int],
-        finished: Mapping[int, str],
+        channels: Mapping[int, tuple[int | None, str]],
         messages_read: int,
         totals: Callable[[], str],
         swears: SwearCounts | None = None,
         should_skip: Callable[[], bool] | None = None,
     ) -> bool:
-        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the server's lock and the flush lock are held, like the lazy `results` and `swears`, so the owner deleting a member's data (which holds the flush lock) while this write waited can't have the ID saved again. `cursors` maps channel_id to the oldest message read so far, also for a channel given up partway, and `finished` maps channel_id to its final status.
+        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the server's lock and the flush lock are held, like the lazy `results` and `swears`, so the owner deleting a member's data (which holds the flush lock) while this write waited can't have the ID saved again. `channels` holds the channels that moved since the last checkpoint, as {channel_id: (before_id, status)} like `get_analysis_run` returns them: the oldest message read so far, also for a channel given up partway, and "reading" or the final status.
 
         Counts and cursors commit together, so after a restart the crawl continues from exactly where the saved counts stop and nothing is counted twice.
 
@@ -2006,14 +2006,17 @@ class WordCounterDatabase(
                     )
                     if cursor.rowcount == 0:
                         return False
-                    await self._write_results(guild_id, results)
+                    # The rest goes in one round trip, because every server's counting waits for the flush lock.
+                    planned = _Planned()
+                    await self._write_results(planned, guild_id, results)
                     if swears:
-                        await self._write_swear_counts(guild_id, swears)
-                    await self.db.executemany(
-                        "REPLACE INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)",
-                        [(guild_id, cid, before, "reading") for cid, before in cursors.items() if cid not in finished]
-                        + [(guild_id, cid, cursors.get(cid), status) for cid, status in finished.items()],
+                        await self._write_swear_counts(planned, guild_id, swears)
+                    await planned.executemany(
+                        """INSERT INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)
+                        ON DUPLICATE KEY UPDATE before_id = VALUES(before_id), status = VALUES(status)""",
+                        [(guild_id, channel_id, before, status) for channel_id, (before, status) in channels.items()],
                     )
+                    await self.db.run_many(planned.statements)
                     committing = True
                     await self.db.commit()
                     return True
@@ -2041,26 +2044,36 @@ class WordCounterDatabase(
                 async with self.db_session:
                     if should_skip is not None and should_skip():
                         return False
+                    self.db.kept_scope = guild_id
                     # Deleting the run row first doubles as the cancel check, like the update in a checkpoint.
-                    cursor = await self.db.execute("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,))
-                    if cursor.rowcount == 0:
-                        return False
-                    hides_notice = reanalysis_since is not None and await self._hide_notice_after_reanalysis(
-                        guild_id, reanalysis_since
-                    )
-                    await self._write_results(guild_id, results)
-                    await self._mark_analyzed(guild_id, user_ids)
-                    if swears:
-                        await self._write_swear_counts(guild_id, swears)
-                    if swear_history:
-                        await self._add_swear_history(guild_id, swear_history)
-                    # analysis_runs is already deleted, so this clears the other two run tables, in one round trip.
-                    await self.db.run_many(
+                    run, notice = await self.db.run_many(
                         [
-                            (f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
-                            for table in ANALYSIS_RUN_TABLES[1:]
+                            ("DELETE FROM analysis_runs WHERE guild_id = ?", (guild_id,)),
+                            (
+                                "SELECT value FROM guild_settings WHERE guild_id = ? AND name = ?",
+                                (guild_id, UPDATE_NOTICE),
+                            ),
                         ]
                     )
+                    if run.rowcount == 0:
+                        return False
+                    # The rest goes in one round trip, as in a checkpoint.
+                    planned = _Planned()
+                    hides_notice = (
+                        reanalysis_since is not None
+                        and notice.rows
+                        and await self._hide_notice_after_reanalysis(
+                            planned, guild_id, _schema_text(notice.rows[0][0]), reanalysis_since
+                        )
+                    )
+                    await self._write_results(planned, guild_id, results)
+                    await self._mark_analyzed(planned, guild_id, user_ids)
+                    if swears:
+                        await self._write_swear_counts(planned, guild_id, swears)
+                    await self._add_swear_history(planned, guild_id, swear_history)
+                    for table in ANALYSIS_RUN_TABLES[1:]:
+                        await planned.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
+                    await self.db.run_many(planned.statements)
                     committing = True
                     await self.db.commit()
                     if hides_notice:
@@ -2071,25 +2084,16 @@ class WordCounterDatabase(
                 raise CommitOutcomeUnknown("the final /analyze_chat write") from error
             raise
 
-    async def _hide_notice_after_reanalysis(self, guild_id: int, since: float) -> bool:
-        """Hides the update note, and deletes who has seen it, when its row notes a server-wide reset (GuildRules.update_notice_reset) from before `since`, the run's start. The caller has a block open whose transaction has begun, and holds the server's lock, which every write of the row takes. The delete names the value it read, so a row changed in between is left alone. Returns whether it hid the note."""
-        cursor = await self.db.execute(
-            "SELECT value FROM guild_settings WHERE guild_id = ? AND name = ?", (guild_id, UPDATE_NOTICE)
-        )
-        row = await cursor.fetchone()
-        value = _schema_text(row[0]) if row is not None else ""
+    async def _hide_notice_after_reanalysis(
+        self, session: Session | _Planned, guild_id: int, value: str, since: float
+    ) -> bool:
+        """Hides the update note, and deletes who has seen it, when `value`, read from its row in the same transaction, notes a server-wide reset (GuildRules.update_notice_reset) from before `since`, the run's start. The caller holds the server's lock, which every write of the row takes. The delete names the value too, so a row changed in between is left alone. Returns whether it hid the note."""
         if not value.isdigit() or value in ("0", "1") or int(value) > since * 1000:
             return False
-        self.db.kept_scope = guild_id
-        await self.db.run_many(
-            [
-                (
-                    "DELETE FROM guild_settings WHERE guild_id = ? AND name = ? AND value = ?",
-                    (guild_id, UPDATE_NOTICE, value),
-                ),
-                ("DELETE FROM update_notice_seen WHERE guild_id = ?", (guild_id,)),
-            ]
+        await session.execute(
+            "DELETE FROM guild_settings WHERE guild_id = ? AND name = ? AND value = ?", (guild_id, UPDATE_NOTICE, value)
         )
+        await session.execute("DELETE FROM update_notice_seen WHERE guild_id = ?", (guild_id,))
         return True
 
     async def get_leaderboard_page(

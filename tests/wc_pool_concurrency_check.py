@@ -105,7 +105,7 @@ async def reads_side_by_side():
     stuck = wire.gate("UPDATE analysis_runs")
     both = wire.gate("SELECT user_id FROM web_sessions")
     stats = wire.gate("SELECT count FROM server WHERE guild_id")
-    checkpoint = asyncio.create_task(db.checkpoint_analysis_run(7, {}, {}, {}, 10, lambda: "{}"))
+    checkpoint = asyncio.create_task(db.checkpoint_analysis_run(7, {}, {}, 10, lambda: "{}"))
     await asyncio.wait_for(wire.arrived["UPDATE analysis_runs"].wait(), 2)
     session_read = asyncio.create_task(db.web_session_user("token"))
     stats_read = asyncio.create_task(db.get_user_full_stats(8, 9))

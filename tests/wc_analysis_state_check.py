@@ -281,7 +281,7 @@ async def start_keeps_an_interrupted_run():
     world.say(GENERAL, ANN, "one two three", days=2)
     await world.save_run()
     saved = await world.db.checkpoint_analysis_run(
-        GUILD, {ANN: ({(GENERAL, 2026, 1): [3, 1, 0, 0]}, {})}, {}, {GENERAL: "done"}, 1, lambda: "{}"
+        GUILD, {ANN: ({(GENERAL, 2026, 1): [3, 1, 0, 0]}, {})}, {GENERAL: (None, "done")}, 1, lambda: "{}"
     )
     interaction = await world.start()
     check(saved and world.words == {ANN: 3}, f"the interrupted run's channel isn't counted twice ({world.words})")
@@ -817,6 +817,81 @@ async def reads_is_what_counts_says():
             check(False, f"{periods}, {resets}, {history}: {span} is read, {expected} counts")
             return
     check(True, "the span to read is exactly from the first to the last message that counts")
+
+
+# WC-C06-08
+
+
+@scenario
+async def a_checkpoint_writes_only_the_channels_that_moved():
+    """GENERAL is done at the first checkpoint, so the later ones leave its row alone, and one that failed is written with the next."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    world.say(MEMES, ANN, "one", days=2)
+    writes = []
+
+    def note(sql):
+        if "analysis_run_channels" in sql and "VALUES" in sql:
+            writes.append(sql)
+
+    async def slow(channel):
+        if channel.id == MEMES:
+            await asyncio.sleep(0.12)
+
+    world.on_read = slow
+    world.conn.set_trace_callback(note)
+    with mock.patch.object(A, "CHECKPOINT_INTERVAL", 0.02):
+        await world.start()
+    world.conn.set_trace_callback(None)
+    times = sum(str(GENERAL) in sql for sql in writes)
+    check(times == 1, f"a channel that is done is written once, not at every checkpoint ({times})")
+    check(world.words == {ANN: 3} and not world.runs, f"and the run ends with everything counted ({world.words})")
+
+
+@scenario
+async def a_channel_whose_checkpoint_failed_is_written_later():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    await world.save_run()
+    record = await world.db.get_analysis_run(GUILD)
+    world.cog._reserve(GUILD)
+    run = A.CrawlRun(GUILD, record, A.LiveCoverage([], {}, record["cutoff"]), world.cog._forgotten(GUILD))
+    run.finished[GENERAL] = "done"
+    run.cursors[MEMES] = 77
+    real = world.db.checkpoint_analysis_run
+    down = mock.AsyncMock(side_effect=OSError("the database is down"))
+    with mock.patch.object(world.db, "checkpoint_analysis_run", down):
+        await world.cog._checkpoint(run, A.Progress())
+    await world.cog._checkpoint(run, A.Progress())
+    check(world.db.checkpoint_analysis_run == real, "the database is back")
+    saved = (await world.db.get_analysis_run(GUILD))["channels"]
+    check(saved == {GENERAL: (None, "done"), MEMES: (77, "reading")}, f"nothing is left out ({saved})")
+    run.finished[MEMES] = "failed"
+    await world.cog._checkpoint(run, A.Progress())
+    saved = (await world.db.get_analysis_run(GUILD))["channels"]
+    check(saved[MEMES] == (77, "failed"), f"a channel given up partway keeps its cursor ({saved})")
+
+
+@scenario
+async def a_resume_reads_the_saved_run_once():
+    for restart in (True, False):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+        world.say(GENERAL, ANN, "one two", days=2)
+        await world.save_run()
+        real = world.db.get_analysis_run
+        reads = mock.AsyncMock(side_effect=real)
+        with mock.patch.object(world.db, "get_analysis_run", reads):
+            if restart:
+                with world.discord():
+                    await world.cog._resume(world.guild)
+            else:
+                await world.command("whole_server")
+        check(
+            reads.await_count == 1 and world.words == {ANN: 2},
+            f"{'a restart' if restart else 'the command'} reads the saved run once ({reads.await_count})",
+        )
 
 
 async def main():

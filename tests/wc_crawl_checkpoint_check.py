@@ -124,9 +124,7 @@ class CheckpointDb:
         self.plan = list(plan)
         self.saved = []
 
-    async def checkpoint_analysis_run(
-        self, guild_id, results, cursors, finished, read, state, swears, should_skip=None
-    ):
+    async def checkpoint_analysis_run(self, guild_id, results, channels, read, state, swears, should_skip=None):
         error = self.plan.pop(0) if self.plan else None
         if error is not None:
             raise error
@@ -215,7 +213,9 @@ class FakeSession:
         return None
 
     async def run_many(self, statements):
-        return []
+        if self.fail_on == "execute":
+            raise DOWN
+        return [SimpleNamespace(rowcount=1, rows=[]) for _ in statements]
 
     async def commit(self):
         if self.fail_on == "commit":
@@ -247,7 +247,7 @@ async def commit_outcome():
             mock.patch.object(db, "_mark_analyzed", nothing),
         ):
             for name, call in (
-                ("checkpoint", lambda: db.checkpoint_analysis_run(1, {}, {}, {}, 0, lambda: "{}")),
+                ("checkpoint", lambda: db.checkpoint_analysis_run(1, {}, {}, 0, lambda: "{}")),
                 ("final write", lambda: db.finish_analysis_run(1, {}, [])),
             ):
                 try:

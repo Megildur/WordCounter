@@ -598,6 +598,19 @@ class CrawlRun:
         # What the last flush and flush_swears handed over, with the totals from before them, until `restore` puts them back.
         self._unsaved: tuple[dict[int, Tally], Tally, set[int]] | None = None
         self._unsaved_swears: tuple[dict[int, dict[int, int]], int, set[int]] | None = None
+        # Where each channel stands in the saved run, so a checkpoint writes only the ones that moved.
+        self._saved_channels: dict[int, tuple[int | None, str]] = dict(record["channels"])
+
+    def moved_channels(self) -> dict[int, tuple[int | None, str]]:
+        """The channels that stand somewhere else than in the saved run, as {channel_id: (oldest message read, status)}. `confirm_saved` takes them once their write went through."""
+        now = {cid: (before, "reading") for cid, before in self.cursors.items()}
+        now.update((cid, (self.cursors.get(cid), status)) for cid, status in self.finished.items())
+        return {cid: state for cid, state in now.items() if self._saved_channels.get(cid) != state}
+
+    def confirm_saved(self, channels: Mapping[int, tuple[int | None, str]]) -> None:
+        """Notes that the last `flush`, `flush_swears` and `channels` are saved, so nothing puts those counts back or writes those channels again."""
+        self._saved_channels.update(channels)
+        self._unsaved = self._unsaved_swears = None
 
     @property
     def counts_swears(self) -> bool:
@@ -988,7 +1001,7 @@ class AnalyzeChat(commands.Cog):
             message = None
             if channel is not None and record["status_message_id"] and hasattr(channel, "get_partial_message"):
                 message = channel.get_partial_message(record["status_message_id"])
-            await self._run_crawl(guild, StatusMessage(message))
+            await self._run_crawl(guild, StatusMessage(message), record)
         finally:
             self._finished(guild.id)
 
@@ -1071,7 +1084,7 @@ class AnalyzeChat(commands.Cog):
                 except Exception as error:
                     # Only that restart would miss it. The run itself says on this message when the database can't be used.
                     log.warning("Could not save the status message of the analysis in guild %s: %r", guild.id, error)
-            await self._run_crawl(guild, StatusMessage(message, interaction))
+            await self._run_crawl(guild, StatusMessage(message, interaction), record)
             return True
         finally:
             self._finished(guild.id)
@@ -1482,18 +1495,18 @@ class AnalyzeChat(commands.Cog):
 
     async def _checkpoint(self, run: CrawlRun, progress: Progress) -> None:
         """Saves the crawl's progress. Raises AnalysisCancelled when the run was deleted, and AnalysisPaused with nothing saved while the server can't be reached, since its channels may only look closed. Either stops the crawl."""
-        # flush() folds the unsaved counts into the totals, so it has to come before state() is read. The cursors and finished channels are copied in the same call, with no await in between, so they match the counts saved with them. `state` is passed as a function so the write reads it when it has the database lock, as it does for the counts, and a member forgotten while it waited isn't saved in the totals either.
+        # flush() folds the unsaved counts into the totals, so it has to come before state() is read. Where the channels stand is copied in the same call, with no await in between, so it matches the counts saved with it. `state` is passed as a function so the write reads it when it has the database lock, as it does for the counts, and a member forgotten while it waited isn't saved in the totals either.
         if self._guild_blocked(run.guild_id):
             raise AnalysisCancelled
         self._pause_if_unreachable(run.guild_id)
         results = WithoutForgotten(run.flush(), run.forgotten)
         swears = WithoutForgotten(run.flush_swears(), run.forgotten)
+        channels = run.moved_channels()
         try:
             saved = await self.bot.db.checkpoint_analysis_run(
                 run.guild_id,
                 results,
-                dict(run.cursors),
-                dict(run.finished),
+                channels,
                 progress.read,
                 run.state,
                 swears,
@@ -1508,6 +1521,7 @@ class AnalyzeChat(commands.Cog):
             return
         if not saved:
             raise AnalysisCancelled
+        run.confirm_saved(channels)
         if run.counts_swears:
             try:
                 run.matcher = await self._load_jar_matcher(run.guild_id)
@@ -1690,13 +1704,15 @@ class AnalyzeChat(commands.Cog):
         )
 
     @tracked
-    async def _run_crawl(self, guild: discord.Guild, status: StatusMessage) -> None:
-        """Runs the saved analysis for a server to the end and shows the result. Everything is read from the saved run record, so a new run and a resume after a restart take the same path."""
+    async def _run_crawl(
+        self, guild: discord.Guild, status: StatusMessage, record: dict[str, Any] | None = None
+    ) -> None:
+        """Runs the saved analysis for a server to the end and shows the result. Everything comes from the saved run's `record`, read here unless the caller has just read it, so a new run and a resume after a restart take the same path."""
         self._reserve(guild.id)
         # Whether the run stopped for something Discord will say when it is over, and whether the server was already out of reach then.
         waits = was_gone = False
         try:
-            record = await self.bot.db.get_analysis_run(guild.id)
+            record = record or await self.bot.db.get_analysis_run(guild.id)
             if record is None:
                 return
             if self._guild_blocked(guild.id):

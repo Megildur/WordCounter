@@ -668,8 +668,8 @@ class SwearJarQueries:
             history.setdefault(channel_id, []).append((started, ended))
         return [(row[0], row[1]) for row in periods.rows], history
 
-    async def _write_swear_counts(self, guild_id: int, counts: SwearCounts) -> None:
-        """Adds swears found by /analyze_chat to the stored counts. `counts` is {user_id: {channel_id: swears}}. The caller must have a block open."""
+    async def _write_swear_counts(self, session: Any, guild_id: int, counts: SwearCounts) -> None:
+        """Adds swears found by /analyze_chat to the stored counts. `counts` is {user_id: {channel_id: swears}}. `session` is the caller's open block, or a batch planned for it."""
         channel_rows = [
             (guild_id, channel_id, user_id, count)
             for user_id, channels in counts.items()
@@ -681,12 +681,12 @@ class SwearJarQueries:
             for user_id, channels in counts.items()
             if sum(channels.values()) > 0
         ]
-        await self.db.executemany(SWEAR_CHANNEL_UPSERT, channel_rows)
-        await self.db.executemany(SWEAR_USER_UPSERT, user_rows)
+        await session.executemany(SWEAR_CHANNEL_UPSERT, channel_rows)
+        await session.executemany(SWEAR_USER_UPSERT, user_rows)
 
-    async def _add_swear_history(self, guild_id: int, stretches: Iterable[tuple[int, int, int]]) -> None:
-        """Records the (channel_id, started, ended) stretches whose swears /analyze_chat has counted. The caller must have a block open."""
-        await self.db.executemany(
+    async def _add_swear_history(self, session: Any, guild_id: int, stretches: Iterable[tuple[int, int, int]]) -> None:
+        """Records the (channel_id, started, ended) stretches whose swears /analyze_chat has counted. `session` is the caller's open block, or a batch planned for it."""
+        await session.executemany(
             """INSERT INTO jar_history (guild_id, channel_id, started, ended) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE ended = GREATEST(ended, VALUES(ended))""",
             [(guild_id, *stretch) for stretch in stretches],

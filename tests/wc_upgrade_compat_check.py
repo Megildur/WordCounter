@@ -654,9 +654,9 @@ async def analysis_days(db):
     )
     async with db._flush_lock:
         async with db.db_session:
-            await db._write_results(7, {20: tally.activity})
+            await db._write_results(db.db, 7, {20: tally.activity})
             # An activity from before daily counts (two parts) is still saved.
-            await db._write_results(7, {21: (other.monthly, other.monthly_keywords)})
+            await db._write_results(db.db, 7, {21: (other.monthly, other.monthly_keywords)})
             await db.db.commit()
     today = await L.run(db, L.Query(7, timeframe="7d"))
     check(today.total == 12, f"a re-analysis fills the last 7 days ({today.total})")
@@ -692,7 +692,7 @@ async def analysis_days(db):
     )
     async with db._flush_lock:
         async with db.db_session:
-            await db._write_results(7, flushed)
+            await db._write_results(db.db, 7, flushed)
             await db.db.commit()
     check(
         (await L.run(db, L.Query(7, "kw:bruh", user_id=30))).total == 3,

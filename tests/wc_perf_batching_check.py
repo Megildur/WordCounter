@@ -220,21 +220,48 @@ async def test_database_batching() -> None:
         f"start_analysis_run runs in 2 RTs ({s.round_trips}, {first})",
     )
 
-    # 2c. finish_analysis_run clears the two remaining run tables in 1 RT
+    # 2c. A checkpoint and the final write of an analysis: 1 RT that finds the run row, then 1 RT with everything else
+    counted = {10: ({(55, 2026, 11): [10, 2, 1, 1]}, {(55, "hi", 2026, 11): 1})}
+    swears = {10: {55: 3}}
     db, lock = make_db()
     db._flush_held = lambda: _ret(None)
-    finished = await db.finish_analysis_run(1, {}, [])
+    saved = await db.checkpoint_analysis_run(
+        1, counted, {55: (900, "reading"), 56: (None, "done")}, 10, lambda: "{}", swears
+    )
     s = lock.sessions[-1]
-    last = [sql for sql, _ in s.run_many_batches[-1]] if s.run_many_batches else []
+    batch = [sql for sql, _ in s.run_many_batches[-1]] if s.run_many_batches else []
+    check(
+        saved
+        and s.round_trips == 2
+        and any("swears_channels" in sql for sql in batch)
+        and batch[-1].startswith("INSERT INTO analysis_run_channels")
+        and "ON DUPLICATE KEY UPDATE" in batch[-1],
+        f"checkpoint_analysis_run runs in 2 RTs ({s.round_trips}, {len(batch)} statements)",
+    )
+
+    def noted(sql, params):
+        return Outcome(1, [("1000",)] if "SELECT value" in sql else [], 0)
+
+    db, lock = make_db(noted)
+    db._flush_held = lambda: _ret(None)
+    finished = await db.finish_analysis_run(1, counted, [10], swears, [(55, 0, 99)], reanalysis_since=5.0)
+    s = lock.sessions[-1]
+    batch = [sql for sql, _ in s.run_many_batches[-1]] if s.run_many_batches else []
     check(
         finished
-        and last
+        and s.round_trips == 2
+        and batch[-2:]
         == [
             "DELETE FROM `analysis_run_members` WHERE guild_id = ?",
             "DELETE FROM `analysis_run_channels` WHERE guild_id = ?",
-        ],
-        f"finish_analysis_run clears the run tables in one batch ({last})",
+        ]
+        and all(
+            any(table in sql for sql in batch)
+            for table in ("update_notice_seen", "analyzed_users", "swears_users", "jar_history", "monthly_user_stats")
+        ),
+        f"finish_analysis_run runs in 2 RTs ({s.round_trips}, {len(batch)} statements)",
     )
+    check(s.kept_scope == 1, "and has only its own server's kept settings read again")
 
     # 3. _clear_counts guild vs channel
     db, lock = make_db()
@@ -250,10 +277,9 @@ async def test_database_batching() -> None:
     results = {10: ({(55, 2026, 11): [10, 2, 1, 1]}, {(55, "hi", 2026, 11): 1})}
     await db.save_retroactive_results(1, results, [10])
     s = lock.sessions[-1]
-    # _write_results (1 run_many) + _mark_analyzed (1 executemany)
     check(
-        len(s.run_many_batches) == 1 and len(s.execmany_calls) == 1,
-        f"_write_results folds all upserts into 1 run_many RT ({len(s.run_many_batches)})",
+        s.round_trips == 1 and any("analyzed_users" in sql for sql, _ in s.run_many_batches[0]),
+        f"save_retroactive_results saves the counts and the mark in 1 RT ({s.round_trips})",
     )
 
     # 5. get_user_full_stats & get_global_totals -> 1 RT each
