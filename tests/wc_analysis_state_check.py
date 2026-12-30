@@ -8,6 +8,7 @@ Run from the WordCounter repo root:
 
 import asyncio
 import contextlib
+import json
 import os
 import random
 import sys
@@ -26,7 +27,8 @@ from hidden_channels import GUILD, ME, channel_payload, member_payload, role_pay
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
-from cogs.utils import database, resets, swear_store  # noqa: E402
+from cogs.utils import database, resets, stored_data, swear_store  # noqa: E402
+from cogs.utils.counting import MessageStats  # noqa: E402
 
 FAILS = []
 GENERAL, MEMES = 1000, 2000
@@ -522,8 +524,6 @@ async def swears_in_unread_channels_can_be_counted_later():
 @scenario
 async def deleted_while_the_run_starts():
     """Someone's data, or the server's, deleted while the run reads its coverage doesn't come back with the run's rows."""
-    from cogs.utils import stored_data
-
     for target, kind in ((BOB, "user"), (GUILD, "server")):
         world = World()
         await world.db.enable_whole_server(GUILD)
@@ -1556,6 +1556,87 @@ async def a_restart_in_the_middle():
             "swears": ({}, {ANN: 2, BOB: 2}, set()),
         }[kind]
         check(found == [expected, expected], f"{kind}: the same numbers with and without the restart ({found})")
+
+
+# What a deletion, a list change or a new keyword around an analysis does to its numbers
+
+
+@scenario
+async def a_deleted_members_share_isnt_in_the_totals():
+    """The card and the saved run leave out what was counted for someone whose data was deleted during the run, whether a checkpoint had saved it or not."""
+    for kind in ("server", "swears"):
+        for when in ("before a checkpoint", "after a checkpoint"):
+            world = World()
+            await world.db.enable_whole_server(GUILD)
+            await jar_on(world, "drat")
+            for user_id in (ANN, BOB):
+                for _ in range(5):
+                    world.say(GENERAL, user_id, "oh drat it", days=3)
+                    world.say(MEMES, user_id, "oh drat it", days=2)
+            saved = []
+
+            async def delete(channel, world=world, when=when, saved=saved):
+                if channel.id != MEMES or saved:
+                    return
+                saved.append(None)
+                while when == "after a checkpoint" and not world.rows(
+                    "SELECT 1 FROM analysis_run_channels WHERE status = 'done'"
+                ):
+                    await asyncio.sleep(0.005)
+                await stored_data.delete(world.bot, ANN, "user")
+                if when == "after a checkpoint":
+                    before = world.rows("SELECT totals FROM analysis_runs")
+                    while world.rows("SELECT totals FROM analysis_runs") == before:
+                        await asyncio.sleep(0.005)
+                saved[:] = [json.loads(totals) for (totals,) in world.rows("SELECT totals FROM analysis_runs")]
+
+            world.on_read = delete
+            world.bot.cogs = {"AnalyzeChat": world.cog}
+            interval = 0.01 if when == "after a checkpoint" else 60
+            with mock.patch.object(A, "CHECKPOINT_INTERVAL", interval):
+                interaction = await world.start(kind)
+            shown = interaction.card.shown[-1]
+            if kind == "server":
+                check(
+                    world.words == {BOB: 30} and "**30** words" in shown and "**10** messages" in shown,
+                    f"{kind}, {when}: only what is in the tables is added up ({world.words}, {shown!r})",
+                )
+            else:
+                check(
+                    world.swears == {BOB: 10} and "**10** past swears from 1 member(s)" in shown,
+                    f"{kind}, {when}: only what is in the tables is added up ({world.swears}, {shown!r})",
+                )
+            if when == "after a checkpoint":
+                name = "words" if kind == "server" else "swears"
+                check(
+                    [totals[name] for totals in saved] == [15 if kind == "server" else 5],
+                    f"{kind}: and the saved run has the others' ({saved})",
+                )
+
+
+@scenario
+async def a_failed_checkpoint_keeps_the_shares_right():
+    """Counts that are put back after a write that failed are in a member's share once, not twice."""
+    world = World()
+    await world.save_run()
+    run = A.CrawlRun(GUILD, await world.db.get_analysis_run(GUILD), A.LiveCoverage([], {}, ago()), set())
+    moment = discord.utils.utcnow()
+    for user_id in (ANN, BOB):
+        run.tally(user_id).add(GENERAL, moment, MessageStats(3, 0, 0, {"bruh": 2}), None)
+        run.swears[user_id][GENERAL] = 4
+    for _ in range(2):
+        run.flush()
+        run.flush_swears()
+        run.restore()
+    run.flush()
+    run.flush_swears()
+    run.confirm_saved({})
+    run.tally(ANN).add(GENERAL, moment, MessageStats(5, 0, 0, {"yeet": 1}), None)
+    run.swears[ANN][GENERAL] = 1
+    run.forgotten.add(ANN)
+    totals = run.live_totals()
+    found = totals.words, totals.messages, {k: n for k, n in totals.keywords.items() if n}, run.live_swears()
+    check(found == (3, 1, {"bruh": 2}, (4, 1)), f"what is left is the other member's ({found})")
 
 
 async def main():

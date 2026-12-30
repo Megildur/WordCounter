@@ -67,6 +67,9 @@ from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
+# One member's messages, words, attachments, emojis and keywords in a run (Tally.share).
+type Share = tuple[int, int, int, int, dict[str, int]]
+
 NOTHING_COUNTED_MESSAGE = "Every kind of count is off in this server, so there is nothing to analyze. An admin can turn one on in `/settings`."
 # The most members Discord sends by their IDs in one request. For more, the whole list is asked for.
 MEMBERS_PER_QUERY = 100
@@ -317,6 +320,17 @@ class Tally:
                 mine[index] += value
         for key, count in other.daily_keywords.items():
             self.daily_keywords[key] += count
+
+    def share(self, before: Share | None) -> Share:
+        """These totals added to `before`, as a CrawlRun keeps them for each member: without the breakdowns, so a big server's run stays small."""
+        messages, words, attachments, emojis, keywords = before or (0, 0, 0, 0, {})
+        return (
+            messages + self.messages,
+            words + self.words,
+            attachments + self.attachments,
+            emojis + self.emojis,
+            {**keywords, **{keyword: keywords.get(keyword, 0) + count for keyword, count in self.keywords.items()}},
+        )
 
     @classmethod
     def from_totals(cls, data: dict[str, Any]) -> Tally:
@@ -712,9 +726,12 @@ class CrawlRun:
         self.swears: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         self.swear_total = int(state.get("swears", 0))
         self.swear_members: set[int] = set(state.get("swear_members", []))
+        # What each member has in `totals` and `swear_total`, as far as this process counted it, so the share of someone whose data is deleted can be left out. It isn't saved, so what somebody had before a restart stays in the totals.
+        self._shares: dict[int, Share] = {}
+        self._swear_shares: dict[int, int] = {}
         # What the last flush and flush_swears handed over, with the totals from before them, until `restore` puts them back.
-        self._unsaved: tuple[dict[int, Tally], Tally, set[int]] | None = None
-        self._unsaved_swears: tuple[dict[int, dict[int, int]], int, set[int]] | None = None
+        self._unsaved: tuple[dict[int, Tally], Tally, set[int], dict[int, Share]] | None = None
+        self._unsaved_swears: tuple[dict[int, dict[int, int]], int, set[int], dict[int, int]] | None = None
         # Where each channel stands in the saved run, so a checkpoint writes only the ones that moved.
         self._saved_channels: dict[int, tuple[int | None, str]] = dict(record["channels"])
 
@@ -741,11 +758,20 @@ class CrawlRun:
 
     def flush_swears(self) -> dict[int, dict[int, int]]:
         flushed, self.swears = self.swears, defaultdict(lambda: defaultdict(int))
-        self._unsaved_swears = (flushed, self.swear_total, set(self.swear_members))
+        before = {user_id: self._swear_shares.get(user_id, 0) for user_id in flushed}
+        self._unsaved_swears = (flushed, self.swear_total, set(self.swear_members), before)
         for user_id, channels in flushed.items():
-            self.swear_total += sum(channels.values())
+            found = sum(channels.values())
+            self.swear_total += found
+            self._swear_shares[user_id] = before[user_id] + found
             self.swear_members.add(user_id)
         return {user_id: dict(channels) for user_id, channels in flushed.items()}
+
+    def kept_swears(self) -> int:
+        """`swear_total` without the swears of members whose data was deleted while the run was going."""
+        return self.swear_total - sum(
+            self._swear_shares[user_id] for user_id in self.forgotten & self._swear_shares.keys()
+        )
 
     def swear_history(self) -> list[tuple[int, int, int]]:
         """What the swear counts hold of each channel and thread a finished run read, as (channel_id, started, ended): everything up to the command, since what it didn't read was counted already, or down to where it was given up or stopped being listed. One that couldn't be read at all isn't in it, so a later run counts it."""
@@ -753,8 +779,13 @@ class CrawlRun:
         return [(channel_id, started, self.cutoff) for channel_id, started in {**self.cursors, **reached}.items()]
 
     def live_swears(self) -> tuple[int, int]:
-        pending = {user_id: sum(channels.values()) for user_id, channels in self.swears.items()}
-        return self.swear_total + sum(pending.values()), len((self.swear_members | set(pending)) - self.forgotten)
+        """(swears, members) found so far, without the members whose data was deleted while the run was going."""
+        pending = {
+            user_id: sum(channels.values())
+            for user_id, channels in self.swears.items()
+            if user_id not in self.forgotten
+        }
+        return self.kept_swears() + sum(pending.values()), len((self.swear_members | set(pending)) - self.forgotten)
 
     def tally(self, user_id: int) -> Tally:
         tally = self.tallies.get(user_id)
@@ -765,27 +796,52 @@ class CrawlRun:
     def flush(self) -> dict[int, Any]:
         """Hands over the counts not saved yet as {user_id: activity} and folds them into `totals`, so `state()` taken afterwards includes them. Members with no counted message are left out."""
         flushed, self.tallies = self.tallies, {}
-        self._unsaved = (flushed, self.totals, set(self.credited))
+        before = {user_id: self._shares[user_id] for user_id in flushed.keys() & self._shares.keys()}
+        self._unsaved = (flushed, self.totals, set(self.credited), before)
         self.totals = combine([self.totals, *flushed.values()])
+        for user_id, tally in flushed.items():
+            if tally.has_counts:
+                self._shares[user_id] = tally.share(before.get(user_id))
         self.credited.update(user_id for user_id, tally in flushed.items() if tally.has_counts)
         return {user_id: tally.activity for user_id, tally in flushed.items() if tally.has_counts}
 
     def restore(self) -> None:
         """Undoes the last `flush` and `flush_swears` when their write failed before anything could be saved: their counts go back among the unsaved ones, added to whatever was counted since, and the totals are what they were, so the next write saves them all, once."""
         if self._unsaved is not None:
-            flushed, totals, credited = self._unsaved
+            flushed, totals, credited, shares = self._unsaved
             for user_id, tally in flushed.items():
                 self.tally(user_id).merge(tally)
+                self._shares.pop(user_id, None)
+            self._shares |= shares
             self.totals, self.credited, self._unsaved = totals, credited, None
         if self._unsaved_swears is not None:
-            flushed_swears, total, members = self._unsaved_swears
+            flushed_swears, total, members, swear_shares = self._unsaved_swears
             for user_id, channels in flushed_swears.items():
                 for channel_id, count in channels.items():
                     self.swears[user_id][channel_id] += count
+            self._swear_shares |= swear_shares
             self.swear_total, self.swear_members, self._unsaved_swears = total, members, None
 
+    def kept_totals(self) -> Tally:
+        """`totals` without what was counted for members whose data was deleted while the run was going."""
+        gone = self.forgotten & self._shares.keys()
+        if not gone:
+            return self.totals
+        kept = combine([self.totals])
+        for messages, words, attachments, emojis, keywords in (self._shares[user_id] for user_id in gone):
+            kept.messages -= messages
+            kept.words -= words
+            kept.attachments -= attachments
+            kept.emojis -= emojis
+            for keyword, count in keywords.items():
+                kept.keywords[keyword] -= count
+        return kept
+
     def live_totals(self) -> Tally:
-        return combine([self.totals, *self.tallies.values()])
+        """What was counted so far, saved or not, without the members `kept_totals` leaves out."""
+        return combine(
+            [self.kept_totals(), *(tally for user_id, tally in self.tallies.items() if user_id not in self.forgotten)]
+        )
 
     def kept_authors(self) -> set[int]:
         """The members this run counts whose stored data wasn't deleted while it was going."""
@@ -800,9 +856,9 @@ class CrawlRun:
         """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, so a change to these names or this format must change it too."""
         return json.dumps(
             {
-                **self.totals.totals(),
+                **self.kept_totals().totals(),
                 "credited": sorted(self.credited - self.forgotten),
-                "swears": self.swear_total,
+                "swears": self.kept_swears(),
                 "swear_members": sorted(self.swear_members - self.forgotten),
             }
         )
@@ -1997,7 +2053,14 @@ class AnalyzeChat(commands.Cog):
             swears = run.live_swears() if run.counts_swears else None
             await status.show(
                 self._summary_view(
-                    guild, run.kind, run.kept_authors(), run.totals, run.credited_count(), keywords, progress, swears
+                    guild,
+                    run.kind,
+                    run.kept_authors(),
+                    run.kept_totals(),
+                    run.credited_count(),
+                    keywords,
+                    progress,
+                    swears,
                 )
             )
         except AnalysisCancelled:
