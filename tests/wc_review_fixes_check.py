@@ -551,7 +551,7 @@ async def bot_stats():
             patch.object(CT, "UserStatsPaginator", Pages),
         ):
             await counter.user_stats(inter, user)
-        refused = inter.response.send_message.call_args
+        refused = inter.response.send_message.call_args or inter.followup.send.call_args
         if refused is not None:
             return refused.kwargs["ephemeral"] and text_of(refused.kwargs["view"].children[0])
         return list(shown)

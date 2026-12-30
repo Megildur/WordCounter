@@ -45,6 +45,7 @@ from paginator import ButtonPaginator
 MonthRecord = dict[str, Any]
 # The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
 MAX_COUNTED_AS = 1000
+NO_BOT_STATS = "Bots don't have stats."
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
 OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
@@ -187,22 +188,23 @@ class Counter(commands.Cog):
     async def _send_user_stats(
         self, interaction: discord.Interaction, user: discord.Member, private: bool | None = None
     ) -> None:
-        if interaction.guild_id is None:
+        if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
-        # WordCounter's own messages are never counted, and other bots' only where the server counts them.
-        if user.bot and (
-            user.id == self.bot.user.id or not (await self.bot.db.get_rules(interaction.guild_id)).settings.count_bots
-        ):
-            await interaction.response.send_message(view=error_view("Bots don't have stats."), ephemeral=True)
+        # WordCounter's own messages are never counted, and other bots' only where the server counts them (asked below).
+        if user.bot and self.bot.user is not None and user.id == self.bot.user.id:
+            await interaction.response.send_message(view=error_view(NO_BOT_STATS), ephemeral=True)
             return
         # can_attach answers the interaction itself when it fails, so it has to run before the defer.
         if not await can_attach(interaction, "Can't show the stats card here"):
             return
 
+        # This waits RULES_WAIT for the database at most. A slash command must answer within 3 seconds and the database reads and card drawing below can take longer, so defer before any of them.
         hidden, why = await reply_privately(self.bot, interaction, private)
-        # A slash command must answer within 3 seconds and the database reads and card drawing below can take longer, so defer before any of them.
         await interaction.response.defer(ephemeral=hidden)
+        if user.bot and not (await self.bot.db.get_rules(interaction.guild_id)).settings.count_bots:
+            await private_followup(interaction, error_view(NO_BOT_STATS), public_defer=not hidden)
+            return
         if not await self.bot.db.has_tracking_enabled(interaction.guild_id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return

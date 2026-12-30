@@ -957,8 +957,69 @@ async def unknown_threads():
             )
 
 
+def said(call):
+    """All the text of the view a call sent."""
+    return "\n".join(item.content for item in call.kwargs["view"].walk_children() if hasattr(item, "content"))
+
+
+async def stats_in_time():
+    """/stats user answers before Discord's 3 seconds are over whatever the database does, also about a bot, while the bot is starting and in a server that isn't in memory."""
+
+    def asked_in(guild):
+        done = []
+        response = mock.Mock(is_done=lambda: bool(done))
+        response.defer = mock.AsyncMock(side_effect=lambda **_: done.append(True))
+        response.send_message = mock.AsyncMock(side_effect=lambda **_: done.append(True))
+        return SimpleNamespace(
+            guild_id=GUILD,
+            guild=guild,
+            user=SimpleNamespace(id=7),
+            channel=None,
+            app_permissions=discord.Permissions(attach_files=True),
+            response=response,
+            followup=SimpleNamespace(send=mock.AsyncMock()),
+            delete_original_response=mock.AsyncMock(),
+            extras={},
+        )
+
+    guild = SimpleNamespace(id=GUILD, name="Lab")
+    other_bot, itself = (SimpleNamespace(id=who, bot=True, mention=f"<@{who}>") for who in (555, 999))
+    async with counting() as (counter, db, conn):
+        asked = asked_in(guild)
+        with held(db, "get_rules") as (_, go_on), mock.patch.object(components, "RULES_WAIT", 0.02):
+            showing = asyncio.create_task(counter._send_user_stats(asked, other_bot))
+            await asyncio.sleep(0.2)
+            check(asked.response.defer.await_count == 1, "a slow database doesn't keep an answer about a bot waiting")
+            go_on.set()
+            await showing
+        texts = [said(call) for call in asked.followup.send.await_args_list]
+        check(any("Bots don't have stats." in text for text in texts), f"which then says bots have none ({texts})")
+
+        for name, user, place, starting, want in (
+            ("while the bot is starting", other_bot, guild, True, "Bots don't have stats."),
+            ("about WordCounter itself", itself, guild, False, "Bots don't have stats."),
+            (
+                "in a server that isn't in memory",
+                SimpleNamespace(id=7, bot=False),
+                None,
+                False,
+                "only works in a server",
+            ),
+        ):
+            asked = asked_in(place)
+            with mock.patch.object(counter.bot, "user", None if starting else counter.bot.user):
+                try:
+                    await counter._send_user_stats(asked, user)
+                    calls = asked.response.send_message.await_args_list + asked.followup.send.await_args_list
+                    text = "".join(map(said, calls))
+                except AttributeError as error:
+                    text = repr(error)
+            check(want in text, f"/stats user {name} gets an answer ({text[:80]})")
+
+
 async def main():
     for part in (
+        stats_in_time,
         unknown_threads,
         channel_changes,
         tracking_periods,
