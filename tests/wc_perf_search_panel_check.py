@@ -31,7 +31,7 @@ async def test_analyze_chat_recheck_bounds() -> None:
     seen_cursors: list[int] = []
 
     # Empty final tail page (hits == {}) must NOT be appended to short_windows even when total > seen.
-    async def fake_window_empty_tail(_g, _a, cursor, seen, _t, _c, _s, _k, progress):
+    async def fake_window_empty_tail(_g, _a, cursor, seen, _t, _c, _s, progress):
         seen_cursors.append(cursor)
         progress.total = 100
         if cursor == 1000:
@@ -50,7 +50,7 @@ async def test_analyze_chat_recheck_bounds() -> None:
 
     cog._search_window = said_total
     progress = types.SimpleNamespace(total=0, found=0)
-    await cog._search_member(mock.MagicMock(), 1, coverage, mock.MagicMock(), mock.MagicMock(), [], progress)
+    await cog._search_member(mock.MagicMock(), 1, coverage, mock.MagicMock(), mock.MagicMock(), progress)
     check(
         seen_cursors == [1000, 876],
         f"an empty page with less than a page missing (total a little high) isn't searched again ({seen_cursors})",
@@ -58,7 +58,7 @@ async def test_analyze_chat_recheck_bounds() -> None:
     seen_cursors.clear()
     total_said["n"] = 100
     progress = types.SimpleNamespace(total=0, found=0)
-    await cog._search_member(mock.MagicMock(), 1, coverage, mock.MagicMock(), mock.MagicMock(), [], progress)
+    await cog._search_member(mock.MagicMock(), 1, coverage, mock.MagicMock(), mock.MagicMock(), progress)
     check(
         seen_cursors == [1000, 876] + [876] * analyze_chat.SEARCH_RECHECKS,
         f"an empty page with a page or more missing (a spurious gap) is searched again in each recheck pass ({seen_cursors})",
@@ -78,7 +78,7 @@ async def test_analyze_chat_recheck_bounds() -> None:
     # Wait: a non-empty short page triggers short_windows AND continues until an empty page.
     calls = 0
 
-    async def fake_window_chain(_g, _a, cursor, seen, _t, _c, _s, _k, progress):
+    async def fake_window_chain(_g, _a, cursor, seen, _t, _c, _s, progress):
         nonlocal calls
         calls += 1
         progress.total = 5000
@@ -91,9 +91,9 @@ async def test_analyze_chat_recheck_bounds() -> None:
 
     seen_chain: list[int] = []
 
-    async def spy_window(_g, _a, cursor, seen, _t, _c, _s, _k, progress):
+    async def spy_window(_g, _a, cursor, seen, _t, _c, _s, progress):
         seen_chain.append(cursor)
-        return await fake_window_chain(_g, _a, cursor, seen, _t, _c, _s, _k, progress)
+        return await fake_window_chain(_g, _a, cursor, seen, _t, _c, _s, progress)
 
     cog._search_window = spy_window
     calls = 0
@@ -104,7 +104,6 @@ async def test_analyze_chat_recheck_bounds() -> None:
         types.SimpleNamespace(scan_before=100000),
         mock.MagicMock(),
         mock.MagicMock(),
-        [],
         progress2,
     )
     # Sweep 0 visits 100000..99982 (19 non-empty) + 99981 (empty) = 20 calls, recording at most MAX_RECHECK_WINDOWS=15 windows.

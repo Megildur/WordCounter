@@ -185,7 +185,7 @@ def crawl(cog, guild_id, channels):
 
     async def go():
         with mock.patch.object(cog, "_crawl_targets", targets):
-            await cog._crawl(SimpleNamespace(id=guild_id), run, scope, [], A.Progress())
+            await cog._crawl(SimpleNamespace(id=guild_id), run, scope, A.Progress())
 
     return asyncio.create_task(go()), run
 
@@ -800,6 +800,26 @@ async def an_outage_is_told_once_in_the_log():
         check(len(lines) == 2 and "Outage" not in "".join(lines), f"a refusal is no outage ({lines})")
     finally:
         logging.getLogger("cogs").removeHandler(handler)
+
+
+# WC-C07-12
+
+
+@scenario
+async def a_server_banned_during_a_search_saves_nothing():
+    world = await searched_world()
+    search = world.bot.http.request
+
+    async def request(*args, **options):
+        answer = await search(*args, **options)
+        world.bot.blacklisted.add(GUILD)
+        return answer
+
+    world.bot.http.request = request
+    interaction = await analyze(world, world.guild.get_member(ANN))
+    check("Analysis stopped" in interaction.card.last, f"the card says it stopped ({interaction.card.last!r})")
+    check(not world.words and not world.analyzed, f"and nothing is saved ({world.words}, {world.analyzed})")
+    check(GUILD not in world.cog.running_guilds, "the server's place is free again")
 
 
 async def main():

@@ -301,7 +301,7 @@ async def final_write_retries():
     cog._closed, cog._tasks = False, set()
     shown, waits, ran = [], [], []
 
-    async def crawl(guild, run, scope, keywords, progress):
+    async def crawl(guild, run, scope, progress):
         ran.append(run)
         count(run, FIRST + SECOND)
 
@@ -417,7 +417,7 @@ async def archived_threads():
         scope.rules = R.ServerRules(R.GuildRules(**settings), keywords)
         run, progress = new_run(), A.Progress()
         for channel in await cog._crawl_targets(guild, scope, progress):
-            await cog._crawl_channel(channel, run, [], scope, progress)
+            await cog._crawl_channel(channel, run, scope, progress)
         # Threads of a kind that isn't counted aren't read at all.
         expected = {
             thread.id
@@ -529,7 +529,7 @@ async def threads_search_leaves_out():
             mock.patch.object(A.asyncio, "sleep", no_wait),
         ):
             coverage = coverage or A.LiveCoverage([], {}, 10**19)
-            await cog._search_window(guild, R.Author(1), 10**19, set(), tally, coverage, scope, [], progress)
+            await cog._search_window(guild, R.Author(1), 10**19, set(), tally, coverage, scope, progress)
         return {key[0]: counts[0] for key, counts in tally.monthly.items()}, progress, asked, waits
 
     found = {thread.id: [thread] for thread in threads.values()}
@@ -823,7 +823,7 @@ async def channels_wordcounter_cannot_see():
             mock.patch.object(discord.TextChannel, "archived_threads", nothing),
             mock.patch.object(discord.ForumChannel, "archived_threads", nothing),
         ):
-            await cog._crawl(guild, run, A.ChannelScope(guild, watched, set(), jar_rules), [], progress)
+            await cog._crawl(guild, run, A.ChannelScope(guild, watched, set(), jar_rules), progress)
         text = str(cog._summary_view(guild, "members", {1}, A.Tally(), 0, [], progress).to_components())
         return read, progress, run.finished, text
 
@@ -997,7 +997,7 @@ async def deleted_while_reading():
             marked.append((sorted(results), sorted(user_ids)))
             return True
 
-        async def crawl(_guild, run, _scope, _keywords, _progress):
+        async def crawl(_guild, run, _scope, _progress):
             read.append(run)
             for user_id in members:
                 run.tally(user_id).add(10, NOV, stats(3))

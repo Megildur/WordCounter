@@ -192,7 +192,7 @@ async def test_analyze_chat_fixes() -> None:
     cog._search = AsyncMock()
     try:
         await cog._search_window(
-            guild, Author(42), 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), [], Progress()
+            guild, Author(42), 999999, set(), MagicMock(), LiveCoverage(set(), {}, 1), MagicMock(), Progress()
         )
         raise AssertionError("Expected AnalysisCancelled")
     except AnalysisCancelled:

@@ -114,7 +114,7 @@ async def crawl(failures, give_up=1.0):
         mock.patch.object(A, "CRAWL_GIVE_UP_SECONDS", give_up),
         mock.patch.object(A.log, "warning"),
     ):
-        await asyncio.wait_for(cog._crawl_channel(channel, run, [], scope, progress), 5)
+        await asyncio.wait_for(cog._crawl_channel(channel, run, scope, progress), 5)
     return run.finished.get(77), channel.reads
 
 

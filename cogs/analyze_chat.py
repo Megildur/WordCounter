@@ -1585,7 +1585,6 @@ class AnalyzeChat(commands.Cog):
         tally: Tally,
         coverage: LiveCoverage,
         scope: ChannelScope,
-        keywords: list[str],
         progress: Progress,
     ) -> tuple[dict[int, dict[str, Any]], int]:
         """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `author` is the member with the roles they have now, because a search result doesn't say them. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
@@ -1633,7 +1632,6 @@ class AnalyzeChat(commands.Cog):
         coverage: LiveCoverage,
         tally: Tally,
         scope: ChannelScope,
-        keywords: list[str],
         progress: Progress,
     ) -> None:
         """Counts one member's past messages with search, paging back from `coverage.scan_before`. A page that comes back short while the search's total says more exist is searched again, up to SEARCH_RECHECKS more passes and MAX_RECHECK_WINDOWS per sweep. An empty page is searched again only when at least a page's worth is missing: a spurious empty page partway back leaves that much uncounted, while a total that is merely a little high would cost two more searches for nothing."""
@@ -1643,9 +1641,7 @@ class AnalyzeChat(commands.Cog):
             short_windows: list[int] = []
             for cursor in starts:
                 while True:
-                    hits, new = await self._search_window(
-                        guild, author, cursor, seen, tally, coverage, scope, keywords, progress
-                    )
+                    hits, new = await self._search_window(guild, author, cursor, seen, tally, coverage, scope, progress)
                     # Remember where this window started, capping recheck breadth.
                     missing = progress.total - len(seen)
                     if (
@@ -1778,7 +1774,6 @@ class AnalyzeChat(commands.Cog):
         self,
         channel: HistoryChannel,
         run: CrawlRun,
-        keywords: list[str],
         scope: ChannelScope,
         progress: Progress,
     ) -> None:
@@ -1965,7 +1960,6 @@ class AnalyzeChat(commands.Cog):
         guild: discord.Guild,
         run: CrawlRun,
         scope: ChannelScope,
-        keywords: list[str],
         progress: Progress,
     ) -> None:
         """Reads every target channel and thread, up to CRAWL_CONCURRENCY side by side, and saves a checkpoint every CHECKPOINT_INTERVAL seconds until they are all done. The caller makes the final write."""
@@ -2003,7 +1997,7 @@ class AnalyzeChat(commands.Cog):
         async def read_on() -> None:
             # Shared by the tasks, so each takes the next channel nobody has taken yet. A big server can have thousands of threads, too many for a task each.
             for channel in waiting:
-                await self._crawl_channel(channel, run, keywords, scope, progress)
+                await self._crawl_channel(channel, run, scope, progress)
 
         tasks = [asyncio.create_task(read_on()) for _ in range(min(CRAWL_CONCURRENCY, len(remaining)))]
         reading = set(tasks)
@@ -2235,7 +2229,7 @@ class AnalyzeChat(commands.Cog):
                 )
 
             async with self._live_status(status, render):
-                await self._crawl(guild, run, scope, keywords, progress)
+                await self._crawl(guild, run, scope, progress)
                 if self._guild_blocked(guild.id):
                     raise AnalysisCancelled
 
@@ -2387,7 +2381,7 @@ class AnalyzeChat(commands.Cog):
 
             try:
                 async with self._live_status(status, render):
-                    await self._search_member(guild, author, coverage, tally, scope, keywords, progress)
+                    await self._search_member(guild, author, coverage, tally, scope, progress)
                     saved = await self._save_when_it_can(
                         save, progress, "the results of an /analyze_chat search", not_saved
                     )
