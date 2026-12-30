@@ -962,26 +962,27 @@ def said(call):
     return "\n".join(item.content for item in call.kwargs["view"].walk_children() if hasattr(item, "content"))
 
 
+def asked_in(guild, user=None):
+    """An interaction in `guild` that Discord takes one first answer to."""
+    done = []
+    response = mock.Mock(is_done=lambda: bool(done))
+    response.defer = mock.AsyncMock(side_effect=lambda **_: done.append(True))
+    response.send_message = mock.AsyncMock(side_effect=lambda **_: done.append(True))
+    return SimpleNamespace(
+        guild_id=GUILD,
+        guild=guild,
+        user=user or SimpleNamespace(id=7),
+        channel=None,
+        app_permissions=discord.Permissions(attach_files=True),
+        response=response,
+        followup=SimpleNamespace(send=mock.AsyncMock()),
+        delete_original_response=mock.AsyncMock(),
+        extras={},
+    )
+
+
 async def stats_in_time():
     """/stats user answers before Discord's 3 seconds are over whatever the database does, also about a bot, while the bot is starting and in a server that isn't in memory."""
-
-    def asked_in(guild):
-        done = []
-        response = mock.Mock(is_done=lambda: bool(done))
-        response.defer = mock.AsyncMock(side_effect=lambda **_: done.append(True))
-        response.send_message = mock.AsyncMock(side_effect=lambda **_: done.append(True))
-        return SimpleNamespace(
-            guild_id=GUILD,
-            guild=guild,
-            user=SimpleNamespace(id=7),
-            channel=None,
-            app_permissions=discord.Permissions(attach_files=True),
-            response=response,
-            followup=SimpleNamespace(send=mock.AsyncMock()),
-            delete_original_response=mock.AsyncMock(),
-            extras={},
-        )
-
     guild = SimpleNamespace(id=GUILD, name="Lab")
     other_bot, itself = (SimpleNamespace(id=who, bot=True, mention=f"<@{who}>") for who in (555, 999))
     async with counting() as (counter, db, conn):
@@ -1017,8 +1018,78 @@ async def stats_in_time():
             check(want in text, f"/stats user {name} gets an answer ({text[:80]})")
 
 
+def month_of(channels, **more):
+    totals = {name: sum(data[name] for data in channels.values()) for name in ("words", "messages")}
+    return {"year": 2026, "month": 12, "attachments": 0, "emojis": 0, "channels": channels, **totals, **more}
+
+
+def page_text(pages, month):
+    return "\n".join(item.content for item in pages.format_page(month).walk_children() if hasattr(item, "content"))
+
+
+async def private_channels():
+    """/stats user names a channel, with its numbers and keywords, only to those who can see it: everyone in the server for a public answer, the person who asked for a private one. The rest is one line without keywords."""
+    opened, staff, hers, deleted = 10, 20, 30, 40
+    guild = SimpleNamespace(id=GUILD, name="Lab")
+    guild.default_role = SimpleNamespace(id=GUILD, guild=guild)
+    asking = SimpleNamespace(id=7, guild=guild)
+
+    def channel(number, *seen_by):
+        return SimpleNamespace(
+            id=number,
+            guild=guild,
+            name=str(number),
+            permissions_for=lambda who: discord.Permissions(view_channel=who in seen_by),
+        )
+
+    channels = {
+        opened: channel(opened, guild.default_role, asking),
+        staff: channel(staff),
+        hers: channel(hers, asking),
+    }
+    guild.get_channel = guild.get_channel_or_thread = channels.get
+    month = month_of(
+        {
+            number: {"words": number, "messages": 1, "attachments": 0, "emojis": 0, "keywords": {f"word{number}": 2}}
+            for number in (opened, staff, hers, deleted)
+        }
+    )
+    member = SimpleNamespace(id=8, mention="<@8>", display_name="Ann")
+    for private, shown, rest in ((False, {opened}, "90 words"), (True, {opened, hers}, "60 words")):
+        pages = CT.UserStatsPaginator(
+            guild, member, asking.id, (100, 4, 0, 0, []), [month], viewer=asking if private else None
+        )
+        text = page_text(pages, month)
+        found = {
+            number for number in (opened, staff, hers, deleted) if f"<#{number}>" in text or f"`word{number}`" in text
+        }
+        way = "private" if private else "public"
+        check(found == shown, f"a {way} answer has only the channels its readers can see ({found})")
+        check(f"Other channels: {rest}" in text, f"and adds the others up on one line of a {way} answer")
+        check("**100** words" in text, "and the totals stay whole")
+
+    seen = []
+    async with counting() as (counter, db, conn):
+        for wanted in (True, False):
+            asked = asked_in(guild, asking)
+            with (
+                mock.patch.object(
+                    db, "get_user_stats_with_monthly", mock.AsyncMock(return_value=((1, 1, 0, 0, []), [], (0, {})))
+                ),
+                mock.patch.object(
+                    CT, "UserStatsPaginator", side_effect=lambda *_, viewer: seen.append(viewer) or mock.AsyncMock()
+                ),
+                mock.patch.multiple(
+                    CT.cards, avatar=mock.AsyncMock(), stats_card=mock.Mock(), picture_file=mock.Mock()
+                ),
+            ):
+                await counter._send_user_stats(asked, SimpleNamespace(id=8, bot=False, display_name="Ann"), wanted)
+    check(seen == [asking, None], "the answer's own privacy decides who its readers are")
+
+
 async def main():
     for part in (
+        private_channels,
         stats_in_time,
         unknown_threads,
         channel_changes,

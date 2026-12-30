@@ -27,6 +27,7 @@ from cogs.utils.components import (
     error_view,
     find_channel,
     keyword_summary,
+    member_can_see,
     place_of,
     private_followup,
     reply_privately,
@@ -46,6 +47,10 @@ MonthRecord = dict[str, Any]
 # The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
 MAX_COUNTED_AS = 1000
 NO_BOT_STATS = "Bots don't have stats."
+# What a month or a channel holds, in the order `activity_line` takes it.
+COUNTED = ("words", "messages", "attachments", "emojis")
+OTHERS_PUBLIC = "Deleted channels and ones not everyone in this server can see."
+OTHERS_PRIVATE = "Deleted channels and ones you can't see."
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
 OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
@@ -62,7 +67,10 @@ def in_turn(listener: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable
 
 
 class UserStatsPaginator(ButtonPaginator):
-    """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month."""
+    """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month.
+
+    `viewer` is the one person who sees the pages, or None when everyone in the channel does. A channel is named, with its numbers and keywords, only when they can see it (for None, when the whole server can); the others are added up on one line, without their keywords.
+    """
 
     previous_label = "Newer"
     next_label = "Older"
@@ -75,12 +83,14 @@ class UserStatsPaginator(ButtonPaginator):
         overall: OverallStats,
         months: list[MonthRecord],
         voice: tuple[int, dict[tuple[int, int], int]] = (0, {}),
+        viewer: discord.Member | None = None,
     ) -> None:
         # No monthly rows still gives one page, of None, which format_page shows as the all-time totals alone.
         super().__init__(months or [None], author_id=author_id)
         self.denied_message = "Only the person who opened these stats can change the month."
         self.guild = guild
         self.member = member
+        self.viewer = viewer
         self.overall = overall
         self.months = months
         self.voice_total, self.voice_months = voice
@@ -106,7 +116,13 @@ class UserStatsPaginator(ButtonPaginator):
             fields.append((label, "\n".join(summary)))
 
             channel_lines = []
+            others: list[dict[str, Any]] = []
             for channel_id, data in sorted(month["channels"].items(), key=lambda item: item[1]["words"], reverse=True):
+                if not member_can_see(
+                    self.viewer or self.guild.default_role, self.guild.get_channel_or_thread(channel_id)
+                ):
+                    others.append(data)
+                    continue
                 line = f"<#{channel_id}>: " + activity_line(
                     data["words"], data["messages"], data["attachments"], data.get("emojis", 0), bold=False
                 )
@@ -114,10 +130,14 @@ class UserStatsPaginator(ButtonPaginator):
                 if channel_keywords:
                     line += f"\n-# Keywords: {keyword_summary(channel_keywords)}"
                 channel_lines.append(line)
-            if channel_lines:
-                shown_channels = channel_lines[:20]
-                if len(channel_lines) > 20:
-                    shown_channels.append(f"…and {len(channel_lines) - 20} more channel(s)")
+            shown_channels = channel_lines[:20]
+            if len(channel_lines) > 20:
+                shown_channels.append(f"…and {len(channel_lines) - 20} more channel(s)")
+            if others:
+                added_up = [sum(data.get(name, 0) for data in others) for name in COUNTED]
+                shown_channels.append(f"Other channels: {activity_line(*added_up, bold=False)}")
+                shown_channels.append(f"-# {OTHERS_PRIVATE if self.viewer else OTHERS_PUBLIC}")
+            if shown_channels:
                 fields.append((f"Channels in {label}", "\n".join(shown_channels)))
             footer = f"Month {self.current_page + 1} of {len(self.months)}, newest first · {safe_name(self.guild.name)}"
 
@@ -235,7 +255,13 @@ class Counter(commands.Cog):
             emojis,
         )
         await UserStatsPaginator(
-            interaction.guild, user, interaction.user.id, overall, months, (voice_total, voice_months)
+            interaction.guild,
+            user,
+            interaction.user.id,
+            overall,
+            months,
+            (voice_total, voice_months),
+            viewer=interaction.user if hidden else None,
         ).start(
             interaction,
             file=cards.picture_file(picture, cards.STATS_FILE),
@@ -249,7 +275,7 @@ class Counter(commands.Cog):
         name="user",
         description="Show detailed statistics for a user",
         extras={
-            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. A bot has stats only in a server that counts bots (/settings > Who & where). Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
+            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. A bot has stats only in a server that counts bots (/settings > Who & where). Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Channels that not everyone in the server can see (in a private answer, the ones you can't see) are added up on one line, without their names or keywords. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the stats card"),
         },
     )

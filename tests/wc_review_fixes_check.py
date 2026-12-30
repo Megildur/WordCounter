@@ -533,7 +533,7 @@ async def bot_stats():
     shown = []
 
     class Pages:
-        def __init__(self, _guild, user, _author_id, overall, *_):
+        def __init__(self, _guild, user, _author_id, overall, *_, **__):
             shown.append((user.id, overall[:2]))
 
         async def start(self, *_args, **_kwargs):

@@ -151,6 +151,8 @@ async def run_checks() -> None:
         }
     ]
     member = SimpleNamespace(id=1, mention="<@1>", display_name="User")
+    seen_by_all = SimpleNamespace(guild=guild, permissions_for=lambda _: discord.Permissions(view_channel=True))
+    guild.default_role, guild.get_channel_or_thread = SimpleNamespace(id=1, guild=guild), lambda _: seen_by_all
     usp = UserStatsPaginator(guild, member, 1, (500, 10, 0, 0, []), months)
     page_container = usp.format_page(months[0])
     rendered = "\n".join(c.content for c in page_container.children if isinstance(c, discord.ui.TextDisplay))
