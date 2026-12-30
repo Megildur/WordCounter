@@ -25,16 +25,20 @@ from cogs.utils import config
 
 failed = 0
 
-# Imports `main` as a process of its own does, with the log files' folder moved out of the repo, and logs a line that ends in half of an emoji.
+# Imports `main` as a process of its own does, with the log files' folder moved out of the repo, and logs a line that ends in half of an emoji. The listener is stopped before the files are looked at, so whatever the import logged has been written by then. discord.py's own two warnings about the voice libraries, which WordCounter doesn't use, are off: they come as the bot is made, and would be the log's first lines.
 STARTED = """
 import json, logging, sys
 from pathlib import Path
+import discord
 repo, root, report = sys.argv[1:]
 sys.path.insert(0, repo)
+discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = False
 from cogs.utils import config
 config.ROOT = Path(root)
 import main
+main.log_listener.stop()
 made = [path.name for folder in (root, ".") for path in Path(folder).glob("*.log")]
+main.log_listener.start()
 logging.getLogger("check").info("joined caf\\u00e9 \\ud83d")
 main.log_listener.stop()
 Path(report).write_text(json.dumps({"made by the import": made}), encoding="utf-8")

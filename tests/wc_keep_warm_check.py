@@ -230,13 +230,17 @@ async def main():
     with mock.patch.object(K, "ping_idle", flaky_ping):
         flaky = Flaky()
         task = asyncio.create_task(K.keep_warm(flaky, every=0.01, on_answer=print))
-        await asyncio.sleep(0.1)
+        # As long as a busy machine needs, and no longer than it takes when all is well.
+        for _ in range(1000):
+            if len(calls) >= 4 or task.done():
+                break
+            await asyncio.sleep(0.01)
         check(
             len(calls) >= 4 and not task.done() and all(c is print for c in calls),
             f"the loop keeps pinging after an error and passes on_answer ({len(calls)} turns)",
         )
         flaky._closing = True
-        await asyncio.sleep(0.03)
+        await asyncio.wait([task], timeout=10)
         check(task.done() and not task.cancelled(), "the loop ends by itself once the pool is closing")
 
     # Its timing stays inside the pool's recycle: a connection used just after a turn waits at most two turns.
