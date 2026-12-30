@@ -130,7 +130,7 @@ def words():
     check(R.count_words(text, R.GuildRules(words_skip_custom_emojis=True)) == 9, "words: custom emojis skipped")
     check(R.count_words(text, R.GuildRules(words_skip_code=True)) == 6, "words: code skipped")
     check(
-        R.count_words(text, R.GuildRules(min_word_length=3)) == 6,
+        R.count_words(text, R.GuildRules(min_word_length=3)) == 2,
         f"words: short words skipped ({R.count_words(text, R.GuildRules(min_word_length=3))})",
     )
 
@@ -459,6 +459,126 @@ def ways_to_type():
     marks = "a" + "\u0345" * 1300 + "\u0301" * 1300 + "\u0327" * 1300
     took = quickest(lambda: hits("a b", marks))
     check(took < 8, f"a message of accents only is read as fast as any other ({took:.1f} ms)")
+
+
+def words_and_links():
+    """The word settings know a link, code, a mention and an emoji the way Discord writes them, with whatever formatting or punctuation is around them."""
+
+    def compare(name, cases, count):
+        wrong = [(text, found, wanted) for text, wanted in cases if (found := count(text)) != wanted]
+        check(not wrong, f"{name} ({len(cases)} cases, wrong: {wrong})")
+
+    def words(**settings):
+        return lambda text: R.count_words(text, R.GuildRules(**settings))
+
+    links = [
+        ("https://example.com HTTP://EXAMPLE.COM/x (https://a.b) <https://a.b>", 4),
+        ("[click](https://example.com)", 1),
+        ("[click here](https://example.com)", 1),
+        ("[click](<https://example.com>)", 1),
+        ("[https://a.com](https://b.com)", 1),
+        ("[a](https://a.com)[b](https://b.com)", 2),
+        ("||https://example.com|| **https://a.b** _https://a.b_ ~~https://a.b~~", 4),
+        ('"https://a.b", https://a.b, see:https://a.b', 3),
+        ("https://[::1]/x", 1),
+        ("type https:// first", 0),
+        ("https://) http://| https://.", 0),
+        ("ftp://a.b https:/a.b https example.com", 0),
+    ]
+    compare("links", links, lambda text: rules_with().measure(text, 0, 0, TRACKED, HUMAN).attachments)
+    compare(
+        "words without links",
+        [
+            ("[click](https://example.com)", 0),
+            ("see [this page](https://example.com) now", 3),
+            ("||https://example.com|| **https://a.b**", 0),
+            ("type https:// first", 3),
+        ],
+        words(words_skip_links=True),
+    )
+    compare(
+        "words without code",
+        [
+            ("``hello world``", 0),
+            ("``a ` b`` c", 1),
+            ("````hello world````", 0),
+            ("`hello\nworld`", 0),
+            ("a ```py\nx = 1\n``` b `c` d", 3),
+            ("```x``` y ````z````", 1),
+            ("don` t", 2),
+            ("``a` b", 2),
+            ("`a b", 2),
+            ("```a b", 2),
+            ("`a``b`", 0),
+        ],
+        words(words_skip_code=True),
+    )
+    compare(
+        "words without mentions",
+        [
+            ("Hey <@123456>, hi", 2),
+            ("Thanks <@123456>!", 1),
+            ("See <#987654>. <@&5>", 1),
+            ("**<@123456>** ||<@!123456>|| (<@1>)", 0),
+            ("@everyone, hi", 1),
+            ("@here! @everyone", 0),
+            ("<@123><@456>", 0),
+            ("Use </count:1234567890>", 1),
+            ("Use </settings view:1234567890> or </a b c:1>.", 2),
+            ("<id:customize> <id:browse>", 0),
+            ("<@123>hello me@everyone.com @heretic", 3),
+            ("<@123>😀", 1),
+            ("! ... ||", 3),
+        ],
+        words(words_skip_mentions=True),
+    )
+    compare(
+        "words without custom emojis",
+        [
+            ("<:aa:1><:bb:2>", 0),
+            ("<:pepe:123>! ||<a:pepe:123>||", 0),
+            ("<:pepe:123>hi 😀", 2),
+            ("<@1><:pepe:1>", 1),
+        ],
+        words(words_skip_custom_emojis=True),
+    )
+    both = words(words_skip_custom_emojis=True, words_skip_mentions=True)
+    check(both("<@1><:pepe:1>, hi") == 1, f"a mention with an emoji on it, both skipped ({both('<@1><:pepe:1>, hi')})")
+    for least, text, wanted in (
+        (5, "||hi|| hello ||hello||", 2),
+        (3, "--- -hi- >hi `hi` hey", 1),
+        (3, "（hi） hi。 「hey」 hey！", 2),
+        (4, "a\u0301\u0302\u0303 cafe\u0301", 1),
+        (3, "it's c++ don’t 100% x", 4),
+        (2, "नि", 0),
+        (3, "今天天气 今天", 1),
+    ):
+        found = words(min_word_length=least)(text)
+        check(found == wanted, f"words of {least} letters or more in {text!r}: {found}, {wanted} expected")
+    everything = R.GuildRules(
+        words_skip_links=True,
+        words_skip_mentions=True,
+        words_skip_custom_emojis=True,
+        words_skip_code=True,
+        min_word_length=3,
+    )
+    slow = {}
+    for name, text in {
+        "backticks": "`" * 4000,
+        "growing runs of backticks": "".join("`" * n + "a" for n in range(1, 89)),
+        "open code": "`a``b" * 800,
+        "open mentions": "<@1" * 1333,
+        "open commands": "</a b" * 800,
+        "open links": "[a](https://" * 333,
+        "mentions": "<@1>" * 1000,
+        "accents": "\u0301" * 4000,
+        "signs": "||" * 2000,
+        "one-letter words": "a " * 2000,
+    }.items():
+        server = R.ServerRules(everything)
+        if (took := quickest(lambda text=text: server.measure(text, 0, 0, TRACKED, HUMAN))) > 15:
+            slow[name] = round(took, 1)
+    check(not slow, f"the longest message takes a moment with every word setting on {slow}")
 
 
 def refused_rules():
@@ -1171,6 +1291,7 @@ async def main():
     same_as_defined()
     where_a_keyword_ends()
     ways_to_type()
+    words_and_links()
     refused_rules()
     settings_values()
     unreadable_rows()

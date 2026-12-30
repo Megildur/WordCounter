@@ -14,7 +14,7 @@ from functools import cached_property, lru_cache
 from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
-from cogs.utils.counting import LINK_PREFIXES, MessageStats
+from cogs.utils.counting import MessageStats
 from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN, count_emojis, is_emoji, qualify_emoji
 
 log = logging.getLogger(__name__)
@@ -306,8 +306,13 @@ ALERT_COOLDOWN_RANGE = (0, 86_400)
 # Keyword lists picked in one rule: channels, roles, members.
 MAX_RULE_TARGETS = 25
 
-CODE_PATTERN = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
-MENTION_PATTERN = re.compile(r"^(?:<@!?\d+>|<@&\d+>|<#\d+>|@everyone|@here)$")
+BACKTICKS_PATTERN = re.compile(r"`+")
+# A web address, which needs something after the slashes, and the start of the address in `[text](address)`.
+LINK_PATTERN = re.compile(r"https?://[\w\[]", re.IGNORECASE)
+NAMED_LINK_PATTERN = re.compile(r"\]\(<?https?://[\w\[]", re.IGNORECASE)
+COMMAND_MENTION_PATTERN = re.compile(r"</[-\w]{1,32}(?: [-\w]{1,32}){0,2}:[0-9]+>")
+# A mention of a member, a role, a channel, a command (its spaces taken out) or one of the server's own pages, and the two that ping everybody.
+MENTION_PATTERN = re.compile(r"<(?:@[!&]?[0-9]+|#[0-9]+|/[-\w]{1,96}:[0-9]+|id:[a-z-]+)>|@everyone|@here")
 
 
 def setting_value(setting: Setting, raw: Any) -> Any:
@@ -917,7 +922,7 @@ class ServerRules:
             if settings.track_custom_emojis or settings.track_unicode_emojis:
                 emojis = count_emojis(content, settings.track_custom_emojis, settings.track_unicode_emojis)
             if settings.track_links:
-                links = sum(1 for word in content.split() if _is_link(word))
+                links = sum(map(links_in, content.split())) if "://" in content else 0
         return MessageStats(
             words=count_words(content, settings) if settings.track_words else 0,
             attachments=(files if settings.track_files else 0) + (stickers if settings.track_stickers else 0) + links,
@@ -927,22 +932,77 @@ class ServerRules:
         )
 
 
-def _is_link(word: str) -> bool:
-    return word.strip("<>()\"'").lower().startswith(LINK_PREFIXES)
+def links_in(word: str) -> int:
+    """How many links a whitespace-separated piece of a message has: one for each `[text](address)`, or else one for an address, with whatever is around it."""
+    if "://" not in word:
+        return 0
+    return len(NAMED_LINK_PATTERN.findall(word)) or int(LINK_PATTERN.search(word) is not None)
+
+
+def without_code(content: str) -> str:
+    """The message with a space for each code block and piece of inline code. As in Discord, a run of backticks is closed by the next run as long, and a run of three or more by any other such run."""
+    runs = list(BACKTICKS_PATTERN.finditer(content))
+    # Each run's next one of its kind, worked out from the end, so a message of backticks only is read once.
+    closes: list[int | None] = [None] * len(runs)
+    ahead: dict[int, int] = {}
+    for index in range(len(runs) - 1, -1, -1):
+        kind = min(len(runs[index][0]), 3)
+        closes[index] = ahead.get(kind)
+        ahead[kind] = index
+    kept: list[str] = []
+    index = end = 0
+    while index < len(runs):
+        close = closes[index]
+        if close is None:
+            index += 1
+            continue
+        kept += (content[end : runs[index].start()], " ")
+        end = runs[close].end()
+        index = close + 1
+    return "".join((*kept, content[end:]))
+
+
+def _is_sign(char: str) -> bool:
+    """Whether a character is punctuation in any script, or one Discord formats text with."""
+    return char in "<>|~`" or unicodedata.category(char).startswith("P")
+
+
+def _letters(word: str) -> int:
+    """How long a word is, without the punctuation and formatting around it and with each accent as part of its letter."""
+    if word.isalnum():
+        return len(word)
+    start, end = 0, len(word)
+    while start < end and _is_sign(word[start]):
+        start += 1
+    while end > start and _is_sign(word[end - 1]):
+        end -= 1
+    return sum(1 for char in plain(word[start:end]) if not unicodedata.category(char).startswith("M"))
 
 
 def count_words(content: str, settings: GuildRules) -> int:
-    """The words a message counts as under the server's word rules: whitespace-separated pieces, less the ones the rules skip."""
-    text = CODE_PATTERN.sub(" ", content) if settings.words_skip_code else content
+    """The words a message counts as under the server's word rules: whitespace-separated pieces, less the ones the rules skip. A piece is skipped as a mention or a custom emoji when nothing but punctuation is left without them."""
+    text = without_code(content) if settings.words_skip_code else content
+    skipped = [
+        pattern
+        for skip, pattern in (
+            (settings.words_skip_mentions, MENTION_PATTERN),
+            (settings.words_skip_custom_emojis, CUSTOM_EMOJI_PATTERN),
+        )
+        if skip
+    ]
+    if settings.words_skip_mentions and "</" in text:
+        # A command's mention has its subcommand after a space, and is one piece all the same.
+        text = COMMAND_MENTION_PATTERN.sub(lambda match: match[0].replace(" ", ""), text)
     total = 0
     for word in text.split():
-        if settings.words_skip_links and _is_link(word):
+        if settings.words_skip_links and links_in(word):
             continue
-        if settings.words_skip_mentions and MENTION_PATTERN.match(word):
+        rest = word
+        for pattern in skipped:
+            rest = pattern.sub("", rest)
+        if rest != word and all(map(_is_sign, rest)):
             continue
-        if settings.words_skip_custom_emojis and CUSTOM_EMOJI_PATTERN.fullmatch(word):
-            continue
-        if settings.min_word_length > 1 and len(word.strip(".,!?;:\"'()[]{}*_~")) < settings.min_word_length:
+        if settings.min_word_length > 1 and _letters(word) < settings.min_word_length:
             continue
         total += 1
     return total
