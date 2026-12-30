@@ -842,6 +842,12 @@ async def alert_channels():
             )
 
     async with counting() as (_, db, conn):
+        room = Alerted(db, 5, alert_mode="bogus")
+        await room.say(5)
+        await room.settled()
+        check(not room.posted, f"an alert of a kind nobody knows posts nothing ({len(room.posted)} posted)")
+
+    async with counting() as (_, db, conn):
         room = Alerted(db, 5, alert_reaction="👍")
         room.guild.me = None
         with mock.patch.object(AL.log, "warning") as warned:

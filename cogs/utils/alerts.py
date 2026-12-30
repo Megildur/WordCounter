@@ -178,6 +178,8 @@ class KeywordAlerts:
             reached = after // step * step
             text = f"{code_span(rule.keyword)} has now been said **{reached:,}** times in this server. {message.author.mention} said number {reached:,}."
             title = "Keyword milestone"
+        elif rule.alert_mode != "every":
+            return
         else:
             key = (guild.id, rule.keyword)
             now = time.monotonic()

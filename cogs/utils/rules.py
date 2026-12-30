@@ -4,6 +4,7 @@ Pure, with no Discord objects and no database, so the live counter, `/analyze_ch
 """
 
 from __future__ import annotations
+import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field, fields, replace
@@ -13,6 +14,8 @@ from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
 from cogs.utils.counting import CUSTOM_EMOJI_PATTERN, LINK_PREFIXES, MessageStats, UNICODE_EMOJI_PATTERN
+
+log = logging.getLogger(__name__)
 
 # The time frames a lookup can ask for, in the order menus list them, with their labels.
 TIMEFRAMES: dict[str, str] = {
@@ -400,14 +403,12 @@ class GuildRules:
                     values[setting.name] = setting_value(setting, row[setting.name])
                 except ValueError:
                     pass
-        rules_at = int(row.get("rules_at") or 0) if row is not None else 0
-        notice = str(row.get(UPDATE_NOTICE) or "0") if row is not None else "0"
-        update_notice = notice.isascii() and notice.isdigit() and notice != "0"
+        notice = stored_number((row or {}).get(UPDATE_NOTICE)) or 0
         return cls(
             **values,
-            rules_at=rules_at,
-            update_notice=update_notice,
-            update_notice_reset=int(notice) if update_notice and notice != "1" else 0,
+            rules_at=stored_number((row or {}).get("rules_at")) or 0,
+            update_notice=notice > 0,
+            update_notice_reset=notice if notice > 1 else 0,
             ignored_roles=frozenset(ignored_roles),
             ignored_users=frozenset(ignored_users),
             command_channels=frozenset(command_channels),
@@ -729,6 +730,8 @@ def _wildcard_source(text: str) -> str:
 def keyword_pattern(keyword: str, match_mode: str = "word", case_sensitive: bool = False) -> re.Pattern[str]:
     """The compiled pattern for a keyword, for the messages that hold its text (KeywordRule.count). A whole-word match puts `\\b` at an edge that is a word character and a whitespace boundary at one that is a symbol (so `c++` and `:3` match on their own but not inside other words)."""
     text = keyword if case_sensitive else folded(keyword)
+    if not text:
+        return re.compile(r"(?!)")
     if match_mode == "contains":
         return re.compile(re.escape(text))
     if match_mode == "wildcard":
@@ -935,6 +938,39 @@ def stored_text(value: Any) -> str:
     return str(value)
 
 
+def stored_number(raw: Any) -> int | None:
+    """The whole number a stored value holds, or None when it isn't one that fits a BIGINT and isn't negative."""
+    text = str(raw).strip()
+    if not (text.isascii() and text.isdigit() and len(text) <= 19):
+        return None
+    number = int(text)
+    return number if number < 2**63 else None
+
+
+# What each KeywordRule field with fixed choices can be, and the numbers with a range.
+RULE_CHOICES: dict[str, Mapping[str, str]] = {
+    "match_mode": MATCH_MODES,
+    "channel_mode": CHANNEL_MODES,
+    "people_mode": PEOPLE_MODES,
+    "alert_mode": ALERT_MODES,
+}
+RULE_RANGES: dict[str, tuple[int, int]] = {"alert_step": ALERT_STEP_RANGE, "alert_cooldown": ALERT_COOLDOWN_RANGE}
+
+
+def _rule_column(name: str, raw: Any) -> Any:
+    """A stored column of `keyword` as its KeywordRule field, or the field's default when the rule couldn't go by it."""
+    default = getattr(KeywordRule, name)
+    if isinstance(default, bool):
+        return stored_number(raw) == 1 or str(raw).strip().lower() == "true"
+    if isinstance(default, int):
+        number = stored_number(raw)
+        low, high = RULE_RANGES.get(name, (0, 2**63))
+        return number if number is not None and low <= number <= high else default
+    if name in RULE_CHOICES:
+        return raw if raw in RULE_CHOICES[name] else default
+    return default if raw is None else str(raw)
+
+
 def rules_from_rows(
     settings: Iterable[tuple[str, str]],
     ignored_roles: Iterable[tuple[int]],
@@ -945,41 +981,35 @@ def rules_from_rows(
     roles: Iterable[tuple[str, int]],
     users: Iterable[tuple[str, int]],
 ) -> ServerRules:
-    """Builds a server's rules from the rows of its tables, as `database.get_rules` reads them: `keywords` rows are the keyword then the columns of `rule_fields()` in order."""
-    picked: dict[str, dict[str, set]] = {}
+    """Builds a server's rules from the rows of its tables, as `database.get_rules` reads them: `keywords` rows are the keyword then the columns of `rule_fields()` in order. Whatever a row holds, the server goes on counting: a column that can't be used reads as its default, and a keyword without text or an entry that can't be an ID is passed over and logged."""
+    unusable = 0
+    picked: dict[str, dict[str, set[int]]] = {}
     for kind, rows in (("channels", scope), ("roles", roles), ("users", users)):
         for keyword, target in rows:
-            picked.setdefault(keyword, {"channels": set(), "roles": set(), "users": set()})[kind].add(int(target))
+            if found := stored_number(target):
+                picked.setdefault(keyword, {}).setdefault(kind, set()).add(found)
+            else:
+                unusable += 1
     names = rule_fields()
-    defaults = KeywordRule("")
     keyword_rules: list[KeywordRule] = []
-    for row in keywords:
-        values: dict[str, Any] = {}
-        for name, raw in zip(names, row[1:]):
-            default = getattr(defaults, name)
-            values[name] = (
-                bool(raw)
-                if isinstance(default, bool)
-                else int(raw)
-                if isinstance(default, int)
-                else str(raw if raw is not None else default)
-            )
-        lists = picked.get(row[0], {})
-        keyword_rules.append(
-            without_unused_lists(
-                KeywordRule(
-                    row[0],
-                    **values,
-                    **{kind: frozenset(lists.get(kind, ())) for kind in ("channels", "roles", "users")},
-                )
-            )
-        )
-    row_values = {name: value for name, value in settings}
+    for keyword, *columns in keywords:
+        if not (keyword or "").strip():
+            unusable += 1
+            continue
+        values = {name: _rule_column(name, raw) for name, raw in zip(names, columns)}
+        if values["match_mode"] == "wildcard" and not keyword.strip("*? "):
+            # As a pattern it would count every word anybody writes.
+            values["match_mode"] = "word"
+        lists = {kind: frozenset(targets) for kind, targets in picked.get(keyword, {}).items()}
+        keyword_rules.append(without_unused_lists(KeywordRule(keyword, **values, **lists)))
+    server_lists = [
+        [stored_number(row[0]) for row in rows] for rows in (ignored_roles, ignored_users, command_channels)
+    ]
+    unusable += sum(not found for listed in server_lists for found in listed)
+    if unusable:
+        log.warning("Passed over %s stored rows of a server's rules that can't be used.", unusable)
     guild = GuildRules.from_row(
-        row_values or None,
-        (int(row[0]) for row in ignored_roles),
-        (int(row[0]) for row in ignored_users),
-        (int(row[0]) for row in command_channels),
+        dict(settings) or None, *([found for found in listed if found] for listed in server_lists)
     )
     return ServerRules(guild, tuple(keyword_rules))
 

@@ -5,6 +5,7 @@ Parity is checked on thousands of generated messages against the old measure (`M
 """
 
 import asyncio
+import logging
 import os
 import random
 import re
@@ -297,10 +298,14 @@ def one_message_is_quick():
     ):
         took = takes(keywords, content, **fields)
         check(took < limit, f"{name} on a message of {len(content)} characters: {took:.1f} ms, at most {limit}")
-    phrases = ["a b" + " a b" * more for more in range(40)]
-    nothing = takes(["z z"], "a b " * 1000)
-    once, every = (takes(phrases, "a b " * 1000, once_per_message=once) - nothing for once in (True, False))
-    check(once < every / 3, f"keywords counted once per message stop at the first ({once:.3f} and {every:.3f} ms)")
+    pattern = mock.Mock(wraps=re.compile("a b"))
+    with mock.patch.object(R, "keyword_pattern", return_value=pattern):
+        rules = R.ServerRules(R.GuildRules(), (R.KeywordRule("a b", once_per_message=True),))
+        found = rules.measure("a b " * 1000, 0, 0, TRACKED, HUMAN).keywords
+    check(
+        found == {"a b": 1} and pattern.search.called and not pattern.findall.called,
+        f"a keyword counted once per message is searched for up to the first ({pattern.method_calls[:1]})",
+    )
     place = R.Place(6, frozenset({6}), "text", False, True)
     outside = takes([f"kw{n}" for n in range(500)], text, place)
     check(outside < 0.1, f"where no keyword counts none is looked for ({outside:.3f} ms)")
@@ -363,6 +368,116 @@ def settings_values():
         and R.day_number(datetime(2026, 1, 1, 0, 30, tzinfo=UTC), -60) == 20251231,
         "day in the server's time zone",
     )
+
+
+def stored_rules(keywords=(), settings=(), ignored=(), scope=(), roles=(), users=()):
+    """(the rules read from these rows, with each keyword row given as the keyword and the columns that differ from the defaults; the log lines), or the error reading them raised."""
+    names = R.rule_fields()
+    plain = {name: getattr(R.KeywordRule(""), name) for name in names}
+    rows = [(keyword, *({**plain, **columns}[name] for name in names)) for keyword, columns in keywords]
+    logger = logging.getLogger("cogs.utils.rules")
+    with mock.patch.object(logger, "warning") as warned:
+        try:
+            return R.rules_from_rows(settings, ignored, ignored, ignored, rows, scope, roles, users), warned.mock_calls
+        except (TypeError, ValueError, AttributeError) as error:
+            return error, warned.mock_calls
+
+
+def unreadable_rows():
+    """A stored value that can't be used falls back to its default, whatever it is, so it never stops a server from counting or turns a rule around."""
+    bad = {}
+    for name, value, wanted in (
+        ("rules_at", "abc", 0),
+        ("rules_at", "12.5", 0),
+        ("rules_at", "²", 0),
+        ("rules_at", "9" * 5000, 0),
+        ("rules_at", "-5", 0),
+        ("rules_at", None, 0),
+        ("rules_at", " 77 ", 77),
+        ("update_notice", "²", (False, 0)),
+        ("update_notice", "9" * 5000, (False, 0)),
+        ("update_notice", "00", (False, 0)),
+        ("update_notice", " 1 ", (True, 0)),
+        ("update_notice", "1700000000000", (True, 1700000000000)),
+    ):
+        try:
+            rules = R.GuildRules.from_row({name: value})
+            found = rules.rules_at if name == "rules_at" else (rules.update_notice, rules.update_notice_reset)
+        except ValueError as error:
+            found = type(error).__name__
+        if found != wanted:
+            bad[f"{name}={str(value)[:12]}"] = found
+    check(not bad, f"a stored time or note that isn't a number counts as none {bad}")
+
+    bad = {}
+    plain = R.KeywordRule("bruh")
+    for name, value, wanted in (
+        *((name, None, getattr(plain, name)) for name in R.rule_fields()),
+        *((name, "x", getattr(plain, name)) for name in R.rule_fields() if name != "alert_reaction"),
+        ("case_sensitive", "0", False),
+        ("case_sensitive", "false", False),
+        ("once_per_message", "1", True),
+        ("once_per_message", 1, True),
+        ("alert_step", 0, 100),
+        ("alert_step", "25", 25),
+        ("alert_cooldown", -1, 60),
+        ("alert_cooldown", 0, 0),
+        ("alert_cooldown", 86_401, 60),
+        ("alert_channel_id", -5, 0),
+        ("alert_channel_id", 2**64, 0),
+        ("alert_channel_id", 55, 55),
+        ("rules_at", 99, 99),
+    ):
+        rules, _ = stored_rules([("bruh", {name: value})])
+        found = rules if isinstance(rules, Exception) else getattr(rules.keywords[0], name)
+        if found != wanted or type(found) is not type(wanted):
+            bad[f"{name}={value}"] = found
+    check(not bad, f"a keyword's stored column that can't be used reads as its default {bad}")
+
+    rules, _ = stored_rules([("bruh", {"people_mode": "legacy"})], users=[("bruh", 7)])
+    check(
+        not isinstance(rules, Exception)
+        and rules.measure("bruh", 0, 0, TRACKED, HUMAN).keywords == {"bruh": 1}
+        and rules.keywords[0].people_mode == "everyone",
+        "a stored choice nobody knows doesn't start leaving out the members it listed",
+    )
+
+    rules, warned = stored_rules([("", {}), (None, {}), (" ", {"match_mode": "contains"}), ("bruh", {})])
+    try:
+        found = rules.measure("bruh and more", 0, 0, TRACKED, HUMAN).keywords
+    except (IndexError, AttributeError) as error:
+        found = type(error).__name__
+    check(found == {"bruh": 1}, f"a stored keyword without text is passed over and the others count ({found})")
+    check(len(warned) == 1 and "3" in str(warned[0]), f"which the log says once ({len(warned)} lines)")
+    for mode in R.MATCH_MODES:
+        try:
+            found = R.ServerRules(R.GuildRules(), (R.KeywordRule("", match_mode=mode),))
+            found = found.measure("hello there", 0, 0, TRACKED, HUMAN).keywords
+        except IndexError as error:
+            found = type(error).__name__
+        check(found == {}, f"and a rule without text finds nothing ({mode}: {found})")
+
+    rules, _ = stored_rules([("**", {"match_mode": "wildcard"}), ("a*b*c*d*e", {"match_mode": "wildcard"})])
+    check(
+        not isinstance(rules, Exception)
+        and rules.measure("abcde and more", 0, 0, TRACKED, HUMAN).keywords == {"a*b*c*d*e": 1},
+        "a stored pattern of nothing but * doesn't count every word, and one with more * than are allowed now still counts",
+    )
+
+    bad_ids = [(None,), ("x",), ("²",), (0,), (-4,), (2**64,), (70,), ("71",)]
+    listed = [("bruh", value) for (value,) in bad_ids]
+    rules, warned = stored_rules(
+        [("bruh", {"channel_mode": "only", "people_mode": "only"})], (), bad_ids, listed, listed, listed
+    )
+    ids = frozenset({70, 71})
+    check(
+        not isinstance(rules, Exception)
+        and {getattr(rules.settings, name) for name in R.SETTING_LISTS} == {ids}
+        and {getattr(rules.keywords[0], name) for name in ("channels", "roles", "users")} == {ids},
+        f"a stored entry that can't be an ID is left off its list and the rest stay ({str(rules)[:80]})",
+    )
+    check(len(warned) == 1, f"which the log says once as well ({len(warned)} lines)")
+    check(not stored_rules([("bruh", {})], [("track_words", "1")], [(70,)])[1], "and rows that are fine aren't logged")
 
 
 def planner():
@@ -861,6 +976,7 @@ async def main():
     one_message_is_quick()
     same_as_defined()
     settings_values()
+    unreadable_rows()
     planner()
     await database_round_trip()
     await edits_side_by_side()
