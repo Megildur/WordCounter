@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 
+from cogs.utils.server_settings import AnalysisState  # noqa: E402
 from web import core  # noqa: E402
 
 FAILS = []
@@ -163,8 +164,7 @@ def main() -> None:
             },
             "analyzed": True,
             "jar": None,
-            "running": False,
-            "busy": False,
+            "analysis": AnalysisState(running=False),
             "reset_menu": {"current": "Every channel", "selected": None, "groups": []},
         }
     )
