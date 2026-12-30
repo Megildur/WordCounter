@@ -6,7 +6,7 @@
 from __future__ import annotations
 from dataclasses import replace
 from typing import Any
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import discord
 
@@ -27,10 +27,12 @@ from cogs.utils.rules import (
     CHANNEL_MODES,
     GROUPS,
     MATCH_MODES,
+    MAX_RULE_TARGETS,
     PEOPLE_MODES,
     PRESETS,
     SETTING_BY_NAME,
     TIMEFRAMES,
+    GuildRules,
     KeywordRule,
     ServerRules,
     format_utc_offset,
@@ -174,15 +176,38 @@ class RulesPages:
 
         return callback
 
+    def _list_menu(self, name: str) -> list[int]:
+        """The entries of a settings list that its menu shows: the first MAX_RULE_TARGETS, the most a menu can hold."""
+        return sorted(getattr(self.rules.settings, name))[:MAX_RULE_TARGETS]
+
+    def _picks(self, name: str, done: Callable[[int], str]) -> Callback:
+        """Saves what is picked in a settings list's menu, with whatever is saved that the menu had no room for. `done` says how many are saved then."""
+
+        async def callback(interaction: discord.Interaction) -> None:
+            unseen = getattr(self.rules.settings, name) - set(self._list_menu(name))
+            await self._save(
+                interaction,
+                {},
+                lambda settings: done(len(getattr(settings, name))),
+                **{name: unseen | set(self._selected_ids(interaction))},
+            )
+
+        return callback
+
     async def _save(
-        self, interaction: discord.Interaction, changes: dict[str, Any], done: str, **lists: Iterable[int]
+        self,
+        interaction: discord.Interaction,
+        changes: dict[str, Any],
+        done: str | Callable[[GuildRules], str],
+        **lists: Iterable[int],
     ) -> None:
+        """Saves and redraws. `done` is what to say then, or what to make of the settings as they were saved."""
         if not interaction.response.is_done():
             await interaction.response.defer()
         try:
             # The settings as this menu last showed them, so a list keeps what was changed on it meanwhile elsewhere.
-            await self.bot.db.save_settings(self.guild.id, changes, base=self.rules.settings, **lists)
-            banner = (done, SUCCESS_COLOR)
+            saved = await self.bot.db.save_settings(self.guild.id, changes, base=self.rules.settings, **lists)
+            banner = (done if isinstance(done, str) else done(saved), SUCCESS_COLOR)
         except ValueError as error:
             banner = (str(error), WARNING_COLOR)
         await self.refresh_and_edit(interaction, status_banner=banner)
@@ -260,27 +285,17 @@ class RulesPages:
             placeholder="Roles whose messages don't count",
             min_values=0,
             max_values=25,
-            default_values=[discord.Object(id=r) for r in sorted(settings.ignored_roles)[:25]],
+            default_values=[discord.Object(id=r) for r in self._list_menu("ignored_roles")],
         )
-
-        async def on_roles(interaction: discord.Interaction) -> None:
-            picked = self._selected_ids(interaction)
-            await self._save(interaction, {}, f"Ignoring {len(picked)} role(s).", ignored_roles=picked)
-
-        roles.callback = on_roles
+        roles.callback = self._picks("ignored_roles", "Ignoring {} role(s).".format)
         container.add_item(discord.ui.ActionRow(roles))
         users = discord.ui.UserSelect(
             placeholder="Members whose messages don't count",
             min_values=0,
             max_values=25,
-            default_values=[discord.Object(id=u) for u in sorted(settings.ignored_users)[:25]],
+            default_values=[discord.Object(id=u) for u in self._list_menu("ignored_users")],
         )
-
-        async def on_users(interaction: discord.Interaction) -> None:
-            picked = self._selected_ids(interaction)
-            await self._save(interaction, {}, f"Ignoring {len(picked)} member(s).", ignored_users=picked)
-
-        users.callback = on_users
+        users.callback = self._picks("ignored_users", "Ignoring {} member(s).".format)
         container.add_item(discord.ui.ActionRow(users))
         container.add_item(
             discord.ui.ActionRow(make_button("Command prefixes…", discord.ButtonStyle.primary, self._open_prefixes))
@@ -338,21 +353,14 @@ class RulesPages:
             channel_types=list(TRACKABLE_CHANNEL_TYPES),
             min_values=0,
             max_values=25,
-            default_values=[discord.Object(id=c) for c in sorted(settings.command_channels)[:25]],
+            default_values=[discord.Object(id=c) for c in self._list_menu("command_channels")],
         )
-
-        async def on_channels(interaction: discord.Interaction) -> None:
-            picked = self._selected_ids(interaction)
-            await self._save(
-                interaction,
-                {},
-                f"Public answers only in {len(picked)} channel(s) now."
-                if picked
-                else "Answers can be public anywhere now.",
-                command_channels=picked,
-            )
-
-        channels.callback = on_channels
+        channels.callback = self._picks(
+            "command_channels",
+            lambda count: (
+                f"Public answers only in {count} channel(s) now." if count else "Answers can be public anywhere now."
+            ),
+        )
         container.add_item(discord.ui.ActionRow(channels))
         container.add_item(
             discord.ui.ActionRow(make_button("Time zone…", discord.ButtonStyle.primary, self._open_time_zone))

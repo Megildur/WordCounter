@@ -400,12 +400,58 @@ def time_zones():
     )
 
 
+async def lists_changed_elsewhere(db):
+    """The three lists of /settings while somebody else changes them, and one saved with more than a menu shows."""
+    for tab, name, kind, starts in (
+        ("who", "ignored_roles", discord.ui.RoleSelect, "Roles whose"),
+        ("who", "ignored_users", discord.ui.UserSelect, "Members whose"),
+        ("display", "command_channels", discord.ui.ChannelSelect, "Command channels"),
+    ):
+
+        async def saved(name=name):
+            return getattr((await db.get_rules(GUILD_ID)).settings, name)
+
+        await db.save_settings(GUILD_ID, {}, **{name: []})
+        menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild(), 1))
+        await render(menu, tab, banner=False)
+        await db.save_settings(GUILD_ID, {}, **{name: [1, 2, 3]})
+        await find(menu, kind, starts).callback(interaction([4]))
+        now = await saved()
+        check(now == {1, 2, 3, 4}, f"{name}: what was saved elsewhere meanwhile stays ({sorted(now)})")
+        check(" 4 " in menu.status_banner[0], f"{name}: the answer counts what is saved ({menu.status_banner[0]})")
+
+        # From before a list was limited to what a menu shows.
+        table, column = {
+            "ignored_roles": ("count_ignored_roles", "role_id"),
+            "ignored_users": ("count_ignored_users", "user_id"),
+            "command_channels": ("command_channels", "channel_id"),
+        }[name]
+        await db._write(
+            [(f"INSERT INTO {table} (guild_id, {column}) VALUES (?, ?)", [(GUILD_ID, n) for n in range(5, 31)])],
+            kept_guild=GUILD_ID,
+        )
+        await menu.refresh_and_edit(interaction())
+        shown = [value.id for value in find(menu, kind, starts).default_values]
+        await find(menu, kind, starts).callback(interaction(shown[1:]))
+        now = await saved()
+        check(
+            len(shown) == 25 and now == set(range(1, 31)) - {shown[0]},
+            f"{name}: taking one off a list of 30 leaves 29 ({len(shown)} shown, {len(now)} saved)",
+        )
+        await find(menu, kind, starts).callback(interaction([]))
+        now = await saved()
+        check(len(now) == 4, f"{name}: and emptying the menu keeps the ones it doesn't show ({sorted(now)})")
+        await find(menu, kind, starts).callback(interaction([]))
+        check(not await saved(), f"{name}: which the next menu shows, so it can be emptied too")
+
+
 async def main():
     time_zones()
     db, _ = make_db()
     await budgets(db)
     db, _ = make_db()
     await handlers(db)
+    await lists_changed_elsewhere(db)
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 
