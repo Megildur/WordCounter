@@ -12,10 +12,12 @@ import datetime
 import os
 import random
 import sys
+import time
 import traceback
 from types import SimpleNamespace
 from unittest import mock
 
+import aiohttp
 import discord
 
 sys.path.insert(0, os.getcwd())
@@ -26,6 +28,7 @@ from cogs.utils import activity_buffer as AB  # noqa: E402
 from cogs.utils import alerts as AL  # noqa: E402
 from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
@@ -494,6 +497,10 @@ async def written_at_once():
         check(found[0] == found[1], f"and gives the same tables as waiting counts (then {step})")
 
 
+def refusal(kind, status):
+    return kind(SimpleNamespace(status=status, reason="refused"), "refused")
+
+
 class Alerted:
     """Messages that say keywords with an alert at every `step`, counted and heard as the counter does, and what was posted."""
 
@@ -501,9 +508,8 @@ class Alerted:
         self.db, self.posted = db, []
         self.alerts = AL.KeywordAlerts(SimpleNamespace(db=db))
         self.rule = {"alert_mode": "milestone", "alert_step": step, **rule}
-        perms = SimpleNamespace(send_messages=True, view_channel=True, add_reactions=True, embed_links=True)
         self.channel = mock.MagicMock(spec=discord.TextChannel, id=5)
-        self.channel.permissions_for = lambda _me: perms
+        self.channel.permissions_for = lambda _me: permissions()
         self.channel.send = self._send
         self.react = mock.AsyncMock()
         self.guild = SimpleNamespace(
@@ -628,8 +634,93 @@ async def alert_races():
         check(total == 1001, f"and the total stays right ({total} of 1001)")
 
 
+def permissions(**denied):
+    return discord.Permissions(**{**dict.fromkeys(discord.Permissions.VALID_FLAGS, True), **denied})
+
+
+async def alert_channels():
+    """A keyword alert goes only where WordCounter can post, a failed reaction doesn't cost the post, and a channel that refuses it is left alone for a while."""
+
+    def thread(**attributes):
+        made = mock.MagicMock(spec=discord.Thread, id=5, **attributes)
+        made.permissions_for = lambda _me: permissions(manage_threads=False)
+        return made
+
+    parentless = thread(locked=False)
+    parentless.permissions_for = mock.Mock(side_effect=discord.ClientException("Parent channel not found"))
+    unseen = mock.MagicMock(spec=discord.TextChannel, id=5)
+    unseen.permissions_for = lambda _me: permissions(view_channel=False)
+    for what, channel, posts in (
+        ("a category", mock.MagicMock(spec=discord.CategoryChannel, id=5, permissions_for=lambda _: permissions()), 0),
+        ("a forum", mock.MagicMock(spec=discord.ForumChannel, id=5, permissions_for=lambda _: permissions()), 0),
+        ("a thread whose channel isn't in memory", parentless, 0),
+        ("a locked thread", thread(locked=True), 0),
+        ("an open thread", thread(locked=False), 1),
+        ("a channel it can't see", unseen, 0),
+        ("no channel, since it was deleted", None, 0),
+    ):
+        async with counting() as (_, db, conn):
+            room = Alerted(db, 5, alert_channel_id=5, alert_reaction="👍")
+            room.guild.get_channel_or_thread = lambda _id, channel=channel: channel
+            if hasattr(channel, "send"):
+                channel.send = room._send
+            with mock.patch.object(AL.log, "warning") as warned:
+                await room.say(5)
+                await room.settled()
+            check(
+                len(room.posted) == posts and not warned.called,
+                f"an alert set to {what} posts {len(room.posted)} times and fails {warned.call_count}",
+            )
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db, 5, alert_reaction="👍")
+        room.guild.me = None
+        with mock.patch.object(AL.log, "warning") as warned:
+            await room.say(5)
+            await room.settled()
+        check(
+            not room.posted and not warned.called and room.alerts.totals[(GUILD, "k")][1] == 5,
+            f"without a member of its own in the server it posts nothing and keeps the total ({warned.call_count} failures)",
+        )
+
+    for error in (TimeoutError(), aiohttp.ClientConnectionError(), refusal(discord.Forbidden, 403)):
+        async with counting() as (_, db, conn):
+            room = Alerted(db, 5, alert_reaction="👍")
+            room.react = mock.AsyncMock(side_effect=error)
+            await room.say(5)
+            await room.settled()
+            check(len(room.posted) == 1, f"a reaction that ends with {type(error).__name__} doesn't cost the milestone")
+
+    for error, tries in (
+        (refusal(discord.Forbidden, 403), 1),
+        (refusal(discord.NotFound, 404), 1),
+        (refusal(discord.HTTPException, 400), 1),
+        (TimeoutError(), 6),
+    ):
+        async with counting() as (_, db, conn):
+            room = Alerted(db, 5)
+            room.channel.send = mock.AsyncMock(side_effect=error)
+            with mock.patch.object(AL.log, "warning") as warned:
+                for _ in range(6):
+                    await room.say(5)
+                    await room.settled()
+            check(
+                room.channel.send.await_count == tries
+                and warned.call_count == tries
+                and all(call.kwargs.get("exc_info") is error for call in warned.call_args_list),
+                f"6 milestones in a channel that answers {type(error).__name__} are tried {room.channel.send.await_count} times and logged {warned.call_count}, with the error",
+            )
+            again = mock.AsyncMock()
+            room.channel.send = again
+            with mock.patch.object(resilience, "clock", lambda: time.monotonic() + 7200):
+                await room.say(5)
+                await room.settled()
+            check(again.await_count == 1, "and later it is tried again")
+
+
 async def main():
     for part in (
+        alert_channels,
         alert_races,
         full_buffer,
         deleted_counts_stay_deleted,

@@ -249,9 +249,11 @@ async def alert_totals():
     # Posting a keyword alert inside a thread checks send_messages_in_threads rather than send_messages.
     class FakeThread(discord.Thread):
         def __init__(self, can_thread, can_text):
+            self.id = 5
+            self.locked = False
             self.send = AsyncMock()
-            self._perms = SimpleNamespace(
-                add_reactions=False, send_messages=can_text, send_messages_in_threads=can_thread
+            self._perms = discord.Permissions(
+                view_channel=True, send_messages=can_text, send_messages_in_threads=can_thread
             )
 
         def permissions_for(self, _me):
@@ -311,7 +313,9 @@ class AlertRoom:
         async def send(view, **_):
             self.posted.append(text_of(view.children[0]))
 
-        perms = SimpleNamespace(send_messages=True, add_reactions=True)
+        perms = discord.Permissions(
+            view_channel=True, send_messages=True, add_reactions=True, read_message_history=True
+        )
         channel = SimpleNamespace(id=5, send=send, permissions_for=lambda _me: perms)
         message = SimpleNamespace(
             id=self.ids,
@@ -1013,7 +1017,7 @@ async def alert_cooldown():
     rule = R.replace((await db.get_rules(GUILD_ID)).keyword("bruh"), alert_mode="every", alert_cooldown=60)
     alerts = KeywordAlerts(SimpleNamespace(db=db))
     channel = SimpleNamespace(
-        id=5, send=AsyncMock(), permissions_for=lambda me: SimpleNamespace(send_messages=True, add_reactions=True)
+        id=5, send=AsyncMock(), permissions_for=lambda me: discord.Permissions(view_channel=True, send_messages=True)
     )
     guild = SimpleNamespace(id=GUILD_ID, me=SimpleNamespace(id=999), get_channel_or_thread=lambda cid: channel)
     message = SimpleNamespace(

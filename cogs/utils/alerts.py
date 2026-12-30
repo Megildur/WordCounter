@@ -5,6 +5,7 @@ The counter calls `KeywordAlerts.heard` after counting a new message, and the wo
 
 from __future__ import annotations
 import asyncio
+import contextlib
 import logging
 import time
 import weakref
@@ -14,7 +15,8 @@ from collections.abc import Mapping
 import discord
 
 from cogs.utils import background
-from cogs.utils.components import BRAND_COLOR, code_span, create_v2_view
+from cogs.utils.components import BRAND_COLOR, can_post_in, code_span, create_v2_view, own_permissions
+from cogs.utils.resilience import DISCORD_REST_ERRORS, GuildBackoff, is_transient_error
 from cogs.utils.rules import KeywordRule, ServerRules
 
 log = logging.getLogger(__name__)
@@ -25,6 +27,8 @@ TOTAL_SECONDS = 600.0
 MAX_KEPT = 5000
 # The most messages of one server whose alerts run at once.
 MAX_RUNNING = 100
+# How long a channel that refused a post is left alone: this many seconds, twice as long after each refusal in a row, up to the most.
+FIRST_WAIT, MAX_WAIT = 300.0, 3600.0
 
 
 class KeywordAlerts:
@@ -33,6 +37,8 @@ class KeywordAlerts:
         # (server, keyword) to (time read, total, the server's counts_version when it was read).
         self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int]]] = OrderedDict()
         self.last_reply: OrderedDict[tuple[int, str], float] = OrderedDict()
+        # The channels Discord refused a post in (AutoMod, a permission lost), each left alone for a while. The waits are by channel ID here.
+        self.refused = GuildBackoff(FIRST_WAIT, MAX_WAIT)
         self.tasks: set[asyncio.Task] = set()
         # How many of the tasks are for each server.
         self.running: Counter[int] = Counter()
@@ -90,7 +96,7 @@ class KeywordAlerts:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                log.warning("A keyword alert failed in one server: %s", type(error).__name__)
+                log.warning("A keyword alert failed in one server: %s", type(error).__name__, exc_info=error)
             finally:
                 key = (message.guild.id, rule.keyword)
                 if self._turn_taken(key, message.id) is not None:
@@ -132,12 +138,10 @@ class KeywordAlerts:
 
     async def _alert(self, message: discord.Message, rule: KeywordRule, hits: int) -> None:
         guild = message.guild
-        me = guild.me
-        if rule.alert_reaction and message.channel.permissions_for(me).add_reactions:
-            try:
+        have = own_permissions(message.channel, guild.me)
+        if rule.alert_reaction and have.add_reactions and have.read_message_history:
+            with contextlib.suppress(*DISCORD_REST_ERRORS):
                 await message.add_reaction(discord.PartialEmoji.from_str(rule.alert_reaction))
-            except discord.HTTPException:
-                pass
         if rule.alert_mode == "off":
             return
         before, after = await self._total(guild.id, rule, hits, message.id)
@@ -164,12 +168,16 @@ class KeywordAlerts:
             )
             title = "Keyword counted"
         channel = guild.get_channel_or_thread(rule.alert_channel_id) if rule.alert_channel_id else message.channel
-        if channel is None:
+        if not can_post_in(channel, guild.me) or not self.refused.due(channel.id):
             return
-        perms = channel.permissions_for(me)
-        # Posting inside a thread or forum post requires Send Messages in Threads rather than Send Messages.
-        if not (perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages):
-            return
-        await channel.send(
-            view=create_v2_view(title, text, color=BRAND_COLOR), allowed_mentions=discord.AllowedMentions.none()
-        )
+        try:
+            await channel.send(
+                view=create_v2_view(title, text, color=BRAND_COLOR), allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException as error:
+            if not is_transient_error(error):
+                self.refused.fail(channel.id)
+                if len(self.refused.waits) > MAX_KEPT:
+                    self.refused.prune(list(self.refused.waits)[MAX_KEPT // 2 :])
+            raise
+        self.refused.clear(channel.id)

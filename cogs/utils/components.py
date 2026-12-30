@@ -1028,6 +1028,28 @@ def member_can_see(member: Any, channel: Any) -> bool:
     return any(inside.id == member.id for inside in channel.members)
 
 
+def own_permissions(channel: Any, me: discord.Member | None) -> discord.Permissions:
+    """What WordCounter (`me`, the server's `guild.me`) may do in `channel`: nothing where it can't tell, which is a channel Discord hides from it, a thread whose channel isn't in memory, and a server whose member list doesn't hold it yet."""
+    if channel is None or me is None or is_hidden(channel):
+        return discord.Permissions.none()
+    try:
+        have = channel.permissions_for(me)
+    except discord.ClientException:
+        return discord.Permissions.none()
+    # discord.py leaves the other permissions of a channel nobody lets it see as they are.
+    return have if have.view_channel else discord.Permissions.none()
+
+
+def can_post_in(channel: Any, me: discord.Member | None) -> bool:
+    """Whether WordCounter can send a message in `channel`: never in a category or a forum, and in a locked thread only as someone who manages threads. An archived thread opens again when a message is sent in it."""
+    if not hasattr(channel, "send"):
+        return False
+    have = own_permissions(channel, me)
+    if isinstance(channel, discord.Thread):
+        return have.send_messages_in_threads and (have.manage_threads or not channel.locked)
+    return have.send_messages
+
+
 def channel_name(guild: discord.Guild, channel_id: int, viewer: Any = None) -> str:
     """A channel's or category's name for a menu option or a web page, where a mention can't be used. One that `viewer` or WordCounter can't see, or that is gone, is told by its ID. With no viewer it is named only when everyone in the server sees it."""
     channel = guild.get_channel(channel_id)
