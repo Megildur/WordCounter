@@ -120,6 +120,7 @@ MESSAGES = {
     "tracking_off": ("success", "Tracking is off. Existing stats stay."),
     "channels_saved": ("success", "Channel list saved."),
     "keywords_saved": ("success", "Keyword list saved."),
+    "keywords_saved_some": ("success", "Keyword list saved, without the keywords over 255 characters."),
     "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
     "counting_saved": ("success", "Settings saved."),
     "banner_saved": ("success", "Banner settings saved. A change shows on the banner within a minute or two."),

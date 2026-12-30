@@ -2226,12 +2226,19 @@ class WordCounterDatabase(
         return added, skipped
 
     async def _insert_keywords(
-        self, guild_id: int, keywords: Sequence[str], channel_mode: str, added: list[str], skipped: list[str]
+        self,
+        guild_id: int,
+        keywords: Sequence[str],
+        channel_mode: str,
+        added: list[str],
+        skipped: list[str],
+        removals: Sequence[tuple[str, Sequence[Any]]] = (),
     ) -> None:
-        """add_keywords' block: the caller holds the server's lock and has a block open."""
+        """The writing part of add_keywords and replace_keywords, `removals` first: the caller holds the server's lock and has a block open."""
         self.db.kept_scope = guild_id
-        listed, counted = await self.db.run_many(
+        *_, listed, counted = await self.db.run_many(
             [
+                *removals,
                 ("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)),
                 ("SELECT keyword, SUM(count) FROM keyword_user WHERE guild_id = ? GROUP BY keyword", (guild_id,)),
             ]
@@ -2262,21 +2269,33 @@ class WordCounterDatabase(
             )
         await self.db.commit()
 
-    async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
-        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added, and the ones already there (matched without regard to case) keep their spelling, rule and counts."""
+    async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> list[str]:
+        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added, and the ones already there (matched without regard to case) keep their spelling, rule and counts. Returns the keywords left out because they are longer than KEYWORD_LIMIT. The list is read fresh and changed in one transaction under the server's `_guild_lock`, so it ends up as asked for, or as it was when anything fails."""
         wanted: dict[str, str] = {}
+        too_long: list[str] = []
         for keyword in keywords:
             cleaned = keyword.strip()
-            if cleaned and len(cleaned) <= KEYWORD_LIMIT:
+            if len(cleaned) > KEYWORD_LIMIT:
+                too_long.append(cleaned)
+            elif cleaned:
                 wanted.setdefault(cleaned.casefold(), cleaned)
-        current = await self.get_keywords(guild_id)
-        kept = {keyword.casefold() for keyword in current}
-        gone = [keyword for keyword in current if keyword.casefold() not in wanted]
-        if gone:
-            await self.remove_keywords(guild_id, gone)
-        new = [spelling for folded, spelling in wanted.items() if folded not in kept]
-        if new:
-            await self.add_keywords(guild_id, new)
+        await self.ensure_connected()
+        async with self._guild_lock(guild_id):
+            rules = await self._read_rules(guild_id, self._epoch_for(guild_id))
+            kept = {rule.keyword.casefold() for rule in rules.keywords}
+            gone = [rule.keyword for rule in rules.keywords if rule.keyword.casefold() not in wanted]
+            new = [spelling for folded, spelling in wanted.items() if folded not in kept]
+            if gone or new:
+                marks = ", ".join("?" * len(gone))
+                removals = [
+                    (f"DELETE FROM `{table}` WHERE guild_id = ? AND keyword IN ({marks})", (guild_id, *gone))
+                    for table in ("keyword", *KEYWORD_RULE_TABLES)
+                    if gone
+                ]
+                channel_mode = "everywhere" if rules.settings.counts_only_keywords() else "server"
+                async with self.db_session:
+                    await self._insert_keywords(guild_id, new, channel_mode, [], [], removals)
+        return too_long
 
     async def remove_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
         """Stops counting the keywords and drops their rules. Their counts stay, as they always did, and come back if the keyword is added again, in any case (add_keywords takes back their spelling)."""

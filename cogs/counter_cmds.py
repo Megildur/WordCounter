@@ -40,6 +40,7 @@ from cogs.utils.components import (
     summarize_channels,
 )
 from cogs.utils import cards, lookup
+from cogs.utils.database import KEYWORD_LIMIT
 from cogs.utils.menus import SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
 from cogs.utils.settings_pages import RulesPages
@@ -123,10 +124,12 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
 
     async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value or "")
-        await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
+        too_long = await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
+        done = f"Keyword list saved. Tracking {len(keywords) - len(too_long)} keyword(s)."
+        if too_long:
+            done += f" {len(too_long)} left out for being over {KEYWORD_LIMIT} characters."
         await self.menu_view.refresh_and_edit(
-            interaction,
-            status_banner=(f"Keyword list saved. Tracking {len(keywords)} keyword(s).", SUCCESS_COLOR),
+            interaction, status_banner=(done, WARNING_COLOR if too_long else SUCCESS_COLOR)
         )
 
 

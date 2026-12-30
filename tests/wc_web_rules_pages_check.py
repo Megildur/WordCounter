@@ -652,6 +652,9 @@ async def main() -> None:
             "the old keyword list form answers JSON",
         )
         check((await rules()).keyword("bruh").channel_mode == "everywhere", "and keeps the rule of a keyword it keeps")
+        listed = await post("/dashboard/1/settings", {"action": "keywords", "keywords": f"bruh, wow, {'x' * 256}"})
+        message = (await listed.json())["message"]
+        check("over 255 characters" in message, f"and says when it left out a keyword that is too long ({message})")
         unconfirmed = await post("/dashboard/1/settings", {"action": "reanalyze_all"})
         check((await unconfirmed.json())["ok"] is False, "a reset without its box ticked is refused in JSON")
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()

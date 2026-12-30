@@ -482,6 +482,59 @@ async def edits_side_by_side():
     )
 
 
+async def keyword_list_saved_whole():
+    """Replacing the keyword list is one change: worked out from what the database holds once nobody else is writing, saved all at once or not at all, and it says what it couldn't take."""
+    db, conn = make_db()
+    guild = 1
+
+    def tracked():
+        return [row[0] for row in conn.execute("SELECT keyword FROM keyword WHERE guild_id = 1 ORDER BY keyword")]
+
+    await db.add_keywords(guild, ["alpha", "beta"])
+    # Someone else's change is being saved as the list comes in.
+    async with db._guild_lock(guild):
+        saving = asyncio.create_task(db.replace_keywords(guild, ["alpha", "gamma"]))
+        await asyncio.sleep(0.01)
+        await db._write(
+            [
+                ("DELETE FROM keyword WHERE guild_id = ? AND keyword = ?", [(guild, "alpha")]),
+                ("INSERT INTO keyword (guild_id, keyword) VALUES (?, ?)", [(guild, "delta")]),
+            ],
+            kept_guild=guild,
+            lock_held=True,
+        )
+    await saving
+    check(
+        tracked() == ["alpha", "gamma"],
+        f"the list saved is the list asked for, whatever changed meanwhile ({tracked()})",
+    )
+
+    await db.save_keyword_rule(guild, R.KeywordRule("gamma", channel_mode="only", channels=frozenset({60})))
+    conn.execute(
+        "CREATE TRIGGER refuse BEFORE INSERT ON keyword WHEN NEW.keyword = 'brandnew' BEGIN SELECT RAISE(ABORT, 'lost'); END"
+    )
+    try:
+        await db.replace_keywords(guild, ["alpha", "brandnew"])
+        check(False, "a keyword that can't be written fails the save")
+    except Exception:
+        check(
+            tracked() == ["alpha", "gamma"] and conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 1,
+            f"a save that fails partway takes nothing away ({tracked()})",
+        )
+    conn.execute("DROP TRIGGER refuse")
+
+    left_out = await db.replace_keywords(guild, ["Alpha", "x" * 256, "new", "NEW", " "])
+    check(
+        left_out == ["x" * 256] and tracked() == ["alpha", "new"],
+        f"a keyword too long to keep is told about, the rest are saved ({[len(k) for k in left_out or []]}, {tracked()})",
+    )
+    check(
+        conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0,
+        "a keyword taken off the list drops its rule's lists",
+    )
+    check(await db.replace_keywords(guild, []) == [] and tracked() == [], "an empty list removes every keyword")
+
+
 async def main():
     parity()
     metrics()
@@ -492,6 +545,7 @@ async def main():
     planner()
     await database_round_trip()
     await edits_side_by_side()
+    await keyword_list_saved_whole()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

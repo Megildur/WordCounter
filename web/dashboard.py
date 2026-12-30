@@ -946,8 +946,8 @@ async def settings_action(request: web.Request) -> web.Response:
             if len(raw_keywords) > 16000:
                 result = "keywords_too_long"
             else:
-                await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
-                result = "keywords_saved"
+                too_long = await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
+                result = "keywords_saved_some" if too_long else "keywords_saved"
         elif action == "dismiss_update_notice":
             await db.dismiss_update_notice(guild.id)
             result = "update_notice_hidden"
