@@ -1436,6 +1436,36 @@ async def private_channels():
                 await counter._send_user_stats(asked, SimpleNamespace(id=8, bot=False, display_name="Ann"), wanted)
     check(seen == [asking, None], "the answer's own privacy decides who its readers are")
 
+    # A keyword taken off the list keeps its counts, and /stats user doesn't name it.
+    shown = []
+    async with counting() as (counter, db, conn):
+        await db.add_keywords(GUILD, ["Kept", "gone"])
+        await db.apply_activity(GUILD, 8, opened, 2026, 12, words=5, messages=1, keywords={"Kept": 2, "gone": 3})
+        await db.flush_activity()
+        for step in ("both listed", "one removed"):
+            if step == "one removed":
+                await db.remove_keywords(GUILD, ["gone"])
+            with (
+                mock.patch.object(
+                    CT, "UserStatsPaginator", side_effect=lambda *args, **_: shown.append(args[3:5]) or mock.AsyncMock()
+                ),
+                mock.patch.multiple(
+                    CT.cards, avatar=mock.AsyncMock(), stats_card=mock.Mock(), picture_file=mock.Mock()
+                ),
+            ):
+                await counter._send_user_stats(
+                    asked_in(guild, asking), SimpleNamespace(id=8, bot=False, display_name="Ann"), True
+                )
+    said = [
+        (dict(overall[4]), months[0]["keywords"], months[0]["channels"][opened]["keywords"], overall[0])
+        for overall, months in shown
+    ]
+    both, left = {"Kept": 2, "gone": 3}, {"Kept": 2}
+    check(
+        said == [(both, both, both, 5), (left, left, left, 5)],
+        f"/stats user names only the keywords on the list, and the words stay whole ({said})",
+    )
+
 
 async def full_pages():
     """A /stats user page keeps the month and the channels however many keywords there are, and says what a member without words has instead."""

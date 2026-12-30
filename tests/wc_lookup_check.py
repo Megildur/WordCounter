@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 from asyncmy import errors  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
+from cogs.counter_cmds import LeaderboardPaginator  # noqa: E402
 from cogs.utils import components as UI  # noqa: E402
 from cogs.utils import database  # noqa: E402
 from cogs.utils import lookup as L  # noqa: E402
@@ -427,6 +428,46 @@ async def end_to_end():
     )
 
 
+async def removed_keywords():
+    """A keyword taken off the list keeps its counts, but neither the leaderboard's keywords tab nor the Keyword Counts menu names it until it is added again (wc_live_counting_check has /stats user)."""
+    db, conn = make_db()
+    await db.enable_whole_server(1)
+    await db.add_keywords(1, ["Kept", "gone"])
+    await counted(db, 1, await db.get_rules(1), "kept kept gone gone gone", 5, 100)
+    await db.flush_activity()
+    where = guild([5])
+    where.default_role = types.SimpleNamespace(id=1, guild=where)
+    where.get_member = lambda uid: types.SimpleNamespace(id=uid)
+    bot = types.SimpleNamespace(db=db)
+    member = types.SimpleNamespace(id=100, mention="<@100>")
+
+    async def named():
+        """What each place names, with its count."""
+        found = {}
+        for timeframe in ("all", "7d"):
+            board = LeaderboardPaginator(bot, where, 7, timeframe=timeframe)
+            pages = (await board.read("keywords"))["pages"]
+            found[f"leaderboard, {timeframe}"] = {word: users[0][1] for page in pages for word, users in page}
+            menu = C.KeywordCountsView(bot, where, 7, member, 5, 0, timeframe)
+            await menu.load()
+            found[f"menu, {timeframe}"] = {word: users[0][1] for word, users in menu.rows}
+        return found
+
+    both = await named()
+    check(all(words == {"Kept": 2, "gone": 3} for words in both.values()), f"both are named while listed ({both})")
+    await db.remove_keywords(1, ["gone"])
+    left = await named()
+    check(all(words == {"Kept": 2} for words in left.values()), f"one taken off the list isn't ({left})")
+    conn.execute("UPDATE keyword SET keyword = 'KEPT' WHERE keyword = 'Kept'")
+    conn.commit()
+    db.forget_kept()
+    left = await named()
+    check(all(words == {"Kept": 2} for words in left.values()), f"in whatever case the list has it ({left})")
+    await db.add_keywords(1, ["gone"])
+    back = await named()
+    check(all(words == {"Kept": 2, "gone": 3} for words in back.values()), f"added again, it is back ({back})")
+
+
 async def global_numbers_forgotten():
     """The numbers added up over every server are kept for minutes, so a server or a member that resets, deletes its data or stops sharing has to leave them at once, also when the answer to the save was lost."""
     db, conn = make_db()
@@ -550,6 +591,7 @@ async def main():
     await months()
     await global_reads_shared()
     await end_to_end()
+    await removed_keywords()
     await global_numbers_forgotten()
     print()
     if FAILS:

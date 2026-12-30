@@ -10,7 +10,7 @@ import math
 import time
 from datetime import datetime, UTC
 from typing import Any
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
@@ -365,11 +365,6 @@ def channel_gone(guild: discord.Guild, member: discord.Member, value: Any, inclu
     return bool(value) and valid_channel(guild, member, value, include_categories) is None
 
 
-def casefolded(keywords: Iterable[str]) -> set[str]:
-    """The keywords on a server's list, compared without regard to case as `add_keywords` does. A keyword taken off the list keeps its counts, so a page asks this before it names one."""
-    return {keyword.casefold() for keyword in keywords}
-
-
 def is_unseen(guild: discord.Guild, channel_id: int, member: discord.Member) -> bool:
     """Whether a channel something was counted in is one `member` or WordCounter can't see. A list of counts adds all of those up in one row (`HIDDEN_CHANNELS`), so it tells nobody how busy one of them is or what somebody wrote in it."""
     channel = guild.get_channel(channel_id)
@@ -456,7 +451,7 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
 
 async def member_stats(bot, guild: discord.Guild, viewer: discord.Member, user_id: int) -> dict[str, Any]:
     """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page (the ones they can't see are one row). Only the server's current keywords are shown, and `empty` is True when nothing is recorded, a removed keyword's counts included."""
-    listed = casefolded(await bot.db.get_keywords(guild.id))
+    listed = lookup.casefolded(await bot.db.get_keywords(guild.id))
     full_stats, monthly, voice = await bot.db.get_user_stats_with_monthly(guild.id, user_id)
     return _shape_member_stats(guild, viewer, listed, full_stats, monthly, voice)
 
@@ -563,7 +558,7 @@ async def own_stats(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member.id, week_start(utc_day()), include_tracking=True)
-        listed = casefolded(bundle["keywords"])
+        listed = lookup.casefolded(bundle["keywords"])
         stats = _shape_member_stats(guild, member, listed, bundle["full_stats"], bundle["months"], bundle["voice"])
         tracking = bundle["tracking"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
@@ -599,7 +594,7 @@ async def leaderboard(request: web.Request) -> web.Response:
     }
 
     if metric == "keywords":
-        listed = casefolded(await bot.db.get_keywords(guild.id))
+        listed = lookup.casefolded(await bot.db.get_keywords(guild.id))
         context["keyword_leaders"] = [
             {
                 "keyword": keyword,
@@ -768,7 +763,7 @@ async def _member_record(
     """What this server holds on one person: (their stats with channels named for `viewer`, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
-        listed = casefolded(bundle["keywords"])
+        listed = lookup.casefolded(bundle["keywords"])
         stats = _shape_member_stats(guild, viewer, listed, bundle["full_stats"], bundle["months"], bundle["voice"])
         analyzed = bundle["analyzed"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])

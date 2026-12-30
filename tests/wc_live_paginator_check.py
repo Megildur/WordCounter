@@ -321,6 +321,9 @@ class Board:
     async def get_keyword_leaders(self, guild_id, channel_id):
         return [("cat", [(1, 5)])]
 
+    async def get_keywords(self, guild_id):
+        return ["cat"]
+
     async def jar_leaderboard(self, guild_id, kind):
         if self.broken:
             raise RuntimeError("the database is away")

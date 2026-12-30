@@ -746,6 +746,8 @@ class LeaderboardPaginator(TabbedPaginator):
                 if simple
                 else await lookup.keyword_leaders(self.bot.db, self.guild.id, self.channel_ids, self.window)
             )
+            listed = lookup.casefolded(await self.bot.db.get_keywords(self.guild.id))
+            entries = [(keyword, users) for keyword, users in entries if keyword.casefold() in listed]
             size = 5
         elif simple or (category == "swears" and not self.is_category):
             entries = await self.bot.db.get_leaderboard(category, self.guild.id, channel_id)

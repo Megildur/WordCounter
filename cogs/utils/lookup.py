@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, UTC
 from typing import Any
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 import discord
 from cogs.utils import resilience
@@ -441,10 +441,15 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     return result
 
 
+def casefolded(keywords: Iterable[str]) -> set[str]:
+    """The keywords on a server's list, compared without regard to case as `add_keywords` does. A keyword taken off the list keeps its counts, so every answer and page asks this before it names one."""
+    return {keyword.casefold() for keyword in keywords}
+
+
 async def keyword_leaders(
     db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: int | None = None
 ) -> list[tuple[str, list[tuple[int, int]]]]:
-    """Every keyword's members, biggest first, for the leaderboard's keyword tab over any channels and time frame (or for one member, for the Keyword Counts menu): [(keyword, [(user_id, count)])] sorted by keyword."""
+    """Every counted keyword's members, also of keywords taken off the server's list since, biggest first, for the leaderboard's keyword tab over any channels and time frame (or for one member, for the Keyword Counts menu): [(keyword, [(user_id, count)])] sorted by keyword."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
         win.kind, "keyword_channel" if channel_ids else "keyword_user"
     )

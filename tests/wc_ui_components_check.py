@@ -15,7 +15,7 @@ import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -955,7 +955,7 @@ def is_grey(view):
 
 def count_cards(guild):
     """The two /count cards, with something to show."""
-    bot = SimpleNamespace(db=None)
+    bot = SimpleNamespace(db=SimpleNamespace(get_keywords=AsyncMock(return_value=[])))
     query = lookup.Query(GUILD_ID)
     card = count.CountView(bot, guild, OWNER_ID, query, place_label="here", here_id=5, show_global=False)
     card.result = lookup.Result(query, lookup.window("all", 0), total=3)

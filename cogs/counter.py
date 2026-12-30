@@ -82,6 +82,24 @@ def amounts(data: Mapping[str, Any]) -> tuple[int, ...]:
     return *(data.get(name, 0) for name in COUNTED), sum(data.get("keywords", {}).values())
 
 
+def with_listed_keywords(
+    overall: OverallStats, months: list[MonthRecord], keywords: list[str]
+) -> tuple[OverallStats, list[MonthRecord]]:
+    """A member's totals and months with only the keywords on the server's list. One taken off the list keeps its counts, but no answer names it."""
+    listed = lookup.casefolded(keywords)
+
+    def only_listed(data: dict[str, Any]) -> dict[str, Any]:
+        said = {word: count for word, count in data.get("keywords", {}).items() if word.casefold() in listed}
+        return {**data, "keywords": said}
+
+    shown = [
+        {**only_listed(month), "channels": {cid: only_listed(data) for cid, data in month["channels"].items()}}
+        for month in months
+    ]
+    *amounts_said, said = overall
+    return (*amounts_said, [(word, count) for word, count in said if word.casefold() in listed]), shown
+
+
 class UserStatsPaginator(ButtonPaginator):
     """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month.
 
@@ -298,6 +316,7 @@ class Counter(commands.Cog):
         overall, months, (voice_total, voice_months) = await self.bot.db.get_user_stats_with_monthly(
             interaction.guild_id, user.id
         )
+        overall, months = with_listed_keywords(overall, months, await self.bot.db.get_keywords(interaction.guild_id))
         months = with_voice_months(months, voice_months)
         if not any(overall) and not voice_total:
             await private_followup(

@@ -334,7 +334,9 @@ class KeywordCountsView(AuthorOnlyView):
     async def load(self) -> None:
         win = lookup.window(self.timeframe, self.utc_offset)
         channel_ids = (self.here_id,) if self.here and self.here_id is not None else ()
-        self.rows = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
+        rows = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
+        listed = lookup.casefolded(await self.bot.db.get_keywords(self.guild.id))
+        self.rows = [(keyword, users) for keyword, users in rows if keyword.casefold() in listed]
         self.build(win)
 
     def build(self, win: lookup.Window) -> None:

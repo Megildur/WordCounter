@@ -308,6 +308,9 @@ async def test_database_batching() -> None:
         async def has_tracking_enabled(self, guild_id):
             return True
 
+        async def get_keywords(self, guild_id):
+            return []
+
         async def get_user_stats_with_monthly(self, guild_id, user_id):
             calls.append("both")
             return (5, 1, 0, 0, []), [], (0, {})
