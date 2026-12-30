@@ -12,6 +12,7 @@ import os
 import random
 import sys
 import traceback
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
@@ -21,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 
 import discord  # noqa: E402
 from fake_mysql import translate  # noqa: E402
-from hidden_channels import GUILD, ME, channel_payload, member_payload, server  # noqa: E402
+from hidden_channels import GUILD, ME, channel_payload, member_payload, role_payload, server  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
@@ -1134,6 +1135,84 @@ async def lists_changed_at_random():
         if world.words.get(ANN, 0) != by_analysis:
             wrong.append((round_number, world.words.get(ANN, 0), by_analysis, by_live))
     check(not wrong, f"40 random histories are counted once each ({wrong[:4]})")
+
+
+@scenario
+async def members_are_loaded_for_rules_that_go_by_roles():
+    """A member the cache doesn't hold when a run starts or goes on is asked for when a rule goes by roles, or they would be counted as having none."""
+    muted = 77
+    for how in ("a resumed run", "a search"):
+        for rule in ("an ignored role", "a keyword's role", "no role"):
+            world = World()
+            world.guild._add_role(discord.Role(guild=world.guild, state=world.state, data=role_payload(muted, 2)))
+            await world.db.enable_whole_server(GUILD)
+            if rule == "an ignored role":
+                await world.db.save_settings(GUILD, {}, ignored_roles=[muted])
+            elif rule == "a keyword's role":
+                await world.db.add_keywords(GUILD, ["bruh"])
+                kept = (await world.db.get_rules(GUILD)).keyword("bruh")
+                changed = replace(kept, people_mode="ignore", roles=frozenset({muted}))
+                check(await world.db.save_keyword_rule(GUILD, changed) is None, "the keyword's rule is saved")
+            world.say(GENERAL, BOB, "bruh one", days=2)
+            del world.guild._members[BOB]
+            asked = []
+
+            async def query_members(guild, *, user_ids, limit, cache, asked=asked):
+                asked.append((user_ids, limit, cache))
+                guild._add_member(discord.Member(data=member_payload(BOB, muted), guild=guild, state=guild._state))
+
+            with mock.patch.object(discord.Guild, "query_members", query_members), world.discord():
+                if how == "a resumed run":
+                    await world.save_run("server", [BOB])
+                    await world.cog._resume(world.guild)
+                else:
+                    gone = SimpleNamespace(id=BOB, mention=f"<@{BOB}>")
+
+                    async def search(*_args, world=world):
+                        ((at, user, text),) = world.history[GENERAL]
+                        hit = {"id": str(at), "channel_id": str(GENERAL), "content": text, "author": {"id": str(user)}}
+                        return {"messages": [[hit]] if _args[2] > at else [], "total_results": 1}
+
+                    with mock.patch.object(world.cog, "_search", search):
+                        await world.cog.run_member(world.interaction(), gone)
+            hits = world.rows("SELECT SUM(count) FROM keyword_user")[0][0]
+            check(asked == ([] if rule == "no role" else [([BOB], 1, True)]), f"{how}, {rule}: asked for {asked}")
+            words = {} if rule == "an ignored role" else {BOB: 2}
+            check((world.words, hits) == (words, None), f"{how}, {rule}: counts {world.words}, {hits} hits")
+
+
+@scenario
+async def settings_changed_while_a_run_was_interrupted():
+    """Its two parts are counted by different settings, and the result says so."""
+
+    async def ignore_a_channel(world):
+        await world.db.add_ignored_channels(GUILD, [3000])
+
+    async def add_a_keyword(world):
+        await world.db.add_keywords(GUILD, ["bruh"])
+
+    async def count_no_links(world):
+        await world.db.save_settings(GUILD, {"track_links": False})
+
+    async def nothing(_world):
+        return None
+
+    for change, told in ((ignore_a_channel, True), (add_a_keyword, True), (count_no_links, True), (nothing, False)):
+        for begun in (True, False):
+            world = World()
+            with world.at(days=5):
+                await world.db.enable_whole_server(GUILD)
+            await world.save_run("server", cutoff=ago(days=1))
+            if begun:
+                world.conn.execute("INSERT INTO analysis_run_channels VALUES (?, ?, 1, 'reading')", (GUILD, GENERAL))
+                world.conn.commit()
+            await change(world)
+            with world.discord():
+                await world.cog._resume(world.guild)
+            check(
+                ("Settings changed" in world.status.last) == (told and begun) and world.analyzed,
+                f"{change.__name__}, {'partway' if begun else 'nothing read yet'}: the result {'says so' if told and begun else 'has no note'}",
+            )
 
 
 async def main():

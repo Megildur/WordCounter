@@ -67,6 +67,8 @@ from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
+# The most members Discord sends by their IDs in one request. For more, the whole list is asked for.
+MEMBERS_PER_QUERY = 100
 # Results asked for per search request. A page with fewer hits than this may have been cut short.
 SEARCH_PAGE_SIZE = 25
 # The least time between two search requests, shared by every server through the cog's search_lock.
@@ -416,7 +418,7 @@ class LiveCoverage:
 
 @dataclass
 class Progress:
-    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones Discord wouldn't tell about where it found messages that weren't counted live. `hidden` holds the ones a crawl left out because Discord hides them from the bot, which the summary only counts, because everyone in the channel it is posted in can read it."""
+    """The numbers the progress card shows. `found` and `total` are for the search path. `read` and the channel counts are for the history crawl. `unreadable` and `failed` hold channel IDs listed in the summary; in a search, `unreadable` holds the ones Discord wouldn't tell about where it found messages that weren't counted live. `hidden` holds the ones a crawl left out because Discord hides them from the bot, which the summary only counts, because everyone in the channel it is posted in can read it. `rules_changed` says that a resumed run counts by other settings than its first part did."""
 
     started: float = field(default_factory=time.monotonic)
     note: str = ""
@@ -431,6 +433,7 @@ class Progress:
     failed: list[int] = field(default_factory=list)
     hidden: set[int] = field(default_factory=set)
     used_history: bool = False
+    rules_changed: bool = False
 
     @property
     def elapsed(self) -> float:
@@ -535,6 +538,11 @@ class ChannelScope:
             effective_id = channel_family(self.guild, channel, self.thread_parents)[0]
             spans = self._left_out[channel_id] = self.lists.left_out(counted, effective_id, swears=jar)
         return spans
+
+    def changed_since(self, moment: int) -> bool:
+        """Whether the server's counting rules, keywords or channel lists were changed after this moment."""
+        dates = (self.rules.settings.rules_at, *(rule.rules_at for rule in self.rules.keywords))
+        return max((*dates, *self.lists.changed.values())) > moment
 
     def widened(self) -> int:
         """When the last channel that counts now began to: before that, live counting left out something this analysis counts. A listed channel the cache doesn't hold, such as an archived thread, may be one, so its last change counts too. The entries 0 and 1 aren't channels (`list_history`, and the list entry that means every channel)."""
@@ -1162,13 +1170,16 @@ class AnalyzeChat(commands.Cog):
         finally:
             self._finished(guild.id)
 
-    async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
-        """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
-        # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
+    async def _load_members(self, guild: discord.Guild, user_ids: Collection[int] | None = None) -> discord.Guild:
+        """Has Discord send the server's members, or only those of `user_ids` that the cache doesn't hold. Returns the server's object that has them. When Discord doesn't answer, the run goes on with the members there are."""
         for _ in range(2):
-            if not guild.chunked:
+            missing = [user_id for user_id in user_ids or () if guild.get_member(user_id) is None]
+            if missing or (user_ids is None and not guild.chunked):
                 try:
-                    await guild.chunk()
+                    if missing and len(missing) <= MEMBERS_PER_QUERY:
+                        await guild.query_members(user_ids=missing, limit=len(missing), cache=True)
+                    else:
+                        await guild.chunk()
                 except (TimeoutError, discord.ClientException) as error:
                     log.warning("Could not load the member list for guild %s: %s", guild.id, error)
             current = self.bot.get_guild(guild.id)
@@ -1176,6 +1187,18 @@ class AnalyzeChat(commands.Cog):
                 break
             # A new gateway session replaced the server, and a list that was still coming stopped there. Members missing from it would be left out of the analysis without a word, so the new one is asked, once.
             guild = current
+        return guild
+
+    async def _with_roles(self, guild: discord.Guild, user_ids: Collection[int]) -> discord.Guild:
+        """Loads the members to count when the server's rules go by roles. A past message says who wrote it but not which roles they have, so someone missing from the cache would be counted as having none, as somebody who left the server is. Returns the server's object that has them."""
+        if (await self.bot.db.get_rules(guild.id)).uses_roles:
+            return await self._load_members(guild, user_ids)
+        return guild
+
+    async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
+        """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
+        # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
+        guild = await self._load_members(guild)
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
         humans = [member for member in guild.members if not member.bot and member.id not in self.bot.blacklisted]
         pending = [member for member in humans if member.id not in analyzed]
@@ -1766,6 +1789,13 @@ class AnalyzeChat(commands.Cog):
                     f"{mention_list(progress.failed)}\n-# Discord kept returning errors for these, so some of their messages may be missing.",
                 )
             )
+        if progress.rules_changed:
+            fields.append(
+                (
+                    "Settings changed",
+                    "What this server counts was changed after this analysis began, and it was interrupted. What it read before the interruption is counted by the settings of that time, and the rest by the ones since.",
+                )
+            )
         if not progress.used_history and progress.found < progress.total:
             fields.append(
                 (
@@ -1808,6 +1838,7 @@ class AnalyzeChat(commands.Cog):
                 scope, keywords = await self._load_jar_scope(guild), []
                 coverage = await self._jar_coverage(scope, record["cutoff"])
             else:
+                guild = await self._with_roles(guild, record["members"])
                 scope, keywords = await self._load_scope(guild)
                 coverage = await self._coverage(scope, record["cutoff"], record["members"])
             # Someone banned while the run was interrupted is left out like someone whose data is deleted while it goes on.
@@ -1830,6 +1861,8 @@ class AnalyzeChat(commands.Cog):
             )
             progress.unreadable = [cid for cid, outcome in run.finished.items() if outcome == "unreadable"]
             progress.failed = [cid for cid, outcome in run.finished.items() if outcome == "failed"]
+            # The rules are read once for a run, so a change can only fall between two parts of one that was interrupted.
+            progress.rules_changed = bool(record["channels"]) and scope.changed_since(record["cutoff"])
             if run.counts_swears:
                 log.info("Reading channel history for past swears in guild %s", guild.id)
             else:
@@ -1970,6 +2003,7 @@ class AnalyzeChat(commands.Cog):
             if await self._stop_if_not_startable(status, guild.id, "member"):
                 return
 
+            guild = await self._with_roles(guild, members)
             scope, keywords = await self._load_scope(guild)
             coverage = await self._coverage(scope, discord.utils.time_snowflake(interaction.created_at), members)
             tally, progress = Tally(), Progress()

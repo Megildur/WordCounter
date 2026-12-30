@@ -708,6 +708,13 @@ class ServerRules:
     def keyword(self, name: str) -> KeywordRule | None:
         return next((rule for rule in self.keywords if rule.keyword == name), None)
 
+    @property
+    def uses_roles(self) -> bool:
+        """Whether any rule goes by the roles a message's author has."""
+        return bool(self.settings.ignored_roles) or any(
+            rule.roles and rule.people_mode != "everyone" for rule in self.keywords
+        )
+
     def admits(self, author: Author, content: str, place: Place) -> bool:
         """Whether the server's own filters (tracking on, who, which kind of channel, command prefixes) let a message be counted at all."""
         settings = self.settings

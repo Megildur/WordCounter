@@ -139,8 +139,13 @@ class CheckpointDb:
 
 
 def cog_with(db):
-    """The cog without its start-up, over a stand-in database. What the stand-in doesn't answer itself says that tracking is on and no other run is saved."""
-    for name, answer in {"has_tracking_enabled": True, "saved_analysis": None}.items():
+    """The cog without its start-up, over a stand-in database. What the stand-in doesn't answer itself says that tracking is on, no other run is saved and the server has the default counting rules."""
+    answers = {
+        "has_tracking_enabled": True,
+        "saved_analysis": None,
+        "get_rules": R.ServerRules(R.GuildRules(), ()),
+    }
+    for name, answer in answers.items():
         if db is not None and not hasattr(db, name):
             setattr(db, name, mock.AsyncMock(return_value=answer))
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
