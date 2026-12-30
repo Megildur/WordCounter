@@ -1,11 +1,12 @@
 """What a server counts and how: its counting settings, its keyword rules, and the one measurer that turns a message into counts by them.
 
-Pure, with no Discord objects and no database, so the live counter, `/analyze_chat`, `/settings`, the website and the checks all read and apply the same rules. The settings are stored in `guild_settings` and the keyword rules in `keyword` with its lists (database.py). A server with no row gets the defaults, which are exactly what WordCounter counted before these settings existed, so existing servers count the same until their staff change something.
+Pure, with no Discord objects and no database, so the live counter, `/analyze_chat`, `/settings`, the website and the checks all read and apply the same rules. The settings are stored in `guild_settings` and the keyword rules in `keyword` with its lists (database.py). A server with no row gets the defaults, which count the things WordCounter counted before these settings existed, so a server's staff only have to set what they want different.
 """
 
 from __future__ import annotations
 import logging
 import re
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, UTC
@@ -463,7 +464,7 @@ class GuildRules:
 
 @dataclass(frozen=True)
 class KeywordRule:
-    """One tracked keyword and how it is counted. A keyword stored before these rules existed reads with the defaults, which match it the way WordCounter always did: the whole word, any case, every time it is said, wherever the server counts, silently."""
+    """One tracked keyword and how it is counted. A keyword stored before these rules existed reads with the defaults, which are how every keyword was counted then: the whole word, any case, every time it is said, wherever the server counts, silently."""
 
     keyword: str
     match_mode: str = "word"
@@ -484,29 +485,31 @@ class KeywordRule:
     roles: frozenset[int] = frozenset()
     users: frozenset[int] = frozenset()
 
-    def pattern(self) -> re.Pattern[str]:
-        return keyword_pattern(self.keyword, self.match_mode, self.case_sensitive)
+    def pattern(self, marked: bool = False) -> re.Pattern[str]:
+        return keyword_pattern(self.keyword, self.match_mode, self.case_sensitive, marked)
 
     @cached_property
     def sought(self) -> tuple[str, bool]:
         """(text that has to be in a message for the keyword to be, whether the keyword is that text as one whole word). Kept with the rule, so most keywords never need their pattern."""
-        text = self.keyword if self.case_sensitive else folded(self.keyword)
+        text = plain(self.keyword) if self.case_sensitive else folded(self.keyword)
         if self.match_mode == "wildcard":
             return max(re.split(r"[*?]+", text), key=len), False
-        return text, self.match_mode == "word" and WORD.fullmatch(text) is not None
+        # A word with an underscore of its own at an end goes by its pattern, because `Said` counts words without the underscores around them too.
+        return text, self.match_mode == "word" and WORD.fullmatch(text) is not None and text == text.strip("_")
 
     def count(self, said: Said) -> int:
         """How many times the keyword is in the message, as this rule counts it."""
-        text, words = said.spelled(self.case_sensitive)
+        text, words, marked = said.spelled(self.case_sensitive)
         needle, whole_word = self.sought
         if whole_word:
             hits = words.get(needle, 0)
             return min(hits, 1) if self.once_per_message else hits
         if needle not in text:
             return 0
+        pattern = self.pattern(marked)
         if self.once_per_message:
-            return 0 if self.pattern().search(text) is None else 1
-        return len(self.pattern().findall(text))
+            return 0 if pattern.search(text) is None else 1
+        return len(pattern.findall(text))
 
     def in_scope(self, place: Place) -> bool:
         if self.channel_mode == "everywhere":
@@ -684,13 +687,53 @@ class KeywordChange(NamedTuple):
         return " ".join(why)
 
 
+# Characters nobody sees, which some keyboards and copied text put between letters: the zero-width space, the word joiner, the byte order mark, the soft hyphen, and the selector that asks for an emoji's picture. The joiners that make one emoji of several, or shape letters in Persian and Hindi, are left in.
+_UNSEEN = dict.fromkeys((0x200B, 0x2060, 0xFEFF, 0x00AD, 0xFE0F))
+
+
+def plain(text: str) -> str:
+    """The text without the characters nobody sees, and with each accent written the one way, because some keyboards type é as an e and an accent after it."""
+    return text if text.isascii() else unicodedata.normalize("NFC", text.translate(_UNSEEN))
+
+
 def folded(keyword: str) -> str:
-    """What every spelling of one keyword has in common, for telling whether two are the same: lowercase, the way `keyword_pattern` matches. casefold() would make ß an ss, and take "straße" and "strasse" for one keyword although neither is counted where the other is said."""
-    return keyword.lower()
+    """What every spelling of one keyword has in common, for telling whether two are the same: `plain` and in lowercase, the way `keyword_pattern` matches. The Turkish İ counts as an i and the Greek ς, which only ends words, as a σ. casefold() would make ß an ss, and take "straße" and "strasse" for one keyword although neither is counted where the other is said."""
+    if keyword.isascii():
+        return keyword.lower()
+    # lower() makes İ an i with a dot of its own, and is asked before the accents are joined because it can leave some apart.
+    lowered = keyword.translate(_UNSEEN).lower().replace("i\u0307", "i").replace("ς", "σ")
+    return unicodedata.normalize("NFC", lowered)
 
 
-# A word, as keywords are matched: a run of letters, digits and underscores.
-WORD = re.compile(r"\w+")
+def _marks() -> str:
+    """The inside of a regex character class for the accents and vowel signs that are characters of their own, which `\\w` leaves out although Hindi, Thai and Arabic words are written with them. The variation selectors aren't part of a word."""
+    ranges: list[list[int]] = []
+    for point in range(0x300, 0x10000):
+        if unicodedata.category(chr(point)) in ("Mn", "Mc") and not 0xFE00 <= point <= 0xFE0F:
+            if ranges and ranges[-1][1] == point - 1:
+                ranges[-1][1] = point
+            else:
+                ranges.append([point, point])
+    return "".join(f"{chr(low)}-{chr(high)}" for low, high in ranges)
+
+
+_MARKS = _marks()
+_MARK = re.compile(f"[{_MARKS}]")
+# A word, as keywords are matched: a run of letters, digits, underscores and the marks written on them.
+WORD = re.compile(rf"[\w{_MARKS}]+")
+# How many underscores around a word are formatting: Discord writes _italics_, __underlined__ and ___both___ with them. More are part of the word.
+UNDERSCORES = 3
+# What goes on with an emoji, so that the emoji before it isn't said on its own: a joiner, a skin tone, a keycap, or the letters of a flag like Scotland's.
+_EMOJI_GOES_ON = "\u200d\u20e3\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f"
+_ENDS_WITH_CUSTOM_EMOJI = re.compile(rf"(?:{CUSTOM_EMOJI_PATTERN.pattern})\Z", re.ASCII)
+
+
+class Spelling(NamedTuple):
+    """A message's text as one kind of keyword is looked for in it: the text, how often each of its words is in it, and whether it has marks (`_MARKS`)."""
+
+    text: str
+    words: dict[str, int]
+    marked: bool
 
 
 class Said:
@@ -700,25 +743,47 @@ class Said:
 
     def __init__(self, content: str) -> None:
         self.content = content
-        self.spellings: dict[bool, tuple[str, dict[str, int]]] = {}
+        self.spellings: dict[bool, Spelling] = {}
 
-    def spelled(self, exact: bool) -> tuple[str, dict[str, int]]:
-        """(the text, how often each of its words is in it), as typed for a keyword that goes by exact case, and folded for the others."""
+    def spelled(self, exact: bool) -> Spelling:
+        """The message with its capitals for a keyword that goes by exact case, and folded for the others."""
         if exact not in self.spellings:
-            text = self.content if exact else folded(self.content)
-            self.spellings[exact] = text, Counter(WORD.findall(text))
+            text = plain(self.content) if exact else folded(self.content)
+            words = Counter(WORD.findall(text))
+            if "_" in text:
+                for word, times in list(words.items()):
+                    bare = word.strip("_")
+                    before = word.find(bare)
+                    if bare and bare != word and max(before, len(word) - before - len(bare)) <= UNDERSCORES:
+                        words[bare] += times
+            self.spellings[exact] = Spelling(text, words, not text.isascii() and _MARK.search(text) is not None)
         return self.spellings[exact]
 
 
-def _wildcard_source(text: str) -> str:
-    """The regular expression for a pattern's `*` and `?`, which match only letters, digits and underscores. `re` holds the whole bot while it matches, so nothing here may try the splits of a word between two `*`: a row of them is one count, and what stands after a `*` is taken at the first place it fits and never again (an atomic group), which finds the same words, since a later `*` can always stand for what the earlier one left. Only what stands after the last `*` has to be tried further on, because the word must end with it."""
+def _edge(text: str, end: bool, wildcard: bool, letter: str, marks: str) -> str:
+    """What has to stand before a keyword (or after it, for its `end`) for the keyword to be on its own there. In a `wildcard` pattern a `?` is a letter, and a `*` takes the underscores itself. Next to a letter, a digit or a mark, that is anything which isn't one, past the underscores of formatting; next to an underscore, anything that isn't part of a word; next to a symbol like the ones in `c++` and `:3`, anything but a letter or a digit; next to an emoji, anything that doesn't make another emoji of it."""
+    look = "(?!" if end else "(?<!"
+    char = text[-1] if end else text[0]
+    if char == "_" or (wildcard and char == "*"):
+        return f"{look}{letter})"
+    if (wildcard and char == "?") or WORD.match(char):
+        return f"_{{0,{UNDERSCORES}}}(?!{letter})" if end else f"(?<!{letter})_{{0,{UNDERSCORES}}}"
+    if (_ENDS_WITH_CUSTOM_EMOJI.search if end else CUSTOM_EMOJI_PATTERN.match)(text):
+        return ""
+    if char >= "\U0001f000" or unicodedata.category(char) == "So":
+        return f"{look}[{_EMOJI_GOES_ON}])" if end else f"{look}\u200d)"
+    return rf"{look}[^\W_])" + (f"{look}[{marks}])" if marks else "")
+
+
+def _wildcard_source(text: str, letter: str) -> str:
+    """The regular expression for a pattern's `*` and `?`, which match only what `letter` does: letters, digits, underscores and marks. `re` holds the whole bot while it matches, so nothing here may try the splits of a word between two `*`: a row of them is one count, and what stands after a `*` is taken at the first place it fits and never again (an atomic group), which finds the same words, since a later `*` can always stand for what the earlier one left. Only what stands after the last `*` has to be tried further on, because the word must end with it."""
     parts: list[str] = [""]
     for piece in re.split(r"([*?]+)", text):
         if "*" in piece:
             least = piece.count("?")
-            parts += [rf"\w{{{least},{least + WILDCARD_SPAN}}}", ""]
+            parts += [rf"{letter}{{{least},{least + WILDCARD_SPAN}}}", ""]
         elif piece.startswith("?"):
-            parts[-1] += rf"\w{{{len(piece)}}}"
+            parts[-1] += rf"{letter}{{{len(piece)}}}"
         else:
             parts[-1] += re.escape(piece)
     first, *rest = parts
@@ -728,18 +793,20 @@ def _wildcard_source(text: str) -> str:
 
 
 @lru_cache(maxsize=4096)
-def keyword_pattern(keyword: str, match_mode: str = "word", case_sensitive: bool = False) -> re.Pattern[str]:
-    """The compiled pattern for a keyword, for the messages that hold its text (KeywordRule.count). A whole-word match puts `\\b` at an edge that is a word character and a whitespace boundary at one that is a symbol (so `c++` and `:3` match on their own but not inside other words)."""
-    text = keyword if case_sensitive else folded(keyword)
+def keyword_pattern(
+    keyword: str, match_mode: str = "word", case_sensitive: bool = False, marked: bool = False
+) -> re.Pattern[str]:
+    """The compiled pattern for a keyword, for the messages that hold its text (KeywordRule.count), read as `Said.spelled` gives them. What may stand next to the keyword is `_edge`'s to say, unless it counts anywhere. `marked` is for a message with marks: a pattern that knows them takes twenty times as long to compile, and most messages have none."""
+    text = plain(keyword) if case_sensitive else folded(keyword)
     if not text:
         return re.compile(r"(?!)")
     if match_mode == "contains":
         return re.compile(re.escape(text))
-    if match_mode == "wildcard":
-        return re.compile(rf"(?<!\w){_wildcard_source(text)}(?!\w)")
-    left = r"\b" if re.match(r"\w", text[0]) else r"(?<!\S)"
-    right = r"\b" if re.match(r"\w", text[-1]) else r"(?!\S)"
-    return re.compile(left + re.escape(text) + right)
+    marks = _MARKS if marked else ""
+    letter = rf"[\w{marks}]" if marked else r"\w"
+    wildcard = match_mode == "wildcard"
+    before, after = (_edge(text, end, wildcard, letter, marks) for end in (False, True))
+    return re.compile(before + (_wildcard_source(text, letter) if wildcard else re.escape(text)) + after)
 
 
 @dataclass(frozen=True, slots=True)

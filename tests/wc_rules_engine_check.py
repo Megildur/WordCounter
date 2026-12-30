@@ -293,6 +293,13 @@ def one_message_is_quick():
             {"match_mode": "wildcard"},
             150,
         ),
+        (
+            "100 like नa*a*a*z1 in Hindi",
+            [f"नa*a*a*z{n}" for n in range(100)],
+            ("न" + "aे" * 52 + " ") * 30 + " ".join(f"z{n}" for n in range(100)),
+            {"match_mode": "wildcard"},
+            150,
+        ),
         ("4,500 words", [f"kw{n}" for n in range(4500)], text, {}, 40),
         ("500 phrases", [f"kw{n} more" for n in range(500)], text, {}, 8),
     ):
@@ -318,9 +325,9 @@ def same_as_defined():
         if mode == "contains":
             return len(re.findall(re.escape(keyword), text))
         source = re.escape(keyword).replace(r"\*", r"\w*").replace(r"\?", r"\w")
-        if mode == "wildcard":
-            return len(re.findall(rf"(?<!\w)(?:{source})(?!\w)", text))
-        return len(re.findall(rf"\b{source}\b", text))
+        left = r"(?<![^\W_])" if keyword[0] in " -" else r"(?<!\w)_{0,3}"
+        right = r"(?![^\W_])" if keyword[-1] in " -" else r"_{0,3}(?!\w)"
+        return len(re.findall(f"{left}(?:{source}){right}", text))
 
     rng = random.Random(33)
     differ = []
@@ -332,12 +339,126 @@ def same_as_defined():
             keyword = f"a{keyword}b"
         elif not keyword.strip("*? "):
             continue
-        text = "".join(rng.choice("aaabb -") for _ in range(rng.randint(0, 30)))
+        text = "".join(rng.choice("aaabb -__") for _ in range(rng.randint(0, 30)))
         rule = R.KeywordRule(keyword, match_mode=mode)
         found = R.ServerRules(R.GuildRules(), (rule,)).measure(text, 0, 0, TRACKED, HUMAN).keywords.get(keyword, 0)
         if found != defined(keyword, mode, text):
             differ.append((mode, keyword, text, found, defined(keyword, mode, text)))
     check(not differ, f"6,000 random keywords are found as they are defined ({len(differ)} differ, {differ[:3]})")
+
+
+def hits(keyword, text, mode="word", **fields):
+    """How often a keyword is counted in a message."""
+    rule = R.KeywordRule(keyword, match_mode=mode, **fields)
+    return R.ServerRules(R.GuildRules(), (rule,)).measure(text, 0, 0, TRACKED, HUMAN).keywords.get(keyword, 0)
+
+
+def where_a_keyword_ends():
+    """A keyword is found next to whatever isn't part of the word: formatting, punctuation, another emoji. The letters, accents and vowel signs of any script are part of it."""
+
+    def compare(name, cases):
+        wrong = [(case, found) for case in cases if (found := hits(*case[:-1])) != case[-1]]
+        check(not wrong, f"{name} ({len(cases)} cases, wrong: {wrong})")
+
+    compare(
+        "words in italics and underlined, which Discord writes with underscores",
+        [
+            ("amazing", "That was _amazing_!", 1),
+            ("hello", "__hello__ there", 1),
+            ("hello", "___hello___ _hello_ hello", 3),
+            ("hello", "_hello there_", 1),
+            ("there", "_hello there_", 1),
+            ("hello there", "so __hello there__", 1),
+            ("hello", "_**hello**_ **_hello_** ||_hello_||", 3),
+            ("amaz*", "That was _amazing_!", "wildcard", 1),
+            ("*zing", "That was _amazing_!", "wildcard", 1),
+            ("?mazing", "That was _amazing_!", "wildcard", 1),
+            ("amazin?", "That was __amazing__!", "wildcard", 1),
+            ("snake", "snake_case my_snake ____snake____", 0),
+            ("snake_case", "_snake_case_ snake_case", 2),
+            ("_x", "_x a_x __x", 1),
+            ("_x_", "_x_ a_x_", 1),
+            ("__", "__ a__b", 1),
+        ],
+    )
+    compare(
+        "keywords with a symbol at an end",
+        [
+            ("c++", "I love c++!", 1),
+            ("c++", "c++, rust, python", 1),
+            ("c++", "try (c++) or _c++_ or **c++**", 3),
+            ("c++", "c++a c++1 xc++", 0),
+            (":3", "(:3) :3! foo:3 :33", 2),
+            ("#1", "we are (#1)! #12 a#1", 1),
+            ("$100", "($100) $1000 US$100", 1),
+            ("c++*", "c++! c++17", "wildcard", 2),
+            ("-_-", "-_- (-_-) a-_-", 2),
+        ],
+    )
+    compare(
+        "emoji keywords",
+        [
+            ("😀", "😀😀", 2),
+            ("😀", "😀! lol😀 😀lol", 3),
+            ("<:pepe:123>", "<:pepe:123><:pepe:123>", 2),
+            ("<:Pepe:123>", "hi<:Pepe:123>! <:Pepe:1234>", 1),
+            ("👍", "👍 👍🏽 👍👍", 3),
+            ("👩", "👩 👩‍💻", 1),
+            ("💻", "💻 👩‍💻", 1),
+            ("🏴", "🏴 🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f", 1),
+            ("❤️", "❤ ❤️ ❤️❤️", 4),
+            ("❤", "❤️!", 1),
+            ("gg 🎉", "gg 🎉🎉", 1),
+        ],
+    )
+    compare(
+        "words that end in a vowel sign or an accent of its own",
+        [
+            ("नमस्ते", "नमस्ते! नमस्ते", 2),
+            ("สวัสดี", "สวัสดี!", 1),
+            ("नमस्त", "नमस्ते", 0),
+            ("नमस्ते दोस्त", "(नमस्ते दोस्त)", 1),
+            ("नम*", "_नमस्ते_!", "wildcard", 1),
+            ("cafe", "cafe\u0301", 0),
+            ("the cafe", "the cafe\u0301", 0),
+            ("x", "x\u030c x", 1),
+            ("+", "\u0947+ +", 1),
+        ],
+    )
+
+
+def ways_to_type():
+    """The same text is found whichever way a keyboard wrote it: accents as one character or two, letters whose lowercase differs by place, and characters nobody sees."""
+    for name, keyword, text, wanted in (
+        ("an accent typed as a character of its own", "caf\u00e9", "cafe\u0301 CAFE\u0301 caf\u00e9", 3),
+        ("a keyword with an accent of its own", "cafe\u0301", "caf\u00e9 CAF\u00c9", 2),
+        ("the Turkish capital İ", "istanbul", "İSTANBUL I\u0307stanbul Istanbul", 3),
+        ("a keyword with the Turkish capital İ", "İstanbul", "istanbul İSTANBUL", 2),
+        ("the Greek final sigma", "οδυσσευσ", "ΟΔΥΣΣΕΥΣ οδυσσευς", 2),
+        ("a keyword with a final sigma", "Οδυσσευς", "ΟΔΥΣΣΕΥΣ οδυσσευς", 2),
+        ("a zero-width space inside", "bruh", "b\u200bruh br\u2060uh \ufeffbruh br\u00aduh", 4),
+        ("a phrase with a zero-width space", "hello there", "hello \u200bthere", 1),
+        ("ß is not ss", "strasse", "straße", 0),
+        ("ß", "straße", "STRAßE straße", 2),
+    ):
+        found = {mode: hits(keyword, text, mode) for mode in R.MATCH_MODES}
+        check(set(found.values()) == {wanted}, f"{name}: {wanted} in every kind of match ({found})")
+    exact = hits("Caf\u00e9", "Cafe\u0301 cafe\u0301 Ca\u200bf\u00e9", case_sensitive=True)
+    check(exact == 2, f"exact case goes by capitals only, not by how the accent was typed ({exact})")
+    same = [("caf\u00e9", "CAFE\u0301"), ("İzmir", "izmir"), ("ΟΔΟΣ", "οδος"), ("οδοσ", "οδος"), ("❤", "❤️")]
+    apart = [("straße", "strasse"), ("cafe", "caf\u00e9"), ("a", "b")]
+    check(
+        all(R.folded(one) == R.folded(other) for one, other in same)
+        and not any(R.folded(one) == R.folded(other) for one, other in apart),
+        f"two spellings are one keyword when they count the same ({[list(map(R.folded, pair)) for pair in same]})",
+    )
+    check(
+        hits("\u200b", "a\u200bb \u200b") == 0 and hits("\u200b", "a\u200bb", "contains") == 0,
+        "a keyword nobody can see is never found",
+    )
+    marks = "a" + "\u0345" * 1300 + "\u0301" * 1300 + "\u0327" * 1300
+    took = quickest(lambda: hits("a b", marks))
+    check(took < 8, f"a message of accents only is read as fast as any other ({took:.1f} ms)")
 
 
 def settings_values():
@@ -978,6 +1099,8 @@ async def main():
     keyword_rules()
     one_message_is_quick()
     same_as_defined()
+    where_a_keyword_ends()
+    ways_to_type()
     settings_values()
     unreadable_rows()
     planner()
