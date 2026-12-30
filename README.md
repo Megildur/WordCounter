@@ -61,7 +61,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
   - More than 3 fined messages in a minute doubles fines for 10 minutes (reaction 🚫).
   - A clean active day (5 or more messages, no fines, UTC) pays back 1 unit, with bonuses at 7 days (+3) and every 30 days (+10). Members who never swear build up a wallet.
   - Optional roles: Potty Mouth for the week's most fined member (moves every Monday, UTC) and a clean streak role at 14 days. A server goal posts once when the jar collects enough.
-  - It listens wherever tracking does, with exceptions per channel and a switch for age-restricted channels. `/analyze_chat swears` adds past swears to the Swears leaderboard without fining anyone. A channel it couldn't read is counted by a later run, once the bot can read it, and nothing is counted twice.
+  - It listens wherever tracking does, with exceptions per channel and a switch for age-restricted channels. `/analyze_chat swears` adds past swears to the Swears leaderboard without fining anyone. A later run reads only what isn't counted yet, such as a channel the bot couldn't read before, and nothing is counted twice.
 
 ## Commands
 

@@ -94,7 +94,13 @@ async def crawl(failures, give_up=1.0):
     cog.bot = SimpleNamespace(blacklisted=set())
     cog.crawl_slots = asyncio.Semaphore(1)
     run = SimpleNamespace(
-        cursors={}, scan_before=10**18, finished={}, counts_swears=False, authors=set(), forgotten=set()
+        cursors={},
+        coverage=A.LiveCoverage([], {}, 10**18),
+        cutoff=10**18,
+        finished={},
+        counts_swears=False,
+        authors=set(),
+        forgotten=set(),
     )
     channel = Channel(failures)
     progress = A.Progress()

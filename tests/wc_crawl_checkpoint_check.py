@@ -300,7 +300,7 @@ async def final_write_retries():
     async def load_scope(guild):
         return None, []
 
-    async def coverage(guild_id, cutoff):
+    async def coverage(guild_id, cutoff, authors):
         return A.LiveCoverage([], {}, cutoff)
 
     @contextlib.asynccontextmanager

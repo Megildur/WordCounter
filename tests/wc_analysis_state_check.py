@@ -9,6 +9,7 @@ Run from the WordCounter repo root:
 import asyncio
 import contextlib
 import os
+import random
 import sys
 import traceback
 from datetime import timedelta
@@ -82,7 +83,9 @@ class World:
         self.refuses = {}
         # {channel id: how many of its messages are given before it closes}
         self.closes_after = {}
+        # The channels whose history was asked for, and how many messages were given.
         self.read = []
+        self.given = 0
         self.on_read = None
         # The members the next chunk() brings, and what the saved status message was edited to after a restart.
         self.guild._member_count = len(self.guild.members)
@@ -172,6 +175,7 @@ class World:
                     raise refused(403)
                 if before is not None and message_id >= before.id:
                     continue
+                world.given += 1
                 author = world.guild.get_member(user_id) or SimpleNamespace(id=user_id, bot=False)
                 yield SimpleNamespace(
                     id=message_id,
@@ -730,6 +734,89 @@ async def a_server_replaced_while_its_members_load():
     with mock.patch.object(world.cog, "_crawl", crawl), mock.patch.object(discord.Guild, "chunk", chunk):
         await world.start()
     check(crawled == [new] and world.analyzed == {ANN, CAT}, f"the new object is read ({world.analyzed})")
+
+
+# WC-C06-07
+
+
+@scenario
+async def a_repeated_swear_run_reads_nothing_again():
+    world = World()
+    await jar_on(world, "blorp")
+    for days in range(2, 8):
+        world.say(GENERAL, ANN, "blorp", days=days)
+    await world.start("swears")
+    check(world.swears == {ANN: 6}, f"the first run counts everything ({world.swears})")
+    world.read.clear()
+    again = await world.start("swears")
+    check(not world.read, f"the second one asks for no channel's history ({world.read})")
+    check("already" in again.card.last, f"and says that everything is counted already ({again.card.last!r})")
+    check(not world.runs and world.swears == {ANN: 6}, "with no run left and nothing counted again")
+
+
+@scenario
+async def a_swear_run_after_a_gap_reads_only_the_gap():
+    """The jar was off from 3 days ago to 2 days ago. Everything else is counted, so reading stops at the gap's start."""
+    world = World()
+    await jar_on(world, "blorp")
+    for days in (9, 8, 7, 6, 5, 4, 2.5, 1):
+        world.say(GENERAL, ANN, "blorp", days=days)
+    world.conn.execute("DELETE FROM jar_coverage")
+    world.conn.executemany(
+        "INSERT INTO jar_coverage (guild_id, started, ended) VALUES (?, ?, ?)",
+        [(GUILD, 0, ago(days=3)), (GUILD, ago(days=2), None)],
+    )
+    world.conn.commit()
+    asked = await world.start("swears")
+    check(world.swears == {ANN: 1}, f"the gap's swear is counted ({world.swears})")
+    check(world.given <= 2, f"and reading stops at the first message from before the gap ({world.given} messages)")
+    check("already" not in asked.card.last, "and the card is the usual one")
+
+
+@scenario
+async def someone_elses_reset_doesnt_move_the_start():
+    started, reset, now = ago(days=700), ago(days=1), ago(seconds=1)
+    coverage = A.LiveCoverage([(started, None)], {(CAT, 0): reset}, now, authors={ANN})
+    check(coverage.scan_before == started, "a reset of someone else doesn't have a member's live messages read again")
+    coverage = A.LiveCoverage([(started, None)], {(CAT, 0): reset}, now, authors={ANN, CAT})
+    check(coverage.scan_before == reset, "a reset of someone in the run does")
+    coverage = A.LiveCoverage([(started, None)], {(0, MEMES): reset}, now, authors={ANN})
+    check(coverage.scan_before == reset, "and so does a channel's")
+    check(
+        (coverage.reads(MEMES), coverage.reads(GENERAL)) == ((0, reset), (0, started)),
+        "but only that channel is read from there",
+    )
+
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.conn.execute("UPDATE tracking_periods SET started = ?", (ago(days=10),))
+    world.conn.execute("INSERT INTO count_resets VALUES (?, ?, 0, ?)", (GUILD, CAT, ago(hours=1)))
+    world.conn.commit()
+    for days in (1, 2, 3, 20):
+        world.say(GENERAL, ANN, "one two", days=days)
+    await world.start("member")
+    check(world.words == {ANN: 2}, f"only what is older than tracking is counted ({world.words})")
+    check(world.given == 1, f"and only that is read ({world.given} messages)")
+
+
+@scenario
+async def reads_is_what_counts_says():
+    """For random periods, resets and stretches, the span to read holds every message that counts, and its two ends count."""
+    chance = random.Random(31)
+    for _ in range(400):
+        points = sorted(chance.sample(range(1, 40), 6))
+        periods = [(points[0], points[1]), (points[2], points[3]), (points[4], chance.choice([None, points[5]]))]
+        resets = {(chance.choice([0, 7, 8]), chance.choice([0, 1, 2])): chance.randrange(1, 40)}
+        history = {1: [(chance.randrange(0, 10), chance.randrange(10, 45))]} if chance.random() < 0.5 else {}
+        coverage = A.LiveCoverage(periods, resets, 42, history=history, authors={7})
+        # No message is older than the channel it is in, 1 here.
+        wanted = [at for at in range(1, 42) if coverage.counts(7, 1, at, sent_in=1)]
+        span = coverage.reads(1, sent_in=1)
+        expected = (wanted[0], wanted[-1] + 1) if wanted else None
+        if span != expected:
+            check(False, f"{periods}, {resets}, {history}: {span} is read, {expected} counts")
+            return
+    check(True, "the span to read is exactly from the first to the last message that counts")
 
 
 async def main():
