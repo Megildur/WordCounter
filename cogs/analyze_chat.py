@@ -98,6 +98,8 @@ STARTUP_RETRY_MAX_SECONDS = 300.0
 CHECKPOINT_INTERVAL = 60.0
 # How long unloading waits for the analyses it cancelled to stop; part of main.py's shutdown budget. A crawl stops at its next await, and what it counted since its last checkpoint is read again when the run resumes.
 UNLOAD_WAIT = 1.0
+# The share of UNLOAD_WAIT a search gets to say on its card that it was cut off.
+UNLOAD_CARD_SHARE = 0.8
 # Seconds between edits of the progress message.
 PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15
@@ -210,6 +212,16 @@ def stopped_text(error: Exception) -> str:
     if isinstance(error, (LostCommit, CommitOutcomeUnknown)):
         return "The database stopped answering while the analysis was being saved, so it may or may not have been saved. You can run it again."
     return "The analysis stopped because of an unexpected error, so nothing was saved. You can run it again."
+
+
+def search_cut_off_view(who: str, saving: bool) -> discord.ui.LayoutView:
+    """The card for a search that a restart ended. Only a crawl is saved and goes on by itself. `saving` is whether its counts were being written."""
+    saved = "so they may or may not have been saved" if saving else "so nothing is saved for them"
+    return create_v2_view(
+        "Analysis stopped",
+        f"WordCounter restarted while {who}'s messages were being counted, {saved}. Run `{RUN_COMMAND['member']}` for them again.",
+        color=NEUTRAL_COLOR,
+    )
 
 
 def can_pass(error: Exception) -> bool:
@@ -488,6 +500,8 @@ class ChannelScope:
         self.unknown: set[int] = set()
         # Ordinary channels the cache doesn't hold, as Discord gave them: an id alone says nothing of a channel's category or kind.
         self.fetched: dict[int, discord.abc.GuildChannel] = {}
+        # Raises AnalysisCancelled when what asks for channels isn't wanted any more; set by a search.
+        self.stop_if_over: Callable[[], None] = lambda: None
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
         # The snowflake of the moment the lists and the rules were read, saved as the time the members were analyzed: a channel added later wasn't read.
@@ -611,7 +625,9 @@ class ChannelScope:
                 failures += 1
                 if failures >= SEARCH_MAX_FAILURES:
                     raise SearchUnavailable(f"channel {channel_id} couldn't be looked up: {error}") from error
+                self.stop_if_over()
                 await asyncio.sleep(min(60.0, 5.0 * 2**failures))
+                self.stop_if_over()
 
     async def resolve(self, channel_id: int) -> int | None:
         """Returns the channel a search hit is credited to, or None when it isn't tracked or can't be known (it is in `unknown` then). Answers are cached, since a search returns many hits from the same channel. Raises SearchUnavailable when Discord keeps failing to say what the channel is."""
@@ -1186,6 +1202,11 @@ class AnalyzeChat(commands.Cog):
         """Whether this server's data was deleted during its run or the server is blacklisted."""
         return guild_id in self._forgotten(guild_id) or guild_id in blacklist.ids(self.bot)
 
+    def _stop_if_over(self, guild_id: int, user_id: int) -> None:
+        """Raises AnalysisCancelled when this member's or their server's data was deleted during the server's run, or the server was banned."""
+        if user_id in self._forgotten(guild_id) or self._guild_blocked(guild_id):
+            raise AnalysisCancelled
+
     def _still_counted(self, guild_id: int, user_ids: Iterable[int]) -> Iterator[int]:
         """The members whose data wasn't deleted during this server's run and who aren't banned. A generator, so a database write asks once it holds the flush lock, which a deletion holds too."""
         forgotten = self._forgotten(guild_id)
@@ -1391,6 +1412,26 @@ class AnalyzeChat(commands.Cog):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+    async def _save_when_it_can(
+        self,
+        save: Callable[[], Awaitable[bool]],
+        progress: Progress,
+        what: str,
+        undo: Callable[[], None] = lambda: None,
+    ) -> bool:
+        """Runs the last write of an analysis and returns what it returns. While the database can't be reached it is tried again, after a wait that doubles from CRAWL_RETRY_SECONDS to CRAWL_RETRY_MAX_SECONDS, for as long as it takes; `undo` is called after each failure, and `what` names the write in the log. A write that may have been saved isn't tried again (`resilience.is_transient_error`)."""
+        backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
+        while True:
+            try:
+                return await save()
+            except Exception as error:
+                if not resilience.is_transient_error(error):
+                    raise
+                undo()
+                resilience.tracker("database").record_failure(error, what)
+                progress.note = "Waiting for the database to save the results."
+                await asyncio.sleep(backoff.next_delay())
+
     async def _search_turn(self) -> None:
         """Waits for this request's turn to search. The turns of all servers are SEARCH_INTERVAL apart and given out in the order they are asked for, with no lock held, so a request that takes long or waits out a rate limit holds up only its own server."""
         now = time.monotonic()
@@ -1398,7 +1439,7 @@ class AnalyzeChat(commands.Cog):
         await asyncio.sleep(self.last_search - now)
 
     async def _search(self, guild_id: int, author_id: int, before: int, progress: Progress) -> dict[str, Any]:
-        """Asks Discord's message search for one page of a member's messages older than the snowflake `before`, newest first, and returns the response. It raises SearchUnavailable when the request is rejected, keeps failing, or the search index isn't ready."""
+        """Asks Discord's message search for one page of a member's messages older than the snowflake `before`, newest first, and returns the response. It raises SearchUnavailable when the request is rejected, keeps failing, or the search index isn't ready, and AnalysisCancelled when the member's or the server's data is deleted meanwhile."""
         # discord.py has no method for searching a server's messages, so the request is made by hand through its HTTP client.
         route = Route("GET", "/guilds/{guild_id}/messages/search", guild_id=guild_id)
         params = {
@@ -1414,21 +1455,17 @@ class AnalyzeChat(commands.Cog):
         while True:
             try:
                 await self._search_turn()
+                self._stop_if_over(guild_id, author_id)
                 # Not given a time limit of its own: discord.py waits out a rate limit in here, and one for the whole bot stays on for good when its wait is cancelled.
                 data = await self.bot.http.request(route, params=params)
-            except discord.HTTPException as error:
-                # A client error other than 429 won't fix itself, so give up on search. Rate limits and server errors are retried with a growing delay.
-                if 400 <= error.status < 500 and error.status != 429:
-                    raise SearchUnavailable(f"search was rejected ({error.status}): {error.text}") from error
-                failures += 1
-                if failures >= SEARCH_MAX_FAILURES:
-                    raise SearchUnavailable(f"search kept failing: {error}") from error
-                await asyncio.sleep(min(60.0, 5.0 * 2**failures))
-                continue
             except NETWORK_ERRORS as error:
+                # A refusal won't fix itself, so give up on search. Rate limits, server errors and lost connections are retried with a growing delay.
+                if not can_pass(error):
+                    raise SearchUnavailable(f"search was rejected: {error}") from error
                 failures += 1
                 if failures >= SEARCH_MAX_FAILURES:
                     raise SearchUnavailable(f"search kept failing: {error}") from error
+                self._stop_if_over(guild_id, author_id)
                 await asyncio.sleep(min(60.0, 5.0 * 2**failures))
                 continue
 
@@ -1442,6 +1479,7 @@ class AnalyzeChat(commands.Cog):
             if waited > INDEX_WAIT_LIMIT:
                 raise SearchUnavailable("the search index is not ready")
             progress.note = "Discord is still indexing this server's messages. Waiting before trying again."
+            self._stop_if_over(guild_id, author_id)
             await asyncio.sleep(delay)
 
     @staticmethod
@@ -1474,11 +1512,9 @@ class AnalyzeChat(commands.Cog):
     ) -> tuple[dict[int, dict[str, Any]], int]:
         """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `author` is the member with the roles they have now, because a search result doesn't say them. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
         author_id = author.user_id
-        if author_id in self._forgotten(guild.id) or self._guild_blocked(guild.id):
-            raise AnalysisCancelled()
+        self._stop_if_over(guild.id, author_id)
         data = await self._search(guild.id, author_id, before, progress)
-        if author_id in self._forgotten(guild.id) or self._guild_blocked(guild.id):
-            raise AnalysisCancelled()
+        self._stop_if_over(guild.id, author_id)
         progress.pages += 1
         if not progress.total:
             progress.total = int(data.get("total_results") or 0)
@@ -2052,35 +2088,25 @@ class AnalyzeChat(commands.Cog):
                 await self._crawl(guild, run, scope, keywords, progress)
                 if self._guild_blocked(guild.id):
                     raise AnalysisCancelled
-                # Whatever is still unsaved goes in with the final write, which also marks the members analyzed. A swear run records what it read of each channel too, so later runs skip it. While the database can't be reached the counts are put back and the write is tried again after a wait that doubles from CRAWL_RETRY_SECONDS to CRAWL_RETRY_MAX_SECONDS, for as long as it takes (stopping the bot cancels the wait, and the run resumes from its last checkpoint).
-                backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
-                while True:
+
+                async def finish() -> bool:
                     if self._guild_blocked(guild.id):
                         raise AnalysisCancelled
                     self._pause_if_unreachable(guild.id)
-                    results = WithoutForgotten(run.flush(), run.forgotten)
-                    swear_counts = WithoutForgotten(run.flush_swears(), run.forgotten)
-                    try:
-                        finished = await self.bot.db.finish_analysis_run(
-                            guild.id,
-                            results,
-                            self._still_counted(guild.id, run.authors),
-                            swear_counts,
-                            run.swear_history() if run.counts_swears else (),
-                            should_skip=lambda: self._guild_blocked(guild.id),
-                            # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
-                            reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
-                            read_at=scope.read_at,
-                        )
-                        break
-                    except Exception as error:
-                        if not resilience.is_transient_error(error):
-                            raise
-                        run.restore()
-                        resilience.tracker("database").record_failure(error, "the final /analyze_chat write")
-                        progress.note = "Waiting for the database to save the results."
-                        await asyncio.sleep(backoff.next_delay())
-                if not finished:
+                    return await self.bot.db.finish_analysis_run(
+                        guild.id,
+                        WithoutForgotten(run.flush(), run.forgotten),
+                        self._still_counted(guild.id, run.authors),
+                        WithoutForgotten(run.flush_swears(), run.forgotten),
+                        run.swear_history() if run.counts_swears else (),
+                        should_skip=lambda: self._guild_blocked(guild.id),
+                        # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
+                        reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
+                        read_at=scope.read_at,
+                    )
+
+                # Whatever is still unsaved goes in with this write, which also marks the members analyzed. A swear run records what it read of each channel too, so later runs skip it. Stopping the bot while the write waits for the database leaves the run to resume from its last checkpoint.
+                if not await self._save_when_it_can(finish, progress, "the final /analyze_chat write", run.restore):
                     raise AnalysisCancelled
 
             log.info(
@@ -2146,12 +2172,12 @@ class AnalyzeChat(commands.Cog):
     async def run_member(
         self, interaction: discord.Interaction, target: discord.Member, *, reserved: bool = False
     ) -> None:
-        """Counts one member, trying message search first. When search isn't available it saves a run and hands over to the history crawl. With search nothing is written until it finishes."""
+        """Counts one member, trying message search first. When search isn't available it saves a run and hands over to the history crawl. With search nothing is written until it finishes, so one that a restart ends says on its card to run it again."""
         guild = interaction.guild
         status = StatusMessage(interaction.message, interaction)
         members = {target.id}
-        # Whether the results were already written, which decides what the error message says.
-        saved = False
+        # Whether the results are being written, whether they were, and whether a saved run took over: they decide what the card says when this ends early.
+        saving = saved = crawls = False
         if not reserved and not self._reserve(guild.id):
             await private_followup(
                 interaction, error_view("An analysis is already running in this server. Wait for it to finish.")
@@ -2178,6 +2204,7 @@ class AnalyzeChat(commands.Cog):
             coverage = await self._coverage(scope, discord.utils.time_snowflake(interaction.created_at), members)
             tally, progress = Tally(), Progress()
             author = author_of(guild.get_member(target.id) or target)
+            scope.stop_if_over = lambda: self._stop_if_over(guild.id, target.id)
             log.info("Searching past messages of a member in guild %s", guild.id)
 
             def render() -> discord.ui.LayoutView:
@@ -2185,9 +2212,34 @@ class AnalyzeChat(commands.Cog):
                     guild, "member", members, tally, int(tally.has_counts), progress, target=target
                 )
 
+            async def save() -> bool:
+                nonlocal saving
+                self._stop_if_over(guild.id, target.id)
+                saving = True
+                # Who is left out is read when the write holds the flush lock, so an ID forgotten while it waited is too.
+                wrote = await self.bot.db.save_retroactive_results(
+                    guild.id,
+                    WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, forgotten),
+                    self._still_counted(guild.id, members),
+                    should_skip=lambda: self._guild_blocked(guild.id),
+                    read_at=scope.read_at,
+                )
+                # Deleted while the write waited for the database, which left them out.
+                self._stop_if_over(guild.id, target.id)
+                return wrote
+
+            def not_saved() -> None:
+                nonlocal saving
+                saving = False
+
             try:
                 async with self._live_status(status, render):
                     await self._search_member(guild, author, coverage, tally, scope, keywords, progress)
+                    saved = await self._save_when_it_can(
+                        save, progress, "the results of an /analyze_chat search", not_saved
+                    )
+                if not saved:
+                    raise AnalysisCancelled
             except AnalysisCancelled:
                 if target.id in forgotten and not self._guild_blocked(guild.id):
                     await status.show(member_deleted_view(target.mention))
@@ -2203,37 +2255,28 @@ class AnalyzeChat(commands.Cog):
                     if not await self._start_run(status, guild.id, "member", coverage.cutoff, members):
                         return
                     if target.id not in forgotten:
+                        crawls = True
                         await self._run_crawl(guild, status, target=target)
                         return
                     # Their data was deleted while the run was being saved, so the run goes too: resumed after a restart, which knows nothing of the deletion, it would count them again.
                     await self.bot.db.finish_analysis_run(guild.id, {}, ())
-
-            if await self._stop_if_blocked(status, guild.id):
-                return
-            if target.id in forgotten:
+                    if await self._stop_if_blocked(status, guild.id):
+                        return
                 await status.show(member_deleted_view(target.mention))
                 return
-            # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
-            wrote = await self.bot.db.save_retroactive_results(
-                guild.id,
-                WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, forgotten),
-                self._still_counted(guild.id, members),
-                should_skip=lambda: self._guild_blocked(guild.id),
-                read_at=scope.read_at,
-            )
-            if not wrote:
-                await status.show(analysis_stopped_view())
-                return
-            if target.id in forgotten:
-                # Deleted while the write waited for the database, which left them out.
-                await status.show(member_deleted_view(target.mention))
-                return
-            saved = True
             await status.show(
                 self._summary_view(
                     guild, "member", members, tally, int(tally.has_counts), keywords, progress, target=target
                 )
             )
+        except asyncio.CancelledError:
+            if self._closed and not crawls and not saved:
+                # Nothing is saved that a restart could go on with, and nothing else would ever edit this card again.
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        status.show(search_cut_off_view(target.mention, saving)), UNLOAD_WAIT * UNLOAD_CARD_SHARE
+                    )
+            raise
         except Exception as error:
             log.exception("Analysis of %s in guild %s failed", target.id, guild.id)
             if saved:

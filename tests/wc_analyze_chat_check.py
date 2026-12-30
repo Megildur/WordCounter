@@ -17,10 +17,12 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 import discord  # noqa: E402
+from asyncmy.errors import OperationalError  # noqa: E402
 from hidden_channels import GUILD, member_payload, role_payload  # noqa: E402
 from wc_analysis_state_check import ANN, BOB, GENERAL, World, ago, refused  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
+from cogs.utils.database import CommitOutcomeUnknown  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 
 FAILS = []
@@ -295,6 +297,109 @@ async def a_card_that_cant_be_drawn_stops_nothing():
     check(world.words == {ANN: 2} and not world.runs, f"the run is counted and over ({world.words}, {world.runs})")
     check("Past messages added" in interaction.card.last, f"the card says so ({interaction.card.last[:60]!r})")
     check(logged.call_count == 1 and len(draws) > 1, f"the error is logged and the card is drawn again ({len(draws)})")
+
+
+# WC-C07-04
+
+
+async def searched_world():
+    """A server where search finds one message of two words by ANN."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    searchable(world, [[hit(ago(days=2), GENERAL, "one two", hit=True)]])
+    return world
+
+
+@scenario
+async def a_search_isnt_lost_to_a_lost_connection():
+    for error, tries, words, says in (
+        (OperationalError(2013, "Lost connection to MySQL server during query"), 3, {ANN: 2}, "Past messages added"),
+        (CommitOutcomeUnknown(), 1, {}, "may or may not have been saved"),
+    ):
+        world, asked = await searched_world(), []
+        save = world.db.save_retroactive_results
+
+        async def failing(*args, error=error, save=save, asked=asked, **options):
+            asked.append(1)
+            if len(asked) < 3:
+                raise error
+            return await save(*args, **options)
+
+        world.db.save_retroactive_results = failing
+        with mock.patch.object(A.log, "exception"):
+            interaction = await analyze(world, world.guild.get_member(ANN))
+        name = type(error).__name__
+        check(len(asked) == tries, f"{name}: the write is tried {tries} time(s) ({len(asked)})")
+        check(world.words == words, f"{name}: the member's counts ({world.words})")
+        check(says in interaction.card.last, f"{name}: the card says how it ended ({interaction.card.last!r})")
+
+
+@scenario
+async def a_restart_ends_a_search_on_its_card():
+    """A search saves no run, so nothing would ever edit its card again."""
+    for path in ("search", "history", "removed"):
+        world, asked = await searched_world(), asyncio.Event()
+
+        async def waits(*_args, asked=asked, **_options):
+            asked.set()
+            await asyncio.Event().wait()
+
+        if path == "history":
+            world.bot.http.request = mock.AsyncMock(side_effect=refused(403))
+            world.on_read = waits
+        else:
+            world.bot.http.request = waits
+        interaction = world.interaction()
+        with world.discord():
+            task = asyncio.create_task(world.cog.run_member(interaction, world.guild.get_member(ANN)))
+            await asyncio.wait_for(asked.wait(), 5)
+            await (world.cog.on_guild_remove(world.guild) if path == "removed" else world.cog.cog_unload())
+            await asyncio.wait({task}, timeout=2)
+        last = interaction.card.last
+        check(task.cancelled(), f"{path}: the analysis stops")
+        if path == "search":
+            check("restarted" in last and "single_user" in last, f"and the card says to run it again ({last!r})")
+        else:
+            check("restarted" not in last, f"{path}: the card says nothing of a restart ({last[:80]!r})")
+            check(bool(world.runs) == (path == "history"), f"{path}: a saved run is there to resume ({world.runs})")
+
+
+@scenario
+async def a_deletion_ends_the_waits_of_a_search():
+    """A search that keeps failing waits for minutes in all, and one that is no longer wanted asks Discord nothing more."""
+    sleep = asyncio.sleep
+    for where, answer in (
+        ("a failed search", refused(503)),
+        ("a lost connection", ConnectionResetError()),
+        ("an index that isn't ready", {"retry_after": 5}),
+        ("a failed lookup", {"messages": [[hit(ago(days=2), 4242, "one", hit=True)]], "total_results": 1}),
+    ):
+        world = await searched_world()
+        asked = []
+
+        async def request(*_args, answer=answer, asked=asked, **_options):
+            asked.append("search")
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        async def fetch_channel(*_args, asked=asked):
+            asked.append("channel")
+            raise refused(503)
+
+        async def no_wait(seconds, world=world, asked=asked):
+            if seconds >= 5 and asked:
+                await world.cog.forget_target(ANN)
+            await sleep(0)
+
+        world.bot.http.request = request
+        with (
+            mock.patch.object(discord.Guild, "fetch_channel", fetch_channel),
+            mock.patch.object(A.asyncio, "sleep", no_wait),
+        ):
+            interaction = await analyze(world, world.guild.get_member(ANN))
+        check(len(asked) == 1 + (where == "a failed lookup"), f"{where}: nothing more is asked ({asked})")
+        check("data was deleted" in interaction.card.last, f"{where}: the card says why ({interaction.card.last!r})")
 
 
 async def main():
