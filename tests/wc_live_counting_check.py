@@ -647,6 +647,52 @@ async def alert_races():
         check(running <= 200, f"a burst in one server starts a limited number of alerts ({running} for 1,000 messages)")
         check(total == 1001, f"and the total stays right ({total} of 1001)")
 
+    for number, reached in ((110, ["**100**", "**200**"]), (250, ["**100**", "**200**", "**300**"])):
+        async with counting() as (_, db, conn):
+            room = Alerted(db, alert_reaction="👍")
+            await room.say(95)
+            await room.settled()
+            go_on = asyncio.Event()
+            room.react = lambda _emoji, go_on=go_on: go_on.wait()
+            for _ in range(number):
+                await room.say()
+            await asyncio.sleep(0)
+            running = len(room.alerts.tasks)
+            go_on.set()
+            await room.settled()
+            posted = [step for step in ("**100**", "**200**", "**300**", "**400**") if step in " ".join(room.posted)]
+            check(
+                posted == reached[: (95 + number) // 100] and len(room.posted) == len(posted) and running <= 100,
+                f"{number} messages while Discord is slow post every milestone they pass, once ({posted}, {running} at once)",
+            )
+            left = len(room.alerts.queued) + len(room.alerts.waiting) + len(room.alerts.running)
+            check(left == 0, f"and nothing of them stays in memory ({left})")
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db, alert_reaction="👍")
+        room.react = lambda _emoji: asyncio.Event().wait()
+        for _ in range(150):
+            await room.say()
+        await room.alerts.close()
+        await asyncio.sleep(0.01)
+        left = len(room.alerts.tasks) + len(room.alerts.queued) + len(room.alerts.waiting)
+        check(left == 0, f"and stopping the alerts drops the ones that wait ({left} left)")
+
+    async with counting() as (_, db, conn):
+        room = Alerted(db, 100_000, alert_reaction="👍")
+        await room.say()
+        await room.settled()
+        go_on = asyncio.Event()
+        room.react = lambda _emoji: go_on.wait()
+        with mock.patch.object(AL, "MAX_QUEUED", 50):
+            for _ in range(300):
+                await room.say()
+            queued = len(room.alerts.queued[GUILD])
+            go_on.set()
+            await room.settled()
+        total = room.alerts.totals[(GUILD, "k")][1]
+        check(queued == 50 and total == 301, f"past the most that may wait the total stays right ({queued}, {total})")
+
 
 def permissions(**denied):
     return discord.Permissions(**{**dict.fromkeys(discord.Permissions.VALID_FLAGS, True), **denied})

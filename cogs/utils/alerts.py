@@ -9,7 +9,7 @@ import contextlib
 import logging
 import time
 import weakref
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import Mapping
 
 import discord
@@ -21,12 +21,15 @@ from cogs.utils.rules import KeywordRule, ServerRules
 
 log = logging.getLogger(__name__)
 
+# The keywords of a message that have an alert, each with how often the message says it.
+type Wanted = list[tuple[KeywordRule, int]]
+
 # How long a keyword's server total kept in memory is trusted before it is read again.
 TOTAL_SECONDS = 600.0
 # The most (server, keyword) totals and cooldowns kept at once.
 MAX_KEPT = 5000
-# The most messages of one server whose alerts run at once.
-MAX_RUNNING = 100
+# The most messages of one server whose alerts run at once, and the most that wait for one of those to end.
+MAX_RUNNING, MAX_QUEUED = 100, 1000
 # How long a channel that refused a post is left alone: this many seconds, twice as long after each refusal in a row, up to the most.
 FIRST_WAIT, MAX_WAIT = 300.0, 3600.0
 
@@ -42,6 +45,8 @@ class KeywordAlerts:
         self.tasks: set[asyncio.Task] = set()
         # How many of the tasks are for each server.
         self.running: Counter[int] = Counter()
+        # The messages of each server that wait for one of its tasks to end, the first heard first.
+        self.queued: dict[int, deque[tuple[discord.Message, Wanted]]] = {}
         self.closed = False
         # One lock per server and keyword, so two messages heard together add to the total one after the other. A lock lives for as long as somebody holds it or waits for it.
         self.locks: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = weakref.WeakValueDictionary()
@@ -49,7 +54,7 @@ class KeywordAlerts:
         self.waiting: dict[tuple[int, str], dict[int, tuple[int, tuple[int, int]]]] = {}
 
     def heard(self, message: discord.Message, rules: ServerRules, hits: Mapping[str, int]) -> None:
-        """Starts the alerts for the keywords a new message counted, if any keyword has one. Nothing starts once the alerts are closed, nor while MAX_RUNNING of the server's are still running: the message then only adds to the totals kept."""
+        """Starts the alerts for the keywords a new message counted, if any keyword has one, or has them wait while MAX_RUNNING of the server's are still running. Nothing starts once the alerts are closed. When MAX_QUEUED already wait, the message only adds to the totals kept and gets no alert, so a milestone it passes isn't posted."""
         wanted = [
             (rule, hits[rule.keyword])
             for rule in rules.keywords
@@ -58,7 +63,8 @@ class KeywordAlerts:
         if not wanted or self.closed:
             return
         guild_id = message.guild.id
-        if self.running[guild_id] >= MAX_RUNNING:
+        busy = self.running[guild_id] >= MAX_RUNNING
+        if busy and len(self.queued.get(guild_id, ())) >= MAX_QUEUED:
             for rule, count in wanted:
                 if (kept := self.totals.get((guild_id, rule.keyword))) is not None:
                     self.totals[(guild_id, rule.keyword)] = (kept[0], kept[1] + count, kept[2])
@@ -67,6 +73,14 @@ class KeywordAlerts:
         for rule, count in wanted:
             if rule.alert_mode != "off":
                 self.waiting.setdefault((guild_id, rule.keyword), {})[message.id] = (count, version)
+        if busy:
+            self.queued.setdefault(guild_id, deque()).append((message, wanted))
+        else:
+            self._start(message, wanted)
+
+    def _start(self, message: discord.Message, wanted: Wanted) -> None:
+        """Runs a message's alerts in a task, which starts those of the server's next waiting message when it ends."""
+        guild_id = message.guild.id
         task = asyncio.get_running_loop().create_task(self._run(message, wanted))
         self.tasks.add(task)
         self.running[guild_id] += 1
@@ -76,20 +90,27 @@ class KeywordAlerts:
             self.running[guild_id] -= 1
             if not self.running[guild_id]:
                 del self.running[guild_id]
+            if queue := self.queued.get(guild_id):
+                following = queue.popleft()
+                if not queue:
+                    del self.queued[guild_id]
+                self._start(*following)
 
         task.add_done_callback(done)
 
     async def close(self, timeout: float | None = None) -> None:
-        """Cancels the alerts still running, lets none start any more and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
+        """Cancels the alerts still running, drops those that wait, lets none start any more and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
         self.closed = True
+        self.queued.clear()
         await background.close_all(self.tasks, "keyword alert", timeout)
+        self.waiting.clear()
 
     def forget(self, guild_id: int | None = None) -> None:
         """Drops kept totals (for one server, or all), so the next milestone reads the database again. A reset or a deletion needs no call: `_total` sees the server's counts_version change."""
         for key in [key for key in self.totals if guild_id is None or key[0] == guild_id]:
             del self.totals[key]
 
-    async def _run(self, message: discord.Message, wanted) -> None:
+    async def _run(self, message: discord.Message, wanted: Wanted) -> None:
         for rule, hits in wanted:
             try:
                 await self._alert(message, rule, hits)
