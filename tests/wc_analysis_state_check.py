@@ -1456,6 +1456,56 @@ async def the_card_names_only_keywords_that_count():
     )
 
 
+# WC-C06-15
+
+
+@scenario
+async def a_restart_in_the_middle():
+    """A run of each kind, stopped by a restart between two channels, ends by itself with the numbers of one that was never stopped, and reads no channel twice."""
+    for kind in ("server", "member", "swears"):
+        found = []
+        for stopped in (False, True):
+            world = World()
+            await world.db.enable_whole_server(GUILD)
+            await jar_on(world, "drat")
+            for user_id in (ANN, BOB):
+                for channel_id in (GENERAL, MEMES):
+                    world.say(channel_id, user_id, "oh drat it", days=3)
+                    world.say(channel_id, user_id, "one two", days=2)
+            waiting = asyncio.Event()
+
+            async def hold(channel, waiting=waiting):
+                if channel.id == MEMES:
+                    waiting.set()
+                    await asyncio.Event().wait()
+
+            world.on_read = hold if stopped else None
+            with mock.patch.object(A, "CHECKPOINT_INTERVAL", 0.01):
+                running = asyncio.create_task(world.start(kind))
+                if stopped:
+                    await waiting.wait()
+                    while not world.rows("SELECT 1 FROM analysis_run_channels WHERE status = 'done'"):
+                        await asyncio.sleep(0.005)
+                    await world.cog.cog_unload()
+                    check(not world.analyzed, f"{kind}: nobody is analyzed when the bot stops")
+                await asyncio.wait({running})
+            if stopped:
+                world.on_read = None
+                world.new_cog()
+                with world.discord():
+                    await world.cog._start_up_once()
+                    await asyncio.gather(*world.cog._tasks)
+                check(world.read.count(GENERAL) == 1, f"{kind}: the channel that was done isn't read again")
+            check(not world.runs and not world.cog.running_guilds, f"{kind}: nothing is left {stopped=}")
+            found.append((world.words, world.swears, world.analyzed))
+        expected = {
+            "server": ({ANN: 10, BOB: 10}, {}, {ANN, BOB, CAT}),
+            "member": ({ANN: 10}, {}, {ANN}),
+            "swears": ({}, {ANN: 2, BOB: 2}, set()),
+        }[kind]
+        check(found == [expected, expected], f"{kind}: the same numbers with and without the restart ({found})")
+
+
 async def main():
     for method in SCENARIOS:
         try:
