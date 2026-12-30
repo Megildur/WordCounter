@@ -59,7 +59,7 @@ from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS, CommitOutcomeUnknown
 from cogs.utils.list_history import ListHistory, Lists, Span
 from cogs.utils.mysql import LostCommit, now_snowflake
-from cogs.utils.rules import Author, Place, ServerRules, day_number
+from cogs.utils.rules import Author, Place, ServerRules, day_number, ignored_reason
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -209,12 +209,30 @@ def run_label(kind: str, member_id: int | None = None) -> str:
     return RUN_KIND_LABEL[kind] if member_id is None else f"<@{member_id}>'s messages"
 
 
-def interrupted_view(kind: str, member_id: int | None = None) -> discord.ui.LayoutView:
-    """What to do about an interrupted run that is saved for the server and stands in the way of another one."""
+def interrupted_view(kind: str, member_id: int | None = None, off: str | None = None) -> discord.ui.LayoutView:
+    """What to do about an interrupted run that is saved for the server and stands in the way of another one. `off` is why it can't go on yet (`_off_reason`)."""
     who = "" if member_id is None else f" for <@{member_id}>"
+    first = f"{off} Once it is on, run" if off else "Run"
     return error_view(
-        f"An interrupted analysis of {run_label(kind, member_id)} is still saved for this server. Run `{RUN_COMMAND[kind]}`{who} to resume it before starting a different one."
+        f"An interrupted analysis of {run_label(kind, member_id)} is still saved for this server. {first} `{RUN_COMMAND[kind]}`{who} to resume it before starting a different one."
     )
+
+
+def card_refusal(interaction: discord.Interaction) -> str | None:
+    """Why the bot couldn't keep a card up to date in this channel, or None when it can. An answer to a command shows without any permission, but it can only be edited as an answer for 15 minutes, and an analysis goes on for longer, also after a restart."""
+    can = interaction.app_permissions
+    in_thread = isinstance(interaction.channel, discord.Thread)
+    needs = [(can.view_channel, "View Channel")]
+    needs.append(
+        (can.send_messages_in_threads, "Send Messages in Threads")
+        if in_thread
+        else (can.send_messages, "Send Messages")
+    )
+    missing = [label for has, label in needs if not has]
+    if not missing:
+        return None
+    where = "thread" if in_thread else "channel"
+    return f"WordCounter needs **{' and '.join(missing)}** in this {where} to show how far the analysis is. Allow it here, or run this in another channel."
 
 
 def stopped_text(error: Exception) -> str:
@@ -930,8 +948,9 @@ class AnalyzeConfirmView(ConfirmPanel):
         swears: bool = False,
         keywords_on: bool = True,
         keywords_elsewhere: bool = False,
+        in_thread: bool = False,
     ) -> None:
-        """`keywords_on` is whether the server counts keywords at all, and `keywords_elsewhere` whether one of them also counts in channels an analysis doesn't read."""
+        """`keywords_on` is whether the server counts keywords at all, and `keywords_elsewhere` whether one of them also counts in channels an analysis doesn't read. `in_thread` is whether the card is in a thread, which can close while the analysis runs."""
         if not keywords_on:
             keyword_text = "Keywords are turned off in `/settings`, so none are counted."
         elif keywords:
@@ -963,6 +982,11 @@ class AnalyzeConfirmView(ConfirmPanel):
                 members += f", {already_done:,} already done and skipped"
             fields = [("Members", members), ("Keywords", keyword_text)]
             footer = "Big servers can take a while. Progress is saved, so a restart picks up where it left off."
+
+        if in_thread:
+            footer += (
+                " If this thread closes meanwhile, this card can't show the result, so a channel is a better place."
+            )
 
         if coverage.tracking_since is not None:
             # The newest reset of everything the run counts. What was counted live before it is gone, whenever tracking started.
@@ -1272,8 +1296,8 @@ class AnalyzeChat(commands.Cog):
         return None if (await self.bot.db.get_rules(guild_id)).counts_anything() else NOTHING_COUNTED_MESSAGE
 
     async def _begin(self, interaction: discord.Interaction) -> bool:
-        """The start of every analysis command. Someone who isn't a manager is turned away at once, with no database read. Everyone else's interaction is deferred, because the checks that follow read the database and can wait behind a running analysis' saves, which would push the first answer past Discord's 3 seconds. Returns False after refusing."""
-        reason = manager_check_error(interaction)
+        """The start of every analysis command. Someone who isn't a manager is turned away at once, with no database read, and so is a command in a channel where the bot couldn't keep its card up to date. Everyone else's interaction is deferred, because the checks that follow read the database and can wait behind a running analysis' saves, which would push the first answer past Discord's 3 seconds. Returns False after refusing."""
+        reason = manager_check_error(interaction) or card_refusal(interaction)
         if reason:
             await interaction.response.send_message(view=error_view(reason), ephemeral=True)
             return False
@@ -1291,7 +1315,12 @@ class AnalyzeChat(commands.Cog):
     async def _resume_interrupted(
         self, interaction: discord.Interaction, expected_kind: str, target_id: int | None = None
     ) -> bool:
-        """Every command calls this after its checks and before starting a run. A run that was interrupted in this server is continued here when it is of `expected_kind` and, for one member, of `target_id`; another one is explained instead. Returns False when nothing stands in the way of a new run, which includes a run with no member left to count: that one is removed."""
+        """Every command calls this after its checks and before starting a run. A run that was interrupted in this server is continued here when it is of `expected_kind` and, for one member, of `target_id`; another one is explained instead. Returns False when nothing stands in the way of a new run, which includes a run with no member left to count, which is removed, and a swear run whose jar was turned off, which is ended with what it has counted."""
+        # Asked before the server is claimed, so somebody else's command in that moment isn't told that an analysis is running.
+        if interaction.guild.id not in self.running_guilds and not await self.bot.db.saved_analysis(
+            interaction.guild.id
+        ):
+            return False
         if not self._reserve(interaction.guild.id):
             await private_followup(
                 interaction,
@@ -1311,7 +1340,13 @@ class AnalyzeChat(commands.Cog):
             member_id = next(iter(left)) if kind == "member" else None
             # Someone who left can't be picked in the command, so their run goes on whoever was asked for, or it would stand in the way for good.
             if kind != expected_kind or (member_id not in (None, target_id) and guild.get_member(member_id)):
-                await private_followup(interaction, interrupted_view(kind, member_id))
+                off = await self._off_reason(guild.id, kind) if kind != expected_kind else None
+                if off and kind == "swears":
+                    # Its own command is refused while the jar is off, so it would stand in the way for good. What it read is noted, so a later swear run counts the rest and nothing twice.
+                    read = CrawlRun(guild.id, record, LiveCoverage([], {}, record["cutoff"]), set()).swear_history()
+                    await self.bot.db.finish_analysis_run(guild.id, {}, (), None, read)
+                    return False
+                await private_followup(interaction, interrupted_view(kind, member_id, off))
                 return True
             label = run_label(kind, member_id)
             sent = await self._send(
@@ -1363,12 +1398,17 @@ class AnalyzeChat(commands.Cog):
         return guild
 
     async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
-        """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
+        """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots, banned members and members the server ignores are never counted: marked as analyzed, one who isn't ignored any more could not be counted later."""
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
         guild = await self._load_members(guild)
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
+        settings = (await self.bot.db.get_rules(guild.id)).settings
         banned = blacklist.ids(self.bot)
-        humans = [member for member in guild.members if not member.bot and member.id not in banned]
+        humans = [
+            member
+            for member in guild.members
+            if not member.bot and member.id not in banned and not ignored_reason(settings, author_of(member))
+        ]
         pending = [member for member in humans if member.id not in analyzed]
         return pending, len(humans) - len(pending)
 
@@ -2269,9 +2309,13 @@ class AnalyzeChat(commands.Cog):
 
             guild = await self._with_roles(guild, members)
             scope, keywords = await self._load_scope(guild)
+            author = author_of(guild.get_member(target.id) or target)
+            if ignored := ignored_reason(scope.rules.settings, author):
+                # Ignored after the question was asked.
+                await status.show(error_view(ignored))
+                return
             coverage = await self._coverage(scope, discord.utils.time_snowflake(interaction.created_at), members)
             tally, progress = Tally(), Progress()
-            author = author_of(guild.get_member(target.id) or target)
             scope.stop_if_over = lambda: self._stop_if_over(guild.id, target.id)
             log.info("Searching past messages of a member in guild %s", guild.id)
 
@@ -2407,7 +2451,9 @@ class AnalyzeChat(commands.Cog):
                 if not pending:
                     await status.show(
                         create_v2_view(
-                            "Nothing to do", "Every member here has already been analyzed.", color=NEUTRAL_COLOR
+                            "Nothing to do",
+                            "Everyone who is counted here has already been analyzed.",
+                            color=NEUTRAL_COLOR,
                         )
                     )
                     return
@@ -2458,7 +2504,9 @@ class AnalyzeChat(commands.Cog):
         extras={
             "details": "Reads past messages for swears and adds them to the Swears leaderboard. Nobody is fined, and wallets, debts and streaks don't change. Channels it can't read are listed at the end. Running it again reads only what isn't counted yet, such as those channels once it can, or the older messages of a channel the jar began to listen in later.",
             "user_perms": ("Manage Server"),
-            "bot_perms": ("Read Message History in the channels it counts"),
+            "bot_perms": (
+                "Read Message History in the channels it counts, View Channel and Send Messages where you run it"
+            ),
         },
     )
     async def swears(self, interaction: discord.Interaction) -> None:
@@ -2474,7 +2522,14 @@ class AnalyzeChat(commands.Cog):
             return
         scope = await self._load_jar_scope(interaction.guild)
         coverage = await self._jar_coverage(scope, discord.utils.time_snowflake(interaction.created_at))
-        view = AnalyzeConfirmView(self, interaction.user.id, [], coverage, swears=True)
+        view = AnalyzeConfirmView(
+            self,
+            interaction.user.id,
+            [],
+            coverage,
+            swears=True,
+            in_thread=isinstance(interaction.channel, discord.Thread),
+        )
         view.message = await self._send(interaction, view)
 
     @analyze_chat.command(
@@ -2483,7 +2538,9 @@ class AnalyzeChat(commands.Cog):
         extras={
             "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server or Discord keeps failing to answer, it reads channel history instead. A thread that was deleted or is closed to the bot isn't counted and is listed at the end. Messages already counted live are skipped, and gaps when tracking was off and the older messages of channels added later are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
             "user_perms": ("Manage Server"),
-            "bot_perms": ("Read Message History in the channels it counts"),
+            "bot_perms": (
+                "Read Message History in the channels it counts, View Channel and Send Messages where you run it"
+            ),
         },
     )
     @app_commands.describe(target="The member whose past messages to count")
@@ -2495,6 +2552,9 @@ class AnalyzeChat(commands.Cog):
             reason = "Bots aren't counted."
         if reason is None and target.id in blacklist.ids(self.bot):
             reason = f"{target.mention} is banned from using WordCounter, so their messages aren't counted."
+        if reason is None:
+            settings = (await self.bot.db.get_rules(interaction.guild.id)).settings
+            reason = ignored_reason(settings, author_of(target)) or None
         if reason is None and await self.bot.db.is_user_analyzed(interaction.guild.id, target.id):
             reason = (
                 f"{target.mention} has already been analyzed in this server.\n"
@@ -2516,6 +2576,7 @@ class AnalyzeChat(commands.Cog):
             target=target,
             keywords_on=scope.rules.settings.track_keywords,
             keywords_elsewhere=scope.keywords_elsewhere(),
+            in_thread=isinstance(interaction.channel, discord.Thread),
         )
         view.message = await self._send(interaction, view)
 
@@ -2523,9 +2584,11 @@ class AnalyzeChat(commands.Cog):
         name="whole_server",
         description="Count every member's past messages",
         extras={
-            "details": "Reads every tracked channel, voice chat and thread, active and archived, once, and credits each past message to its author, for every member who hasn't been analyzed yet. Messages already counted live are skipped, and gaps when tracking was off and the older messages of channels added later are filled in, so nothing is counted twice. Progress is saved every minute, so if WordCounter restarts mid-run it picks up where it stopped on its own. Channels it can't read are listed at the end so you know what was left out, and private ones it can't view are only counted. One analysis runs in a server at a time.",
+            "details": "Reads every tracked channel, voice chat and thread, active and archived, once, and credits each past message to its author, for every member who hasn't been analyzed yet and isn't ignored in /settings. Messages already counted live are skipped, and gaps when tracking was off and the older messages of channels added later are filled in, so nothing is counted twice. Progress is saved every minute, so if WordCounter restarts mid-run it picks up where it stopped on its own. Channels it can't read are listed at the end so you know what was left out, and private ones it can't view are only counted. One analysis runs in a server at a time.",
             "user_perms": ("Manage Server"),
-            "bot_perms": ("Read Message History in the channels it counts"),
+            "bot_perms": (
+                "Read Message History in the channels it counts, View Channel and Send Messages where you run it"
+            ),
         },
     )
     async def whole_server(self, interaction: discord.Interaction) -> None:
@@ -2542,7 +2605,9 @@ class AnalyzeChat(commands.Cog):
         if not pending:
             await self._send(
                 interaction,
-                create_v2_view("Nothing to do", "Every member here has already been analyzed.", color=NEUTRAL_COLOR),
+                create_v2_view(
+                    "Nothing to do", "Everyone who is counted here has already been analyzed.", color=NEUTRAL_COLOR
+                ),
             )
             return
 
@@ -2558,6 +2623,7 @@ class AnalyzeChat(commands.Cog):
             already_done=already_done,
             keywords_on=scope.rules.settings.track_keywords,
             keywords_elsewhere=scope.keywords_elsewhere(),
+            in_thread=isinstance(interaction.channel, discord.Thread),
         )
         view.message = await self._send(interaction, view)
 

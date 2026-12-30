@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import discord  # noqa: E402
 from asyncmy.errors import OperationalError  # noqa: E402
 from hidden_channels import GUILD, member_payload, role_payload  # noqa: E402
-from wc_analysis_state_check import ANN, BOB, GENERAL, World, ago, refused  # noqa: E402
+from wc_analysis_state_check import ANN, BOB, CAT, GENERAL, MEMES, World, ago, jar_on, refused, said  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils.database import CommitOutcomeUnknown  # noqa: E402
@@ -113,6 +113,11 @@ async def the_picked_member_keeps_their_roles():
                 world.words == words and found == keywords,
                 f"{path}: a member with role {role_id} counts by the rules for it ({world.words}, {found})",
             )
+            if role_id == MUTED:
+                check(
+                    "has a role" in interaction.card.last, f"{path}: and the card says why ({interaction.card.last!r})"
+                )
+                continue
             shown = interaction.card.views[-1].walk_children()
             pictures = [item for item in shown if isinstance(item, discord.ui.Thumbnail)]
             check(len(pictures) == 1, f"{path}: and the summary shows their avatar")
@@ -528,6 +533,109 @@ async def waiting_for_the_index_isnt_in_the_time_left():
         text = shown(world.cog._progress_view(world.guild, "member", {ANN}, A.Tally(), 0, progress))
     # Eight pages of 25 are left, at 6 seconds each.
     check("about 48s left" in text, f"8 pages at 6 s each are 48 s, whatever was waited before ({text!r})")
+
+
+# WC-C07-08
+
+
+@scenario
+async def a_card_nobody_could_edit_isnt_posted():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    in_thread = mock.MagicMock(spec=discord.Thread, id=GENERAL)
+    for name, args in (("swears", ()), ("single_user", (world.guild.get_member(BOB),)), ("whole_server", ())):
+        for where, lacking, label in (
+            (None, "view_channel", "View Channel"),
+            (None, "send_messages", "Send Messages"),
+            (in_thread, "send_messages_in_threads", "Send Messages in Threads"),
+        ):
+            permissions = discord.Permissions.all()
+            permissions.update(**{lacking: False})
+            changes = {"app_permissions": permissions} | ({"channel": where} if where else {})
+            answer = said(await world.command(name, *args, **changes))
+            check(
+                f"**{label}**" in answer and "Start" not in answer and "Count past" not in answer,
+                f"{name} without {label} says so and asks nothing ({answer!r})",
+            )
+    answer = said(await world.command("whole_server", channel=in_thread))
+    check("thread closes" in answer, f"in a thread the question warns that it may close ({answer!r})")
+
+
+@scenario
+async def a_second_command_isnt_refused_for_nothing():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    claimed = []
+    for name in ("saved_analysis", "get_analysis_run"):
+        read = getattr(world.db, name)
+
+        async def noted(guild_id, read=read):
+            claimed.append(bool(world.cog.running_guilds))
+            return await read(guild_id)
+
+        setattr(world.db, name, noted)
+    answer = said(await world.command("whole_server"))
+    check("Count past messages" in answer, f"the command asks its question ({answer!r})")
+    check(
+        claimed and not any(claimed),
+        f"looking for an interrupted run doesn't claim the server when none is ({claimed})",
+    )
+
+
+@scenario
+async def ignored_members_arent_analyzed():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    not_cached(world)
+    world.guild._add_member(discord.Member(data=member_payload(ANN, MUTED), guild=world.guild, state=world.state))
+    await world.db.save_settings(GUILD, {}, ignored_users=[BOB], ignored_roles=[MUTED])
+    for user_id, why in ((BOB, "member's messages"), (ANN, "has a role")):
+        answer = said(await world.command("single_user", world.guild.get_member(user_id)))
+        check(
+            why in answer and "Count past" not in answer, f"someone the server ignores isn't asked about ({answer!r})"
+        )
+        interaction = await analyze(world, world.guild.get_member(user_id))
+        check(why in interaction.card.last, f"nor counted if they were ignored meanwhile ({interaction.card.last!r})")
+    world.say(GENERAL, CAT, "one two", days=2)
+    await world.start("server")
+    check(world.analyzed == {CAT}, f"and the whole server's run marks only who is counted ({world.analyzed})")
+    answer = said(await world.command("whole_server"))
+    check("Nothing to do" in answer, f"after it nobody is left ({answer!r})")
+
+
+@scenario
+async def a_jar_turned_off_doesnt_hold_up_the_rest():
+    world = World()
+    await jar_on(world, "blorp")
+    for days in (2, 3, 4):
+        world.say(MEMES, BOB, "blorp", days=days)
+    await world.save_run("swears", ())
+    second = sorted(world.history[MEMES], reverse=True)[1][0]
+    await world.db.checkpoint_analysis_run(
+        GUILD, {}, {MEMES: (second, "reading")}, 2, lambda: '{"swears": 2}', {BOB: {MEMES: 2}}
+    )
+    await world.db.jar_set_enabled(GUILD, False, 20260101, 202601)
+    answer = said(await world.command("whole_server"))
+    check(
+        "Count past messages" in answer and not world.runs, f"the other analyses can start ({answer!r}, {world.runs})"
+    )
+    await world.db.jar_set_enabled(GUILD, True, 20260101, 202601)
+    await world.start("swears")
+    check(world.swears == {BOB: 3}, f"and a later swear run reads only what was left ({world.swears})")
+
+
+@scenario
+async def a_run_that_cant_go_on_says_why():
+    world = World()
+    await jar_on(world, "blorp")
+    await world.save_run()
+    await world.db.jar_set_enabled(GUILD, True, 20260101, 202601)
+    with mock.patch.object(world.db, "has_tracking_enabled", mock.AsyncMock(return_value=False)):
+        answer = said(await world.command("swears"))
+    check(
+        A.TRACKING_OFF_MESSAGE in answer and "whole_server" in answer and world.runs,
+        f"counting is off, so the command that goes on would be refused too ({answer!r})",
+    )
 
 
 async def main():

@@ -1009,6 +1009,15 @@ def rule_badges(rule: KeywordRule) -> list[str]:
     return badges
 
 
+def ignored_reason(settings: GuildRules, author: Author) -> str:
+    """Says in plain words why nothing this member writes is counted in the server, or returns "" when a manager ignores neither them nor a role of theirs."""
+    if author.user_id in settings.ignored_users:
+        return "This member's messages aren't counted here."
+    if author.role_ids & settings.ignored_roles:
+        return "This member has a role whose messages aren't counted here."
+    return ""
+
+
 def not_counted_reason(rules: ServerRules, author: Author, content: str, place: Place) -> str:
     """Says in plain words why a message adds nothing to the server's stats, or returns "" when it does count."""
     settings = rules.settings
@@ -1018,10 +1027,8 @@ def not_counted_reason(rules: ServerRules, author: Author, content: str, place: 
         return "Webhook messages aren't counted here."
     if author.bot and not author.webhook and not settings.count_bots:
         return "Bot messages aren't counted here."
-    if author.user_id in settings.ignored_users:
-        return "This member's messages aren't counted here."
-    if author.role_ids & settings.ignored_roles:
-        return "This member has a role whose messages aren't counted here."
+    if ignored := ignored_reason(settings, author):
+        return ignored
     if place.kind == "thread" and not settings.count_threads:
         return "Messages in threads aren't counted here."
     if place.kind == "forum_post" and not settings.count_forums:

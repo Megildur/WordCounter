@@ -138,6 +138,9 @@ class World:
             sent.append(message)
             return message
 
+        async def reply(**kwargs):
+            await send(**kwargs)
+
         async def nothing(*_args, **_kwargs):
             return None
 
@@ -150,6 +153,7 @@ class World:
             guild_id=GUILD,
             user=self.guild.get_member(ANN),
             permissions=discord.Permissions.all(),
+            app_permissions=discord.Permissions.all(),
             channel=SimpleNamespace(id=GENERAL, get_partial_message=lambda _id: card),
             message=card,
             created_at=discord.utils.utcnow(),
@@ -157,7 +161,9 @@ class World:
             client=self.bot,
             sent=sent,
             card=card,
-            response=SimpleNamespace(is_done=lambda: True, defer=nothing, edit_message=edit_original),
+            response=SimpleNamespace(
+                is_done=lambda: True, defer=nothing, edit_message=edit_original, send_message=reply
+            ),
             followup=SimpleNamespace(send=send),
             delete_original_response=nothing,
             edit_original_response=edit_original,

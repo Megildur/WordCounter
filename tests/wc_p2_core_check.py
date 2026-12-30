@@ -16,7 +16,7 @@ from cogs.analyze_chat import AnalysisCancelled, AnalyzeChat, AnalyzeConfirmView
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils.components import code_span  # noqa: E402
-from cogs.utils.rules import Author, KeywordChange  # noqa: E402
+from cogs.utils.rules import Author, KeywordChange, ServerRules  # noqa: E402
 from web.dashboard import settings_action  # noqa: E402
 
 
@@ -170,6 +170,9 @@ async def test_analyze_chat_fixes() -> None:
     assert await cog._crawl_targets(guild, MagicMock(), Progress()) == []
 
     # Mismatched interrupted run refuses cleanly and does not clear/start.
+    bot.db.saved_analysis = AsyncMock(return_value="server")
+    bot.db.has_tracking_enabled = AsyncMock(return_value=True)
+    bot.db.get_rules = AsyncMock(return_value=ServerRules())
     bot.db.get_analysis_run = AsyncMock(return_value={"kind": "server", "members": {1}})
     inter = MagicMock(spec=discord.Interaction)
     inter.guild = guild
@@ -198,6 +201,7 @@ async def test_analyze_chat_fixes() -> None:
     cog._finished(guild.id)
 
     # run_server and run_swears catch setup errors and update status instead of sticking on Starting.
+    bot.db.saved_analysis = AsyncMock(return_value=None)
     cog._pending_members = AsyncMock(side_effect=RuntimeError("boom"))
     inter.message = MagicMock()
     inter.message.edit = AsyncMock()
@@ -224,7 +228,9 @@ async def test_members_after_a_reconnect() -> None:
     bot = SimpleNamespace(
         blacklisted={4},
         get_guild=servers.get,
-        db=SimpleNamespace(get_analyzed_users=AsyncMock(return_value={3})),
+        db=SimpleNamespace(
+            get_analyzed_users=AsyncMock(return_value={3}), get_rules=AsyncMock(return_value=ServerRules())
+        ),
     )
     cog = AnalyzeChat.__new__(AnalyzeChat)
     cog.bot = bot

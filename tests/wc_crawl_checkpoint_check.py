@@ -941,7 +941,9 @@ async def deleted_before_the_fallback():
             SimpleNamespace(is_user_analyzed=is_user_analyzed, start_analysis_run=start, finish_analysis_run=finish)
         )
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(SimpleNamespace(read_at=1), []))
+        cog._load_scope = mock.AsyncMock(
+            return_value=(SimpleNamespace(read_at=1, rules=R.ServerRules(R.GuildRules(), ())), [])
+        )
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member, cog._run_crawl = search, mock.AsyncMock()
         cog._live_status = lambda *_args: contextlib.nullcontext()
@@ -1007,7 +1009,9 @@ async def deleted_while_reading():
         cog = cog_with(SimpleNamespace(get_analysis_run=get_analysis_run, finish_analysis_run=finish))
         cog._reserve(77)
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(SimpleNamespace(read_at=1), []))
+        cog._load_scope = mock.AsyncMock(
+            return_value=(SimpleNamespace(read_at=1, rules=R.ServerRules(R.GuildRules(), ())), [])
+        )
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._live_status = lambda *_args: contextlib.nullcontext()
         cog._crawl = crawl
@@ -1065,7 +1069,9 @@ async def deleted_during_the_search_write():
             SimpleNamespace(is_user_analyzed=mock.AsyncMock(return_value=False), save_retroactive_results=save)
         )
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(SimpleNamespace(read_at=1), []))
+        cog._load_scope = mock.AsyncMock(
+            return_value=(SimpleNamespace(read_at=1, rules=R.ServerRules(R.GuildRules(), ())), [])
+        )
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member = search
         cog._live_status = lambda *_args: contextlib.nullcontext()
