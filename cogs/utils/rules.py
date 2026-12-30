@@ -13,7 +13,8 @@ from functools import cached_property, lru_cache
 from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
-from cogs.utils.counting import CUSTOM_EMOJI_PATTERN, LINK_PREFIXES, MessageStats, UNICODE_EMOJI_PATTERN
+from cogs.utils.counting import LINK_PREFIXES, MessageStats
+from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN, count_emojis
 
 log = logging.getLogger(__name__)
 
@@ -821,19 +822,16 @@ class ServerRules:
                         keywords[rule.keyword] = hits
         if not place.tracked:
             return MessageStats(0, 0, 0, keywords, messages=0) if keywords else None
-        custom = unicode = links = 0
+        emojis = links = 0
         if content:
-            # One pass both counts the custom emojis and takes them out of what is searched for Unicode ones.
             if settings.track_custom_emojis or settings.track_unicode_emojis:
-                plain, found = CUSTOM_EMOJI_PATTERN.subn("", content)
-                custom = found if settings.track_custom_emojis else 0
-                unicode = len(UNICODE_EMOJI_PATTERN.findall(plain)) if settings.track_unicode_emojis else 0
+                emojis = count_emojis(content, settings.track_custom_emojis, settings.track_unicode_emojis)
             if settings.track_links:
                 links = sum(1 for word in content.split() if _is_link(word))
         return MessageStats(
             words=count_words(content, settings) if settings.track_words else 0,
             attachments=(files if settings.track_files else 0) + (stickers if settings.track_stickers else 0) + links,
-            emojis=custom + unicode,
+            emojis=emojis,
             keywords=keywords,
             messages=1 if settings.track_messages else 0,
         )
