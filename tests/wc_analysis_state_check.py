@@ -1639,6 +1639,25 @@ async def a_failed_checkpoint_keeps_the_shares_right():
     check(found == (3, 1, {"bruh": 2}, (4, 1)), f"what is left is the other member's ({found})")
 
 
+@scenario
+async def a_crawl_with_nobody_left_stops():
+    """A crawl for one member ends as soon as their data is deleted, and doesn't read the rest of the server for nobody."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    for minute in range(300):
+        world.say(GENERAL, ANN, "one two", days=3, minutes=minute)
+
+    async def delete(_channel):
+        await stored_data.delete(world.bot, ANN, "user")
+
+    world.on_read = delete
+    world.bot.cogs = {"AnalyzeChat": world.cog}
+    interaction = await world.start("member")
+    check(world.given <= 2, f"nothing more is read ({world.given} messages)")
+    check(not world.words and not world.analyzed and not world.runs, "and nothing is saved or left")
+    check("deleted" in interaction.card.shown[-1], f"the card says so ({interaction.card.shown[-1]!r})")
+
+
 async def main():
     for method in SCENARIOS:
         try:

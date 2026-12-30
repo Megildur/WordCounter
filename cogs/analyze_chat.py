@@ -847,6 +847,11 @@ class CrawlRun:
         """The members this run counts whose stored data wasn't deleted while it was going."""
         return self.authors - self.forgotten
 
+    def nobody_left(self) -> bool:
+        """Whether every member the run counts had their data deleted, so there is nothing left to read. A swear run counts whoever it finds and has no members of its own."""
+        # Asked for every message, so it stops at the first member who is left.
+        return not self.counts_swears and self.authors <= self.forgotten
+
     def credited_count(self) -> int:
         """How many members had something counted, without those whose data was deleted while the run was going."""
         counted = {user_id for user_id, tally in self.tallies.items() if tally.has_counts}
@@ -1617,10 +1622,14 @@ class AnalyzeChat(commands.Cog):
                 wait = CRAWL_RETRY_SECONDS
                 failing_since: float | None = None
                 while True:
+                    if run.nobody_left():
+                        return
                     attempt += 1
                     started_from = before.id
                     try:
                         async for message in channel.history(limit=None, before=before):
+                            if run.nobody_left():
+                                return
                             if message.id < oldest:
                                 break
                             # The cursor moves and the message is tallied with no await in between, so a checkpoint never sees one without the other. A retry also continues from here.

@@ -99,6 +99,7 @@ async def crawl(failures, give_up=1.0):
         cutoff=10**18,
         finished={},
         counts_swears=False,
+        nobody_left=lambda: False,
         authors=set(),
         forgotten=set(),
     )
