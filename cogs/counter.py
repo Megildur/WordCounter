@@ -87,7 +87,7 @@ def amounts(data: Mapping[str, Any]) -> tuple[int, ...]:
 class UserStatsPaginator(ButtonPaginator):
     """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month.
 
-    `viewer` is the one person who sees the pages, or None when everyone in the channel does. A channel is named, with its numbers and keywords, only when they can see it (for None, when the whole server can); the others are added up on one line, without their keywords.
+    `viewer` is the one person who sees the pages, or None when everyone in the channel does. A channel is named, with its numbers and keywords, only when they can see it (for None, when the whole server can); the others are added up on one line, without their keywords. The totals of all time and of a month hold every channel, but don't name a keyword that was said only in those others.
     """
 
     previous_label = "Newer"
@@ -113,11 +113,33 @@ class UserStatsPaginator(ButtonPaginator):
         self.months = months
         self.voice_total, self.voice_months = voice
 
+    def _visible_channels(self) -> set[int]:
+        """The channels of all the months that the readers can see now."""
+        readers = self.viewer or self.guild.default_role
+        channel_ids = {channel_id for month in self.months for channel_id in month["channels"]}
+        return {
+            channel_id
+            for channel_id in channel_ids
+            if member_can_see(readers, self.guild.get_channel_or_thread(channel_id))
+        }
+
+    @staticmethod
+    def _unnamed_keywords(months: list[MonthRecord], visible: set[int]) -> set[str]:
+        """The keywords that were said in these months only in channels outside `visible`. One no channel has (its counts can be older than the months) isn't among them."""
+        named, unnamed = set(), set()
+        for month in months:
+            for channel_id, data in month["channels"].items():
+                said = {keyword for keyword, count in data.get("keywords", {}).items() if count > 0}
+                (named if channel_id in visible else unnamed).update(said)
+        return unnamed - named
+
     def format_page(self, month: MonthRecord | None) -> discord.ui.Container:
         words, messages, attachments, emojis, keywords = self.overall
+        visible = self._visible_channels()
         fields: list[tuple[str, str]] = [("All time", activity_line(words, messages, attachments, emojis))]
         if keywords:
-            fields.append(("Keywords", keyword_summary(keywords)))
+            unnamed = self._unnamed_keywords(self.months, visible)
+            fields.append(("Keywords", keyword_summary(keywords, unnamed=unnamed)))
         if self.voice_total:
             fields.append(("Voice time, all time", f"**{duration(self.voice_total)}** in voice channels"))
 
@@ -127,7 +149,8 @@ class UserStatsPaginator(ButtonPaginator):
             summary = [activity_line(month["words"], month["messages"], month["attachments"], month.get("emojis", 0))]
             month_keywords = [(k, v) for k, v in month.get("keywords", {}).items() if v > 0]
             if month_keywords:
-                summary.append(f"Keywords: {keyword_summary(month_keywords)}")
+                unnamed = self._unnamed_keywords([month], visible)
+                summary.append(f"Keywords: {keyword_summary(month_keywords, unnamed=unnamed)}")
             month_voice = self.voice_months.get((month["year"], month["month"]), 0)
             if month_voice:
                 summary.append(f"Voice time: {duration(month_voice)}")
@@ -136,9 +159,7 @@ class UserStatsPaginator(ButtonPaginator):
             channel_lines = []
             others: list[dict[str, Any]] = []
             for channel_id, data in sorted(month["channels"].items(), key=lambda item: amounts(item[1]), reverse=True):
-                if not member_can_see(
-                    self.viewer or self.guild.default_role, self.guild.get_channel_or_thread(channel_id)
-                ):
+                if channel_id not in visible:
                     others.append(data)
                     continue
                 line = f"<#{channel_id}>: " + activity_line(
@@ -323,7 +344,7 @@ class Counter(commands.Cog):
         name="user",
         description="Show detailed statistics for a user",
         extras={
-            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. A bot has stats only in a server that counts bots (/settings > Who & where). Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Channels that not everyone in the server can see (in a private answer, the ones you can't see) are added up on one line, without their names or keywords. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
+            "details": "Your stats card, or another member's when you pick one: their picture and name, their words on WordCounter's flip counter, and their messages, attachments and emojis. Leave the member out to see your own. A bot has stats only in a server that counts bots (/settings > Who & where). Under it come their totals (keywords too), then a page for each month with a channel-by-channel breakdown. Channels that not everyone in the server can see (in a private answer, the ones you can't see) are added up on one line, without their names or keywords, and the totals don't name a keyword that was said only there. Pick a month from the menu or page through with Newer and Older. Only you can use the controls. Set `private` to see them alone; the server can also make answers private or keep them in its command channels. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the stats card"),
         },
     )

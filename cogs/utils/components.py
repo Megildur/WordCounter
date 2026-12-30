@@ -12,7 +12,7 @@ import os
 import re
 import time
 from typing import Any
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
 import weakref
 import discord
 from cogs.utils import background, discord_shims
@@ -320,17 +320,25 @@ def code_list(names: Iterable[str], limit: int = 1500) -> str:
     return f"{text} and {len(spans) - shown:,} more" if shown < len(spans) else text
 
 
-def keyword_summary(counts: Iterable[tuple[str, int]], most: int = 20, room: int = 500) -> str:
-    """Keywords with their counts on one line, the most used first: at most `most` of them, in at most `room` characters, then how many more there are. The first always shows. A line of any length could push everything below it out of a reply (`fit_container_text`)."""
-    parts = [
-        f"{code_span(keyword)} {count:,}" for keyword, count in sorted(counts, key=lambda pair: pair[1], reverse=True)
-    ]
-    room -= len(f" · and {len(parts):,} more")
+def keyword_summary(
+    counts: Iterable[tuple[str, int]], most: int = 20, room: int = 500, unnamed: Container[str] = ()
+) -> str:
+    """Keywords with their counts on one line, the most used first: at most `most` of them, in at most `room` characters, then how many more there are. The first always shows. A line of any length could push everything below it out of a reply (`fit_container_text`). The ones in `unnamed`, said only in channels the readers can't see, are never named and only add to how many more there are."""
+    parts, hidden = [], 0
+    for keyword, count in sorted(counts, key=lambda pair: pair[1], reverse=True):
+        if keyword in unnamed:
+            hidden += 1
+        else:
+            parts.append(f"{code_span(keyword)} {count:,}")
+    if hidden and not parts:
+        return f"{hidden:,} said only in other channels"
+    room -= len(f" · and {len(parts) + hidden:,} more")
     text, shown = "".join(parts[:1]), 1
     while shown < min(most, len(parts)) and len(text) + 3 + len(parts[shown]) <= room:
         text += f" · {parts[shown]}"
         shown += 1
-    return f"{text} · and {len(parts) - shown:,} more" if shown < len(parts) else text
+    left = len(parts) + hidden - shown
+    return f"{text} · and {left:,} more" if left > 0 else text
 
 
 def is_member_timed_out(member: Any) -> bool:

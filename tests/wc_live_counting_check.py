@@ -1374,12 +1374,21 @@ async def private_channels():
         {
             number: {"words": number, "messages": 1, "attachments": 0, "emojis": 0, "keywords": {f"word{number}": 2}}
             for number in (opened, staff, hers, deleted)
-        }
+        },
+        # "early" is from before the months were kept, so no channel says where it was said.
+        keywords={**{f"word{number}": 2 for number in (opened, staff, hers, deleted)}, "early": 1},
     )
     member = SimpleNamespace(id=8, mention="<@8>", display_name="Ann")
+    said = list(month["keywords"].items())
     for private, shown, rest in ((False, {opened}, "90 words"), (True, {opened, hers}, "60 words")):
         pages = CT.UserStatsPaginator(
-            guild, member, asking.id, (100, 4, 0, 0, []), [month], viewer=asking if private else None
+            guild, member, asking.id, (100, 4, 0, 0, said), [month], viewer=asking if private else None
+        )
+        named = " · ".join([*(f"`word{number}` 2" for number in sorted(shown)), "`early` 1"])
+        lines = [line.split("Keywords: ")[-1] for line in page_text(pages, month).split("\n") if "`early`" in line]
+        check(
+            lines == [f"{named} · and {4 - len(shown)} more"] * 2,
+            f"and names only the keywords said there, or nobody knows where, in the totals ({lines})",
         )
         text = page_text(pages, month)
         found = {
@@ -1389,6 +1398,23 @@ async def private_channels():
         check(found == shown, f"a {way} answer has only the channels its readers can see ({found})")
         check(f"Other channels: {rest}" in text, f"and adds the others up on one line of a {way} answer")
         check("**100** words" in text, "and the totals stay whole")
+
+    # Said in a hidden channel one month and in an open one the other: named except in the first.
+    counts = {"words": 1, "messages": 1, "attachments": 0, "emojis": 0, "keywords": {"k": 2}}
+    behind, before = month_of({staff: counts}, keywords={"k": 2}), month_of({opened: counts}, keywords={"k": 2})
+    pages = CT.UserStatsPaginator(guild, member, asking.id, (2, 2, 0, 0, [("k", 4)]), [behind, before])
+    found = [
+        [
+            line.split("Keywords: ")[-1]
+            for line in page_text(pages, month).split("\n")
+            if "`k`" in line or "only" in line
+        ]
+        for month in (behind, before)
+    ]
+    check(
+        found == [["`k` 4", "1 said only in other channels"], ["`k` 4", "`k` 2", "`k` 2"]],
+        f"a month doesn't name a keyword that only its hidden channels had ({found})",
+    )
 
     seen = []
     async with counting() as (counter, db, conn):
