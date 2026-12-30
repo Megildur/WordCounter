@@ -181,6 +181,10 @@ class World:
                     raise refused(403)
                 if before is not None and message_id >= before.id:
                     continue
+                if limit is not None:
+                    if not limit:
+                        return
+                    limit -= 1
                 world.given += 1
                 author = world.guild.get_member(user_id) or SimpleNamespace(id=user_id, bot=False)
                 yield SimpleNamespace(

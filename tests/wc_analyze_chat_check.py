@@ -5,9 +5,12 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import itertools
 import os
 import sys
+import time
 import traceback
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
@@ -15,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 
 import discord  # noqa: E402
 from hidden_channels import GUILD, member_payload, role_payload  # noqa: E402
-from wc_analysis_state_check import ANN, GENERAL, World, ago  # noqa: E402
+from wc_analysis_state_check import ANN, BOB, GENERAL, World, ago, refused  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
@@ -131,6 +134,105 @@ async def only_the_hits_of_a_search_count():
     unmarked = {"messages": [[hit(5, GENERAL, "x")], [hit(4, GENERAL, "y", hit=False), hit(3, GENERAL, "z", hit=True)]]}
     found = A.AnalyzeChat._author_hits(unmarked, ANN, 10)
     check(sorted(found) == [3, 5], f"a group in which nothing is marked is taken whole ({sorted(found)})")
+
+
+# WC-C07-02
+
+
+class Fake:
+    """A channel with `count` messages in it, whose requests are noted in `log` and raise `errors` first, in order."""
+
+    def __init__(self, channel_id, log, count=1, errors=()):
+        self.id, self.log, self.count, self.errors = channel_id, log, count, list(errors)
+
+    async def history(self, *, limit=None, before=None):
+        # As discord.py reads it: a request brings up to 100 messages.
+        start = min(self.count, before.id - 1)
+        given = 0
+        while True:
+            self.log.append(self.id)
+            await asyncio.sleep(0)
+            if self.errors:
+                raise self.errors.pop(0)
+            page = range(start, max(0, start - (100 if limit is None else min(100, limit - given))), -1)
+            for message_id in page:
+                given += 1
+                yield SimpleNamespace(id=message_id, author=SimpleNamespace(id=BOB))
+            start -= len(page)
+            if len(page) < 100 or given == limit:
+                return
+
+
+def crawl(cog, guild_id, channels):
+    """Crawls these channels as one server's run. Returns the task and the run."""
+    record = {"totals": None, "kind": "server", "members": {ANN}, "cutoff": 10**18, "channels": {}}
+    run = A.CrawlRun(guild_id, record, A.LiveCoverage([], {}, 10**18), set())
+    # The made-up messages have small ids, older than their channel by them.
+    run.coverage.reads = lambda *_args, **_options: (0, 10**18)
+    scope = SimpleNamespace(check=lambda channel: (True, channel.id), left_out=lambda _channel: ())
+
+    async def targets(*_args):
+        return channels
+
+    async def go():
+        with mock.patch.object(cog, "_crawl_targets", targets):
+            await cog._crawl(SimpleNamespace(id=guild_id), run, scope, [], A.Progress())
+
+    return asyncio.create_task(go()), run
+
+
+@scenario
+async def one_server_doesnt_hold_up_another():
+    cog, log = World().cog, []
+    failing = [Fake(n, log, errors=[refused(503)] * 3) for n in range(1, 5)]
+    with mock.patch.object(A, "CRAWL_RETRY_SECONDS", 0.05):
+        first, run = crawl(cog, 1, failing)
+        await asyncio.sleep(0.01)
+        other, _ = crawl(cog, 2, [Fake(99, log)])
+        await asyncio.wait_for(asyncio.gather(first, other), 5)
+    check(log.index(99) == 4, f"a channel is read while another server's four wait to be tried again ({log})")
+    check(set(run.finished.values()) == {"done"} and len(run.finished) == 4, "and those are read in the end")
+
+    for name, channels, messages in (("many channels", 40, 1), ("big channels", 4, 1500)):
+        log.clear()
+        first, run = crawl(cog, 1, [Fake(n, log, count=messages) for n in range(1, channels + 1)])
+        await asyncio.sleep(0)
+        tasks = 0
+        other, _ = crawl(cog, 2, [Fake(99, log)])
+        for _ in range(5):
+            await asyncio.sleep(0)
+            tasks = max(tasks, len(asyncio.all_tasks()))
+        await asyncio.wait_for(asyncio.gather(first, other), 5)
+        check(log.index(99) <= 2 * A.CRAWL_CONCURRENCY, f"{name}: another server gets its turn ({log.index(99)})")
+        check(tasks < 20, f"{name}: a server reads with a few tasks, not one for each channel ({tasks})")
+        check(len(run.finished) == channels, f"{name}: every channel is read ({len(run.finished)})")
+        wanted = channels * (messages // 100 + 1)
+        check(len(log) == wanted + 1, f"{name}: with no request more than it takes ({len(log) - 1} of {wanted})")
+
+
+@scenario
+async def a_slow_search_holds_up_only_its_own_server():
+    world = World()
+    answer, sent = asyncio.Event(), []
+
+    async def request(route, *, params):
+        sent.append((time.monotonic(), route.guild_id))
+        if route.guild_id == 1:
+            await answer.wait()
+        return {"messages": []}
+
+    world.bot.http.request = request
+    with mock.patch.object(A, "SEARCH_INTERVAL", 0.05):
+        slow = asyncio.create_task(world.cog._search(1, ANN, 9, A.Progress()))
+        await asyncio.sleep(0)
+        others = [asyncio.create_task(world.cog._search(n, ANN, 9, A.Progress())) for n in (2, 3)]
+        done, _ = await asyncio.wait(others, timeout=1)
+        check(len(done) == 2, "two servers search while a third one's request goes on")
+        answer.set()
+        await asyncio.gather(slow, *others)
+    gaps = [after - before for (before, _), (after, _) in itertools.pairwise(sent)]
+    # A sleep can end a little early by the clock that is read here.
+    check(min(gaps) >= 0.03, f"and the requests stay SEARCH_INTERVAL apart ({[round(gap, 3) for gap in gaps]})")
 
 
 async def main():

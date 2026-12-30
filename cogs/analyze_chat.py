@@ -75,7 +75,7 @@ NOTHING_COUNTED_MESSAGE = "Every kind of count is off in this server, so there i
 MEMBERS_PER_QUERY = 100
 # Results asked for per search request. A page with fewer hits than this may have been cut short.
 SEARCH_PAGE_SIZE = 25
-# The least time between two search requests, shared by every server through the cog's search_lock.
+# The least time between the starts of two search requests, for all servers together (`_search_turn`).
 SEARCH_INTERVAL = 6.0
 SEARCH_MAX_FAILURES = 5
 # Extra passes over the windows that came back short while the search's own total says more messages exist.
@@ -83,8 +83,10 @@ SEARCH_RECHECKS = 2
 MAX_RECHECK_WINDOWS = 15
 # The longest wait, in seconds and per search request, for Discord to finish indexing a server before search is given up.
 INDEX_WAIT_LIMIT = 120.0
-# Channels read at the same time, across all servers.
+# Pages of channel history read at the same time, across all servers, and the most channels one server reads side by side. The servers take turns page by page, so a big one doesn't hold up the others.
 CRAWL_CONCURRENCY = 4
+# The most messages Discord sends for one history request.
+HISTORY_PAGE_SIZE = 100
 CRAWL_ATTEMPTS = 3
 # A channel whose history read keeps failing on a network error, a 429 or a Discord server error is retried with a wait that doubles from CRAWL_RETRY_SECONDS up to CRAWL_RETRY_MAX_SECONDS, and given up (marked failed, skipped on resume) only after CRAWL_GIVE_UP_SECONDS without a message read, so an internet outage of a few minutes doesn't leave channels uncounted. Any other refusal from Discord gets CRAWL_ATTEMPTS tries.
 CRAWL_RETRY_SECONDS = 5.0
@@ -1046,8 +1048,7 @@ class AnalyzeChat(commands.Cog):
         self.bot = bot
         # Servers with an analysis running in this process, whether it is searching or reading history, each with the IDs that run leaves out: whose stored data the owner deleted, or who were banned, since it started. A set goes with its run (`_finished`), because a later one starts from the database, where they are gone. Other cogs read the servers through server_settings.analysis_state.
         self.running_guilds: dict[int, set[int]] = {}
-        # Search requests from every server go through one lock and one clock, so they stay SEARCH_INTERVAL apart.
-        self.search_lock = asyncio.Lock()
+        # When the last search request that was given a turn starts, by time.monotonic(). It can be still to come.
         self.last_search = 0.0
         self.crawl_slots = asyncio.Semaphore(CRAWL_CONCURRENCY)
         # on_ready can fire again after a reconnect, and start-up must only run once.
@@ -1385,6 +1386,12 @@ class AnalyzeChat(commands.Cog):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    async def _search_turn(self) -> None:
+        """Waits for this request's turn to search. The turns of all servers are SEARCH_INTERVAL apart and given out in the order they are asked for, with no lock held, so a request that takes long or waits out a rate limit holds up only its own server."""
+        now = time.monotonic()
+        self.last_search = max(now, self.last_search + SEARCH_INTERVAL)
+        await asyncio.sleep(self.last_search - now)
+
     async def _search(self, guild_id: int, author_id: int, before: int, progress: Progress) -> dict[str, Any]:
         """Asks Discord's message search for one page of a member's messages older than the snowflake `before`, newest first, and returns the response. It raises SearchUnavailable when the request is rejected, keeps failing, or the search index isn't ready."""
         # discord.py has no method for searching a server's messages, so the request is made by hand through its HTTP client.
@@ -1401,15 +1408,9 @@ class AnalyzeChat(commands.Cog):
         failures = 0
         while True:
             try:
-                async with self.search_lock:
-                    delay = self.last_search + SEARCH_INTERVAL - time.monotonic()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    try:
-                        data = await self.bot.http.request(route, params=params)
-                    finally:
-                        # Set even when the request fails, so failed attempts are spaced out too.
-                        self.last_search = time.monotonic()
+                await self._search_turn()
+                # Not given a time limit of its own: discord.py waits out a rate limit in here, and one for the whole bot stays on for good when its wait is cancelled.
+                data = await self.bot.http.request(route, params=params)
             except discord.HTTPException as error:
                 # A client error other than 429 won't fix itself, so give up on search. Rate limits and server errors are retried with a growing delay.
                 if 400 <= error.status < 500 and error.status != 429:
@@ -1631,104 +1632,112 @@ class AnalyzeChat(commands.Cog):
         oldest, end = run.coverage.reads(effective_id, sent_in=channel.id) or (run.cutoff, run.cutoff)
         before: discord.abc.Snowflake = discord.Object(id=run.cursors.get(channel.id, end))
         outcome: str | None = None
-        async with self.crawl_slots:
-            progress.active.add(channel.id)
-            try:
-                attempt = 0
-                wait = CRAWL_RETRY_SECONDS
-                failing_since: float | None = None
-                while True:
-                    if run.nobody_left():
-                        return
-                    attempt += 1
-                    started_from = before.id
-                    try:
-                        async for message in channel.history(limit=None, before=before):
+        progress.active.add(channel.id)
+        try:
+            attempt = 0
+            wait = CRAWL_RETRY_SECONDS
+            failing_since: float | None = None
+            while not run.nobody_left():
+                attempt += 1
+                started_from = before.id
+                try:
+                    # One of the slots all servers share is held for one page at a time, never while waiting to try again.
+                    async with self.crawl_slots:
+                        room = HISTORY_PAGE_SIZE
+                        async for message in channel.history(limit=HISTORY_PAGE_SIZE, before=before):
                             if run.nobody_left():
                                 return
                             if message.id < oldest:
                                 break
-                            # The cursor moves and the message is tallied with no await in between, so a checkpoint never sees one without the other. A retry also continues from here.
+                            # The cursor moves and the message is tallied with no await in between, so a checkpoint never sees one without the other. A retry and the next page also continue from here.
                             before = discord.Object(id=message.id)
                             run.cursors[channel.id] = message.id
                             progress.read += 1
-                            author_id = message.author.id
-                            if author_id in blacklist.ids(self.bot) or author_id in run.forgotten:
-                                continue
-                            if run.counts_swears:
-                                if (
-                                    not message.author.bot
-                                    and not message.is_system()
-                                    and run.coverage.counts(0, effective_id, message.id, sent_in=channel.id)
-                                ):
-                                    run.add_swears(author_id, effective_id, message.content)
-                                continue
-                            # Only the members this run is analyzing are counted. Anyone analyzed earlier isn't in `authors`, so they aren't counted twice.
-                            if (
-                                author_id not in run.authors
-                                or message.is_system()
-                                or not run.coverage.counts(author_id, effective_id, message.id, sent_in=channel.id)
-                            ):
-                                continue
-                            stats = scope.measure(
-                                message.content,
-                                len(message.attachments),
-                                len(message.stickers),
-                                channel,
-                                run.author(message),
-                                message.id
-                                if run.coverage.heard(author_id, effective_id, message.id, sent_in=channel.id)
-                                else 0,
-                            )
-                            run.tally(author_id).add(
-                                effective_id, message.created_at, stats, scope.day_of(message.created_at)
-                            )
+                            room -= 1
+                            self._count_message(channel, effective_id, message, run, scope)
+                    if room:
+                        # A page that isn't full is the last one.
                         outcome = "done"
                         return
-                    except discord.Forbidden, discord.NotFound:
-                        # Access was lost or the channel was deleted during the run, so it isn't retried, unless WordCounter was removed from the whole server.
-                        if await self._was_removed(run.guild_id):
-                            raise AnalysisPaused(UNREACHABLE_MESSAGE, waits=True) from None
-                        outcome = "unreadable"
-                        progress.unreadable.append(channel.id)
-                        return
-                    except NETWORK_ERRORS as error:
-                        now = time.monotonic()
-                        if before.id != started_from:
-                            # Messages were read before this failure, so the clock and the wait start again.
-                            failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
-                        failing_since = now if failing_since is None else failing_since
-                        if (
-                            (now - failing_since >= CRAWL_GIVE_UP_SECONDS)
-                            if can_pass(error)
-                            else attempt >= CRAWL_ATTEMPTS
-                        ):
-                            log.warning(
-                                "Reading channel %s failed; giving up on it after %.0f s (%s)",
-                                channel.id,
-                                now - failing_since,
-                                error,
-                            )
-                            outcome = "failed"
-                            progress.failed.append(channel.id)
-                            return
+                    attempt, wait, failing_since = 0, CRAWL_RETRY_SECONDS, None
+                except discord.Forbidden, discord.NotFound:
+                    # Access was lost or the channel was deleted during the run, so it isn't retried, unless WordCounter was removed from the whole server.
+                    if await self._was_removed(run.guild_id):
+                        raise AnalysisPaused(UNREACHABLE_MESSAGE, waits=True) from None
+                    outcome = "unreadable"
+                    progress.unreadable.append(channel.id)
+                    return
+                except NETWORK_ERRORS as error:
+                    now = time.monotonic()
+                    if before.id != started_from:
+                        # Messages were read before this failure, so the clock and the wait start again.
+                        failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
+                    failing_since = now if failing_since is None else failing_since
+                    if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if can_pass(error) else attempt >= CRAWL_ATTEMPTS:
                         log.warning(
-                            "Reading channel %s failed (attempt %s): %s; trying again in %.0f s",
+                            "Reading channel %s failed; giving up on it after %.0f s (%s)",
                             channel.id,
-                            attempt,
+                            now - failing_since,
                             error,
-                            wait,
                         )
-                        await asyncio.sleep(wait)
-                        wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
-            finally:
-                progress.active.discard(channel.id)
-                # A cancelled task leaves outcome as None, so the channel isn't marked finished and resumes from its last checkpointed cursor.
-                if outcome is not None:
-                    if outcome == "done":
-                        run.cursors.pop(channel.id, None)
-                    run.finished[channel.id] = outcome
-                    progress.channels_done += 1
+                        outcome = "failed"
+                        progress.failed.append(channel.id)
+                        return
+                    log.warning(
+                        "Reading channel %s failed (attempt %s): %s; trying again in %.0f s",
+                        channel.id,
+                        attempt,
+                        error,
+                        wait,
+                    )
+                    await asyncio.sleep(wait)
+                    wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
+        finally:
+            progress.active.discard(channel.id)
+            # A cancelled task leaves outcome as None, so the channel isn't marked finished and resumes from its last checkpointed cursor.
+            if outcome is not None:
+                if outcome == "done":
+                    run.cursors.pop(channel.id, None)
+                run.finished[channel.id] = outcome
+                progress.channels_done += 1
+
+    def _count_message(
+        self,
+        channel: HistoryChannel,
+        effective_id: int,
+        message: discord.Message,
+        run: CrawlRun,
+        scope: ChannelScope,
+    ) -> None:
+        """Tallies one message of a channel's history into `run`, under the channel `effective_id`, when it counts for this run."""
+        author_id = message.author.id
+        if author_id in blacklist.ids(self.bot) or author_id in run.forgotten:
+            return
+        if run.counts_swears:
+            if (
+                not message.author.bot
+                and not message.is_system()
+                and run.coverage.counts(0, effective_id, message.id, sent_in=channel.id)
+            ):
+                run.add_swears(author_id, effective_id, message.content)
+            return
+        # Only the members this run is analyzing are counted. Anyone analyzed earlier isn't in `authors`, so they aren't counted twice.
+        if (
+            author_id not in run.authors
+            or message.is_system()
+            or not run.coverage.counts(author_id, effective_id, message.id, sent_in=channel.id)
+        ):
+            return
+        heard = run.coverage.heard(author_id, effective_id, message.id, sent_in=channel.id)
+        stats = scope.measure(
+            message.content,
+            len(message.attachments),
+            len(message.stickers),
+            channel,
+            run.author(message),
+            message.id if heard else 0,
+        )
+        run.tally(author_id).add(effective_id, message.created_at, stats, scope.day_of(message.created_at))
 
     async def _load_jar_matcher(self, guild_id: int) -> SwearMatcher:
         """Builds or fetches the cached swear matcher for a server's current word list and languages."""
@@ -1785,7 +1794,7 @@ class AnalyzeChat(commands.Cog):
         keywords: list[str],
         progress: Progress,
     ) -> None:
-        """Reads every target channel and thread in parallel and saves a checkpoint every CHECKPOINT_INTERVAL seconds until they are all done. The caller makes the final write."""
+        """Reads every target channel and thread, up to CRAWL_CONCURRENCY side by side, and saves a checkpoint every CHECKPOINT_INTERVAL seconds until they are all done. The caller makes the final write."""
         progress.used_history = True
         progress.note = "Listing channels and threads."
         listed = await self._crawl_targets(guild, scope, progress)
@@ -1814,9 +1823,14 @@ class AnalyzeChat(commands.Cog):
         progress.channels_total = len(targets)
         progress.channels_done = len(targets) - len(remaining)
 
-        tasks = [
-            asyncio.create_task(self._crawl_channel(channel, run, keywords, scope, progress)) for channel in remaining
-        ]
+        waiting = iter(remaining)
+
+        async def read_on() -> None:
+            # Shared by the tasks, so each takes the next channel nobody has taken yet. A big server can have thousands of threads, too many for a task each.
+            for channel in waiting:
+                await self._crawl_channel(channel, run, keywords, scope, progress)
+
+        tasks = [asyncio.create_task(read_on()) for _ in range(min(CRAWL_CONCURRENCY, len(remaining)))]
         crawl = asyncio.gather(*tasks)
         try:
             # Wake every CHECKPOINT_INTERVAL seconds to save. Unlike wait_for, asyncio.wait doesn't cancel the crawl when its timeout passes.
