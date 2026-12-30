@@ -153,6 +153,15 @@ def member_deleted_view(who: str) -> discord.ui.LayoutView:
     )
 
 
+def interrupted_view(kind: str) -> discord.ui.LayoutView:
+    """What to do about an interrupted run that is saved for the server and stands in the way of another one."""
+    label = RUN_KIND_LABEL.get(kind, "past messages")
+    command = RUN_COMMAND.get(kind, "/analyze_chat")
+    return error_view(
+        f"An interrupted analysis of {label} is still saved for this server. Run `{command}` to resume it before starting a different one."
+    )
+
+
 def stopped_text(error: Exception) -> str:
     """What the card says when an analysis stopped on `error` before anything was known to be saved."""
     if isinstance(error, (LostCommit, CommitOutcomeUnknown)):
@@ -890,11 +899,18 @@ class AnalyzeChat(commands.Cog):
         reason = manager_check_error(interaction)
         if reason:
             return reason
-        if not await self.bot.db.has_tracking_enabled(interaction.guild.id):
-            return TRACKING_OFF_MESSAGE
+        reason = await self._off_reason(interaction.guild.id, "server")
+        if reason:
+            return reason
         if interaction.guild.id in self.running_guilds:
             return "An analysis is already running in this server. Wait for it to finish."
         return None
+
+    async def _off_reason(self, guild_id: int, kind: str) -> str | None:
+        """Why a run of this kind has nothing it may read: tracking is off, or for swears the jar is. None when it may."""
+        if kind == "swears":
+            return None if (await self.bot.db.jar_settings(guild_id))["enabled"] else JAR_OFF_MESSAGE
+        return None if await self.bot.db.has_tracking_enabled(guild_id) else TRACKING_OFF_MESSAGE
 
     async def _begin(self, interaction: discord.Interaction) -> bool:
         """The start of every analysis command. Someone who isn't a manager is turned away at once, with no database read. Everyone else's interaction is deferred, because the checks that follow read the database and can wait behind a running analysis' saves, which would push the first answer past Discord's 3 seconds. Returns False after refusing."""
@@ -928,14 +944,7 @@ class AnalyzeChat(commands.Cog):
                 return False
             kind = record.get("kind") or "server"
             if expected_kind is not None and kind != expected_kind:
-                label = RUN_KIND_LABEL.get(kind, "past messages")
-                command = RUN_COMMAND.get(kind, "/analyze_chat")
-                await private_followup(
-                    interaction,
-                    error_view(
-                        f"An interrupted analysis of {label} is still saved for this server. Run `{command}` to resume it before starting a different one."
-                    ),
-                )
+                await private_followup(interaction, interrupted_view(kind))
                 return True
             label = RUN_KIND_LABEL.get(kind, "past messages")
             sent = await self._send(
@@ -1695,6 +1704,8 @@ class AnalyzeChat(commands.Cog):
             if await self.bot.db.is_user_analyzed(guild.id, target.id):
                 await status.show(error_view(f"{target.mention} has already been analyzed in this server."))
                 return
+            if await self._stop_if_not_startable(status, guild.id, "member"):
+                return
 
             scope, keywords = await self._load_scope(guild)
             coverage = await self._coverage(guild.id, discord.utils.time_snowflake(interaction.created_at))
@@ -1732,7 +1743,11 @@ class AnalyzeChat(commands.Cog):
                 if target.id not in self.forgotten:
                     log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
                     # Saving a run first lets the history crawl checkpoint and resume like a server run.
-                    await self.bot.db.start_analysis_run(guild.id, "member", coverage.scan_before, *status.ids, members)
+                    if not await self.bot.db.start_analysis_run(
+                        guild.id, "member", coverage.scan_before, *status.ids, members
+                    ):
+                        await self._stop_if_not_startable(status, guild.id, "member")
+                        return
                     if target.id not in self.forgotten:
                         await self._run_crawl(guild, status)
                         return
@@ -1789,6 +1804,15 @@ class AnalyzeChat(commands.Cog):
         )
         return True
 
+    async def _stop_if_not_startable(self, status: StatusMessage, guild_id: int, kind: str) -> bool:
+        """Shows why a run of this kind can't start any more, and returns True, when tracking or the swear jar was turned off or another run was saved after its question was asked. The question can wait for minutes, and somebody else's can be open beside it."""
+        reason = await self._off_reason(guild_id, kind)
+        saved = None if reason else await self.bot.db.saved_analysis(guild_id)
+        if reason is None and saved is None:
+            return False
+        await status.show(error_view(reason) if reason else interrupted_view(saved))
+        return True
+
     @tracked
     async def run_server(self, interaction: discord.Interaction, *, reserved: bool = False) -> None:
         guild = interaction.guild
@@ -1800,7 +1824,9 @@ class AnalyzeChat(commands.Cog):
             return
         try:
             try:
-                if await self._stop_if_blocked(status, guild.id):
+                if await self._stop_if_blocked(status, guild.id) or await self._stop_if_not_startable(
+                    status, guild.id, "server"
+                ):
                     return
                 pending, _ = await self._pending_members(guild)
                 if not pending:
@@ -1814,9 +1840,11 @@ class AnalyzeChat(commands.Cog):
                     return
                 coverage = await self._coverage(guild.id, discord.utils.time_snowflake(interaction.created_at))
                 # The members to count are saved with the run, so a resume after a restart covers the same people.
-                await self.bot.db.start_analysis_run(
+                if not await self.bot.db.start_analysis_run(
                     guild.id, "server", coverage.scan_before, *status.ids, [member.id for member in pending]
-                )
+                ):
+                    await self._stop_if_not_startable(status, guild.id, "server")
+                    return
             except Exception as error:
                 log.exception("Server analysis setup in guild %s failed", guild.id)
                 await status.show(error_view(stopped_text(error)))
@@ -1836,14 +1864,18 @@ class AnalyzeChat(commands.Cog):
             return
         try:
             try:
-                if await self._stop_if_blocked(status, guild.id):
+                if await self._stop_if_blocked(status, guild.id) or await self._stop_if_not_startable(
+                    status, guild.id, "swears"
+                ):
                     return
                 coverage = LiveCoverage(
                     await self.bot.db.jar_coverage(guild.id), {}, discord.utils.time_snowflake(interaction.created_at)
                 )
                 if await self._stop_if_blocked(status, guild.id):
                     return
-                await self.bot.db.start_analysis_run(guild.id, "swears", coverage.scan_before, *status.ids, [])
+                if not await self.bot.db.start_analysis_run(guild.id, "swears", coverage.scan_before, *status.ids, []):
+                    await self._stop_if_not_startable(status, guild.id, "swears")
+                    return
             except Exception as error:
                 log.exception("Swears analysis setup in guild %s failed", guild.id)
                 await status.show(error_view(stopped_text(error)))
@@ -1864,10 +1896,8 @@ class AnalyzeChat(commands.Cog):
     async def swears(self, interaction: discord.Interaction) -> None:
         if not await self._begin(interaction):
             return
-        reason = None
-        if not (await self.bot.db.jar_settings(interaction.guild.id))["enabled"]:
-            reason = JAR_OFF_MESSAGE
-        elif interaction.guild.id in self.running_guilds:
+        reason = await self._off_reason(interaction.guild.id, "swears")
+        if reason is None and interaction.guild.id in self.running_guilds:
             reason = "An analysis is already running in this server. Wait for it to finish."
         if reason:
             await private_followup(interaction, error_view(reason))

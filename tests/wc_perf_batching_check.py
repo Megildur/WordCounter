@@ -202,7 +202,7 @@ async def test_database_batching() -> None:
         f"reset_entire_server runs all deletes in 1 RT ({s.round_trips}, {len(s.run_many_batches[0])} statements)",
     )
 
-    # 2b. start_analysis_run: the old run's three deletes and the new run row in 1 RT, then the members' executemany
+    # 2b. start_analysis_run: 1 RT to ask for a saved run, then the run and its members in 1 RT
     db, lock = make_db()
     await db.start_analysis_run(1, "member", 99, None, None, [5, 6])
     s = lock.sessions[-1]
@@ -211,12 +211,12 @@ async def test_database_batching() -> None:
         s.round_trips == 2
         and first
         == [
-            "DELETE FROM `analysis_runs`",
             "DELETE FROM `analysis_run_members`",
             "DELETE FROM `analysis_run_channels`",
             "INSERT INTO analysis_runs",
+            "INSERT IGNORE INTO analysis_run_members",
         ]
-        and len(s.execmany_calls[0][1]) == 2,
+        and s.run_many_batches[0][-1][1] == (1, 5, 1, 6),
         f"start_analysis_run runs in 2 RTs ({s.round_trips}, {first})",
     )
 

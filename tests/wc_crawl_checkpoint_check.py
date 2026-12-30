@@ -141,6 +141,10 @@ class CheckpointDb:
 
 
 def cog_with(db):
+    """The cog without its start-up, over a stand-in database. What the stand-in doesn't answer itself says that tracking is on and no other run is saved."""
+    for name, answer in {"has_tracking_enabled": True, "saved_analysis": None}.items():
+        if db is not None and not hasattr(db, name):
+            setattr(db, name, mock.AsyncMock(return_value=answer))
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
     cog.bot = SimpleNamespace(db=db, blacklisted=set())
     cog.forgotten = set()
@@ -755,6 +759,7 @@ async def deleted_before_the_fallback():
             started.append(guild_id)
             if when == "saving":
                 await cog.forget_target(1)
+            return True
 
         async def finish(guild_id, results, user_ids, saved=saved):
             if results or list(user_ids):

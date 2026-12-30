@@ -1890,26 +1890,29 @@ class WordCounterDatabase(
         status_channel_id: int | None,
         status_message_id: int | None,
         user_ids: Iterable[int],
-    ) -> None:
-        """Records a new run so it can resume after a restart, replacing any earlier run for the server. `kind` is member, server or swears, `cutoff` is the snowflake the crawl reads back from, and `user_ids` are the members to mark analyzed when it finishes."""
+    ) -> bool:
+        """Records a new run so it can resume after a restart. `kind` is member, server or swears, `cutoff` is the snowflake the crawl reads back from, and `user_ids` are the members to mark analyzed when it finishes. Returns False, with nothing written, when a run is saved for the server already: what that one counted is in the tables, and only its rows say which channels it read, so replacing it would count them twice."""
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
-            # The earlier run's rows go and the new run row is written in one round trip.
-            await self.db.run_many(
-                [
-                    *((f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,)) for table in ANALYSIS_RUN_TABLES),
-                    (
-                        """INSERT INTO analysis_runs (guild_id, kind, cutoff, status_channel_id, status_message_id, started_at, totals)
+            cursor = await self.db.execute("SELECT 1 FROM analysis_runs WHERE guild_id = ?", (guild_id,))
+            if await cursor.fetchone() is not None:
+                return False
+            # The run and its members go in one round trip.
+            planned = _Planned()
+            for table in ANALYSIS_RUN_TABLES[1:]:
+                await planned.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
+            await planned.execute(
+                """INSERT INTO analysis_runs (guild_id, kind, cutoff, status_channel_id, status_message_id, started_at, totals)
                     VALUES (?, ?, ?, ?, ?, ?, '{}')""",
-                        (guild_id, kind, cutoff, status_channel_id, status_message_id, time.time()),
-                    ),
-                ]
+                (guild_id, kind, cutoff, status_channel_id, status_message_id, time.time()),
             )
-            await self.db.executemany(
+            await planned.executemany(
                 "INSERT IGNORE INTO analysis_run_members (guild_id, user_id) VALUES (?, ?)",
                 [(guild_id, user_id) for user_id in user_ids],
             )
+            await self.db.run_many(planned.statements)
             await self.db.commit()
+            return True
 
     async def get_analysis_run(self, guild_id: int) -> dict[str, Any] | None:
         """Returns the saved run for a server, or None. It has kind, cutoff, status_channel_id, status_message_id, started_at, messages_read and `totals` (still the raw JSON string), plus `members` (a set of user IDs) and `channels` ({channel_id: (before_id, status)})."""
