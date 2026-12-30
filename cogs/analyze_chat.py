@@ -509,9 +509,9 @@ class ChannelScope:
         stickers: int,
         channel: discord.abc.GuildChannel | discord.Thread | int,
         author: Author,
-        heard: bool = False,
+        heard: int = 0,
     ) -> MessageStats:
-        """What a past message counts for by the server's rules, as the live counter measures it. A thread the server's cache doesn't hold, such as an archived one, is given as the thread itself, or as its id once `thread_parents` has its parent: with neither it would count as an ordinary channel. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live, and `heard` leaves those keywords out for a message they were counted in (`LiveCoverage.heard`)."""
+        """What a past message counts for by the server's rules, as the live counter measures it. A thread the server's cache doesn't hold, such as an archived one, is given as the thread itself, or as its id once `thread_parents` has its parent: with neither it would count as an ordinary channel. The analysis reads only channels the server counts, so every keyword rule that follows the server counts here too; a keyword set to reach channels the server doesn't count is counted there only live. `heard` is the ID of a message such keywords were counted in (`LiveCoverage.heard`), which leaves them out, but for the ones added after it; 0 for any other message."""
         if isinstance(channel, int):
             channel = self.fetched.get(channel, channel)
         place = place_of(self.guild, channel, self.watched, self.ignored, self.thread_parents)
@@ -519,7 +519,7 @@ class ChannelScope:
         stats = self.rules.measure(content, files, stickers, place, author) or NOTHING
         if heard and stats.keywords:
             outside = replace(place, tracked=False)
-            reach = {rule.keyword for rule in self.rules.keywords if rule.in_scope(outside)}
+            reach = {rule.keyword for rule in self.rules.keywords if heard >= rule.added_at and rule.in_scope(outside)}
             stats = replace(stats, keywords={name: n for name, n in stats.keywords.items() if name not in reach})
         return stats
 
@@ -1490,7 +1490,7 @@ class AnalyzeChat(commands.Cog):
             stickers = len(payload.get("sticker_items") or payload.get("stickers") or [])
             member = guild.get_member(author_id)
             author = author_of(member) if member is not None else Author(author_id)
-            heard = coverage.heard(author_id, channel_id, message_id, sent_in=found_in)
+            heard = message_id if coverage.heard(author_id, channel_id, message_id, sent_in=found_in) else 0
             stats = scope.measure(payload.get("content") or "", files, stickers, found_in, author, heard)
             sent = discord.utils.snowflake_time(message_id)
             tally.add(channel_id, sent, stats, scope.day_of(sent))
@@ -1667,7 +1667,9 @@ class AnalyzeChat(commands.Cog):
                                 len(message.stickers),
                                 channel,
                                 author_of(message.author, message.webhook_id is not None),
-                                run.coverage.heard(author_id, effective_id, message.id, sent_in=channel.id),
+                                message.id
+                                if run.coverage.heard(author_id, effective_id, message.id, sent_in=channel.id)
+                                else 0,
                             )
                             run.tally(author_id).add(
                                 effective_id, message.created_at, stats, scope.day_of(message.created_at)

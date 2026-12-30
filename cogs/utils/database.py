@@ -207,7 +207,7 @@ SCHEMA = tuple(
         once_per_message TINYINT NOT NULL DEFAULT 0, channel_mode VARCHAR(16) NOT NULL DEFAULT 'server',
         people_mode VARCHAR(16) NOT NULL DEFAULT 'everyone', alert_mode VARCHAR(16) NOT NULL DEFAULT 'off',
         alert_step INT NOT NULL DEFAULT 100, alert_channel_id BIGINT NOT NULL DEFAULT 0, alert_cooldown INT NOT NULL DEFAULT 60,
-        alert_reaction VARCHAR(64) NOT NULL DEFAULT '', rules_at BIGINT NOT NULL DEFAULT 0,
+        alert_reaction VARCHAR(64) NOT NULL DEFAULT '', rules_at BIGINT NOT NULL DEFAULT 0, added_at BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, keyword))""",
         """CREATE TABLE IF NOT EXISTS keyword_scope (
         guild_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL, channel_id BIGINT NOT NULL,
@@ -551,6 +551,7 @@ ADDED_COLUMNS = (
     ("keyword", "alert_cooldown", "INT NOT NULL DEFAULT 60"),
     ("keyword", "alert_reaction", "VARCHAR(64) NOT NULL DEFAULT ''"),
     ("keyword", "rules_at", "BIGINT NOT NULL DEFAULT 0"),
+    ("keyword", "added_at", "BIGINT NOT NULL DEFAULT 0"),
 )
 # The `db_meta` row that says the update note (rules.UPDATE_NOTICE) was turned on for the servers that used WordCounter before the update, so it is done once per database.
 UPDATE_NOTICE_MARK = "update_notice_5_0"
@@ -2317,7 +2318,7 @@ class WordCounterDatabase(
     async def add_keywords(
         self, guild_id: int, keywords: Sequence[str], channel_mode: str | None = None
     ) -> KeywordChange:
-        """Adds keywords and says what became of each. One the server already has in any case is left as it is. A keyword added again, in any case, takes back the spelling its counts were kept under (the one with the most), so its counts come back; any other keeps the spelling it was typed in. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, one of CHANNEL_MODES, which by default is every channel when the server counts only keywords (the Keyword tracker) and the server's channels otherwise, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone."""
+        """Adds keywords and says what became of each. One the server already has in any case is left as it is. A keyword added again, in any case, takes back the spelling its counts were kept under (the one with the most), so its counts come back; any other keeps the spelling it was typed in. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, one of CHANNEL_MODES, which by default is every channel when the server counts only keywords (the Keyword tracker) and the server's channels otherwise, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone. So is their `added_at`, which tells /analyze_chat that no older message was counted for them, but for one that takes back counts."""
         if channel_mode is not None and channel_mode not in CHANNEL_MODES:
             raise ValueError(f"{channel_mode} isn't a way to pick a keyword's channels")
         return await self._change_keywords(guild_id, keywords, channel_mode, replacing=False)
@@ -2392,9 +2393,13 @@ class WordCounterDatabase(
                     only_keywords = GuildRules.from_row(dict(settings.rows) or None).counts_only_keywords()
                     channel_mode = "everywhere" if only_keywords else "server"
                 stamp = now_snowflake()
+                # One that takes back counts was counted before, and nobody can say in which messages.
                 await self.db.executemany(
-                    "INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at) VALUES (?, ?, ?, ?)",
-                    [(guild_id, keyword, channel_mode, stamp) for keyword in change.added],
+                    "INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at, added_at) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (guild_id, keyword, channel_mode, stamp, 0 if folded(keyword) in spelled else stamp)
+                        for keyword in change.added
+                    ],
                 )
             await self.db.commit()
         return change
@@ -2615,7 +2620,7 @@ class WordCounterDatabase(
             if problems:
                 return " ".join(problems)
         # A caller's copy may be older than a matching change saved since; writing its `rules_at` back would date the rule too early, and edits and deletes of messages from between would be counted against it.
-        rule = without_unused_lists(replace(rule, rules_at=current.rules_at))
+        rule = without_unused_lists(replace(rule, rules_at=current.rules_at, added_at=current.added_at))
         # A member kept on a keyword's "leave out" list (stored_data.KEPT_ROWS) must never be carried straight into an "only these members" list when switching modes.
         if current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
             return "Someone this keyword leaves out can't be moved straight onto its list of members it only counts. Pick other members, or set it to count everyone, save, and then pick them."

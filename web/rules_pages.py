@@ -22,6 +22,7 @@ from cogs.utils.rules import (
     ALERT_STEP_RANGE,
     CHANNEL_MODES,
     GROUPS,
+    KEPT_FIELDS,
     KEYWORDS_PER_SERVER,
     MATCH_MODES,
     MAX_RULE_TARGETS,
@@ -128,8 +129,8 @@ def page_fields(page: str) -> tuple[str, ...]:
     return (*(setting.name for setting in SETTINGS if setting.group in groups), *lists)
 
 
-# What the keyword rule form edits: everything but the keyword itself and when its matching last changed.
-RULE_FIELDS = tuple(item.name for item in fields(KeywordRule) if item.name not in ("keyword", "rules_at"))
+# What the keyword rule form edits: everything but the keyword itself and the times the database keeps about it.
+RULE_FIELDS = tuple(item.name for item in fields(KeywordRule) if item.name not in ("keyword", *KEPT_FIELDS))
 
 
 def on_off(value: Any) -> str:

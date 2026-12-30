@@ -30,6 +30,7 @@ from cogs import analyze_chat as A  # noqa: E402
 from cogs.counter import Counter  # noqa: E402
 from cogs.utils import database, resets, stored_data, swear_store  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
+from cogs.utils.rules import KeywordRule  # noqa: E402
 
 FAILS = []
 GENERAL, MEMES = 1000, 2000
@@ -1720,6 +1721,52 @@ async def a_delete_after_an_analysis_that_didnt_read_the_channel():
     await world.start("member")
     before, after = await deleted_later(world, old, "one two")
     check((before, after) == ({ANN: 4}, {ANN: 4}), f"added during the analysis: {before}, then {after}")
+
+
+@scenario
+async def a_far_reaching_keyword_added_after_the_message():
+    """A keyword set to every channel is counted in the older messages of a channel added later when it is newer than they are, and not when they were counted with it: also after its rule was changed, or after it was taken off the list and put back."""
+    for name, change, want in (
+        ("added after the message", None, {"bruh": 1, "yeet": 1}),
+        ("there before it", "before", {"bruh": 1, "yeet": 1}),
+        ("there before it, its rule changed since", "changed", {"bruh": 1, "yeet": 1}),
+        ("there before it, taken off and put back", "again", {"bruh": 1, "yeet": 1}),
+    ):
+        world = World()
+        with world.at(days=10):
+            await world.db.add_watched_channels(GUILD, [GENERAL])
+            if change:
+                await world.db.add_keywords(GUILD, ["bruh"], "everywhere")
+        sent = world.say(MEMES, ANN, "bruh yeet", days=6)
+        if change:
+            # As the live counter kept it: MEMES wasn't counted then, so only the keyword that reaches it was.
+            at = discord.utils.snowflake_time(sent)
+            await world.db.queue_activity(GUILD, ANN, MEMES, at.year, at.month, keywords={"bruh": 1})
+            await world.db.flush_activity()
+        with world.at(days=3):
+            if change == "changed":
+                await world.db.save_keyword_rule(
+                    GUILD, KeywordRule("bruh", channel_mode="everywhere", once_per_message=True)
+                )
+            if change == "again":
+                await world.db.remove_keywords(GUILD, ["bruh"])
+        with world.at(days=2):
+            await world.db.add_keywords(GUILD, ["bruh"], "everywhere")
+            await world.db.add_keywords(GUILD, ["yeet"], "server")
+            await world.db.add_watched_channels(GUILD, [MEMES])
+        await world.start()
+        found = dict(world.rows("SELECT keyword, count FROM keyword_user WHERE guild_id = ?", GUILD))
+        check(found == want, f"{name}: every hit is counted once ({found})")
+
+    world = World()
+    with world.at(days=5):
+        await world.db.add_keywords(GUILD, ["bruh"], "everywhere")
+        (added,) = (await world.db.get_rules(GUILD)).keywords
+    opened = replace(added, added_at=0)
+    await world.db.save_keyword_rule(GUILD, replace(opened, alert_mode="milestone"), base=opened)
+    await world.db.save_keyword_rule(GUILD, replace(opened, once_per_message=True))
+    (kept,) = (await world.db.get_rules(GUILD)).keywords
+    check(kept.added_at == added.added_at > 0, "saving a rule never changes when its keyword was added")
 
 
 async def main():

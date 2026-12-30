@@ -474,6 +474,8 @@ class KeywordRule:
     alert_reaction: str = ""
     # The snowflake of the moment the keyword was added or its matching changed; 0 for a keyword from before rules were kept.
     rules_at: int = 0
+    # The snowflake of the moment the keyword was added; 0 when it had counts from before that, or was added before this was kept, so nobody can say which messages it was counted in. Saving a rule never changes it.
+    added_at: int = 0
     channels: frozenset[int] = frozenset()
     roles: frozenset[int] = frozenset()
     users: frozenset[int] = frozenset()
@@ -578,6 +580,8 @@ def merged[T](now: Collection[T], was: Collection[T], picked: Collection[T]) -> 
 
 # What each of a keyword rule's modes gives a meaning to: the same members are left out under one mode and the only ones counted under another, so a mode and its lists are saved together or not at all.
 RULE_LISTS: dict[str, tuple[str, ...]] = {"channel_mode": ("channels",), "people_mode": ("roles", "users")}
+# The KeywordRule fields that only the database sets, whatever the rule somebody saves says.
+KEPT_FIELDS = ("rules_at", "added_at")
 RULE_CONFLICTS: dict[str, str] = {
     "channel_mode": "Where this keyword is counted was changed somewhere else since you opened it, so nothing was saved. Open the keyword again to see it as it is now, then make your change.",
     "people_mode": "Whose messages this keyword counts was changed somewhere else since you opened it, so nothing was saved. Open the keyword again to see it as it is now, then make your change.",
@@ -590,7 +594,7 @@ def merge_keyword_rule(now: KeywordRule, was: KeywordRule, picked: KeywordRule) 
     changes = {
         item.name: getattr(picked, item.name)
         for item in fields(KeywordRule)
-        if item.name not in ("keyword", "rules_at", *tied) and getattr(picked, item.name) != getattr(was, item.name)
+        if item.name not in ("keyword", *KEPT_FIELDS, *tied) and getattr(picked, item.name) != getattr(was, item.name)
     }
     for mode, lists in RULE_LISTS.items():
         mine = {name: getattr(picked, name) for name in (mode, *lists)}
