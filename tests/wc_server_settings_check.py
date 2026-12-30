@@ -8,6 +8,10 @@ import asyncio
 import os
 import sys
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest import mock
+
+import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -15,6 +19,8 @@ from wc_sqlite_db import make_db  # noqa: E402
 from cogs.utils import jar as J  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import server_settings as S  # noqa: E402
+from cogs.utils import settings_pages  # noqa: E402
+from web import dashboard, rules_pages  # noqa: E402
 
 FAILS = []
 
@@ -81,9 +87,44 @@ async def exact_case():
     check(rule is not None and rule.case_sensitive, "and their rules")
 
 
+def channel_kinds():
+    """Every kind of channel messages or voice time are counted in can be picked, in Discord and on the website, and alerts are offered only the ones a message can be sent to."""
+    kinds = discord.ChannelType
+    counted = {kinds.text, kinds.news, kinds.forum, kinds.media, kinds.voice, kinds.stage_voice}
+    check(set(S.TRACKABLE_CHANNEL_TYPES) == counted, f"channels offered for counting: {S.TRACKABLE_CHANNEL_TYPES}")
+    check(isinstance(S.TRACKABLE_CHANNEL_TYPES, tuple), "and the list can't be changed by accident")
+    check(set(settings_pages.PICKABLE_CHANNELS) == {*counted, kinds.category}, "a keyword's channels")
+
+    channels = [SimpleNamespace(id=n, name=kind.name, type=kind, position=n) for n, kind in enumerate(kinds, 1)]
+    guild = SimpleNamespace(
+        channels=channels,
+        by_category=lambda: [(None, [channel for channel in channels if channel.type is not kinds.category])],
+        get_channel=lambda channel_id: next((channel for channel in channels if channel.id == channel_id), None),
+    )
+    hidden = next(channel for channel in channels if channel.type is kinds.media)
+    for hide in (None, hidden):
+        with (
+            mock.patch.object(dashboard.components, "member_can_see", lambda member, channel: channel is not hide),
+            mock.patch.object(rules_pages, "member_can_see", lambda member, channel: channel is not hide),
+            mock.patch.object(rules_pages, "channel_label", lambda guild, channel_id, member: str(channel_id)),
+        ):
+            offered = {
+                guild.get_channel(option["id"]).type
+                for group in dashboard.channel_groups(guild, None, False)
+                for option in group["options"]
+            }
+            taken = {channel.type for channel in channels if dashboard.valid_channel(guild, None, channel.id, False)}
+            alerts = {guild.get_channel(option["id"]).type for option in rules_pages.alert_options(guild, None, 0)}
+        wanted = counted - ({hide.type} if hide else set())
+        what = "without one they can't see" if hide else "all of them"
+        check(offered == taken == wanted, f"the website offers and takes the same, {what} ({offered ^ wanted})")
+        check(alerts == {kinds.text, kinds.news, kinds.voice}, f"and alerts only where a message can go ({alerts})")
+
+
 async def main():
     typed_lists()
     jar_words()
+    channel_kinds()
     await exact_case()
     print()
     if FAILS:

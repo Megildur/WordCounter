@@ -460,7 +460,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
         channel_select = discord.ui.ChannelSelect(
             placeholder="Pick a channel (optional)",
-            channel_types=TRACKABLE_CHANNEL_TYPES,
+            channel_types=list(TRACKABLE_CHANNEL_TYPES),
             min_values=0,
             max_values=1,
         )

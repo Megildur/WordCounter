@@ -42,13 +42,15 @@ LEADERBOARDS = {
     "swears": "Swears",
 }
 
-# Channel types the channel pickers and the dashboard offer for counting.
-TRACKABLE_CHANNEL_TYPES = [
+# Channel types the channel pickers and the dashboard offer for counting: every kind that messages or voice time are counted in. A media channel is a forum of its own type to Discord.
+TRACKABLE_CHANNEL_TYPES = (
     discord.ChannelType.text,
     discord.ChannelType.news,
     discord.ChannelType.forum,
+    discord.ChannelType.media,
     discord.ChannelType.voice,
-]
+    discord.ChannelType.stage_voice,
+)
 
 
 def parse_keywords(raw: str) -> list[str]:

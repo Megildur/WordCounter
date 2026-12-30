@@ -315,7 +315,13 @@ async def handlers(db):
 
     await find(menu, discord.ui.Button, "Alerts").callback(interaction())
     await find(menu, discord.ui.Select, "What happens").callback(interaction(["milestone"]))
-    await find(menu, discord.ui.ChannelSelect, "Post alerts in").callback(interaction([9]))
+    where = find(menu, discord.ui.ChannelSelect, "Post alerts in")
+    check(
+        not {discord.ChannelType.forum, discord.ChannelType.media, discord.ChannelType.category}
+        & {*where.channel_types},
+        "alerts are offered no channel a message can't be sent to",
+    )
+    await where.callback(interaction([9]))
     opener = interaction()
     await find(menu, discord.ui.Button, "Milestone, cooldown").callback(opener)
     modal = opener.response.send_modal.await_args.args[0]
