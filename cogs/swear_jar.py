@@ -1271,7 +1271,7 @@ class SwearJar(commands.Cog):
             if await self._remove(message, description):
                 return
         # The reply when delete mode is off, and the fallback when the message couldn't be deleted: a reaction, a different one during the spam penalty.
-        with contextlib.suppress(discord.HTTPException):
+        with contextlib.suppress(DISCORD_REST_ERRORS):
             await message.add_reaction(SPAM_EMOJI if spam else JAR_EMOJI)
 
     async def _set_role(
@@ -1311,7 +1311,7 @@ class SwearJar(commands.Cog):
             footer="Admins can set the next goal in /swearjar settings.",
             color=SUCCESS_COLOR,
         )
-        with contextlib.suppress(discord.HTTPException):
+        with contextlib.suppress(DISCORD_REST_ERRORS):
             await channel.send(
                 view=view, allowed_mentions=discord.AllowedMentions(everyone=ping, users=False, roles=False)
             )

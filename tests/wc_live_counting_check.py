@@ -1302,8 +1302,36 @@ async def pruning_and_commits():
     check(not plan.statements, f"changes that add up to nothing write nothing ({plan.statements})")
 
 
+async def jar_answers():
+    """When Discord can't be reached for the swear jar's reaction, what comes after it still happens: the goal the fine reached is announced once, and no error is left over."""
+    goal = {"channel_id": 5, "ping": False, "target": 100, "label": "pizza"}
+    settings = {"delete_mode": False, "unit": "coins"}
+    me = SimpleNamespace(id=99)
+    for error in (TimeoutError(), aiohttp.ClientConnectionError(), refusal(discord.Forbidden, 403)):
+        told = f"{type(error).__name__}"
+        jar = SJ.SwearJar.__new__(SJ.SwearJar)
+        sent = SimpleNamespace(add_reaction=mock.AsyncMock(side_effect=error))
+        channel = mock.Mock(spec=discord.TextChannel)
+        channel.permissions_for.return_value = discord.Permissions.all()
+        channel.send = mock.AsyncMock(side_effect=error)
+        guild = SimpleNamespace(me=me, get_channel=lambda _, channel=channel: channel)
+        for what, step in (
+            ("reaction", lambda: jar._answer(sent, settings, 5, 5, False)),
+            ("goal message", lambda: jar._announce_goal(guild, settings, goal)),
+        ):
+            with mock.patch.object(SJ, "safe_money", lambda *_: "5"):
+                try:
+                    await step()
+                    left = None
+                except Exception as raised:
+                    left = raised
+            check(left is None, f"a jar {what} that Discord doesn't take ends quietly ({told}, {left!r})")
+        check(sent.add_reaction.await_count == 1 and channel.send.await_count == 1, f"and each was tried ({told})")
+
+
 async def main():
     for part in (
+        jar_answers,
         pruning_and_commits,
         cheap_events,
         full_pages,
