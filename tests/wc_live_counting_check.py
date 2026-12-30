@@ -1542,6 +1542,29 @@ async def cheap_events():
             await counter.on_message(message("one"))
         check(len(asked) == 1, f"the tracking settings and the rules are read together ({len(asked)} reads)")
 
+    async with counting() as (_, db, conn):
+        # A change made by hand shows once what is kept is too old.
+        first = await db.get_kept_history(GUILD)
+        conn.execute("INSERT INTO count_resets (guild_id, user_id, channel_id, reset_at) VALUES (1, 7, 0, 5)")
+        conn.commit()
+        early = await db.get_kept_history(GUILD)
+        read_at, kept = db._history_kept[GUILD]
+        db._history_kept[GUILD] = (read_at - D.KEPT_SECONDS, kept)
+        late = await db.get_kept_history(GUILD)
+        check(
+            first is early and late[1] == {(7, 0): 5}, f"what is kept is read again after {D.KEPT_SECONDS} s ({late})"
+        )
+
+        db.forget_kept(GUILD)
+        with held(db, "get_count_history", after=True) as (reached, go_on):
+            read = asyncio.create_task(db.get_kept_history(GUILD))
+            await reached.wait()
+            await db.reset_counts(GUILD, 8)
+            go_on.set()
+            await read
+        after = await db.get_kept_history(GUILD)
+        check((8, 0) in after[1], f"a history read before a reset was committed isn't kept ({after[1]})")
+
     async with counting(follow_edits=False, follow_deletes=False) as (counter, db, _):
         sent = message("one")
         await counter.on_message(sent)
