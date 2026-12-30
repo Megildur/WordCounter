@@ -22,6 +22,7 @@ from cogs.utils.rules import (
     ALERT_STEP_RANGE,
     CHANNEL_MODES,
     GROUPS,
+    KEYWORDS_PER_SERVER,
     MATCH_MODES,
     MAX_RULE_TARGETS,
     PEOPLE_MODES,
@@ -515,6 +516,7 @@ def keywords_page(
         editor=keyword_editor(guild, member, rule, typed) if rule else None,
         errors=errors or {},
         add_typed=add_typed,
+        keywords_per_server=KEYWORDS_PER_SERVER,
         keywords_on=rules.settings.track_keywords,
         missing=selected if selected and rule is None else None,
         **guild_context(guild, True, "keywords"),
@@ -564,14 +566,20 @@ async def keywords_post(request: web.Request) -> web.Response:
         keywords = parse_keywords(typed)
         if not keywords:
             return done(request, guild.id, "keywords", "no_keywords")
-        added, _ = await db.add_keywords(guild.id, keywords)
+        change = await db.add_keywords(guild.id, keywords)
+        if change.added:
+            result = "keywords_added_some" if change.left_out() else "keywords_added"
+        elif change.no_room:
+            result = "keywords_full"
+        else:
+            result = "keywords_over_limit" if change.too_long else "keywords_known"
         return done(
             request,
             guild.id,
             "keywords",
-            "keywords_added" if added else "keywords_known",
-            anchor="rule" if added else "",
-            keyword=added[0] if added else None,
+            result,
+            anchor="rule" if change.added else "",
+            keyword=change.added[0] if change.added else None,
         )
     keyword = str(form.get("keyword", ""))
     current = rules_now.keyword(keyword)

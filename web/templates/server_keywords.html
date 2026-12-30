@@ -26,7 +26,7 @@
         <input class="input" type="text" id="add-keywords" name="keywords" maxlength="2000" value="{{ add_typed }}" placeholder="bruh, gg, no way" spellcheck="false" autocomplete="off" required aria-describedby="help-add-keywords err-keywords">
         <button type="submit" class="btn btn--primary">Add</button>
       </div>
-      <p class="form-hint" id="help-add-keywords">Separate them with commas. A new keyword counts from now on, wherever the server counts, until you change its rule.</p>
+      <p class="form-hint" id="help-add-keywords">Separate them with commas. A server can have up to {{ keywords_per_server }}. A new keyword counts from now on, wherever the server counts, until you change its rule.</p>
       <p class="form-error" id="err-keywords" role="alert"{% if not errors.get("keywords") %} hidden{% endif %}>{{ errors.get("keywords", "") }}</p>
     </div>
   </form>

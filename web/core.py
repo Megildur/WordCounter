@@ -35,6 +35,7 @@ from cogs.utils.config import (
     TRUSTED_PROXY_CIDRS,
     invite_url,
 )
+from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
 from cogs.utils.voice_time import duration
 from web import auth, link_preview
@@ -120,7 +121,10 @@ MESSAGES = {
     "tracking_off": ("success", "Tracking is off. Existing stats stay."),
     "channels_saved": ("success", "Channel list saved."),
     "keywords_saved": ("success", "Keyword list saved."),
-    "keywords_saved_some": ("success", "Keyword list saved, without the keywords over 255 characters."),
+    "keywords_saved_some": (
+        "success",
+        f"Keyword list saved, without the keywords that are over {KEYWORD_LIMIT} characters or past the {KEYWORDS_PER_SERVER} a server can have.",
+    ),
     "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
     "counting_saved": ("success", "Settings saved."),
     "banner_saved": ("success", "Banner settings saved. A change shows on the banner within a minute or two."),
@@ -128,7 +132,16 @@ MESSAGES = {
     "banner_kept": ("success", "Banner settings saved."),
     "keywords_added": ("success", "Keywords added."),
     "no_keywords": ("error", "Type at least one keyword first."),
-    "keywords_known": ("error", "Those keywords are already tracked, or too long."),
+    "keywords_added_some": (
+        "success",
+        f"Keywords added, without the ones that are over {KEYWORD_LIMIT} characters or past the {KEYWORDS_PER_SERVER} a server can have.",
+    ),
+    "keywords_known": ("error", "Those keywords are already tracked."),
+    "keywords_over_limit": ("error", f"Nothing was added: a keyword can have up to {KEYWORD_LIMIT} characters."),
+    "keywords_full": (
+        "error",
+        f"Nothing was added: a server can have {KEYWORDS_PER_SERVER} keywords at most. Remove some you no longer need first.",
+    ),
     "keyword_removed": ("success", "Keyword removed."),
     "keyword_rule_saved": ("success", "Saved how that keyword is counted."),
     "keyword_gone": ("error", "That keyword isn't tracked any more."),

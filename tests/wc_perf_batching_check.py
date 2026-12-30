@@ -186,10 +186,10 @@ async def test_database_batching() -> None:
         return Outcome(1, [], 0)
 
     db, lock = make_db(kw_handler)
-    added, skipped = await db.add_keywords(1, ["existing"] + [f"kw{i}" for i in range(50)])
+    change = await db.add_keywords(1, ["existing"] + [f"kw{i}" for i in range(50)])
     s = lock.sessions[-1]
     check(
-        len(added) == 50 and skipped == ["existing"] and s.round_trips == 2 and len(s.execmany_calls) == 1,
+        len(change.added) == 50 and change.known == ["existing"] and s.round_trips == 2 and len(s.execmany_calls) == 1,
         f"add_keywords(50) runs in 2 RTs ({s.round_trips})",
     )
 

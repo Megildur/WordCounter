@@ -10,10 +10,12 @@ import random
 import sys
 import time
 from datetime import datetime, UTC
+from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
-from wc_sqlite_db import make_db  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
+from cogs import count as C  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import mysql as M  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
@@ -344,10 +346,10 @@ async def database_round_trip():
             "an invalid value is refused before anything is written",
         )
 
-    added, skipped = await db.add_keywords(guild, ["Bruh", "bruh", "LOL"])
+    change = await db.add_keywords(guild, ["Bruh", "bruh", "LOL"])
     check(
-        added == ["Bruh", "LOL"] and skipped == ["bruh"],
-        f"keywords keep their spelling and repeats in another case are skipped ({added}, {skipped})",
+        change == (["Bruh", "LOL"], ["bruh"], [], []),
+        f"keywords keep their spelling and repeats in another case are skipped ({change})",
     )
     problem = await db.save_keyword_rule(
         guild,
@@ -523,16 +525,116 @@ async def keyword_list_saved_whole():
         )
     conn.execute("DROP TRIGGER refuse")
 
-    left_out = await db.replace_keywords(guild, ["Alpha", "x" * 256, "new", "NEW", " "])
+    change = await db.replace_keywords(guild, ["Alpha", "x" * 256, "new", "NEW", " "])
     check(
-        left_out == ["x" * 256] and tracked() == ["alpha", "new"],
-        f"a keyword too long to keep is told about, the rest are saved ({[len(k) for k in left_out or []]}, {tracked()})",
+        change == (["new"], ["Alpha", "NEW"], ["x" * 256], []) and tracked() == ["alpha", "new"],
+        f"a keyword too long to keep is told about, the rest are saved ({change.added}, {change.known}, {tracked()})",
     )
     check(
         conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0,
         "a keyword taken off the list drops its rule's lists",
     )
-    check(await db.replace_keywords(guild, []) == [] and tracked() == [], "an empty list removes every keyword")
+    check(
+        await db.replace_keywords(guild, []) == ([], [], [], []) and tracked() == [],
+        "an empty list removes every keyword",
+    )
+
+
+async def keyword_spellings():
+    """Two spellings are one keyword exactly when counting takes them for one, so a keyword on the list is always one its rule can find."""
+    db, conn = make_db()
+    place = R.Place(5, frozenset({5}), "text", True, True)
+
+    async def said(text):
+        return (await db.get_rules(1)).measure(text, 0, 0, place, R.Author(7)).keywords
+
+    await db.add_keywords(1, ["straße"])
+    await db.apply_activity(1, 7, 5, 2026, 12, messages=1, keywords={"straße": 3})
+    await db.flush_activity()
+    change = await db.add_keywords(1, ["strasse"])
+    check(change.added == ["strasse"], f"a word counted apart from the ones listed can be added ({change})")
+    check(await said("strasse Straße STRASSE") == {"strasse": 2, "straße": 1}, "and each counts its own")
+    await db.remove_keywords(1, ["straße", "strasse"])
+    change = await db.add_keywords(1, ["STRASSE"])
+    check(
+        change.added == ["STRASSE"] and await said("STRASSE strasse") == {"STRASSE": 2},
+        f"a word never takes the spelling of another one's counts ({change})",
+    )
+    change = await db.add_keywords(1, ["STRAßE"])
+    check(change.added == ["straße"], f"but it does take back its own, in any case ({change})")
+    await db.replace_keywords(1, ["strasse"])
+    check(await db.get_keywords(1) == ["STRASSE"], "a new list keeps only the spellings that match it")
+    check(C.resolve_metric(await db.get_rules(1), "straße") is None, "and /count finds only that one")
+
+
+async def keywords_there_is_room_for():
+    """A server can have only so many keywords, since each message is searched for every one."""
+    db, conn = make_db()
+    many = [f"word{n:03d}" for n in range(R.KEYWORDS_PER_SERVER + 3)]
+    change = await db.add_keywords(1, many)
+    check(
+        change.added == many[:-3] and change.no_room == many[-3:],
+        f"keywords past the most a server can have are left out ({len(change.added)}, {change.no_room})",
+    )
+    change = await db.add_keywords(1, ["one more", "WORD000", "x" * 256])
+    check(
+        change == ([], ["WORD000"], ["x" * 256], ["one more"]),
+        f"on a full list each is said for its own reason ({change[:2]}, {change.no_room})",
+    )
+    text = change.left_out()
+    check("255 characters" in text and "500 keywords" in text, f"and the person is told both ({text})")
+    change = await db.replace_keywords(1, [*many[1:-3], "one more", "and another"])
+    check(
+        change.added == ["one more"] and change.no_room == ["and another"] and len(await db.get_keywords(1)) == 500,
+        f"a keyword taken off the list makes room for one ({change.added}, {change.no_room})",
+    )
+    # A list from before there was a most.
+    conn.executemany("INSERT INTO keyword (guild_id, keyword) VALUES (1, ?)", [(f"old{n}",) for n in range(5)])
+    conn.commit()
+    db.forget_kept()
+    everything = await db.get_keywords(1)
+    change = await db.replace_keywords(1, everything[1:])
+    check(len(change.known) == 504 and not change.no_room, "a longer list from before keeps what it has")
+
+
+async def keyword_writes_are_short():
+    """Adding keywords reads what it needs in one round trip, and writes nothing when there is nothing new."""
+    db, conn = make_db()
+    await db.add_keywords(1, ["bruh"])
+    trips, commits = [], []
+    real_many, real_commit = SqliteSession.run_many, SqliteSession.commit
+
+    async def run_many(session, statements):
+        trips.append([sql for sql, _ in statements])
+        return await real_many(session, statements)
+
+    async def commit(session):
+        commits.append(1)
+        await real_commit(session)
+
+    with (
+        mock.patch.object(SqliteSession, "run_many", run_many),
+        mock.patch.object(SqliteSession, "commit", commit),
+    ):
+        await db.add_keywords(1, ["BRUH", " "])
+        check(len(trips) == 1 and not commits, f"nothing new: one read and no commit ({len(trips)}, {len(commits)})")
+        trips.clear()
+        await db.replace_keywords(1, ["bruh"])
+        check(len(trips) == 1 and not commits, f"the same list again, too ({len(trips)}, {len(commits)})")
+        trips.clear()
+        await db.add_keywords(1, ["gg"])
+        check(len(trips) == 1 and len(commits) == 1, f"a new one: one read, then the insert ({trips}, {len(commits)})")
+    try:
+        await db.add_keywords(1, ["hello"], "sometimes")
+        check(False, "a way to pick channels that doesn't exist is refused")
+    except ValueError:
+        check(await db.get_keywords(1) == ["bruh", "gg"], "a way to pick channels that doesn't exist is refused")
+    await db.apply_preset(1, "keywords_only")
+    await db.add_keywords(1, ["hello"])
+    check(
+        (await db.get_rules(1)).keyword("hello").channel_mode == "everywhere",
+        "under the Keyword tracker a new keyword still counts everywhere",
+    )
 
 
 async def main():
@@ -546,6 +648,9 @@ async def main():
     await database_round_trip()
     await edits_side_by_side()
     await keyword_list_saved_whole()
+    await keyword_spellings()
+    await keywords_there_is_room_for()
+    await keyword_writes_are_short()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

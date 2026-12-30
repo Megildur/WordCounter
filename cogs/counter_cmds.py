@@ -40,9 +40,8 @@ from cogs.utils.components import (
     summarize_channels,
 )
 from cogs.utils import cards, lookup, resets
-from cogs.utils.database import KEYWORD_LIMIT
 from cogs.utils.menus import SectionMenu
-from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
+from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
 from cogs.utils.settings_pages import RulesPages
 from cogs.utils.server_settings import (
     LEADERBOARDS,
@@ -93,14 +92,16 @@ class AddKeywordModal(ManagerModal, title="Add keywords"):
             )
             return
 
-        added, skipped = await self.menu_view.bot.db.add_keywords(interaction.guild_id, keywords)
+        change = await self.menu_view.bot.db.add_keywords(interaction.guild_id, keywords)
         lines = []
-        if added:
-            lines.append(f"Added {len(added)} keyword(s): {code_span(', '.join(added[:10]))}")
-        if skipped:
-            lines.append(f"Already tracked: {code_span(', '.join(skipped[:10]))}")
+        if change.added:
+            lines.append(f"Added {len(change.added)} keyword(s): {code_span(', '.join(change.added[:10]))}")
+        if change.known:
+            lines.append(f"Already tracked: {code_span(', '.join(change.known[:10]))}")
+        if left_out := change.left_out():
+            lines.append(left_out)
         await self.menu_view.refresh_and_edit(
-            interaction, status_banner=("\n".join(lines), SUCCESS_COLOR if added else WARNING_COLOR)
+            interaction, status_banner=("\n".join(lines), SUCCESS_COLOR if change.added else WARNING_COLOR)
         )
 
 
@@ -121,12 +122,12 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
 
     async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value or "")
-        too_long = await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
-        done = f"Keyword list saved. Tracking {len(keywords) - len(too_long)} keyword(s)."
-        if too_long:
-            done += f" {len(too_long)} left out for being over {KEYWORD_LIMIT} characters."
+        change = await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
+        done = f"Keyword list saved. Tracking {len(change.added) + len(change.known)} keyword(s)."
+        if left_out := change.left_out():
+            done += f" {left_out}"
         await self.menu_view.refresh_and_edit(
-            interaction, status_banner=(done, WARNING_COLOR if too_long else SUCCESS_COLOR)
+            interaction, status_banner=(done, WARNING_COLOR if left_out else SUCCESS_COLOR)
         )
 
 
@@ -746,8 +747,8 @@ class LeaderboardPaginator(TabbedPaginator):
                 if simple
                 else await lookup.keyword_leaders(self.bot.db, self.guild.id, self.channel_ids, self.window)
             )
-            listed = lookup.casefolded(await self.bot.db.get_keywords(self.guild.id))
-            entries = [(keyword, users) for keyword, users in entries if keyword.casefold() in listed]
+            listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
+            entries = [(keyword, users) for keyword, users in entries if folded(keyword) in listed]
             size = 5
         elif simple or (category == "swears" and not self.is_category):
             entries = await self.bot.db.get_leaderboard(category, self.guild.id, channel_id)

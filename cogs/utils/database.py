@@ -23,14 +23,19 @@ from asyncmy import errors as asyncmy_errors
 from cogs.utils import background, config, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import (
+    CHANNEL_MODES,
+    KEYWORD_LIMIT,
+    KEYWORDS_PER_SERVER,
     PRESETS,
     SETTINGS,
     UPDATE_NOTICE,
     GuildRules,
     update_notice_value,
+    KeywordChange,
     KeywordRule,
     ServerRules,
     counting_changed,
+    folded,
     matching_changed,
     merge_keyword_rule,
     merged,
@@ -163,9 +168,6 @@ MONTHLY_PRUNE = f"""
     DELETE FROM monthly_user_stats
     WHERE {MONTHLY_KEYS} AND words <= 0 AND messages <= 0 AND attachments <= 0 AND emojis <= 0
 """
-
-# The width of the keyword VARCHAR(255) columns.
-KEYWORD_LIMIT = 255
 
 # The most rows one page of a leaderboard query gives, and the furthest it starts.
 MAX_PAGE_ROWS = 1000
@@ -2259,90 +2261,72 @@ class WordCounterDatabase(
 
     async def add_keywords(
         self, guild_id: int, keywords: Sequence[str], channel_mode: str | None = None
-    ) -> tuple[list[str], list[str]]:
-        """Returns (added, skipped). A keyword keeps the spelling it was typed in, and is skipped when the server already has it in any case or it is longer than KEYWORD_LIMIT. A keyword added again, in any case, takes back the spelling its counts were kept under (the one with the most), so its counts come back. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, which by default is every channel when the server counts only keywords (the Keyword tracker) and the server's channels otherwise, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone."""
-        await self.ensure_connected()
-        added: list[str] = []
-        skipped: list[str] = []
-        async with self._guild_lock(guild_id):
-            if channel_mode is None:
-                settings = (await self._read_rules(guild_id, self._epoch_for(guild_id))).settings
-                channel_mode = "everywhere" if settings.counts_only_keywords() else "server"
-            async with self.db_session:
-                await self._insert_keywords(guild_id, keywords, channel_mode, added, skipped)
-        return added, skipped
+    ) -> KeywordChange:
+        """Adds keywords and says what became of each. One the server already has in any case is left as it is. A keyword added again, in any case, takes back the spelling its counts were kept under (the one with the most), so its counts come back; any other keeps the spelling it was typed in. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, one of CHANNEL_MODES, which by default is every channel when the server counts only keywords (the Keyword tracker) and the server's channels otherwise, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone."""
+        if channel_mode is not None and channel_mode not in CHANNEL_MODES:
+            raise ValueError(f"{channel_mode} isn't a way to pick a keyword's channels")
+        return await self._change_keywords(guild_id, keywords, channel_mode, replacing=False)
 
-    async def _insert_keywords(
-        self,
-        guild_id: int,
-        keywords: Sequence[str],
-        channel_mode: str,
-        added: list[str],
-        skipped: list[str],
-        removals: Sequence[tuple[str, Sequence[Any]]] = (),
-    ) -> None:
-        """The writing part of add_keywords and replace_keywords, `removals` first: the caller holds the server's lock and has a block open."""
-        self.db.kept_scope = guild_id
-        *_, listed, counted = await self.db.run_many(
-            [
-                *removals,
-                ("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)),
-                ("SELECT keyword, SUM(count) FROM keyword_user WHERE guild_id = ? GROUP BY keyword", (guild_id,)),
-            ]
-        )
-        existing = {row[0].casefold() for row in listed.rows}
-        # The spelling each untracked keyword's counts are kept under, the one with the most when there are several.
-        kept_spelling: dict[str, tuple[int, str]] = {}
-        for spelling, total in counted.rows:
-            folded = spelling.casefold()
-            if folded not in kept_spelling or int(total or 0) > kept_spelling[folded][0]:
-                kept_spelling[folded] = (int(total or 0), spelling)
-        to_insert: list[tuple[Any, ...]] = []
-        stamp = now_snowflake()
-        for keyword in keywords:
-            cleaned = keyword.strip()
-            if not cleaned:
-                continue
-            if cleaned.casefold() in existing or len(cleaned) > KEYWORD_LIMIT:
-                skipped.append(cleaned)
-                continue
-            cleaned = kept_spelling.get(cleaned.casefold(), (0, cleaned))[1]
-            to_insert.append((guild_id, cleaned, channel_mode, stamp))
-            existing.add(cleaned.casefold())
-            added.append(cleaned)
-        if to_insert:
-            await self.db.executemany(
-                "INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at) VALUES (?, ?, ?, ?)", to_insert
-            )
-        await self.db.commit()
+    async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> KeywordChange:
+        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added as `add_keywords` does, and the ones already there (in any case) keep their spelling, rule and counts."""
+        return await self._change_keywords(guild_id, keywords, None, replacing=True)
 
-    async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> list[str]:
-        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added, and the ones already there (matched without regard to case) keep their spelling, rule and counts. Returns the keywords left out because they are longer than KEYWORD_LIMIT. The list is read fresh and changed in one transaction under the server's `_guild_lock`, so it ends up as asked for, or as it was when anything fails."""
-        wanted: dict[str, str] = {}
-        too_long: list[str] = []
-        for keyword in keywords:
-            cleaned = keyword.strip()
-            if len(cleaned) > KEYWORD_LIMIT:
-                too_long.append(cleaned)
-            elif cleaned:
-                wanted.setdefault(cleaned.casefold(), cleaned)
+    async def _change_keywords(
+        self, guild_id: int, keywords: Sequence[str], channel_mode: str | None, *, replacing: bool
+    ) -> KeywordChange:
+        """The work of add_keywords and replace_keywords. The list is read fresh and changed in one transaction under the server's `_guild_lock`, so it ends up as asked for, or as it was when anything fails. Nothing is written when nothing changes."""
+        change = KeywordChange([], [], [], [])
         await self.ensure_connected()
-        async with self._guild_lock(guild_id):
-            rules = await self._read_rules(guild_id, self._epoch_for(guild_id))
-            kept = {rule.keyword.casefold() for rule in rules.keywords}
-            gone = [rule.keyword for rule in rules.keywords if rule.keyword.casefold() not in wanted]
-            new = [spelling for folded, spelling in wanted.items() if folded not in kept]
-            if gone or new:
-                marks = ", ".join("?" * len(gone))
-                removals = [
-                    (f"DELETE FROM `{table}` WHERE guild_id = ? AND keyword IN ({marks})", (guild_id, *gone))
-                    for table in ("keyword", *KEYWORD_RULE_TABLES)
-                    if gone
+        async with self._guild_lock(guild_id), self.db_session:
+            self.db.kept_scope = guild_id
+            settings, rows, counted = await self.db.run_many(
+                [
+                    ("SELECT name, value FROM guild_settings WHERE guild_id = ?", (guild_id,)),
+                    ("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)),
+                    ("SELECT keyword, SUM(count) FROM keyword_user WHERE guild_id = ? GROUP BY keyword", (guild_id,)),
                 ]
-                channel_mode = "everywhere" if rules.settings.counts_only_keywords() else "server"
-                async with self.db_session:
-                    await self._insert_keywords(guild_id, new, channel_mode, [], [], removals)
-        return too_long
+            )
+            listed = [row[0] for row in rows.rows]
+            have = {folded(keyword) for keyword in listed}
+            asked, wanted = set(), {}
+            for keyword in filter(None, (typed.strip() for typed in keywords)):
+                if len(keyword) > KEYWORD_LIMIT:
+                    change.too_long.append(keyword)
+                    continue
+                if folded(keyword) in have or folded(keyword) in asked:
+                    change.known.append(keyword)
+                else:
+                    wanted[folded(keyword)] = keyword
+                asked.add(folded(keyword))
+            gone = [keyword for keyword in listed if folded(keyword) not in asked] if replacing else []
+            room = max(0, KEYWORDS_PER_SERVER - len(listed) + len(gone))
+            change.no_room.extend(list(wanted.values())[room:])
+            # The spelling each keyword's counts are kept under, the one with the most when there are several.
+            spelled = {
+                folded(keyword): keyword for keyword, _ in sorted(counted.rows, key=lambda row: int(row[1] or 0))
+            }
+            change.added.extend(spelled.get(form, keyword) for form, keyword in list(wanted.items())[:room])
+            if not gone and not change.added:
+                return change
+            if gone:
+                marks = ", ".join("?" * len(gone))
+                await self.db.run_many(
+                    [
+                        (f"DELETE FROM `{table}` WHERE guild_id = ? AND keyword IN ({marks})", (guild_id, *gone))
+                        for table in ("keyword", *KEYWORD_RULE_TABLES)
+                    ]
+                )
+            if change.added:
+                if channel_mode is None:
+                    only_keywords = GuildRules.from_row(dict(settings.rows) or None).counts_only_keywords()
+                    channel_mode = "everywhere" if only_keywords else "server"
+                stamp = now_snowflake()
+                await self.db.executemany(
+                    "INSERT INTO keyword (guild_id, keyword, channel_mode, rules_at) VALUES (?, ?, ?, ?)",
+                    [(guild_id, keyword, channel_mode, stamp) for keyword in change.added],
+                )
+            await self.db.commit()
+        return change
 
     async def remove_keywords(self, guild_id: int, keywords: Sequence[str]) -> None:
         """Stops counting the keywords and drops their rules. Their counts stay, as they always did, and come back if the keyword is added again, in any case (add_keywords takes back their spelling)."""

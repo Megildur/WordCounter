@@ -412,7 +412,28 @@ async def main() -> None:
         )
         await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg & co"})
         again = await post("/dashboard/1/keywords", {"action": "add", "keywords": "BRUH"})
-        check((await again.json())["ok"] is False, "a keyword already tracked in any case isn't added twice")
+        body = await again.json()
+        check(
+            body["ok"] is False and "already" in body["message"],
+            f"a keyword already tracked in any case isn't added twice ({body['message']})",
+        )
+        too_long = await (
+            await post("/dashboard/1/keywords", {"action": "add", "keywords": "bruh, " + "x" * 256})
+        ).json()
+        check(
+            too_long["ok"] is False and "255 characters" in too_long["message"],
+            f"one that is too long isn't called already tracked ({too_long['message']})",
+        )
+        with mock.patch("cogs.utils.database.KEYWORDS_PER_SERVER", len(await db.get_keywords(1)) + 1):
+            some = await (await post("/dashboard/1/keywords", {"action": "add", "keywords": "fits, doesn't"})).json()
+            full = await (await post("/dashboard/1/keywords", {"action": "add", "keywords": "doesn't"})).json()
+        check(
+            some["ok"] and "without" in some["message"] and not full["ok"] and "500 keywords" in full["message"],
+            f"a list with no room says so ({some['message']}, {full['message']})",
+        )
+        await post("/dashboard/1/keywords", {"action": "remove", "keyword": "fits"})
+        page = await (await client.get("/dashboard/1/keywords", headers=boss_h)).text()
+        check("A server can have up to 500." in page, "the form says how many keywords there is room for")
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()
         check(
             'id="rule"' in page and 'value="word" checked' in page and "data-show-when" in page,

@@ -17,6 +17,7 @@ from aiohttp import web
 from cogs.utils import components, lookup, member_lookup, resets
 from cogs.utils.config import guild_invite_url
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
+from cogs.utils.rules import KEYWORDS_PER_SERVER, folded
 from cogs.utils.voice_time import with_voice_months
 from cogs.utils.server_settings import (
     LEADERBOARDS,
@@ -378,7 +379,7 @@ def _month_channels(
     rows = []
     hidden: dict[str, Any] = {"label": HIDDEN_CHANNELS, "keywords": {}}
     for channel_id, data in channels.items():
-        keywords = {keyword: count for keyword, count in data["keywords"].items() if keyword.casefold() in listed}
+        keywords = {keyword: count for keyword, count in data["keywords"].items() if folded(keyword) in listed}
         if not is_unseen(guild, channel_id, viewer):
             rows.append({"label": channel_label(guild, channel_id, viewer), **data, "keywords": keywords})
             continue
@@ -409,7 +410,7 @@ def _shape_member_stats(
             {
                 **month,
                 "keywords": sorted(
-                    ((k, v) for k, v in month["keywords"].items() if v > 0 and k.casefold() in listed),
+                    ((k, v) for k, v in month["keywords"].items() if v > 0 and folded(k) in listed),
                     key=lambda item: -item[1],
                 ),
                 "channels": _month_channels(guild, viewer, listed, month["channels"]),
@@ -423,7 +424,7 @@ def _shape_member_stats(
             "emojis": emojis,
             "voice": voice_total,
         },
-        "keywords": sorted((item for item in keywords if item[0].casefold() in listed), key=lambda item: -item[1]),
+        "keywords": sorted((item for item in keywords if folded(item[0]) in listed), key=lambda item: -item[1]),
         "months": months,
         "empty": not (words or messages or attachments or emojis or keywords or voice_total),
     }
@@ -451,7 +452,7 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
 
 async def member_stats(bot, guild: discord.Guild, viewer: discord.Member, user_id: int) -> dict[str, Any]:
     """One member's totals, keywords, voice time and monthly history shaped for the templates, months newest first with each month's channels sorted by words and named for `viewer`, who reads the page (the ones they can't see are one row). Only the server's current keywords are shown, and `empty` is True when nothing is recorded, a removed keyword's counts included."""
-    listed = lookup.casefolded(await bot.db.get_keywords(guild.id))
+    listed = lookup.all_folded(await bot.db.get_keywords(guild.id))
     full_stats, monthly, voice = await bot.db.get_user_stats_with_monthly(guild.id, user_id)
     return _shape_member_stats(guild, viewer, listed, full_stats, monthly, voice)
 
@@ -558,7 +559,7 @@ async def own_stats(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member.id, week_start(utc_day()), include_tracking=True)
-        listed = lookup.casefolded(bundle["keywords"])
+        listed = lookup.all_folded(bundle["keywords"])
         stats = _shape_member_stats(guild, member, listed, bundle["full_stats"], bundle["months"], bundle["voice"])
         tracking = bundle["tracking"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
@@ -594,7 +595,7 @@ async def leaderboard(request: web.Request) -> web.Response:
     }
 
     if metric == "keywords":
-        listed = lookup.casefolded(await bot.db.get_keywords(guild.id))
+        listed = lookup.all_folded(await bot.db.get_keywords(guild.id))
         context["keyword_leaders"] = [
             {
                 "keyword": keyword,
@@ -605,7 +606,7 @@ async def leaderboard(request: web.Request) -> web.Response:
                 "total": len(users),
             }
             for keyword, users in await bot.db.get_keyword_leaders(guild.id, channel_id)
-            if keyword.casefold() in listed
+            if folded(keyword) in listed
         ]
     else:
         if metric == lookup.OVERALL:
@@ -763,7 +764,7 @@ async def _member_record(
     """What this server holds on one person: (their stats with channels named for `viewer`, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
     if hasattr(bot.db, "dashboard_member_bundle"):
         bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
-        listed = lookup.casefolded(bundle["keywords"])
+        listed = lookup.all_folded(bundle["keywords"])
         stats = _shape_member_stats(guild, viewer, listed, bundle["full_stats"], bundle["months"], bundle["voice"])
         analyzed = bundle["analyzed"]
         jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
@@ -886,6 +887,7 @@ async def settings(request: web.Request) -> web.Response:
         ),
         channel_gone=channel_gone(guild, viewer, request.query.get("reset_channel"), include_categories=False),
         keywords=await bot.db.get_keywords(guild.id),
+        keywords_per_server=KEYWORDS_PER_SERVER,
         running=running,
         busy=busy,
         update_notice=(await bot.db.get_rules(guild.id)).settings.update_notice,
@@ -931,8 +933,8 @@ async def settings_action(request: web.Request) -> web.Response:
             if len(raw_keywords) > 16000:
                 result = "keywords_too_long"
             else:
-                too_long = await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
-                result = "keywords_saved_some" if too_long else "keywords_saved"
+                change = await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
+                result = "keywords_saved_some" if change.left_out() else "keywords_saved"
         elif action == "dismiss_update_notice":
             await db.dismiss_update_notice(guild.id)
             result = "update_notice_hidden"

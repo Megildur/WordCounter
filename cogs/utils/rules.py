@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
-from typing import Any
+from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
 from cogs.utils.counting import CUSTOM_EMOJI_PATTERN, LINK_PREFIXES, MessageStats, UNICODE_EMOJI_PATTERN
@@ -572,10 +572,41 @@ def matching_changed(old: KeywordRule, new: KeywordRule) -> bool:
     return any(getattr(old, key) != getattr(new, key) for key in keys)
 
 
+# The width of the tables' keyword VARCHAR(255) columns.
+KEYWORD_LIMIT = 255
+# The most keywords a server can add: every message is searched for each of them. A server that already has more keeps them.
+KEYWORDS_PER_SERVER = 500
+
+
+class KeywordChange(NamedTuple):
+    """What came of the keywords somebody typed: the ones added, the ones the server already had, and the ones left out for being longer than KEYWORD_LIMIT or past KEYWORDS_PER_SERVER."""
+
+    added: list[str]
+    known: list[str]
+    too_long: list[str]
+    no_room: list[str]
+
+    def left_out(self) -> str:
+        """A sentence or two for the person about the keywords that were left out, or nothing."""
+        why = []
+        if self.too_long:
+            why.append(f"{len(self.too_long)} left out for being over {KEYWORD_LIMIT} characters.")
+        if self.no_room:
+            why.append(
+                f"{len(self.no_room)} left out because a server can have {KEYWORDS_PER_SERVER} keywords at most."
+            )
+        return " ".join(why)
+
+
+def folded(keyword: str) -> str:
+    """What every spelling of one keyword has in common, for telling whether two are the same: lowercase, the way `keyword_pattern` matches. casefold() would make ß an ss, and take "straße" and "strasse" for one keyword although neither is counted where the other is said."""
+    return keyword.lower()
+
+
 @lru_cache(maxsize=4096)
 def keyword_pattern(keyword: str, match_mode: str = "word", case_sensitive: bool = False) -> re.Pattern[str]:
     """The compiled pattern for a keyword, cached because every message is checked against every keyword. A whole-word match puts `\\b` at an edge that is a word character and a whitespace boundary at one that is a symbol (so `c++` and `:3` match on their own but not inside other words). A pattern's `*` and `?` match only letters, digits and underscores, at most WILDCARD_SPAN for a `*`, so matching stays fast whatever is typed."""
-    text = keyword if case_sensitive else keyword.lower()
+    text = keyword if case_sensitive else folded(keyword)
     if match_mode == "contains":
         return re.compile(re.escape(text))
     if match_mode == "wildcard":

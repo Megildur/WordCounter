@@ -19,6 +19,7 @@ from cogs.utils.components import (
     SERVER_ONLY_MESSAGE,
     SUCCESS_COLOR,
     TRACKING_OFF_MESSAGE,
+    WARNING_COLOR,
     AuthorOnlyView,
     acknowledge,
     author_of,
@@ -38,7 +39,7 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.utils.counting import NOTHING
-from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, not_counted_reason
+from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, folded, not_counted_reason
 
 PER_PAGE = 10
 LookupChannel = (
@@ -68,12 +69,11 @@ def resolve_metric(rules: ServerRules, text: str) -> str | None:
         ]
         if len(started) == 1:
             return lookup.KEYWORD_PREFIX + started[0]
-    lowered = cleaned.casefold()
     for metric, label in lookup.METRIC_LABELS.items():
-        if lowered in (metric, label.casefold()):
+        if folded(cleaned) in (metric, folded(label)):
             return metric
     for rule in rules.keywords:
-        if rule.keyword.casefold() == lowered:
+        if folded(rule.keyword) == folded(cleaned):
             return lookup.KEYWORD_PREFIX + rule.keyword
     return None
 
@@ -335,8 +335,8 @@ class KeywordCountsView(AuthorOnlyView):
         win = lookup.window(self.timeframe, self.utc_offset)
         channel_ids = (self.here_id,) if self.here and self.here_id is not None else ()
         rows = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
-        listed = lookup.casefolded(await self.bot.db.get_keywords(self.guild.id))
-        self.rows = [(keyword, users) for keyword, users in rows if keyword.casefold() in listed]
+        listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
+        self.rows = [(keyword, users) for keyword, users in rows if folded(keyword) in listed]
         self.build(win)
 
     def build(self, win: lookup.Window) -> None:
@@ -415,9 +415,9 @@ def message_words(content: str) -> list[str]:
             word
             and len(word) <= 100
             and not word.lower().startswith(("http://", "https://"))
-            and word.casefold() not in seen
+            and folded(word) not in seen
         ):
-            seen[word.casefold()] = word
+            seen[folded(word)] = word
     return list(seen.values())[:25]
 
 
@@ -445,16 +445,19 @@ class TrackWordView(AuthorOnlyView):
 
     async def _on_pick(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "Track a Word")
-        added, skipped = await self.bot.db.add_keywords(self.guild.id, interaction.data["values"])
+        change = await self.bot.db.add_keywords(self.guild.id, interaction.data["values"])
         parts = []
-        if added:
-            parts.append("Now tracking " + ", ".join(code_span(word) for word in added) + ".")
-        if skipped:
-            parts.append("Already tracked: " + ", ".join(code_span(word) for word in skipped) + ".")
+        if change.added:
+            parts.append("Now tracking " + ", ".join(code_span(word) for word in change.added) + ".")
+        if change.known:
+            parts.append("Already tracked: " + ", ".join(code_span(word) for word in change.known) + ".")
+        if left_out := change.left_out():
+            parts.append(left_out)
         self.clear_items()
         self.add_item(
             discord.ui.Container(
-                discord.ui.TextDisplay("### Track a word\n" + " ".join(parts)), accent_colour=SUCCESS_COLOR
+                discord.ui.TextDisplay("### Track a word\n" + " ".join(parts)),
+                accent_colour=WARNING_COLOR if left_out else SUCCESS_COLOR,
             )
         )
         self.stop()

@@ -477,7 +477,7 @@ async def keyword_adds():
     await db.add_keywords(2, ["Hello"])
     await db.apply_activity(2, 7, 5, 2026, 12, messages=1, keywords={"Hello": 7})
     await db.remove_keywords(2, ["Hello"])
-    added, _ = await db.add_keywords(2, ["hello"])
+    added = (await db.add_keywords(2, ["hello"])).added
     rules = await db.get_rules(2)
     check(
         added == ["Hello"] and rules.keyword("Hello") is not None,

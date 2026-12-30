@@ -18,7 +18,7 @@ import discord
 from cogs.utils import resilience
 from cogs.utils.components import member_can_see, safe_name
 from cogs.utils.discord_shims import is_obfuscated_channel
-from cogs.utils.rules import TIMEFRAMES
+from cogs.utils.rules import TIMEFRAMES, folded
 from cogs.utils.voice_time import duration
 
 # The same filter as database.SHARING_SERVERS, written out so this module doesn't import the database layer.
@@ -441,9 +441,9 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     return result
 
 
-def casefolded(keywords: Iterable[str]) -> set[str]:
-    """The keywords on a server's list, compared without regard to case as `add_keywords` does. A keyword taken off the list keeps its counts, so every answer and page asks this before it names one."""
-    return {keyword.casefold() for keyword in keywords}
+def all_folded(keywords: Iterable[str]) -> set[str]:
+    """The keywords on a server's list, `folded` to ask whether one is on it in any spelling. A keyword taken off the list keeps its counts, so every answer and page asks this before it names one."""
+    return {folded(keyword) for keyword in keywords}
 
 
 async def keyword_leaders(

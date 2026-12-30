@@ -42,7 +42,7 @@ from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS, DAILY_TABLES
 from cogs.utils.mysql import now_snowflake
-from cogs.utils.rules import Place, ServerRules, day_number, hour_number
+from cogs.utils.rules import Place, ServerRules, day_number, folded, hour_number
 from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
@@ -86,10 +86,10 @@ def with_listed_keywords(
     overall: OverallStats, months: list[MonthRecord], keywords: list[str]
 ) -> tuple[OverallStats, list[MonthRecord]]:
     """A member's totals and months with only the keywords on the server's list. One taken off the list keeps its counts, but no answer names it."""
-    listed = lookup.casefolded(keywords)
+    listed = lookup.all_folded(keywords)
 
     def only_listed(data: dict[str, Any]) -> dict[str, Any]:
-        said = {word: count for word, count in data.get("keywords", {}).items() if word.casefold() in listed}
+        said = {word: count for word, count in data.get("keywords", {}).items() if folded(word) in listed}
         return {**data, "keywords": said}
 
     shown = [
@@ -97,7 +97,7 @@ def with_listed_keywords(
         for month in months
     ]
     *amounts_said, said = overall
-    return (*amounts_said, [(word, count) for word, count in said if word.casefold() in listed]), shown
+    return (*amounts_said, [(word, count) for word, count in said if folded(word) in listed]), shown
 
 
 class UserStatsPaginator(ButtonPaginator):
