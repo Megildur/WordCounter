@@ -699,6 +699,31 @@ def settings_values():
             check(False, f"refused {bad}")
         except ValueError as error:
             check(bool(str(error)), f"refused {bad}: {error}")
+    kinds = {setting.kind: setting for setting in R.SETTINGS}
+    check(set(kinds) == {"bool", "int", "choice", "text"}, f"these are the kinds of setting there are ({set(kinds)})")
+    words, shortest, prefixes = (R.SETTING_BY_NAME[n] for n in ("track_words", "min_word_length", "ignore_prefixes"))
+
+    def read(setting, raw):
+        try:
+            return R.setting_value(setting, raw)
+        except ValueError:
+            return ValueError
+
+    wrong = [
+        (setting.name, raw, read(setting, raw))
+        for setting, raw, want in (
+            *((words, raw, True) for raw in (True, 1, "1", " On ", "yes", "TRUE")),
+            *((words, raw, False) for raw in (False, 0, "0", "off", "no", "")),
+            *((words, raw, ValueError) for raw in (None, 2, -1, 1.0, [1], [], "maybe", "2")),
+            *((shortest, raw, 5) for raw in (5, "5", " 5 ", "+5", "05")),
+            *((shortest, raw, ValueError) for raw in (None, True, 5.0, "1_0", "\u0665", "", "5.0", "9" * 5000)),
+            (prefixes, " !  ? ", "! ?"),
+            *((prefixes, raw, ValueError) for raw in (None, 0, ["!"])),
+            (replace(words, kind="colour"), "1", ValueError),
+        )
+        if read(setting, raw) is not want and read(setting, raw) != want or type(read(setting, raw)) is not type(want)
+    ]
+    check(not wrong, f"a value of the wrong kind is refused, not turned into something else ({wrong})")
     check(
         R.GuildRules.from_row({"min_word_length": "999"}).min_word_length == 1,
         "a stored value out of range falls back to the default",

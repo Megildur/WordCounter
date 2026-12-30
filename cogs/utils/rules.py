@@ -315,6 +315,10 @@ COMMAND_MENTION_PATTERN = re.compile(r"</[-\w]{1,32}(?: [-\w]{1,32}){0,2}:[0-9]+
 MENTION_PATTERN = re.compile(r"<(?:@[!&]?[0-9]+|#[0-9]+|/[-\w]{1,96}:[0-9]+|id:[a-z-]+)>|@everyone|@here")
 
 
+# A whole number in plain digits: int() also reads "1_0" and the digits of other scripts. No setting needs more than six.
+WHOLE_NUMBER_PATTERN = re.compile(r"[+-]?[0-9]{1,6}")
+
+
 def setting_value(setting: Setting, raw: Any) -> Any:
     """Turns a stored or submitted value into the setting's kind, or raises ValueError with a sentence that says what is wrong."""
     if setting.kind == "bool":
@@ -324,13 +328,14 @@ def setting_value(setting: Setting, raw: Any) -> Any:
                 return True
             if lowered in ("0", "false", "off", "no", ""):
                 return False
-            raise ValueError(f"{setting.label} must be on or off.")
-        return bool(raw)
+        elif isinstance(raw, int) and raw in (0, 1):
+            return bool(raw)
+        raise ValueError(f"{setting.label} must be on or off.")
     if setting.kind == "int":
-        try:
-            number = int(str(raw).strip())
-        except TypeError, ValueError:
-            raise ValueError(f"{setting.label} must be a whole number.") from None
+        digits = str(raw).strip()
+        if not WHOLE_NUMBER_PATTERN.fullmatch(digits):
+            raise ValueError(f"{setting.label} must be a whole number.")
+        number = int(digits)
         if not setting.low <= number <= setting.high:
             raise ValueError(f"{setting.label} must be between {setting.low} and {setting.high}.")
         return number
@@ -339,10 +344,12 @@ def setting_value(setting: Setting, raw: Any) -> Any:
         if value not in dict(setting.choices):
             raise ValueError(f"{setting.label} isn't one of the choices.")
         return value
-    text = " ".join(str(raw or "").split())
-    if len(text) > setting.max_length:
-        raise ValueError(f"{setting.label} can be at most {setting.max_length} characters.")
-    return text
+    if setting.kind == "text" and isinstance(raw, str):
+        text = " ".join(raw.split())
+        if len(text) > setting.max_length:
+            raise ValueError(f"{setting.label} can be at most {setting.max_length} characters.")
+        return text
+    raise ValueError(f"{setting.label} can't be read.")
 
 
 @lru_cache(maxsize=1024)
@@ -1191,25 +1198,27 @@ def format_utc_offset(minutes: int) -> str:
     return f"UTC{sign}{hours}:{rest:02d}" if rest else f"UTC{sign}{hours}"
 
 
-UTC_OFFSET_PATTERN = re.compile(r"^(?:utc|gmt)?\s*([+-]?)\s*(\d{1,2})(?:[:.](\d{1,2}))?$", re.IGNORECASE)
+# The minutes come after a colon, or right after two digits of hours ("+0530"). A dot begins decimal hours, of which only quarters are taken: "+5.30" could mean 5:30 or 5:18.
+UTC_OFFSET_PATTERN = re.compile(
+    r"(?:utc|gmt)? ?([+-]?) ?([0-9]{1,2})(?::([0-9]{2})|(?<=[0-9]{2})([0-9]{2})|\.(0|00|25|5|50|75))?", re.IGNORECASE
+)
+# The minus sign and the en dash that websites write offsets with.
+MINUS_SIGNS = str.maketrans("\u2212\u2013", "--")
 
 
 def parse_utc_offset(text: str) -> int:
-    """Reads a time zone typed as hours from UTC ("+1", "-5", "UTC+5:30", "GMT-3", "0") into minutes, raising ValueError with a plain message when it can't, or when it is outside UTC-12 to UTC+14."""
-    cleaned = text.strip()
-    if cleaned.lower() in ("", "utc", "gmt"):
+    """Reads a time zone typed as hours from UTC ("+1", "-5", "UTC+5:30", "+0530", "+5.5", "GMT-3", "0", "Z") into minutes, raising ValueError with a plain message when it can't, or when it is outside UTC-12 to UTC+14."""
+    cleaned = " ".join(text.split()).translate(MINUS_SIGNS)
+    if cleaned.lower() in ("", "utc", "gmt", "z"):
         return 0
-    match = UTC_OFFSET_PATTERN.match(cleaned)
+    match = UTC_OFFSET_PATTERN.fullmatch(cleaned)
     if not match:
         raise ValueError("Type the time zone as hours from UTC, like +1, -5 or +5:30.")
-    sign, hours, rest = match.groups()
-    if rest is not None and "." in cleaned:
-        # "+5.5" and "+5.75" are decimal hours.
-        minutes = round(float(f"{hours}.{rest}") * 60)
-    else:
-        if rest is not None and int(rest) >= 60:
-            raise ValueError("Minutes after the colon go up to 59.")
-        minutes = int(hours) * 60 + int(rest or 0)
+    sign, hours, after_colon, compact, decimals = match.groups()
+    rest = int(after_colon or compact or 0)
+    if rest >= 60:
+        raise ValueError("Minutes go up to 59.")
+    minutes = int(hours) * 60 + (round(float(f"0.{decimals}") * 60) if decimals else rest)
     minutes = -minutes if sign == "-" else minutes
     setting = SETTING_BY_NAME["utc_offset"]
     if not setting.low <= minutes <= setting.high:

@@ -386,7 +386,7 @@ class RulesPages:
                 format_utc_offset(self.rules.settings.utc_offset)[3:] or "+0",
                 "+0",
                 on_value,
-                max_length=10,
+                max_length=16,
             )
         )
 

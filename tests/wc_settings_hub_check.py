@@ -216,6 +216,9 @@ async def handlers(db):
     await find(menu, discord.ui.Button, "Time zone").callback(opener)
     modal = opener.response.send_modal.await_args.args[0]
     check(modal.field.default == "+0", "the time zone modal starts at the current offset")
+    check(
+        modal.field.max_length >= len("UTC + 05:30"), f"and has room for a whole time zone ({modal.field.max_length})"
+    )
     await modal.on_value(interaction(), "UTC+5:30")
     check((await rules()).settings.utc_offset == 330, "the time zone modal saves +5:30")
     await modal.on_value(interaction(), "nowhere")
@@ -409,15 +412,29 @@ def time_zones():
         "": 0,
         "+14": 840,
         "-12": -720,
+        "UTC + 05:30": 330,
+        "utc+5.50": 330,
+        "-3.25": -195,
+        "UTC\u22125": -300,
+        "GMT\u20135:30": -330,
+        "UTC+0530": 330,
+        "-0930": -570,
+        "z": 0,
+        "UTC\u00a0+1": 60,
     }
-    check(all(R.parse_utc_offset(text) == minutes for text, minutes in cases.items()), "time zones parse")
-    bad = 0
-    for text in ("+15", "-13", "+5:75", "abc", "5 hours"):
+
+    def read(text):
         try:
-            R.parse_utc_offset(text)
-        except ValueError:
-            bad += 1
-    check(bad == 5, "out-of-range and unreadable time zones are refused")
+            return R.parse_utc_offset(text)
+        except ValueError as error:
+            return str(error)
+
+    wrong = {text: read(text) for text, minutes in cases.items() if read(text) != minutes}
+    check(not wrong, f"time zones parse ({wrong})")
+    refused = ("+15", "-13", "+5:75", "abc", "5 hours", "+5:3", "UTC + 05:3", "+5:", "+530", "+5.33", "+5.30", "+05300")
+    refused += ("UTC+\u0665:\u0663\u0660", "UTC+\u0665", "+1500", "+0575", "+-5", "Z+1")
+    wrong = {text: read(text) for text in refused if not isinstance(read(text), str)}
+    check(not wrong, f"out-of-range and unreadable time zones are refused, not guessed at ({wrong})")
     check(
         all(R.parse_utc_offset(R.format_utc_offset(m)) == m for m in range(-720, 841, 15)),
         "every quarter-hour offset formats and reads back",
