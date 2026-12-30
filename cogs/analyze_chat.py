@@ -138,7 +138,7 @@ class SearchUnavailable(Exception):
 
 
 class AnalysisCancelled(Exception):
-    """The run's rows are gone from the database, because the server's data was reset while it ran. A checkpoint or the final write raises it to stop the crawl."""
+    """The run's rows are gone from the database, because the server's data was reset or deleted while it ran. A checkpoint or the final write raises it to stop the crawl."""
 
     pass
 
@@ -174,6 +174,15 @@ def member_deleted_view(who: str) -> discord.ui.LayoutView:
     return create_v2_view(
         "Analysis stopped",
         f"{who}'s data was deleted while their messages were being counted, so nothing is saved for them.",
+        color=NEUTRAL_COLOR,
+    )
+
+
+def analysis_stopped_view() -> discord.ui.LayoutView:
+    """The card for an analysis whose server's data went away under it: a reset, a deletion, or a ban, which deletes it too."""
+    return create_v2_view(
+        "Analysis stopped",
+        "This server's data was reset or deleted while the analysis was running, so it was cancelled.",
         color=NEUTRAL_COLOR,
     )
 
@@ -1109,9 +1118,6 @@ class AnalyzeChat(commands.Cog):
         forgotten = self._forgotten(guild_id)
         return (user_id for user_id in user_ids if user_id not in forgotten and user_id not in blacklist.ids(self.bot))
 
-    async def is_busy(self, guild_id: int) -> bool:
-        return guild_id in self.running_guilds or await self.bot.db.saved_analysis(guild_id) is not None
-
     async def forget_target(self, target_id: int) -> None:
         """Makes every running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
         for forgotten in self.running_guilds.values():
@@ -1253,7 +1259,8 @@ class AnalyzeChat(commands.Cog):
         # Every member has to be cached to know who is pending. Loading a big server's list can take longer than 3 seconds, which is why `whole_server` defers first.
         guild = await self._load_members(guild)
         analyzed = await self.bot.db.get_analyzed_users(guild.id)
-        humans = [member for member in guild.members if not member.bot and member.id not in self.bot.blacklisted]
+        banned = blacklist.ids(self.bot)
+        humans = [member for member in guild.members if not member.bot and member.id not in banned]
         pending = [member for member in humans if member.id not in analyzed]
         return pending, len(humans) - len(pending)
 
@@ -1565,7 +1572,7 @@ class AnalyzeChat(commands.Cog):
                             run.cursors[channel.id] = message.id
                             progress.read += 1
                             author_id = message.author.id
-                            if author_id in self.bot.blacklisted or author_id in run.forgotten:
+                            if author_id in blacklist.ids(self.bot) or author_id in run.forgotten:
                                 continue
                             if run.counts_swears:
                                 if (
@@ -1994,13 +2001,7 @@ class AnalyzeChat(commands.Cog):
                 )
             )
         except AnalysisCancelled:
-            await status.show(
-                create_v2_view(
-                    "Analysis stopped",
-                    "This server's data was reset while the analysis was running, so it was cancelled.",
-                    color=NEUTRAL_COLOR,
-                )
-            )
+            await status.show(analysis_stopped_view())
         except AnalysisPaused as paused:
             log.info("Paused the analysis in guild %s", guild.id)
             waits, was_gone = paused.waits, self._unreachable(guild.id)
@@ -2038,16 +2039,9 @@ class AnalyzeChat(commands.Cog):
             return
         forgotten = self._forgotten(guild.id)
         try:
-            if self._guild_blocked(guild.id):
-                await status.show(
-                    create_v2_view(
-                        "Analysis stopped",
-                        "This server's data was reset while the analysis was running, so it was cancelled.",
-                        color=NEUTRAL_COLOR,
-                    )
-                )
+            if await self._stop_if_blocked(status, guild.id):
                 return
-            if target.id in self.bot.blacklisted:
+            if target.id in blacklist.ids(self.bot):
                 # Banned after the command was run: nothing is read or saved for them.
                 await status.show(
                     error_view(f"{target.mention} is banned from using WordCounter, so their messages aren't counted.")
@@ -2075,23 +2069,10 @@ class AnalyzeChat(commands.Cog):
                 if target.id in forgotten and not self._guild_blocked(guild.id):
                     await status.show(member_deleted_view(target.mention))
                 else:
-                    await status.show(
-                        create_v2_view(
-                            "Analysis stopped",
-                            "This server's data was reset while the analysis was running, so it was cancelled.",
-                            color=NEUTRAL_COLOR,
-                        )
-                    )
+                    await status.show(analysis_stopped_view())
                 return
             except SearchUnavailable as reason:
-                if self._guild_blocked(guild.id):
-                    await status.show(
-                        create_v2_view(
-                            "Analysis stopped",
-                            "This server's data was reset while the analysis was running, so it was cancelled.",
-                            color=NEUTRAL_COLOR,
-                        )
-                    )
+                if await self._stop_if_blocked(status, guild.id):
                     return
                 if target.id not in forgotten:
                     log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
@@ -2104,7 +2085,9 @@ class AnalyzeChat(commands.Cog):
                     # Their data was deleted while the run was being saved, so the run goes too: resumed after a restart, which knows nothing of the deletion, it would count them again.
                     await self.bot.db.finish_analysis_run(guild.id, {}, ())
 
-            if target.id in forgotten or self._guild_blocked(guild.id):
+            if await self._stop_if_blocked(status, guild.id):
+                return
+            if target.id in forgotten:
                 await status.show(member_deleted_view(target.mention))
                 return
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
@@ -2115,13 +2098,7 @@ class AnalyzeChat(commands.Cog):
                 should_skip=lambda: self._guild_blocked(guild.id),
             )
             if not wrote:
-                await status.show(
-                    create_v2_view(
-                        "Analysis stopped",
-                        "This server's data was reset while the analysis was running, so it was cancelled.",
-                        color=NEUTRAL_COLOR,
-                    )
-                )
+                await status.show(analysis_stopped_view())
                 return
             if target.id in forgotten:
                 # Deleted while the write waited for the database, which left them out.
@@ -2142,16 +2119,10 @@ class AnalyzeChat(commands.Cog):
             self._finished(guild.id)
 
     async def _stop_if_blocked(self, status: StatusMessage, guild_id: int) -> bool:
-        """Shows a stopped card and returns True when the server was reset or banned."""
+        """Shows a stopped card and returns True when the server's data was deleted or it was banned."""
         if not self._guild_blocked(guild_id):
             return False
-        await status.show(
-            create_v2_view(
-                "Analysis stopped",
-                "This server's data was reset while the analysis was running, so it was cancelled.",
-                color=NEUTRAL_COLOR,
-            )
-        )
+        await status.show(analysis_stopped_view())
         return True
 
     async def _stop_if_not_startable(self, status: StatusMessage, guild_id: int, kind: str) -> bool:
@@ -2285,7 +2256,7 @@ class AnalyzeChat(commands.Cog):
         reason = await self._blocked_reason(interaction)
         if reason is None and target.bot:
             reason = "Bots aren't counted."
-        if reason is None and target.id in self.bot.blacklisted:
+        if reason is None and target.id in blacklist.ids(self.bot):
             reason = f"{target.mention} is banned from using WordCounter, so their messages aren't counted."
         if reason is None and await self.bot.db.is_user_analyzed(interaction.guild.id, target.id):
             reason = (

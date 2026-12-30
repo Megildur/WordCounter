@@ -400,7 +400,7 @@ class GuildRules:
                     pass
         rules_at = int(row.get("rules_at") or 0) if row is not None else 0
         notice = str(row.get(UPDATE_NOTICE) or "0") if row is not None else "0"
-        update_notice = notice.isdigit() and notice != "0"
+        update_notice = notice.isascii() and notice.isdigit() and notice != "0"
         return cls(
             **values,
             rules_at=rules_at,

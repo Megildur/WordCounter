@@ -1456,6 +1456,58 @@ async def the_card_names_only_keywords_that_count():
     )
 
 
+# WC-C06-13
+
+
+@scenario
+async def odd_rows_and_a_bot_without_bans():
+    """A digit that int() refuses in the update note's row stops neither the server's rules nor the end of a run, and nobody banned yet is no error."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.conn.execute("DELETE FROM guild_settings WHERE name = 'update_notice'")
+    world.conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, 'update_notice', '²')", (GUILD,))
+    world.conn.commit()
+    del world.bot.blacklisted
+    world.say(GENERAL, ANN, "one two", days=2)
+    interaction = await world.start("server")
+    check(world.words == {ANN: 2} and not world.runs, f"the run ends ({interaction.card.last[:80]!r})")
+    check(world.analyzed == {ANN, BOB, CAT}, f"and everyone is analyzed ({world.analyzed})")
+
+
+# WC-C06-14
+
+
+@scenario
+async def a_search_in_a_server_that_is_wiped():
+    """The card speaks of the server's data and not of the member's, whichever step the deletion falls in."""
+    for when in ("searching", "search refused", "saving"):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+
+        async def wiped(*_args, when=when, world=world, **_options):
+            await world.cog.forget_target(GUILD)
+            if when == "search refused":
+                raise A.SearchUnavailable("search is off")
+
+        real = world.db.save_retroactive_results
+
+        async def save(*args, wiped=wiped, real=real, **options):
+            await wiped()
+            return await real(*args, **options)
+
+        found = mock.AsyncMock()
+        with (
+            mock.patch.object(world.cog, "_search_member", found if when == "saving" else wiped),
+            mock.patch.object(world.db, "save_retroactive_results", save if when == "saving" else real),
+        ):
+            interaction = await world.start("member")
+        shown = interaction.card.last
+        check(
+            "This server's data was reset or deleted" in shown and not world.analyzed and not world.runs,
+            f"{when}: the card says so ({shown!r})",
+        )
+
+
 # WC-C06-15
 
 

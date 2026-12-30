@@ -2137,7 +2137,7 @@ class WordCounterDatabase(
         self, session: Session | _Planned, guild_id: int, value: str, since: float
     ) -> bool:
         """Hides the update note, and deletes who has seen it, when `value`, read from its row in the same transaction, notes a server-wide reset (GuildRules.update_notice_reset) from before `since`, the run's start. The caller holds the server's lock, which every write of the row takes. The delete names the value too, so a row changed in between is left alone. Returns whether it hid the note."""
-        if not value.isdigit() or value in ("0", "1") or int(value) > since * 1000:
+        if not (value.isascii() and value.isdigit()) or value in ("0", "1") or int(value) > since * 1000:
             return False
         await session.execute(
             "DELETE FROM guild_settings WHERE guild_id = ? AND name = ? AND value = ?", (guild_id, UPDATE_NOTICE, value)
