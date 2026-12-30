@@ -1253,6 +1253,83 @@ async def nothing_is_analyzed_while_nothing_is_counted():
                 check(world.runs == [(GUILD, "server")], f"{name}: the interrupted run is kept for later")
 
 
+# WC-C06-10
+
+
+@scenario
+async def progress_stops_when_discord_refuses_it():
+    """Edits of a message that is gone, or of a channel closed to the bot, aren't asked for again every few seconds. The result is tried once more, and an error that passes stops nothing."""
+    gone, closed, ran_out, broken = refused(404, 10008), refused(403, 50001), refused(401, 50027), refused(503)
+    for name, message_errors, interaction_errors, edits in (
+        # `edits` are the ones asked for by five refreshes and the result: (of the message, of the interaction)
+        ("deleted message", [gone] * 9, [ran_out] * 9, (1, 1)),
+        ("deleted message, interaction still good", [gone] * 9, [], (1, 6)),
+        ("closed channel", [closed] * 9, [ran_out] * 9, (2, 1)),
+        ("closed channel, open again for the result", [closed], [ran_out] * 9, (2, 1)),
+        ("Discord failing twice", [broken] * 2, [broken] * 2, (6, 2)),
+        ("nothing wrong", [], [], (6, 0)),
+    ):
+        asked, shown = [0, 0], []
+
+        def edit(index, errors, asked=asked, shown=shown):
+            left = list(errors)
+
+            async def run(*, view):
+                asked[index] += 1
+                if left:
+                    raise left.pop(0)
+                shown.append(text_of(view))
+
+            return run
+
+        message = SimpleNamespace(id=1, channel=SimpleNamespace(id=2), edit=edit(0, message_errors))
+        interaction = SimpleNamespace(edit_original_response=edit(1, interaction_errors))
+        status = A.StatusMessage(message, interaction)
+        cog = World().cog
+        with mock.patch.object(A, "PROGRESS_INTERVAL", 0), mock.patch.object(A.log, "warning") as warned:
+            enough, rendered = asyncio.Event(), []
+
+            def render(enough=enough, rendered=rendered):
+                if len(rendered) == 5:
+                    enough.set()
+                    raise asyncio.CancelledError
+                rendered.append(1)
+                return A.create_v2_view("Progress", "x")
+
+            async with cog._live_status(status, render):
+                await enough.wait()
+            await status.show(A.create_v2_view("Result", "x"))
+        check(tuple(asked) == edits, f"{name}: the edits asked for {tuple(asked)}")
+        lost = name in ("deleted message", "closed channel")
+        check(("Result" in "".join(shown)) != lost, f"{name}: the result {'has nowhere to go' if lost else 'shows'}")
+        check(warned.call_count <= 2, f"{name}: {warned.call_count} warnings")
+
+
+@scenario
+async def the_question_has_one_answer():
+    """Cancel pressed while Start is being answered changes nothing, a question that runs out stays quiet when Discord fails, and one left from before the cog closed starts nothing."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    view = A.AnalyzeConfirmView(world.cog, ANN, [], A.LiveCoverage([], {}, ago(seconds=1)))
+    start, cancel = world.interaction(), world.interaction()
+    with world.discord():
+        await asyncio.gather(view._confirm(start), view._cancel(cancel))
+    check(not any("cancelled" in text for text in cancel.card.shown), f"no card says cancelled ({cancel.card.shown})")
+    check(world.analyzed == {ANN, BOB, CAT}, "and the analysis ran")
+
+    async def fails(*, view):
+        raise TimeoutError
+
+    view = A.AnalyzeConfirmView(world.cog, ANN, [], A.LiveCoverage([], {}, ago(seconds=1)))
+    await view.grey_out(SimpleNamespace(edit=fails), None)
+
+    world.cog._closed = True
+    told = world.interaction()
+    await view._confirm(told)
+    check("restarting" in said(told) and "Starting" not in said(told), f"a closed cog starts nothing ({said(told)!r})")
+    check(not world.cog.running_guilds, "and keeps no server busy")
+
+
 async def main():
     for method in SCENARIOS:
         try:

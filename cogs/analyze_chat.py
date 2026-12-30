@@ -616,6 +616,8 @@ class StatusMessage:
     ) -> None:
         self.message = message
         self.interaction = interaction
+        # Whether Discord refused the last edit in every way there is, instead of failing at it.
+        self.refused = False
 
     @property
     def ids(self) -> tuple[int | None, int | None]:
@@ -624,22 +626,34 @@ class StatusMessage:
         return self.message.channel.id, self.message.id
 
     async def show(self, view: discord.ui.LayoutView) -> None:
-        """Edits the status message. An HTTP error from the edit is logged, not raised, so a deleted message can't stop an analysis."""
-        error: Exception | None = None
+        """Edits the status message. An HTTP error from the edit is logged, not raised, so a deleted message can't stop an analysis. A message that is gone and an interaction that ran out are let go, because no later edit can work."""
+        errors: list[Exception] = []
         if self.message is not None:
             try:
                 await self.message.edit(view=view)
+                self.refused = False
                 return
-            except DISCORD_REST_ERRORS as exc:
-                error = exc
+            except DISCORD_REST_ERRORS as error:
+                errors.append(error)
+                if isinstance(error, discord.NotFound):
+                    self.message = None
         if self.interaction is not None:
             try:
                 await self.interaction.edit_original_response(view=view)
+                self.refused = False
                 return
-            except DISCORD_REST_ERRORS as exc:
-                error = exc
-        if error is not None:
-            log.warning("Could not update analysis status message: %s", error)
+            except DISCORD_REST_ERRORS as error:
+                errors.append(error)
+                if getattr(error, "status", None) in (401, 404):
+                    self.interaction = None
+        self.refused = all(getattr(error, "status", None) in (401, 403, 404) for error in errors)
+        if errors:
+            log.warning("Could not update analysis status message: %s", errors[-1])
+
+    async def refresh(self, view: discord.ui.LayoutView) -> None:
+        """Shows the progress so far. Once Discord has refused an edit there is no other until the result, which is tried again because the bot can have been let back into the channel by then: a run of hours would ask in vain every few seconds."""
+        if not self.refused:
+            await self.show(view)
 
 
 class WithoutForgotten(Mapping):
@@ -846,6 +860,8 @@ class AnalyzeConfirmView(ConfirmPanel):
     def refusal(self, interaction: discord.Interaction) -> str | None:
         """Claims the server for this analysis when it can start."""
         guild = interaction.guild
+        if self.cog._closed:
+            return "WordCounter is restarting. Try again in a minute."
         if guild is not None and self.cog._guild_blocked(guild.id):
             return "This server can't run an analysis right now."
         if guild is not None and not self.cog._reserve(guild.id):
@@ -1249,7 +1265,7 @@ class AnalyzeChat(commands.Cog):
 
         async def refresh() -> None:
             while True:
-                await status.show(render())
+                await status.refresh(render())
                 await asyncio.sleep(PROGRESS_INTERVAL)
 
         task = asyncio.create_task(refresh())
