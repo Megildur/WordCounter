@@ -37,6 +37,7 @@ from cogs.utils.rules import (
     ServerRules,
     counting_changed,
     folded,
+    is_blank,
     matching_changed,
     merge_keyword_rule,
     merged,
@@ -2360,7 +2361,7 @@ class WordCounterDatabase(
             listed = [row[0] for row in rows.rows]
             have = {folded(keyword) for keyword in listed}
             asked, wanted = set(), {}
-            for keyword in filter(None, (typed.strip() for typed in keywords)):
+            for keyword in (typed.strip() for typed in keywords if not is_blank(typed)):
                 if len(keyword) > KEYWORD_LIMIT:
                     change.too_long.append(keyword)
                     continue

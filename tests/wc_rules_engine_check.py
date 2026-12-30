@@ -461,6 +461,76 @@ def ways_to_type():
     check(took < 8, f"a message of accents only is read as fast as any other ({took:.1f} ms)")
 
 
+def refused_rules():
+    """A rule that could never work, or that would count every word anybody writes, isn't saved."""
+    K = R.KeywordRule
+    fine = [
+        K("a" * 255),
+        K("ab*", match_mode="wildcard"),
+        K("+*", match_mode="wildcard"),
+        K("a" + "?" * 16, match_mode="wildcard"),
+        K("what?????????????????"),
+        K("x", alert_channel_id=5),
+        *(K("x", alert_reaction=emoji) for emoji in ("", "🎉", "❤️", "👍🏽", "🇵🇱", "🇵", "1️⃣", "👩‍💻", "👩‍❤️‍💋‍👩")),
+        K("x", alert_reaction="🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"),
+        K("x", alert_reaction="<:pepe:123456789012345678>"),
+        K("x", alert_reaction="<a:" + "n" * 32 + ":12345678901234567890>"),
+    ]
+    wrong = {str(rule)[:70]: said for rule in fine if (said := R.validate_keyword_rule(rule))}
+    check(not wrong, f"rules that work are taken ({len(fine)} rules, refused: {wrong})")
+    for what, rules in {
+        "keyword": [
+            K(""),
+            K("  "),
+            K("\u200b"),
+            K("", match_mode="contains"),
+            K("a" * 256),
+            K("* *", match_mode="wildcard"),
+            K("?\t*", match_mode="wildcard"),
+            K("*\u200b?", match_mode="wildcard"),
+            K("a" + "?" * 17, match_mode="wildcard"),
+        ],
+        "reaction": [
+            K("x", alert_reaction=text)
+            for text in (
+                "not an emoji at all",
+                "😀😀",
+                "😀\n",
+                " 😀",
+                "a",
+                "1",
+                "❤",
+                "🇵🇱🇵🇱",
+                flag_of("QQ"),
+                "<:pepe:1>",
+                "<:p:123456789012345678>",
+                "<:pepe:١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨>",
+                "😀" * 65,
+            )
+        ],
+        "number": [
+            K("x", alert_channel_id=-5),
+            K("x", alert_channel_id=2**63),
+            K("x", alert_channel_id=True),
+            K("x", alert_step=True),
+            K("x", alert_cooldown=False),
+            K("x", alert_cooldown=True),
+        ],
+    }.items():
+        passed = [str(rule)[:90] for rule in rules if len(R.validate_keyword_rule(rule)) != 1]
+        check(not passed, f"a {what} that can't work is refused, with one reason ({len(rules)} rules, not: {passed})")
+    bad = {}
+    for stored, wanted in (("gg", ""), ("😀😀", ""), ("❤", "❤️"), ("🎉", "🎉"), (" 🎉 ", "🎉"), ("<:pepe:1>", "")):
+        rules, _ = stored_rules([("bruh", {"alert_reaction": stored})])
+        if (found := rules.keywords[0].alert_reaction) != wanted:
+            bad[stored] = found
+    check(not bad, f"a stored reaction Discord would refuse every time isn't asked for {bad}")
+
+
+def flag_of(region):
+    return "".join(chr(0x1F1E6 + ord(letter) - 65) for letter in region)
+
+
 def settings_values():
     check(R.with_settings(R.GuildRules(), {"track_words": "0"}).track_words is False, "text '0' turns a switch off")
     for bad in (
@@ -537,7 +607,7 @@ def unreadable_rows():
     plain = R.KeywordRule("bruh")
     for name, value, wanted in (
         *((name, None, getattr(plain, name)) for name in R.rule_fields()),
-        *((name, "x", getattr(plain, name)) for name in R.rule_fields() if name != "alert_reaction"),
+        *((name, "x", getattr(plain, name)) for name in R.rule_fields()),
         ("case_sensitive", "0", False),
         ("case_sensitive", "false", False),
         ("once_per_message", "1", True),
@@ -1101,6 +1171,7 @@ async def main():
     same_as_defined()
     where_a_keyword_ends()
     ways_to_type()
+    refused_rules()
     settings_values()
     unreadable_rows()
     planner()

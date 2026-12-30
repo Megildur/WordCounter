@@ -67,6 +67,10 @@ async def exact_case():
         found = (await db.get_rules(GUILD)).measure(said, 0, 0, HERE, SOMEONE).keywords.get("NASA", 0)
         check(problem is None and found == wanted, f"exact case {exact}: {found} of {said!r} count ({problem})")
 
+    change = await db.add_keywords(GUILD, S.parse_keywords("\u200b, \u2060\ufe0f"))
+    kept = await db.get_keywords(GUILD)
+    check(not change.added and kept == listed, f"characters nobody sees aren't added as a keyword ({kept})")
+
     change = await db.replace_keywords(GUILD, S.parse_keywords("nasa, gg, New"), S.parse_keywords(", ".join(listed)))
     listed = await db.get_keywords(GUILD)
     check(

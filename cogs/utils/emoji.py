@@ -1,4 +1,4 @@
-"""What counts as an emoji in a message: Discord's custom ones, and Unicode's own by the lists it publishes, so a copyright sign or an arrow in plain text isn't one and every keycap, flag and joined picture is one."""
+"""What counts as an emoji in a message: Discord's custom ones, and Unicode's own by the lists it publishes, so a copyright sign or an arrow in plain text isn't one and every keycap, flag and joined picture is one. `is_unicode_emoji` and `is_custom_emoji` are the one check for an emoji typed into a form."""
 
 from __future__ import annotations
 import re
@@ -77,3 +77,47 @@ def count_emojis(text: str, custom: bool = True, standard: bool = True) -> int:
     if standard and not text.isascii():
         total += len(UNICODE_EMOJI_PATTERN.findall(text))
     return total
+
+
+# One custom emoji as Discord writes it, with the ID's length checked, for one WordCounter has to use itself.
+CUSTOM_EMOJI = re.compile(r"<(a)?:(\w{2,32}):([0-9]{15,25})>", re.ASCII)
+_ELEMENT = "(?:[" + _SKIN_BASES + "]" + _SKIN + "|[" + _PICTURES + r"]\uFE0F?|[" + _TEXT_STYLE + r"]\uFE0F)"
+# One picture, a keycap, a flag of England, Scotland or Wales (a black flag and tag letters), or up to four pictures joined by zero-width joiners like a family or a woman running.
+_UNICODE_EMOJI = re.compile(
+    "|".join(
+        [
+            r"[0-9#*]\uFE0F?\u20E3",
+            r"\U0001F3F4\U000E0067\U000E0062(?:\U000E0065\U000E006E\U000E0067|\U000E0073\U000E0063\U000E0074|\U000E0077\U000E006C\U000E0073)\U000E007F",
+            _ELEMENT + r"(?:\u200D" + _ELEMENT + "){0,3}",
+        ]
+    )
+)
+# A text-style symbol with nothing after it that says how to draw it: not the emoji selector, not the text selector (a person who typed U+FE0E asked for text, so it stays refused), and not a skin tone.
+_UNQUALIFIED = re.compile("([" + _TEXT_STYLE + r"])(?![\uFE0F\uFE0E\U0001F3FB-\U0001F3FF])")
+
+
+def is_unicode_emoji(text: str) -> bool:
+    """Whether `text` is exactly one Unicode emoji that Discord takes as a reaction: a picture emoji, a text-style symbol with its emoji selector, a keycap, a flag, or pictures joined by zero-width joiners. A text-style symbol without its selector (a plain heart) is refused, so run what a person typed through `qualify_emoji` first. A joined chain of pictures is judged by its shape only, so a chain no keyboard offers still passes and Discord decides."""
+    # Longer than the longest family or flag is something typed, not one emoji.
+    if not text or len(text) > 16:
+        return False
+    letters = [ord(char) - _REGIONAL_A for char in text]
+    if all(0 <= letter < 26 for letter in letters):
+        # One regional indicator is a reaction of its own; two are a flag only when the pair is a region.
+        return len(letters) == 1 or "".join(chr(letter + 65) for letter in letters) in _REGIONS
+    return _UNICODE_EMOJI.fullmatch(text) is not None
+
+
+def qualify_emoji(text: str) -> str:
+    """`text` with the emoji selector (U+FE0F) added after every text-style symbol that has none, so a heart typed from a keyboard that doesn't add the selector becomes the emoji it was meant to be. Everything else is left alone, so what isn't an emoji stays refused by `is_unicode_emoji`."""
+    return _UNQUALIFIED.sub(lambda match: match.group(1) + "\ufe0f", text)
+
+
+def is_custom_emoji(text: str) -> bool:
+    """Whether `text` is a custom emoji written the way Discord does, `<:name:id>` or `<a:name:id>`, whatever server it belongs to."""
+    return CUSTOM_EMOJI.fullmatch(text) is not None
+
+
+def is_emoji(text: str) -> bool:
+    """Whether `text` is exactly one emoji of either kind, so Discord takes it as a reaction when WordCounter can use it."""
+    return is_unicode_emoji(text) or is_custom_emoji(text)

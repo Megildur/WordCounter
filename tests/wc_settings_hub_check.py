@@ -327,6 +327,11 @@ async def handlers(db):
         == ("milestone", 9, 1000, 30, "🎉"),
         "alert mode, channel, step, cooldown and reaction save",
     )
+    for typed, kept in (("❤", "❤️"), ("not an emoji", "❤️"), ("😀😀", "❤️"), (" 🎉 ", "🎉")):
+        modal.reaction._value = typed
+        await modal.on_submit(interaction())
+        found = (await rules()).keyword("gg").alert_reaction
+        check(found == kept, f"the reaction {typed!r} typed in the form leaves {found!r}")
     modal.step._value = "lots"
     await modal.on_submit(interaction())
     check(

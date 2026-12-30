@@ -22,6 +22,7 @@ from cogs.utils.components import (
     make_button,
     toggle_button,
 )
+from cogs.utils.emoji import qualify_emoji
 from cogs.utils.rules import (
     ALERT_MODES,
     CHANNEL_MODES,
@@ -113,7 +114,7 @@ class AlertModal(ManagerModal, title="Alert details"):
             changes = {
                 "alert_step": int(self.step.value.replace(",", "").strip()),
                 "alert_cooldown": int(self.cooldown.value.strip()),
-                "alert_reaction": self.reaction.value.strip(),
+                "alert_reaction": qualify_emoji(self.reaction.value.strip()),
             }
         except ValueError:
             await self.menu.refresh_and_edit(

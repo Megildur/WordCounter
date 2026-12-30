@@ -110,8 +110,9 @@
           </div>
           <div class="form-row" data-field="alert_reaction">
             <label for="alert-reaction">React with</label>
-            <input class="input input--short" type="text" id="alert-reaction" name="alert_reaction" value="{{ editor.alert_reaction }}" maxlength="64" placeholder="🎉" autocomplete="off" aria-describedby="help-reaction">
+            <input class="input input--short" type="text" id="alert-reaction" name="alert_reaction" value="{{ editor.alert_reaction }}" maxlength="64" placeholder="🎉" autocomplete="off" aria-describedby="help-reaction err-alert_reaction">
             <p class="form-hint" id="help-reaction">An emoji added to each message that says it, or empty for none. A server emoji is written like <code>&lt;:name:id&gt;</code>.</p>
+            <p class="form-error" id="err-alert_reaction" role="alert"{% if not errors.get("alert_reaction") %} hidden{% endif %}>{{ errors.get("alert_reaction", "") }}</p>
           </div>
         </div>
         <p class="form-hint">Alerts never ping anyone.</p>

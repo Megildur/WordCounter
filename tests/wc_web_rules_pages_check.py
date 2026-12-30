@@ -594,6 +594,13 @@ async def main() -> None:
             and (bruh.alert_reaction, bruh.alert_step, bruh.match_mode) == ("🎉", 7, "contains"),
             f"a rule saved from a page opened earlier keeps what was changed meanwhile ({bruh.alert_reaction}, {bruh.alert_step}, {bruh.match_mode})",
         )
+        for typed, status, kept in (("❤", 200, "❤️"), ("not an emoji", 422, "❤️"), ("🎉" * 40, 422, "❤️")):
+            sent = await post("/dashboard/1/keywords", {**plain_rule, "alert_reaction": typed})
+            found = (await rules()).keyword("bruh").alert_reaction
+            check(
+                (sent.status, found) == (status, kept),
+                f"the reaction {typed[:12]!r} sent from the page: {sent.status}, {found!r} is kept",
+            )
         await post("/dashboard/1/keywords", {**plain_rule, "people_mode": "ignore", "add_users": "pleb"})
         seen = await keyword_page_now()
         await db.save_keyword_rule(GID, replace(opened, people_mode="everyone"))

@@ -16,6 +16,7 @@ from aiohttp import web
 
 from cogs.utils import lookup
 from cogs.utils.components import member_can_see
+from cogs.utils.emoji import is_emoji, qualify_emoji
 from cogs.utils.rules import (
     ALERT_COOLDOWN_RANGE,
     ALERT_MODES,
@@ -629,9 +630,11 @@ async def keywords_post(request: web.Request) -> web.Response:
         alert_mode=str(form.get("alert_mode", "")),
         alert_step=step if step is not None else current.alert_step,
         alert_cooldown=cooldown if cooldown is not None else current.alert_cooldown,
-        alert_reaction=str(form.get("alert_reaction", "")).strip()[:64],
+        alert_reaction=qualify_emoji(str(form.get("alert_reaction", "")).strip()),
         alert_channel_id=alert_channel,
     )
+    if rule.alert_reaction and not is_emoji(rule.alert_reaction):
+        errors["alert_reaction"] = "Type one emoji, or leave it empty for none."
     if rule.channel_mode == "exclude" and not rule.channels:
         errors["channel"] = (
             "Pick at least one channel or category to leave out, or count it wherever the server counts."

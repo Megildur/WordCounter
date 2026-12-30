@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
 from cogs.utils.counting import LINK_PREFIXES, MessageStats
-from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN, count_emojis
+from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN, count_emojis, is_emoji, qualify_emoji
 
 log = logging.getLogger(__name__)
 
@@ -296,6 +296,8 @@ ALERT_MODES: dict[str, str] = {
 }
 # The most `*` a pattern may hold.
 MAX_WILDCARDS = 3
+# The most `?`.
+MAX_SINGLE_WILDCARDS = 16
 # What one `*` may stand for: up to this many letters, digits or underscores, more than any real word has.
 WILDCARD_SPAN = 100
 # A milestone step and a reply cooldown, at the least and the most.
@@ -530,12 +532,18 @@ class KeywordRule:
 def validate_keyword_rule(rule: KeywordRule) -> list[str]:
     """Returns what is wrong with a rule, one sentence each, or an empty list."""
     problems: list[str] = []
-    if rule.match_mode not in MATCH_MODES:
+    if is_blank(rule.keyword):
+        problems.append("A keyword needs at least one letter or sign.")
+    elif len(rule.keyword) > KEYWORD_LIMIT:
+        problems.append(f"A keyword can be at most {KEYWORD_LIMIT} characters long.")
+    elif rule.match_mode not in MATCH_MODES:
         problems.append("Pick how the keyword matches.")
     elif rule.match_mode == "wildcard":
         if rule.keyword.count("*") > MAX_WILDCARDS:
             problems.append(f"A pattern can have at most {MAX_WILDCARDS} `*`.")
-        if not rule.keyword.strip("*?"):
+        if rule.keyword.count("?") > MAX_SINGLE_WILDCARDS:
+            problems.append(f"A pattern can have at most {MAX_SINGLE_WILDCARDS} `?`.")
+        if only_wildcards(rule.keyword):
             problems.append("A pattern needs at least one letter that isn't `*` or `?`.")
     if rule.channel_mode not in CHANNEL_MODES:
         problems.append("Pick where the keyword is counted.")
@@ -547,14 +555,19 @@ def validate_keyword_rule(rule: KeywordRule) -> list[str]:
         problems.append("Pick at least one role or member, or count everyone.")
     if rule.alert_mode not in ALERT_MODES:
         problems.append("Pick what happens when the keyword is said.")
-    if not ALERT_STEP_RANGE[0] <= rule.alert_step <= ALERT_STEP_RANGE[1]:
+    # True and False are numbers to Python, and would be stored as 1 and 0.
+    if type(rule.alert_step) is not int or not ALERT_STEP_RANGE[0] <= rule.alert_step <= ALERT_STEP_RANGE[1]:
         problems.append(f"The milestone must be between {ALERT_STEP_RANGE[0]:,} and {ALERT_STEP_RANGE[1]:,}.")
-    if not ALERT_COOLDOWN_RANGE[0] <= rule.alert_cooldown <= ALERT_COOLDOWN_RANGE[1]:
+    if (
+        type(rule.alert_cooldown) is not int
+        or not ALERT_COOLDOWN_RANGE[0] <= rule.alert_cooldown <= ALERT_COOLDOWN_RANGE[1]
+    ):
         problems.append(
             f"The cooldown must be between {ALERT_COOLDOWN_RANGE[0]} and {ALERT_COOLDOWN_RANGE[1]:,} seconds."
         )
-    if len(rule.alert_reaction) > 64:
-        problems.append("The reaction must be one emoji.")
+    if rule.alert_reaction and not is_emoji(rule.alert_reaction):
+        # Discord would refuse it for every message that says the keyword.
+        problems.append("The reaction must be one emoji, or empty for none.")
     if max(len(rule.channels), len(rule.roles), len(rule.users)) > MAX_RULE_TARGETS:
         problems.append(f"Pick at most {MAX_RULE_TARGETS} channels, roles and members each.")
     if not are_ids((*rule.channels, *rule.roles, *rule.users)) or not (
@@ -562,6 +575,16 @@ def validate_keyword_rule(rule: KeywordRule) -> list[str]:
     ):
         problems.append("One of the channels, roles or members picked doesn't exist. Pick again.")
     return problems
+
+
+def is_blank(keyword: str) -> bool:
+    """Whether a keyword has nothing anyone could see."""
+    return not folded(keyword).strip()
+
+
+def only_wildcards(keyword: str) -> bool:
+    """Whether a pattern has nothing but `*`, `?` and spaces, and would count nearly every word anybody writes."""
+    return is_blank(keyword.replace("*", " ").replace("?", " "))
 
 
 def are_ids(values: Iterable[Any]) -> bool:
@@ -1033,7 +1056,9 @@ def _rule_column(name: str, raw: Any) -> Any:
         return number if number is not None and low <= number <= high else default
     if name in RULE_CHOICES:
         return raw if raw in RULE_CHOICES[name] else default
-    return default if raw is None else str(raw)
+    # The reaction: one Discord would refuse every time reads as none.
+    typed = qualify_emoji(str(raw or "").strip())
+    return typed if is_emoji(typed) else default
 
 
 def rules_from_rows(
@@ -1058,12 +1083,11 @@ def rules_from_rows(
     names = rule_fields()
     keyword_rules: list[KeywordRule] = []
     for keyword, *columns in keywords:
-        if not (keyword or "").strip():
+        if is_blank(keyword or ""):
             unusable += 1
             continue
         values = {name: _rule_column(name, raw) for name, raw in zip(names, columns)}
-        if values["match_mode"] == "wildcard" and not keyword.strip("*? "):
-            # As a pattern it would count every word anybody writes.
+        if values["match_mode"] == "wildcard" and only_wildcards(keyword):
             values["match_mode"] = "word"
         lists = {kind: frozenset(targets) for kind, targets in picked.get(keyword, {}).items()}
         keyword_rules.append(without_unused_lists(KeywordRule(keyword, **values, **lists)))
