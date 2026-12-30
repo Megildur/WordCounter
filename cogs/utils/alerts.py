@@ -106,9 +106,10 @@ class KeywordAlerts:
         self.waiting.clear()
 
     def forget(self, guild_id: int | None = None) -> None:
-        """Drops kept totals (for one server, or all), so the next milestone reads the database again. A reset or a deletion needs no call: `_total` sees the server's counts_version change."""
-        for key in [key for key in self.totals if guild_id is None or key[0] == guild_id]:
-            del self.totals[key]
+        """Drops the totals and cooldowns kept (for one server, or all), so the next milestone reads the database again. Only a data deletion has to call it, so nothing of the server stays in memory: `_total` sees the server's counts_version change with any deletion of counts."""
+        for kept in (self.totals, self.last_reply):
+            for key in [key for key in kept if guild_id is None or key[0] == guild_id]:
+                del kept[key]
 
     async def _run(self, message: discord.Message, wanted: Wanted) -> None:
         for rule, hits in wanted:

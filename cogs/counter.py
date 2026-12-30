@@ -12,6 +12,7 @@ import logging
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from typing import Any
 import discord
 from discord import app_commands
@@ -40,6 +41,7 @@ from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS, DAILY_TABLES
+from cogs.utils.mysql import now_snowflake
 from cogs.utils.rules import Place, ServerRules, day_number, hour_number
 from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
@@ -49,6 +51,10 @@ log = logging.getLogger(__name__)
 MonthRecord = dict[str, Any]
 # The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
 MAX_COUNTED_AS = 1000
+# The most texts of one message it holds: past them one from the middle goes, never the first or the last.
+MAX_TEXTS = 20
+# The most messages `Counter.left_out` holds: those 1,000 twice, since a data deletion puts older ones after the newest.
+MAX_LEFT_OUT = 2 * MAX_COUNTED_AS
 # How long after a start the first prune of old daily rows runs.
 PRUNE_AFTER_SECONDS = 300
 NO_BOT_STATS = "Bots don't have stats."
@@ -231,8 +237,10 @@ class Counter(commands.Cog):
         )
         self.bot.tree.add_command(self.user_stats_menu)
         self.alerts = KeywordAlerts(bot)
-        # Message id to what the message counted for when it was sent, for the ones edited while their server doesn't follow edits: their text no longer says it, and a delete or a later edit has to start from it.
-        self.counted_as: OrderedDict[int, MessageStats] = OrderedDict()
+        # Message id to (when an edit changed its text, what the text counted for until then), the first edit first, for the messages edited while their server doesn't follow edits: their text no longer says what they counted for, and a delete or a later edit has to start from it.
+        self.counted_as: OrderedDict[int, list[tuple[int, MessageStats]]] = OrderedDict()
+        # Message id to whether its keywords were counted, for the messages whose counts didn't all reach the tables as they arrived, or were deleted with their author's or server's data: sent where the server's channel rules don't count (its keywords may count there all the same), while the database didn't answer, in a thread that couldn't be looked up, and so on. Channel rules can change later, so a message's channel no longer says it.
+        self.left_out: OrderedDict[int, bool] = OrderedDict()
         # Message id to the lock its events take their turn with (`in_turn`), for as long as one of them runs.
         self.turns: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -355,29 +363,73 @@ class Counter(commands.Cog):
             or NOTHING
         )
 
-    async def _was_counted(self, message: discord.Message, channel_id: int) -> bool:
-        """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages. Only such an older message is looked up in the database; the rest are told apart by the server's kept tracking periods and resets."""
+    async def _counted_at(self, message: discord.Message, channel_id: int) -> int | None:
+        """Returns when the message was counted for what the tables hold, or None when they don't hold it: 0 for one counted as it arrived, and the time (a snowflake) of the member's analysis for one that counted it later. A message sent while tracking was on was counted as it arrived, unless `left_out` has it. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages. Only such an older message is looked up in the database; the rest are told apart by the server's kept tracking periods and resets."""
         periods, resets = await self.bot.db.get_kept_history(message.guild.id)
         coverage = LiveCoverage(periods, resets, message.id)
         if message.id >= coverage.reset_marker(message.author.id, channel_id) and not coverage.counts(
             message.author.id, channel_id, message.id
         ):
-            return True
+            return 0
         periods, resets, analyzed, analyzed_at = await self.bot.db.get_member_coverage(
             message.guild.id, message.author.id
         )
         coverage = LiveCoverage(periods, resets, message.id)
         reset_marker = coverage.reset_marker(message.author.id, channel_id)
         if message.id < reset_marker:
-            return analyzed_at is not None and analyzed_at > reset_marker
+            return analyzed_at if analyzed_at is not None and analyzed_at > reset_marker else None
         if not coverage.counts(message.author.id, channel_id, message.id):
-            return True
-        # A member analyzed before the time was kept has none; the analysis is then taken to be the later one.
-        return analyzed and (analyzed_at is None or analyzed_at > message.id)
+            return 0
+        # A member analyzed before the time was kept has none; the analysis is then taken to be later than the message, and 1 stands for a time before any edit seen since.
+        if analyzed and analyzed_at is None:
+            return 1
+        return analyzed_at if analyzed and analyzed_at > message.id else None
+
+    async def _counted(
+        self, rules: ServerRules, place: Place, message: discord.Message
+    ) -> tuple[MessageStats, Place] | None:
+        """Returns what the message counted for in the tables and the place it counted by, or None when they don't hold it. Both can differ from what its text and channel say now: the text may have been edited since (`counted_as`), and the channel may not have been counted yet when it was sent (`left_out`)."""
+        counted_at = await self._counted_at(message, place.channel_id)
+        if counted_at is None:
+            return None
+        if counted_at == 0 and message.id in self.left_out:
+            if not self.left_out[message.id]:
+                return None
+            place = replace(place, tracked=False)
+        for changed_at, stats in self.counted_as.get(message.id, ()):
+            if changed_at > counted_at:
+                return stats, place
+        return self._stats(rules, place, message), place
+
+    def _leave_out(self, message_id: int, keywords_counted: bool = False) -> None:
+        """Remembers that a message's counts didn't reach the tables, or only those of its keywords."""
+        self.left_out[message_id] = keywords_counted
+        if len(self.left_out) > MAX_LEFT_OUT:
+            self.left_out.popitem(last=False)
+
+    def _remember_text(self, rules: ServerRules, place: Place, before: discord.Message, changed_at: int) -> None:
+        """Keeps what a message's text counts for before an edit that isn't followed."""
+        texts = self.counted_as.setdefault(before.id, [])
+        if not texts and self.left_out.get(before.id):
+            # As it arrived it counted for its keywords only, while an analysis since (always later than 1) counted all of it.
+            texts.append((1, self._stats(rules, replace(place, tracked=False), before)))
+        texts.append((changed_at, self._stats(rules, place, before)))
+        if len(texts) > MAX_TEXTS:
+            del texts[MAX_TEXTS // 2]
+        if len(self.counted_as) > MAX_COUNTED_AS:
+            self.counted_as.popitem(last=False)
+
+    async def forget_target(self, target_id: int) -> None:
+        """For a data deletion (`stored_data.delete`): the messages of a user or a server that can still be edited or deleted have no counts left to change, and a server's keyword totals go."""
+        self.alerts.forget(target_id)
+        for message in self.bot.cached_messages:
+            if target_id in (message.author.id, message.guild and message.guild.id):
+                self.counted_as.pop(message.id, None)
+                self._leave_out(message.id)
 
     @staticmethod
     def _still_under_rules(rules: ServerRules, message: discord.Message, stats: MessageStats) -> MessageStats:
-        """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules, or the last one that made more channels count, was counted under other rules or not at all, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
+        """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules was counted under other rules, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
         if message.id < rules.settings.rules_at:
             return NOTHING
         keywords = {
@@ -390,7 +442,7 @@ class Counter(commands.Cog):
     async def _apply(
         self, message: discord.Message, rules: ServerRules, channel_id: int, since: int | None = None, **changes: Any
     ) -> bool:
-        """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then, or when the counts it belongs to were deleted meanwhile (`since` is for an edit or a delete, see `queue_activity`)."""
+        """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then, or when `queue_activity` turned them away (`since` is for an edit or a delete, see there)."""
         if blacklist.blocked_by(self.bot, (message,)):
             return False
         # The month (UTC) and the day and hour (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
@@ -411,27 +463,33 @@ class Counter(commands.Cog):
     @commands.Cog.listener()
     @in_turn
     async def on_message(self, message: discord.Message) -> None:
-        context = await self._context(message)
-        if context is None:
+        if message.guild is None:
             return
-        rules, place = context
-        stats = self._stats(rules, place, message)
-        if stats == NOTHING:
-            return
-        counted = await self._apply(
-            message,
-            rules,
-            place.channel_id,
-            words=stats.words,
-            messages=stats.messages,
-            attachments=stats.attachments,
-            emojis=stats.emojis,
-            keywords=stats.keywords,
-        )
+        # Until its counts are with the waiting ones the message isn't counted, whichever way this ends.
+        counted, everywhere = False, False
+        try:
+            context = await self._context(message)
+            if context is None:
+                return
+            rules, place = context
+            stats, everywhere = self._stats(rules, place, message), place.tracked
+            counted = stats == NOTHING or await self._apply(
+                message,
+                rules,
+                place.channel_id,
+                words=stats.words,
+                messages=stats.messages,
+                attachments=stats.attachments,
+                emojis=stats.emojis,
+                keywords=stats.keywords,
+            )
+        finally:
+            if not counted or not everywhere:
+                self._leave_out(message.id, keywords_counted=counted)
         if counted and stats.keywords:
             self.alerts.heard(message, rules, stats.keywords)
 
-    # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow deletes.
+    # discord.py only calls this for a message still in its cache (1000 by default) and never for bulk deletes, so older or purged messages stay counted. A message whose counts the tables don't hold (see `_counted`) is left alone, and so is everything when the server doesn't follow deletes.
     @commands.Cog.listener()
     @in_turn
     async def on_message_delete(self, message: discord.Message) -> None:
@@ -440,13 +498,20 @@ class Counter(commands.Cog):
         if context is None:
             return
         rules, place = context
-        counted = self.counted_as.pop(message.id, None)
-        stats = self._still_under_rules(rules, message, counted or self._stats(rules, place, message))
+        counted = None
+        # Read only for a message that can have something to take out.
         if (
-            stats == NOTHING
-            or not rules.settings.follow_deletes
-            or not await self._was_counted(message, place.channel_id)
+            rules.settings.follow_deletes
+            and message.id >= rules.settings.rules_at
+            and (message.id in self.counted_as or self._stats(rules, place, message) != NOTHING)
         ):
+            counted = await self._counted(rules, place, message)
+        self.counted_as.pop(message.id, None)
+        self.left_out.pop(message.id, None)
+        if counted is None:
+            return
+        stats = self._still_under_rules(rules, message, counted[0])
+        if stats == NOTHING:
             return
         await self._apply(
             message,
@@ -460,7 +525,7 @@ class Counter(commands.Cog):
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
 
-    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`) if the server follows deletes, so a delete takes out that and not the new text's counts.
+    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts the tables don't hold (see `_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`) if the server follows deletes, so a delete takes out that and not the new text's counts.
     @commands.Cog.listener()
     @in_turn
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
@@ -471,23 +536,27 @@ class Counter(commands.Cog):
             and [s.id for s in before.stickers] == [s.id for s in after.stickers]
         ):
             return
-        since = self.bot.db.counting_since()
+        since, changed_at = self.bot.db.counting_since(), now_snowflake()
         context = await self._context(before)
         if context is None:
             return
         rules, place = context
-        if not rules.settings.follow_edits and not rules.settings.follow_deletes:
-            return
-        counted = self.counted_as.get(before.id) or self._stats(rules, place, before)
         if not rules.settings.follow_edits:
-            self.counted_as[before.id] = counted
-            if len(self.counted_as) > MAX_COUNTED_AS:
-                self.counted_as.popitem(last=False)
+            if rules.settings.follow_deletes:
+                self._remember_text(rules, place, before, changed_at)
             return
+        counted = None
+        # Read only for a message whose counts can differ from its new text's.
+        if before.id >= rules.settings.rules_at and (
+            before.id in self.counted_as or self._stats(rules, place, before) != self._stats(rules, place, after)
+        ):
+            counted = await self._counted(rules, place, before)
         self.counted_as.pop(before.id, None)
-        old = self._still_under_rules(rules, before, counted)
-        new = self._still_under_rules(rules, before, self._stats(rules, place, after))
-        if old == new or not await self._was_counted(before, place.channel_id):
+        if counted is None:
+            return
+        old = self._still_under_rules(rules, before, counted[0])
+        new = self._still_under_rules(rules, before, self._stats(rules, counted[1], after))
+        if old == new:
             return
         await self._apply(
             before,

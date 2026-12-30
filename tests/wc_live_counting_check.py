@@ -33,6 +33,7 @@ from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
+from cogs.utils import stored_data  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 GUILD = 1
@@ -198,7 +199,11 @@ async def counting(flush_seconds=5, **settings):
         db.forget_kept()
     conn.commit()
     bot = SimpleNamespace(
-        db=db, user=SimpleNamespace(id=999), blacklisted=set(), tree=SimpleNamespace(add_command=lambda _: None)
+        db=db,
+        user=SimpleNamespace(id=999),
+        blacklisted=set(),
+        tree=SimpleNamespace(add_command=lambda _: None),
+        cached_messages=[],
     )
     with (
         mock.patch.object(
@@ -217,6 +222,10 @@ def ago(seconds):
 
 def words(conn, author=7):
     return conn.execute("SELECT COALESCE(SUM(count), 0) FROM server WHERE user_id = ?", (author,)).fetchone()[0]
+
+
+def keywords_of(conn, author=7):
+    return conn.execute("SELECT COALESCE(SUM(count), 0) FROM keyword_user WHERE user_id = ?", (author,)).fetchone()[0]
 
 
 @contextlib.contextmanager
@@ -939,12 +948,234 @@ async def channel_changes():
                 await db.flush_activity()
                 check(words(conn) == 3, f"{name}: and deleting that one takes its words out ({words(conn)})")
 
-    async with counting() as (_, db, conn):
-        await db.add_ignored_channels(GUILD, [20])
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda _: None)
+
+    async def picked_again(db):
         await db.disable_server_tracking(GUILD)
-        await db.enable_whole_server(GUILD)
-        moved = (await db.get_rules(GUILD)).settings.rules_at
-        check(not moved, f"counting fewer channels, or turning tracking on, leaves older messages followed ({moved})")
+        await asyncio.sleep(0.005)
+        await db.add_watched_channels(GUILD, [10, 20])
+
+    async def cleared_and_picked(db):
+        await db.clear_watched_channels(GUILD)
+        await asyncio.sleep(0.005)
+        await db.add_watched_channels(GUILD, [10, 20])
+
+    for name, change in (
+        ("tracking turned off and on with more channels", picked_again),
+        ("a list of channels that was cleared and picked again", cleared_and_picked),
+        ("a channel that has nothing to do with it", lambda db: db.add_watched_channels(GUILD, [30])),
+    ):
+        async with counting() as (counter, db, conn):
+            await db.add_keywords(GUILD, ["bruh"], "everywhere")
+            conn.execute("UPDATE keyword SET rules_at = 0")
+            conn.execute("DELETE FROM channels")
+            conn.execute(f"INSERT INTO channels (guild_id, channel_id) VALUES ({GUILD}, 10)")
+            db.forget_kept()
+            with mock.patch.object(CT, "place_of", components.place_of):
+                uncounted, followed = message("a b c bruh", channel=20), message("one two three bruh", channel=10)
+                followed.id += 1
+                other = message("d e f g h bruh", channel=10)
+                other.id += 2
+                for one in (uncounted, followed, other):
+                    one.guild = guild
+                    await counter.on_message(one)
+                await asyncio.sleep(0.005)
+                await change(db)
+                await asyncio.sleep(0.005)
+                found = []
+                for step in (
+                    lambda: counter.on_message_edit(uncounted, edited(uncounted, "bruh bruh")),
+                    lambda: counter.on_message_delete(edited(uncounted, "bruh bruh")),
+                    lambda: counter.on_message_delete(followed),
+                ):
+                    await step()
+                    await db.flush_activity()
+                    found.append((words(conn), keywords_of(conn)))
+                check(
+                    found == [(10, 4), (10, 2), (6, 1)],
+                    f"{name}: an older message changes just what it was counted for ({found})",
+                )
+
+
+async def never_counted():
+    """A message whose counts never reached the tables, or were deleted from them, changes nothing when it is edited or deleted later, unless an analysis has counted it since."""
+
+    async def outage(counter, db, sent):
+        with mock.patch.object(db, "get_guild_tracking_config", mock.AsyncMock(side_effect=OSError)):
+            with contextlib.suppress(OSError):
+                await counter.on_message(sent)
+
+    async def dropped(counter, db, sent):
+        with mock.patch.object(D, "ACTIVITY_LIMIT", 0), mock.patch.object(D.log, "error"):
+            await counter.on_message(sent)
+
+    async def no_thread(counter, db, sent):
+        with mock.patch.object(CT, "find_channel", mock.AsyncMock(return_value=False)):
+            await counter.on_message(sent)
+
+    async def member_deleted(counter, db, sent):
+        await counter.on_message(sent)
+        counter.bot.cached_messages.append(sent)
+        await stored_data.delete(counter.bot, 7, "user")
+
+    async def analyzed(db):
+        await db.reset_counts(GUILD)
+        await asyncio.sleep(0.005)
+        await db.save_retroactive_results(GUILD, {7: ({(5, 2026, 12): [13, 2, 0, 0]}, {})}, [7])
+
+    for name, arrives in (
+        ("sent in an outage", outage),
+        ("dropped because too many counts waited", dropped),
+        ("in a thread that couldn't be looked up", no_thread),
+        ("of a member whose data was deleted", member_deleted),
+    ):
+        for later, want in ((False, 10), (True, 11)):
+            async with counting() as (counter, db, conn):
+                counter.bot.cogs = {"Counter": counter}
+                # The rules are read beforehand: SQLite has one connection here.
+                await db.get_rules(GUILD)
+                sent = message("one two three")
+                with mock.patch.object(counter.alerts, "heard") as heard:
+                    sent.content = "one two three"
+                    await arrives(counter, db, sent)
+                await asyncio.sleep(0.005)
+                await counter.on_message(message("a b c d e f g h i j"))
+                await db.flush_activity()
+                if later:
+                    await analyzed(db)
+                await counter.on_message_edit(sent, edited(sent, "one"))
+                await db.flush_activity()
+                after = words(conn)
+                await counter.on_message_delete(edited(sent, "one"))
+                await db.flush_activity()
+                check(
+                    (after, words(conn)) == (want, 10) and not heard.called,
+                    f"a message {name}{', counted by an analysis since' if later else ''}, edited and deleted leaves the others' counts ({after} and {words(conn)} words)",
+                )
+
+    # A message dropped for want of room gets no alert, since its milestone would name a total nobody can find.
+    async with counting() as (counter, db, conn):
+        await db.add_keywords(GUILD, ["bruh"])
+        await db.save_keyword_rule(GUILD, R.KeywordRule("bruh", alert_mode="milestone", alert_step=1))
+        await asyncio.sleep(0.003)
+        await db.get_rules(GUILD)
+        with mock.patch.object(counter.alerts, "heard") as heard:
+            await dropped(counter, db, message("bruh"))
+            check(not heard.called, "a keyword in a message that couldn't be counted starts no alert")
+            await counter.on_message(message("bruh"))
+            check(heard.called, "and one that was counted does")
+
+    async with counting() as (counter, db, conn):
+        counter.bot.cogs = {"Counter": counter}
+        for key in ((GUILD, "k"), (2, "k")):
+            counter.alerts.totals[key], counter.alerts.last_reply[key] = (0.0, 1, (0, 0)), 0.0
+        await stored_data.delete(counter.bot, GUILD, "server")
+        kept = [*counter.alerts.totals, *counter.alerts.last_reply]
+        check(kept == [(2, "k")] * 2, f"a deleted server's keyword totals leave the memory, and no other's do ({kept})")
+
+    with mock.patch.object(CT, "MAX_LEFT_OUT", 3):
+        async with counting() as (counter, db, conn):
+            await db.disable_server_tracking(GUILD)
+            for number in range(5):
+                await counter.on_message(message("one", message_id=number + 1))
+            check(list(counter.left_out) == [3, 4, 5], f"only the newest are kept ({list(counter.left_out)})")
+
+
+async def edits_before_an_analysis():
+    """While a server doesn't follow edits, a delete takes out the text that was counted: the first one live, and for a message an analysis counted since, the one it had then."""
+    ten = "a b c d e f g h i j"
+    for texts, after in (
+        ((ten, "one"), 1),
+        ((ten, "one"), 0),
+        ((ten, "one two", "one"), 1),
+        ((ten, "one two", "one"), 2),
+    ):
+        async with counting(follow_edits=False) as (counter, db, conn):
+            sent = message(texts[0])
+            await counter.on_message(sent)
+            await asyncio.sleep(0.005)
+
+            async def analyze(text, db=db):
+                await db.reset_counts(GUILD)
+                await asyncio.sleep(0.005)
+                await db.save_retroactive_results(
+                    GUILD, {7: ({(5, 2026, 12): [20 + len(text.split()), 2, 0, 0]}, {})}, [7]
+                )
+                await asyncio.sleep(0.005)
+
+            for number, text in enumerate(texts):
+                if number:
+                    await counter.on_message_edit(edited(sent, texts[number - 1]), edited(sent, text))
+                    await asyncio.sleep(0.005)
+                if number == after:
+                    await analyze(text)
+            await counter.on_message_delete(edited(sent, texts[-1]))
+            await db.flush_activity()
+            check(
+                words(conn) == 20 and not counter.counted_as,
+                f"a message edited {len(texts) - 1} times and counted by an analysis after {after} of them takes out what that counted ({words(conn)} of 20)",
+            )
+
+    # Sent where only its keyword counted: that is all a delete takes out, also of the text it had before an edit.
+    async with counting(follow_edits=False) as (counter, db, conn):
+        await db.add_keywords(GUILD, ["bruh"], "everywhere")
+        conn.execute("UPDATE keyword SET rules_at = 0")
+        db.forget_kept()
+        with mock.patch.object(CT, "place_of", components.place_of):
+            await db.add_ignored_channels(GUILD, [20])
+            sent, other = message("a b bruh", channel=20), message("a b c d bruh")
+            other.id += 1
+            sent.guild = other.guild = SimpleNamespace(id=GUILD, get_channel=lambda _: None)
+            await counter.on_message(sent)
+            await counter.on_message(other)
+            await db.remove_ignored_channels(GUILD, [20])
+            await counter.on_message_edit(sent, edited(sent, "x"))
+            await counter.on_message_delete(edited(sent, "x"))
+        await db.flush_activity()
+        found = words(conn), keywords_of(conn)
+        check(found == (5, 1), f"one that counted only for a keyword takes out only that after an edit ({found})")
+
+    async with counting(follow_edits=False) as (counter, db, conn):
+        sent = message(ten)
+        await counter.on_message(sent)
+        for number in range(100):
+            await counter.on_message_edit(edited(sent, ten if not number else "x"), edited(sent, "x" * (number + 2)))
+        kept = len(counter.counted_as[sent.id])
+        await counter.on_message_delete(edited(sent, "x"))
+        await db.flush_activity()
+        check(kept <= 20 and words(conn) == 0, f"a message edited 100 times keeps {kept} of its texts' counts")
+
+
+async def dated_under_the_lock():
+    """A preset dates the keywords it changes once it holds the server's lock, so a message counted by the old rules while it waited is older than the change."""
+    async with counting() as (counter, db, conn):
+        await db.add_keywords(GUILD, ["bruh"])
+        name = next(name for name, preset in R.PRESETS.items() if preset[3] not in (None, "follow"))
+        real, waiting, go_on = db.save_settings, asyncio.Event(), asyncio.Event()
+
+        async def then_held(*args):
+            updated = await real(*args)
+
+            async def hold():
+                async with db._guild_lock(GUILD):
+                    waiting.set()
+                    await go_on.wait()
+
+            tasks.append(asyncio.create_task(hold()))
+            await waiting.wait()
+            return updated
+
+        tasks = []
+        with mock.patch.object(db, "save_settings", then_held):
+            applied = asyncio.create_task(db.apply_preset(GUILD, name))
+            await waiting.wait()
+            await asyncio.sleep(0.005)
+            sent = message("bruh")
+            await asyncio.sleep(0.005)
+            go_on.set()
+            await asyncio.gather(applied, *tasks)
+        dated = (await db.get_rules(GUILD)).keyword("bruh").rules_at
+        check(dated > sent.id, "a preset's keyword change is dated when it is written, not when it began to wait")
 
 
 async def unknown_threads():
@@ -1396,6 +1627,9 @@ async def main():
         stats_in_time,
         unknown_threads,
         channel_changes,
+        never_counted,
+        edits_before_an_analysis,
+        dated_under_the_lock,
         tracking_periods,
         keyword_months,
         events_in_turn,

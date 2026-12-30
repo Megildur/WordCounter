@@ -1281,18 +1281,9 @@ class WordCounterDatabase(
         watched, _ = await self.get_guild_tracking_config(guild_id)
         return bool(watched)
 
-    @staticmethod
-    def _more_channels_count(guild_id: int) -> tuple[str, Sequence[Sequence[Any]]]:
-        """The statement that goes before a change after which more channels count: it moves the server's `rules_at` to now, so an edit or a delete of an older message, which may come from a channel that didn't count yet, leaves the counts alone. A server whose tracking is off has nothing to move, because its tracking periods tell its older messages apart."""
-        return (
-            "INSERT INTO guild_settings (guild_id, name, value) SELECT guild_id, 'rules_at', ? FROM channels WHERE guild_id = ? LIMIT 1 ON DUPLICATE KEY UPDATE value = VALUES(value)",
-            [(str(now_snowflake()), guild_id)],
-        )
-
     async def enable_whole_server(self, guild_id: int) -> None:
         await self._write(
             [
-                self._more_channels_count(guild_id),
                 ("DELETE FROM channels WHERE guild_id = ?", [(guild_id,)]),
                 ("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", [(guild_id,)]),
             ],
@@ -1322,7 +1313,6 @@ class WordCounterDatabase(
             return
         await self._write(
             [
-                self._more_channels_count(guild_id),
                 (
                     "INSERT IGNORE INTO channels (guild_id, channel_id) VALUES (?, ?)",
                     [(guild_id, cid) for cid in channel_ids],
@@ -1362,7 +1352,6 @@ class WordCounterDatabase(
             return
         await self._write(
             [
-                self._more_channels_count(guild_id),
                 (
                     "DELETE FROM `ignore` WHERE guild_id = ? AND channel_id = ?",
                     [(guild_id, cid) for cid in channel_ids],
@@ -1373,7 +1362,7 @@ class WordCounterDatabase(
 
     async def clear_ignored_channels(self, guild_id: int) -> None:
         await self._write(
-            [self._more_channels_count(guild_id), ("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])],
+            [("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])],
             kept_guild=guild_id,
         )
 
@@ -1516,7 +1505,7 @@ class WordCounterDatabase(
     ) -> bool:
         """Like `apply_activity`, but the changes wait in memory and are written with the next batch (see activity_buffer.py), so the message handler doesn't wait for the database. With ACTIVITY_FLUSH_SECONDS set to 0 it writes straight away, unless `hold` is set: the changes then wait all the same, and the caller calls `flush_activity`.
 
-        Pass `message_id` for what a message counts for: when counts it belongs to were deleted while it was worked on, nothing is counted and this returns False. An edit or a delete passes `since` too (`counting_since`), and a message that was just sent doesn't.
+        Returns False when nothing is counted: too many counts wait already (`_hold`), or, for what a message counts for (pass its `message_id`), counts it belongs to were deleted while it was worked on. An edit or a delete passes `since` too (`counting_since`), and a message that was just sent doesn't.
         """
         changes, month_key, monthly = self._plan_activity(
             guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis, keywords, day, voice, hour
@@ -1529,10 +1518,7 @@ class WordCounterDatabase(
 
         if config.ACTIVITY_FLUSH_SECONDS <= 0 and not hold:
             return await self._apply_now(changes, too_late)
-        if too_late():
-            return False
-        self._hold(changes)
-        return True
+        return not too_late() and self._hold(changes)
 
     async def count_events(self, events: Iterable[Event]) -> None:
         """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count. With ACTIVITY_FLUSH_SECONDS at 0 they are written before this returns; either way they are the database layer's from here on, so a caller never sends them again after an error, which could count them twice."""
@@ -1540,10 +1526,10 @@ class WordCounterDatabase(
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
             await self.flush_activity()
 
-    def _hold(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> None:
-        """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0), or drops them and says so when too many wait already and these need more room."""
+    def _hold(self, changes: Sequence[tuple[str, tuple[Any, ...], Any]]) -> bool:
+        """Puts changes with the waiting counts and starts the task that writes them (there is none with ACTIVITY_FLUSH_SECONDS at 0). Returns False, with the changes dropped and a line in the log, when too many wait already and these need more room."""
         if not changes:
-            return
+            return True
         if not self._activity.fits((((table, key), delta) for table, key, delta in changes), ACTIVITY_LIMIT):
             now = time.monotonic()
             if now - self._activity_logged >= ACTIVITY_LOG_SECONDS:
@@ -1552,14 +1538,13 @@ class WordCounterDatabase(
                     "%s counts are waiting to be saved and the database isn't taking them, so new ones are being dropped",
                     f"{self._activity.count:,}",
                 )
-            return
+            return False
         for table, key, delta in changes:
             self._activity.add((table, key), delta)
         # Once `begin_closing` has begun only the last write in `close` saves them, and a flusher started now would only fail on the closed database.
-        if self._closing:
-            return
-        if config.ACTIVITY_FLUSH_SECONDS > 0 and (self._flusher is None or self._flusher.done()):
+        if not self._closing and config.ACTIVITY_FLUSH_SECONDS > 0 and (self._flusher is None or self._flusher.done()):
             self._flusher = asyncio.get_running_loop().create_task(self._flush_regularly())
+        return True
 
     async def _flush_regularly(self) -> None:
         """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again. When a write fails, the counts stay in memory and the next try waits longer each time (ACTIVITY_RETRY_SECONDS up to ACTIVITY_RETRY_MAX_SECONDS): a database that can't be reached is counted on its outage tracker, and any other refusal is logged once every ACTIVITY_LOG_SECONDS at most. The first write that works saves them all. While the start is still setting the database up (`waiting_at_start`) nothing is tried, so a count the website made meanwhile isn't taken for an outage."""
@@ -2486,15 +2471,18 @@ class WordCounterDatabase(
         _, _, changes, channel_mode = PRESETS[preset]
         updated = await self.save_settings(guild_id, changes)
         if channel_mode is not None:
-            await self._write(
-                [
-                    (
-                        "UPDATE keyword SET channel_mode = ?, rules_at = ? WHERE guild_id = ? AND channel_mode <> ?",
-                        [(channel_mode, now_snowflake(), guild_id, channel_mode)],
-                    )
-                ],
-                kept_guild=guild_id,
-            )
+            # Dated under the lock, or messages counted by the old rules while it waited would be taken for newer than the change.
+            async with self._guild_lock(guild_id):
+                await self._write(
+                    [
+                        (
+                            "UPDATE keyword SET channel_mode = ?, rules_at = ? WHERE guild_id = ? AND channel_mode <> ?",
+                            [(channel_mode, now_snowflake(), guild_id, channel_mode)],
+                        )
+                    ],
+                    kept_guild=guild_id,
+                    lock_held=True,
+                )
         return updated
 
     async def get_keyword_total(self, guild_id: int, keyword: str) -> int:

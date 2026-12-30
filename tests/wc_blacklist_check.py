@@ -372,7 +372,7 @@ async def what_was_under_way():
 
         counter = C.Counter(bot)
         counter.alerts = MagicMock()
-        counter._was_counted = ban_now
+        counter._counted_at = ban_now
         counts = {"one": MessageStats(1, 0, 0, {"k": 1}), "one two": MessageStats(2, 0, 0, {"k": 2})}
         counter._stats = lambda _rules, _place, of: counts[of.content]
 
