@@ -548,6 +548,12 @@ class ChannelScope:
             spans = self._left_out[channel_id] = self.lists.left_out(counted, effective_id, swears=jar)
         return spans
 
+    def keywords_elsewhere(self) -> bool:
+        """Whether a keyword also counts in a channel that isn't tracked, whose past messages aren't read."""
+        channels = (channel for channel in self.guild.channels if isinstance(channel, TRACKABLE_TYPES))
+        places = [place_of(self.guild, channel, self.watched, self.ignored) for channel in channels]
+        return any(rule.in_scope(place) for place in places if not place.tracked for rule in self.rules.keywords)
+
     def changed_since(self, moment: int) -> bool:
         """Whether the server's counting rules, keywords or channel lists were changed after this moment."""
         dates = (self.rules.settings.rules_at, *(rule.rules_at for rule in self.rules.keywords))
@@ -809,11 +815,20 @@ class AnalyzeConfirmView(ConfirmPanel):
         pending: int = 0,
         already_done: int = 0,
         swears: bool = False,
+        keywords_on: bool = True,
+        keywords_elsewhere: bool = False,
     ) -> None:
-        if keywords:
+        """`keywords_on` is whether the server counts keywords at all, and `keywords_elsewhere` whether one of them also counts in channels an analysis doesn't read."""
+        if not keywords_on:
+            keyword_text = "Keywords are turned off in `/settings`, so none are counted."
+        elif keywords:
             keyword_text = ", ".join(code_span(k) for k in keywords[:LIST_LIMIT])
             if len(keywords) > LIST_LIMIT:
                 keyword_text += f" and {len(keywords) - LIST_LIMIT} more"
+            if keywords_elsewhere:
+                keyword_text += (
+                    "\n-# Past messages are only read in tracked channels, also for keywords that count in other ones."
+                )
         else:
             keyword_text = "None set. Keywords only count in old messages if they exist before you start, so add them in `/settings` first if you want them."
 
@@ -837,10 +852,18 @@ class AnalyzeConfirmView(ConfirmPanel):
             footer = "Big servers can take a while. Progress is saved, so a restart picks up where it left off."
 
         if coverage.tracking_since is not None:
-            since = int(discord.utils.snowflake_time(coverage.tracking_since).timestamp())
-            started = "The swear jar started" if swears else "Tracking started"
-            description += f"\n-# {started} <t:{since}:D>. Messages counted live since then are skipped."
-            if coverage.widened > coverage.tracking_since:
+            # The newest reset of everything the run counts. What was counted live before it is gone, whenever tracking started.
+            reset = max(coverage.resets.get((0, 0), 0), coverage.resets.get((target.id, 0), 0) if target else 0)
+            since = max(reset, coverage.tracking_since)
+            when = f"<t:{int(discord.utils.snowflake_time(since).timestamp())}:D>"
+            if since == reset:
+                description += f"\n-# Counts were reset {when}. Older messages are counted again, and ones counted live since then are skipped."
+            else:
+                started = "The swear jar started" if swears else "Tracking started"
+                description += f"\n-# {started} {when}. Messages counted live since then are skipped."
+            if any(at > since for at in coverage.resets.values()):
+                description += " What a later reset deleted is counted again."
+            if coverage.widened > since:
                 description += " Channels that began to count later are counted up to when they did."
 
         super().__init__(
@@ -1238,7 +1261,7 @@ class AnalyzeChat(commands.Cog):
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
         scope = ChannelScope(guild, watched, ignored)
         scope.rules = await self.bot.db.get_rules(guild.id)
-        return scope, [rule.keyword for rule in scope.rules.keywords]
+        return scope, [rule.keyword for rule in scope.rules.keywords if scope.rules.settings.track_keywords]
 
     async def _load_jar_scope(self, guild: discord.Guild) -> ChannelScope:
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
@@ -2277,7 +2300,15 @@ class AnalyzeChat(commands.Cog):
 
         scope, keywords = await self._load_scope(interaction.guild)
         coverage = await self._coverage(scope, discord.utils.time_snowflake(interaction.created_at), {target.id})
-        view = AnalyzeConfirmView(self, interaction.user.id, keywords, coverage, target=target)
+        view = AnalyzeConfirmView(
+            self,
+            interaction.user.id,
+            keywords,
+            coverage,
+            target=target,
+            keywords_on=scope.rules.settings.track_keywords,
+            keywords_elsewhere=scope.keywords_elsewhere(),
+        )
         view.message = await self._send(interaction, view)
 
     @analyze_chat.command(
@@ -2311,7 +2342,14 @@ class AnalyzeChat(commands.Cog):
         cutoff = discord.utils.time_snowflake(interaction.created_at)
         coverage = await self._coverage(scope, cutoff, {member.id for member in pending})
         view = AnalyzeConfirmView(
-            self, interaction.user.id, keywords, coverage, pending=len(pending), already_done=already_done
+            self,
+            interaction.user.id,
+            keywords,
+            coverage,
+            pending=len(pending),
+            already_done=already_done,
+            keywords_on=scope.rules.settings.track_keywords,
+            keywords_elsewhere=scope.keywords_elsewhere(),
         )
         view.message = await self._send(interaction, view)
 

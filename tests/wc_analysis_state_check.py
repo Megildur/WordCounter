@@ -1385,6 +1385,77 @@ async def deleted_members_are_not_in_the_numbers():
     check(run.live_swears()[1] == 1, f"and the ones since ({run.live_swears()})")
 
 
+# WC-C06-12
+
+
+@scenario
+async def the_card_says_what_is_read():
+    """A reset or a re-analysis that came after tracking started is where the skipped messages begin, not the day tracking started."""
+    started, wiped = ago(days=300), ago(days=20)
+
+    def day(moment):
+        return f"<t:{int(discord.utils.snowflake_time(moment).timestamp())}:D>"
+
+    for name, markers, how, since, later in (
+        ("no reset", [], "whole_server", "Tracking started", False),
+        ("everyone reset", [(0, 0)], "whole_server", "Counts were reset", False),
+        ("everyone reset", [(0, 0)], "single_user", "Counts were reset", False),
+        ("this member reset", [(BOB, 0)], "single_user", "Counts were reset", False),
+        ("one of the members reset", [(BOB, 0)], "whole_server", "Tracking started", True),
+        ("another member reset", [(CAT, 0)], "single_user", "Tracking started", False),
+        ("one channel reset", [(0, MEMES)], "single_user", "Tracking started", True),
+    ):
+        world = World()
+        with mock.patch.object(database, "now_snowflake", lambda: started):
+            await world.db.enable_whole_server(GUILD)
+        for user_id, channel_id in markers:
+            world.conn.execute("INSERT INTO count_resets VALUES (?, ?, ?, ?)", (GUILD, user_id, channel_id, wiped))
+        world.conn.commit()
+        text = said(await world.command(how, *([world.guild.get_member(BOB)] if how == "single_user" else [])))
+        date = day(started if since == "Tracking started" else wiped)
+        check(
+            f"{since} {date}" in text and ("later reset" in text) == later,
+            f"{name}, {how}: {since}{', and what a later reset deleted' if later else ''} ({text[60:330]!r})",
+        )
+
+
+@scenario
+async def the_card_names_only_keywords_that_count():
+    async def shown(keywords, *, ignored=(), how="whole_server", **changes):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+        await world.db.add_keywords(GUILD, [name for name in keywords])
+        for name, mode in keywords.items():
+            if mode != "server":
+                rule = replace((await world.db.get_rules(GUILD)).keyword(name), channel_mode=mode)
+                await world.db.save_keyword_rule(GUILD, rule)
+        if ignored:
+            await world.db.add_ignored_channels(GUILD, ignored)
+        await world.db.save_settings(GUILD, changes)
+        text = said(await world.command(how, *([world.guild.get_member(BOB)] if how == "single_user" else [])))
+        interaction = await world.start("server")
+        return text, interaction.card.last
+
+    for how in ("whole_server", "single_user"):
+        text, result = await shown({"gg": "server"}, how=how, track_keywords=False)
+        check("turned off" in text and "gg" not in text, f"{how}: keywords that are turned off aren't listed")
+        check("Keywords" not in result, f"{how}: nor in the result")
+        text, _ = await shown({"gg": "everywhere"}, how=how, ignored=[MEMES])
+        check("only read in tracked channels" in text, f"{how}: a keyword that counts everywhere has a note")
+    for name, keywords, ignored in (
+        ("nothing is ignored", {"gg": "everywhere"}, []),
+        ("no keyword reaches it", {"gg": "server"}, [MEMES]),
+    ):
+        text, _ = await shown(keywords, ignored=ignored)
+        check("`gg`" in text and "only read in tracked" not in text, f"no such note when {name}")
+    long = {f"kw{index:02}" + "x" * 246: "server" for index in range(18)}
+    text, _ = await shown(long)
+    check(
+        text.count("`kw") >= 8 and len(text) <= 4000,
+        f"a list of very long keywords is cut and not left out ({text.count('`kw')} of 18, {len(text)} characters)",
+    )
+
+
 async def main():
     for method in SCENARIOS:
         try:
