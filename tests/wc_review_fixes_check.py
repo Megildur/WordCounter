@@ -811,14 +811,17 @@ async def prefix_edits():
     from cogs.utils import config as CFG
     from cogs.utils import database as D
 
-    when = datetime.now(UTC) + timedelta(seconds=1)
+    when = datetime.now(UTC)
+    set_up = discord.utils.time_snowflake(when - timedelta(seconds=1))
 
     async def tables_after(flush_seconds, *steps):
         """Runs (event, text, text after an edit) steps on one message and returns every row left in the counter tables. Another member's message in the same hour stays counted throughout."""
         db, conn = make_db()
-        await db.enable_whole_server(GUILD_ID)
-        await db.add_keywords(GUILD_ID, ["bruh"])
-        await db.save_settings(GUILD_ID, {"ignore_prefixes": "!"})
+        # Every run sends its message at the same moment, so all of them count it in the same hour, and the server was set up before it.
+        with patch.object(D, "now_snowflake", lambda: set_up):
+            await db.enable_whole_server(GUILD_ID)
+            await db.add_keywords(GUILD_ID, ["bruh"])
+            await db.save_settings(GUILD_ID, {"ignore_prefixes": "!"})
         counter = CT.Counter.__new__(CT.Counter)
         counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
         counter.alerts = SimpleNamespace(heard=lambda *a: None)

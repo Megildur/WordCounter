@@ -101,6 +101,17 @@ async def full_buffer():
         check(
             kept(1) == 601, f"and dropping a member's rows for a deletion changes nothing about it ({kept(1)} of 601)"
         )
+        taken = db._activity.take()
+        for user in range(2000, 2000 + members):
+            await say(user)
+        came_since = {user for user in range(2000, 2000 + members) if kept(user)}
+        db._activity.restore(taken)
+        await say(1)
+        await say(3000)
+        check(
+            db._activity.count > 100 and kept(1) == 602 and all(kept(user) for user in came_since) and not kept(3000),
+            f"a failed write is put back whole even past the limit, and only new rows wait for room ({db._activity.count} waiting, {kept(1)} of 602)",
+        )
 
     buffer = AB.ActivityBuffer(D.ACTIVITY_KEY_NAMES)
     for _ in range(50):
