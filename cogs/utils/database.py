@@ -318,7 +318,7 @@ SCHEMA = tuple(
         """CREATE TABLE IF NOT EXISTS analysis_run_members (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id))""",
-        # Per channel: while status is reading, before_id is the oldest message read so far and where a restart continues. Finished channels have no before_id and a status of done, unreadable or failed.
+        # Per channel: while status is reading, before_id is the oldest message read so far and where a restart continues. Finished channels have a status of done, unreadable or failed, and before_id then says how far one of the last two was read, if at all.
         """CREATE TABLE IF NOT EXISTS analysis_run_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, before_id BIGINT, status VARCHAR(32) NOT NULL,
         PRIMARY KEY (guild_id, channel_id))""",
@@ -1974,7 +1974,7 @@ class WordCounterDatabase(
         swears: SwearCounts | None = None,
         should_skip: Callable[[], bool] | None = None,
     ) -> bool:
-        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the server's lock and the flush lock are held, like the lazy `results` and `swears`, so the owner deleting a member's data (which holds the flush lock) while this write waited can't have the ID saved again. `cursors` maps channel_id to the oldest message read so far and `finished` maps channel_id to its final status.
+        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the server's lock and the flush lock are held, like the lazy `results` and `swears`, so the owner deleting a member's data (which holds the flush lock) while this write waited can't have the ID saved again. `cursors` maps channel_id to the oldest message read so far, also for a channel given up partway, and `finished` maps channel_id to its final status.
 
         Counts and cursors commit together, so after a restart the crawl continues from exactly where the saved counts stop and nothing is counted twice.
 
@@ -2000,8 +2000,8 @@ class WordCounterDatabase(
                         await self._write_swear_counts(guild_id, swears)
                     await self.db.executemany(
                         "REPLACE INTO analysis_run_channels (guild_id, channel_id, before_id, status) VALUES (?, ?, ?, ?)",
-                        [(guild_id, cid, before, "reading") for cid, before in cursors.items()]
-                        + [(guild_id, cid, None, status) for cid, status in finished.items()],
+                        [(guild_id, cid, before, "reading") for cid, before in cursors.items() if cid not in finished]
+                        + [(guild_id, cid, cursors.get(cid), status) for cid, status in finished.items()],
                     )
                     committing = True
                     await self.db.commit()
@@ -2017,11 +2017,11 @@ class WordCounterDatabase(
         results: Mapping[int, UserActivity],
         user_ids: Iterable[int],
         swears: SwearCounts | None = None,
-        swear_history_before: int | None = None,
+        swear_history: Sequence[tuple[int, int, int]] = (),
         should_skip: Callable[[], bool] | None = None,
         reanalysis_since: float | None = None,
     ) -> bool:
-        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. For a whole-server run, `reanalysis_since` is when it started (time.time()): a server-wide reset noted on the update note before then means this is the re-analysis the note asks for, so the note is hidden for the server in the same transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history_before` is the snowflake the crawl read back from, and everything older than it is recorded as covered. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
+        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. For a whole-server run, `reanalysis_since` is when it started (time.time()): a server-wide reset noted on the update note before then means this is the re-analysis the note asks for, so the note is hidden for the server in the same transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history` lists what it counted of each channel, as (channel_id, started, ended) snowflakes, so a later run skips that and still counts the channels this one couldn't read. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
         await self.ensure_connected()
         committing = False
         try:
@@ -2041,8 +2041,8 @@ class WordCounterDatabase(
                     await self._mark_analyzed(guild_id, user_ids)
                     if swears:
                         await self._write_swear_counts(guild_id, swears)
-                    if swear_history_before is not None:
-                        await self._cover_swear_history(guild_id, swear_history_before)
+                    if swear_history:
+                        await self._add_swear_history(guild_id, swear_history)
                     # analysis_runs is already deleted, so this clears the other two run tables, in one round trip.
                     await self.db.run_many(
                         [

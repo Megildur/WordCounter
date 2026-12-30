@@ -45,6 +45,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
   - `single_user` uses Discord's message search to find one member's messages, usually in a few minutes. If search isn't available for the server or Discord keeps failing to answer, it reads channel history instead. A thread that was deleted or is closed to the bot isn't counted, because the server's thread, forum and ignore settings can't be checked for it, and is listed at the end.
   - `whole_server` reads every tracked channel, voice chat and thread (active and archived) once, 100 messages per request, and credits each message to its author. Channels the bot can't read, and ones Discord kept failing on (reading them or listing their threads) for 15 minutes, are listed at the end so you know what was left out. Private channels the bot can't view are only counted there, unless you put the channel itself on the tracked list or in the swear jar's channel rules.
   - Channel reads save a checkpoint every minute. If the bot restarts mid-run, it picks up where it stopped on its own. A checkpoint or the final save that can't reach the database keeps its counts and tries again (the next checkpoint, or after a wait growing to a minute), so a database outage doesn't stop the run or lose what it read.
+  - A run never finishes on a server it can't read. While the server is in a Discord outage, or after WordCounter was removed from it, the run waits at its last checkpoint and goes on by itself once the server is back. With tracking (or the swear jar, for past swears) turned off it waits until that is on again and somebody runs the command.
   - If a member's stored data is deleted (`/owner delete_data`) while their messages are being counted, nothing is saved for them, and the result says so instead of calling them analyzed.
   - Each member is analyzed once. To redo it, **Allow re-analysis** in `/settings` clears that member's counts first, so the next run rebuilds their full history without counting anything twice.
   - Messages from the last 120 days also go into the day-by-day counts (Today and the last 7 or 30 days), by the server's time zone. Months are counted by UTC, and an answer for one says so while it is another month in the server.
@@ -60,7 +61,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
   - More than 3 fined messages in a minute doubles fines for 10 minutes (reaction 🚫).
   - A clean active day (5 or more messages, no fines, UTC) pays back 1 unit, with bonuses at 7 days (+3) and every 30 days (+10). Members who never swear build up a wallet.
   - Optional roles: Potty Mouth for the week's most fined member (moves every Monday, UTC) and a clean streak role at 14 days. A server goal posts once when the jar collects enough.
-  - It listens wherever tracking does, with exceptions per channel and a switch for age-restricted channels. `/analyze_chat swears` adds past swears to the Swears leaderboard without fining anyone.
+  - It listens wherever tracking does, with exceptions per channel and a switch for age-restricted channels. `/analyze_chat swears` adds past swears to the Swears leaderboard without fining anyone. A channel it couldn't read is counted by a later run, once the bot can read it, and nothing is counted twice.
 
 ## Commands
 

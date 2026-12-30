@@ -146,8 +146,16 @@ def cog_with(db):
         if db is not None and not hasattr(db, name):
             setattr(db, name, mock.AsyncMock(return_value=answer))
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
-    cog.bot = SimpleNamespace(db=db, blacklisted=set())
+    # A server WordCounter is in, that Discord has the data of.
+    here = SimpleNamespace(unavailable=False, me=object(), get_member=lambda _id: None)
+    cog.bot = SimpleNamespace(
+        db=db,
+        blacklisted=set(),
+        get_guild=lambda guild_id: SimpleNamespace(**vars(here), id=guild_id),
+        fetch_guild=mock.AsyncMock(return_value=here),
+    )
     cog.forgotten = set()
+    cog._tasks, cog._reading, cog._away, cog._closed = set(), {}, set(), False
     return cog
 
 

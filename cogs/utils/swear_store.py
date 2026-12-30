@@ -1,6 +1,6 @@
 """The swear jar's tables and every query on them, mixed into WordCounterDatabase.
 
-Tables: jar_settings (one row per server), jar_words (a server's changes to the default list), jar_channels (listen or skip rules), jar_members (balance and streak), jar_days (messages and fined flag per day), jar_fines (one row per fined message), jar_goals (at most one per server) and jar_coverage (which message ids the swear counts already include), plus the swears_users and swears_channels counts behind the Swears leaderboard. Amounts are whole units (see jar.money). Public methods open their own database block. The underscore helpers at the bottom and _goal_row expect the caller to have one open, because a task can't open a second one.
+Tables: jar_settings (one row per server), jar_words (a server's changes to the default list), jar_channels (listen or skip rules), jar_members (balance and streak), jar_days (messages and fined flag per day), jar_fines (one row per fined message), jar_goals (at most one per server), jar_coverage (when the jar was on, so which message ids the swear counts already include) and jar_history (which of each channel's older messages /analyze_chat added to them), plus the swears_users and swears_channels counts behind the Swears leaderboard. Amounts are whole units (see jar.money). Public methods open their own database block. The underscore helpers at the bottom and _goal_row expect the caller to have one open, because a task can't open a second one.
 """
 
 from __future__ import annotations
@@ -82,6 +82,10 @@ JAR_SCHEMA = tuple(
         """CREATE TABLE IF NOT EXISTS jar_coverage (
         guild_id BIGINT NOT NULL, started BIGINT NOT NULL, ended BIGINT,
         PRIMARY KEY (guild_id, started))""",
+        # The stretch of each channel and thread, as snowflakes, whose swears `/analyze_chat swears` has counted. One it couldn't read has no row, so a later run still counts it.
+        """CREATE TABLE IF NOT EXISTS jar_history (
+        guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, started BIGINT NOT NULL, ended BIGINT NOT NULL,
+        PRIMARY KEY (guild_id, channel_id, started))""",
         """CREATE TABLE IF NOT EXISTS swears_channels (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, user_id BIGINT NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, channel_id, user_id),
@@ -96,7 +100,15 @@ JAR_SCHEMA = tuple(
 # The per-member tables, which jar_reset_members clears. The server's settings, words, rules, goal and coverage rows stay.
 JAR_PLAYER_TABLES = ("jar_members", "jar_days", "jar_fines", "swears_channels", "swears_users")
 # Every jar table, which `reset_entire_server` (database.py) deletes when the swear jar is reset along with, or instead of, the tracking side.
-JAR_TABLES = ("jar_settings", "jar_words", "jar_channels", "jar_goals", "jar_coverage", *JAR_PLAYER_TABLES)
+JAR_TABLES = (
+    "jar_settings",
+    "jar_words",
+    "jar_channels",
+    "jar_goals",
+    "jar_coverage",
+    "jar_history",
+    *JAR_PLAYER_TABLES,
+)
 
 # Same shape as COUNT_TABLES in database.py, which includes these so get_leaderboard can read the swear counts like the others.
 SWEAR_COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
@@ -634,12 +646,27 @@ class SwearJarQueries:
     async def jar_coverage(self, guild_id: int) -> list[tuple[int, int | None]]:
         """Returns the server's coverage periods as (started, ended) snowflakes that compare with message ids, ended being None while a period is open.
 
-        They mark the messages the swear counts already include. A period is open while the jar is on, every earlier on and off stretch leaves a closed one, and a period starting at 0 covers history added by /analyze_chat. The analysis skips messages inside any of them.
+        They mark the messages the swear counts already include. A period is open while the jar is on, and every earlier on and off stretch leaves a closed one. A period starting at 0 is history that /analyze_chat added in every channel at once, from before jar_history kept it for each. The analysis skips messages inside any of them.
         """
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,))
             return [(row[0], row[1]) for row in await cursor.fetchall()]
+
+    async def jar_counted(self, guild_id: int) -> tuple[list[tuple[int, int | None]], dict[int, list[tuple[int, int]]]]:
+        """Returns everything the swear counts already include, in one round trip: the coverage periods (as `jar_coverage`), and for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}."""
+        await self.ensure_connected()
+        async with self.db_session:
+            periods, stretches = await self.db.run_many(
+                [
+                    ("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,)),
+                    ("SELECT channel_id, started, ended FROM jar_history WHERE guild_id = ?", (guild_id,)),
+                ]
+            )
+        history: dict[int, list[tuple[int, int]]] = {}
+        for channel_id, started, ended in stretches.rows:
+            history.setdefault(channel_id, []).append((started, ended))
+        return [(row[0], row[1]) for row in periods.rows], history
 
     async def _write_swear_counts(self, guild_id: int, counts: SwearCounts) -> None:
         """Adds swears found by /analyze_chat to the stored counts. `counts` is {user_id: {channel_id: swears}}. The caller must have a block open."""
@@ -657,10 +684,10 @@ class SwearJarQueries:
         await self.db.executemany(SWEAR_CHANNEL_UPSERT, channel_rows)
         await self.db.executemany(SWEAR_USER_UPSERT, user_rows)
 
-    async def _cover_swear_history(self, guild_id: int, before: int) -> None:
-        """Records that swears in messages older than the snowflake `before` are counted, by extending the period that starts at 0. The caller must have a block open."""
-        await self.db.execute(
-            """INSERT INTO jar_coverage (guild_id, started, ended) VALUES (?, 0, ?)
+    async def _add_swear_history(self, guild_id: int, stretches: Iterable[tuple[int, int, int]]) -> None:
+        """Records the (channel_id, started, ended) stretches whose swears /analyze_chat has counted. The caller must have a block open."""
+        await self.db.executemany(
+            """INSERT INTO jar_history (guild_id, channel_id, started, ended) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE ended = GREATEST(ended, VALUES(ended))""",
-            (guild_id, before),
+            [(guild_id, *stretch) for stretch in stretches],
         )

@@ -204,7 +204,7 @@ async def test_analyze_chat_fixes() -> None:
     assert "unexpected error" in _text_dumps(inter.message.edit.await_args.kwargs["view"])
 
     inter.message.edit.reset_mock()
-    bot.db.jar_coverage = AsyncMock(side_effect=RuntimeError("boom2"))
+    bot.db.jar_counted = AsyncMock(side_effect=RuntimeError("boom2"))
     await cog.run_swears(inter)
     assert guild.id not in cog.running_guilds
     assert "unexpected error" in _text_dumps(inter.message.edit.await_args.kwargs["view"])
