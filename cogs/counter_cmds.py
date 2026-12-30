@@ -77,7 +77,7 @@ class AddKeywordModal(ManagerModal, title="Add keywords"):
         placeholder="One keyword, or several separated by commas (hello, gg, nice)",
         style=discord.TextStyle.paragraph,
         required=True,
-        max_length=1000,
+        max_length=2000,
     )
 
     def __init__(self, menu_view: SettingsMenuView) -> None:

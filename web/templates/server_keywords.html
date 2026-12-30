@@ -55,7 +55,7 @@
         <legend>Matching</legend>
         {{ ui.radio_cards("match_mode", editor.match_modes, rule.match_mode, "How it matches") }}
         <p class="form-hint">A pattern uses <code>*</code> for any letters and <code>?</code> for one letter, like <code>lo*l</code>. Up to three <code>*</code>.</p>
-        {{ ui.switch("case_sensitive", "Exact case", rule.case_sensitive, "On, “Bruh” and “bruh” count separately.") }}
+        {{ ui.switch("case_sensitive", "Exact case", rule.case_sensitive, "On, it only counts when its capitals are the same as here.") }}
         {{ ui.switch("once_per_message", "Once per message", rule.once_per_message, "On, a message counts once however many times it says the keyword.") }}
       </fieldset>
 

@@ -1,0 +1,91 @@
+"""The small helpers /settings, the swear jar settings and the website share (cogs/utils/server_settings.py): typed keyword lists, and the channel types that are offered for counting.
+
+Typed lists go through the real `add_keywords`, `replace_keywords` and `save_keyword_rule` on SQLite, as the forms send them. Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_server_settings_check.py
+"""
+
+import asyncio
+import os
+import sys
+from dataclasses import replace
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from wc_sqlite_db import make_db  # noqa: E402
+from cogs.utils import jar as J  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+from cogs.utils import server_settings as S  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+GUILD = 1
+HERE = R.Place(5, frozenset({5}), "text", True, True)
+SOMEONE = R.Author(7)
+
+
+def typed_lists():
+    """What becomes of a typed list of keywords before it is saved."""
+    for typed, wanted in (
+        ("Bruh, NASA,AI\ngg", ["Bruh", "NASA", "AI", "gg"]),
+        ("Foo, foo, FOO, bar", ["Foo", "bar"]),
+        ("STRASSE, straße", ["STRASSE", "straße"]),
+        (" , ,\n\n  ,", []),
+        ("", []),
+        ("good  morning , Good  Morning", ["good  morning"]),
+        ("one\r\ntwo", ["one", "two"]),
+    ):
+        found = S.parse_keywords(typed)
+        check(found == wanted, f"{typed!r} is read as {found}")
+
+
+def jar_words():
+    """The swear jar's word forms read their lists the same way, and its words are lowercase whatever is typed."""
+    changes, forget, skipped = J.word_changes("add", S.parse_keywords("FooBar, foobar, Baz"), 1, [])
+    check(changes == [("foobar", 1, False), ("baz", 1, False)] and not forget and not skipped, f"added: {changes}")
+    overrides = [("foobar", 1, False)]
+    changes, forget, skipped = J.word_changes("remove", S.parse_keywords("FOOBAR, Nope"), None, overrides)
+    check("foobar" in [*forget, *(key for key, *_ in changes)] and skipped == ["Nope"], f"removed: {forget}, {skipped}")
+
+
+async def exact_case():
+    """A keyword typed in a form can go by exact case: it is saved as it was typed."""
+    db, _ = make_db()
+    await db.add_keywords(GUILD, S.parse_keywords("NASA, gg"))
+    listed = await db.get_keywords(GUILD)
+    check(listed == ["NASA", "gg"], f"keywords are kept as typed ({listed})")
+    said = "NASA said nasa, Nasa and NASA"
+    for exact, wanted in ((False, 4), (True, 2)):
+        rule = (await db.get_rules(GUILD)).keyword("NASA") or R.KeywordRule("NASA")
+        problem = await db.save_keyword_rule(GUILD, replace(rule, case_sensitive=exact))
+        found = (await db.get_rules(GUILD)).measure(said, 0, 0, HERE, SOMEONE).keywords.get("NASA", 0)
+        check(problem is None and found == wanted, f"exact case {exact}: {found} of {said!r} count ({problem})")
+
+    change = await db.replace_keywords(GUILD, S.parse_keywords("nasa, gg, New"), S.parse_keywords(", ".join(listed)))
+    listed = await db.get_keywords(GUILD)
+    check(
+        change.added == ["New"] and sorted(listed) == ["NASA", "New", "gg"],
+        f"a list saved with another case keeps the keywords it has as they are ({listed})",
+    )
+    rule = (await db.get_rules(GUILD)).keyword("NASA")
+    check(rule is not None and rule.case_sensitive, "and their rules")
+
+
+async def main():
+    typed_lists()
+    jar_words()
+    await exact_case()
+    print()
+    if FAILS:
+        print(f"FAILED: {len(FAILS)} checks")
+        sys.exit(1)
+    print("ALL PASSED")
+
+
+asyncio.run(main())

@@ -565,7 +565,7 @@ class RulesPages:
     def _keyword_match(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: matching\n**Match** · {MATCH_MODES[rule.match_mode]}\n**Exact case** · {on_off(rule.case_sensitive)}\n-# On, “Bruh” and “bruh” are different.\n"
+                f"### {code_span(rule.keyword)}: matching\n**Match** · {MATCH_MODES[rule.match_mode]}\n**Exact case** · {on_off(rule.case_sensitive)}\n-# On, it only counts when its capitals are the same as here.\n"
                 f"**Once per message** · {on_off(rule.once_per_message)}\n-# On, a message counts once however many times it says the keyword."
             )
         )

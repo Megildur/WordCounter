@@ -5,6 +5,8 @@ from typing import NamedTuple
 
 import discord
 
+from cogs.utils.rules import folded
+
 ANALYSIS_BUSY_MESSAGE = "An analysis is running in this server. Try again once it finishes."
 # An interrupted one never finishes by waiting: it goes on when WordCounter starts again, or when the same command is run again.
 ANALYSIS_SAVED_MESSAGE = "An interrupted analysis is saved in this server. Run the same /analyze_chat command again to finish it, then try again."
@@ -50,9 +52,12 @@ TRACKABLE_CHANNEL_TYPES = [
 
 
 def parse_keywords(raw: str) -> list[str]:
-    """Splits typed input on commas and new lines, lowercases it and drops repeats, so "Foo" and "foo" are one keyword even though the tables compare text case-sensitively."""
-    parts = [part.strip().lower() for line in raw.splitlines() for part in line.split(",") if part.strip()]
-    return list(dict.fromkeys(parts))
+    """Splits typed input on commas and new lines. Each keyword keeps the spelling it was typed in, which is what a rule with exact case goes by, and of "Foo" and "foo", which are one keyword (`rules.folded`), the first stays."""
+    seen: dict[str, str] = {}
+    for line in raw.splitlines():
+        for part in filter(None, map(str.strip, line.split(","))):
+            seen.setdefault(folded(part), part)
+    return list(seen.values())
 
 
 def analysis_running(bot, guild_id: int) -> bool:
