@@ -59,7 +59,7 @@ from cogs.utils.components import (
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS, CommitOutcomeUnknown
 from cogs.utils.list_history import ListHistory, Lists, Span
-from cogs.utils.mysql import LostCommit
+from cogs.utils.mysql import LostCommit, now_snowflake
 from cogs.utils.rules import Author, Place, ServerRules, day_number
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
@@ -488,6 +488,8 @@ class ChannelScope:
         self.fetched: dict[int, discord.abc.GuildChannel] = {}
         # The server's counting rules, set by `_load_scope`; the defaults until then.
         self.rules = ServerRules()
+        # The snowflake of the moment the lists and the rules were read, saved as the time the members were analyzed: a channel added later wasn't read.
+        self.read_at = 0
         # What the lists were over time, set with the coverage that reads it.
         self.lists = ListHistory()
         self._left_out: dict[int, list[Span]] = {}
@@ -1326,8 +1328,11 @@ class AnalyzeChat(commands.Cog):
         return pending, len(humans) - len(pending)
 
     async def _load_scope(self, guild: discord.Guild) -> tuple[ChannelScope, list[str]]:
+        # Taken before the lists are read, so a list changed at the same moment counts as changed after.
+        read_at = now_snowflake()
         watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
         scope = ChannelScope(guild, watched, ignored)
+        scope.read_at = read_at
         scope.rules = await self.bot.db.get_rules(guild.id)
         return scope, [rule.keyword for rule in scope.rules.keywords if scope.rules.settings.track_keywords]
 
@@ -1339,6 +1344,8 @@ class AnalyzeChat(commands.Cog):
 
     async def _coverage(self, scope: ChannelScope, cutoff: int, authors: Collection[int]) -> LiveCoverage:
         periods, resets, scope.lists = await self.bot.db.get_settled_history(scope.guild.id)
+        # A reset this waited for is one the analysis comes after.
+        scope.read_at = max([scope.read_at, *(at + 1 for at in resets.values())])
         return LiveCoverage(periods, resets, cutoff, authors=authors, left_out=scope.left_out, widened=scope.widened())
 
     async def _jar_coverage(self, scope: ChannelScope, cutoff: int) -> LiveCoverage:
@@ -2024,6 +2031,7 @@ class AnalyzeChat(commands.Cog):
                             should_skip=lambda: self._guild_blocked(guild.id),
                             # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
                             reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
+                            read_at=scope.read_at,
                         )
                         break
                     except Exception as error:
@@ -2168,6 +2176,7 @@ class AnalyzeChat(commands.Cog):
                 WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, forgotten),
                 self._still_counted(guild.id, members),
                 should_skip=lambda: self._guild_blocked(guild.id),
+                read_at=scope.read_at,
             )
             if not wrote:
                 await status.show(analysis_stopped_view())

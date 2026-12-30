@@ -275,7 +275,7 @@ SCHEMA = tuple(
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, messages BIGINT NOT NULL,
         PRIMARY KEY (guild_id, user_id),
         INDEX idx_message_user_rank (guild_id, messages))""",
-        # analyzed_at is the snowflake of the moment the analysis finished for the member (NULL for rows saved before it was kept), so a later edit or delete can tell whether the analysis ran after a reset wiped their counts.
+        # analyzed_at is the snowflake of the moment the analysis read the server's lists and rules, in rows from before that was kept the moment it finished, and NULL in the oldest ones. A later edit or delete tells by it whether the analysis ran after a reset wiped the member's counts, and whether it read a channel.
         """CREATE TABLE IF NOT EXISTS analyzed_users (
         user_id BIGINT NOT NULL, guild_id BIGINT NOT NULL, analyzed_at BIGINT NULL,
         PRIMARY KEY (user_id, guild_id),
@@ -1892,12 +1892,14 @@ class WordCounterDatabase(
             await session.executemany(_increment_sql(table), table_rows)
         await session.executemany(MONTHLY_BULK_UPSERT, monthly_rows)
 
-    async def _mark_analyzed(self, session: Session | _Planned, guild_id: int, user_ids: Iterable[int]) -> None:
-        """Marks members as analyzed, which stops `/analyze_chat` from counting them a second time, and records when. Members already marked are ignored, so their time stays the first one."""
-        now = now_snowflake()
+    async def _mark_analyzed(
+        self, session: Session | _Planned, guild_id: int, user_ids: Iterable[int], read_at: int | None
+    ) -> None:
+        """Marks members as analyzed, which stops `/analyze_chat` from counting them a second time, with the snowflake of the moment the analysis read the server's lists and rules (`read_at`, now when it is None). Members already marked are ignored, so their time stays the first one."""
+        at = now_snowflake() if read_at is None else read_at
         await session.executemany(
             "INSERT IGNORE INTO analyzed_users (user_id, guild_id, analyzed_at) VALUES (?, ?, ?)",
-            [(user_id, guild_id, now) for user_id in user_ids],
+            [(user_id, guild_id, at) for user_id in user_ids],
         )
 
     async def save_retroactive_results(
@@ -1906,8 +1908,9 @@ class WordCounterDatabase(
         results: Mapping[int, UserActivity],
         analyzed_user_ids: Iterable[int],
         should_skip: Callable[[], bool] | None = None,
+        read_at: int | None = None,
     ) -> bool:
-        """Saves a finished search for one member, and marks them analyzed, in one transaction. Returns False without writing if `should_skip` reports True once the server's lock and the flush lock are held (a reset or a deletion holds them too). Raises CommitOutcomeUnknown when the COMMIT fails."""
+        """Saves a finished search for one member, and marks them analyzed (`read_at` as in `_mark_analyzed`), in one transaction. Returns False without writing if `should_skip` reports True once the server's lock and the flush lock are held (a reset or a deletion holds them too). Raises CommitOutcomeUnknown when the COMMIT fails."""
         await self.ensure_connected()
         committing = False
         try:
@@ -1918,7 +1921,7 @@ class WordCounterDatabase(
                         return False
                     planned = _Planned()
                     await self._write_results(planned, guild_id, results)
-                    await self._mark_analyzed(planned, guild_id, analyzed_user_ids)
+                    await self._mark_analyzed(planned, guild_id, analyzed_user_ids, read_at)
                     await self.db.run_many(planned.statements)
                     committing = True
                     try:
@@ -2079,8 +2082,9 @@ class WordCounterDatabase(
         swear_history: Sequence[tuple[int, int, int]] = (),
         should_skip: Callable[[], bool] | None = None,
         reanalysis_since: float | None = None,
+        read_at: int | None = None,
     ) -> bool:
-        """Saves the last results, marks the members analyzed and removes the run, all in one transaction. For a whole-server run, `reanalysis_since` is when it started (time.time()): a server-wide reset noted on the update note before then means this is the re-analysis the note asks for, so the note is hidden for the server in the same transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history` lists what it counted of each channel, as (channel_id, started, ended) snowflakes, so a later run skips that and still counts the channels this one couldn't read. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
+        """Saves the last results, marks the members analyzed (`read_at` as in `_mark_analyzed`) and removes the run, all in one transaction. For a whole-server run, `reanalysis_since` is when it started (time.time()): a server-wide reset noted on the update note before then means this is the re-analysis the note asks for, so the note is hidden for the server in the same transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history` lists what it counted of each channel, as (channel_id, started, ended) snowflakes, so a later run skips that and still counts the channels this one couldn't read. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
         await self.ensure_connected()
         committing = False
         try:
@@ -2112,7 +2116,7 @@ class WordCounterDatabase(
                         )
                     )
                     await self._write_results(planned, guild_id, results)
-                    await self._mark_analyzed(planned, guild_id, user_ids)
+                    await self._mark_analyzed(planned, guild_id, user_ids, read_at)
                     if swears:
                         await self._write_swear_counts(planned, guild_id, swears)
                     await self._add_swear_history(planned, guild_id, swear_history)

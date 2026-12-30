@@ -287,7 +287,7 @@ async def final_write_retries():
             }
 
         async def finish_analysis_run(
-            self, guild_id, results, user_ids, swears, before, should_skip=None, reanalysis_since=None
+            self, guild_id, results, user_ids, swears, before, should_skip=None, reanalysis_since=None, read_at=None
         ):
             finals.append(snapshot({user_id: results[user_id] for user_id in results}))
             error = plan.pop(0) if plan else None
@@ -304,7 +304,7 @@ async def final_write_retries():
         count(run, FIRST + SECOND)
 
     async def load_scope(guild):
-        return None, []
+        return SimpleNamespace(read_at=1), []
 
     async def coverage(guild_id, cutoff, authors):
         return A.LiveCoverage([], {}, cutoff)
@@ -844,7 +844,7 @@ async def deleted_before_the_fallback():
             SimpleNamespace(is_user_analyzed=is_user_analyzed, start_analysis_run=start, finish_analysis_run=finish)
         )
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._load_scope = mock.AsyncMock(return_value=(SimpleNamespace(read_at=1), []))
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member, cog._run_crawl = search, mock.AsyncMock()
         cog._live_status = lambda *_args: contextlib.nullcontext()
@@ -909,7 +909,7 @@ async def deleted_while_reading():
         cog = cog_with(SimpleNamespace(get_analysis_run=get_analysis_run, finish_analysis_run=finish))
         cog._reserve(77)
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._load_scope = mock.AsyncMock(return_value=(SimpleNamespace(read_at=1), []))
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._live_status = lambda *_args: contextlib.nullcontext()
         cog._crawl = crawl
@@ -954,7 +954,7 @@ async def deleted_during_the_search_write():
         async def search(_guild, _user_id, _coverage, tally, *_args):
             tally.add(10, NOV, stats(3))
 
-        async def save(_guild_id, results, user_ids, should_skip=None, when=when, marked=marked):
+        async def save(_guild_id, results, user_ids, should_skip=None, read_at=None, when=when, marked=marked):
             if when == "writing":
                 await cog.forget_target(1)
             marked.append((sorted(results), sorted(user_ids)))
@@ -967,7 +967,7 @@ async def deleted_during_the_search_write():
             SimpleNamespace(is_user_analyzed=mock.AsyncMock(return_value=False), save_retroactive_results=save)
         )
         cog._guild_blocked = lambda guild_id: False
-        cog._load_scope = mock.AsyncMock(return_value=(None, []))
+        cog._load_scope = mock.AsyncMock(return_value=(SimpleNamespace(read_at=1), []))
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
         cog._search_member = search
         cog._live_status = lambda *_args: contextlib.nullcontext()

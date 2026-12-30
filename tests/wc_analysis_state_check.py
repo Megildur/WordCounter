@@ -27,6 +27,7 @@ from hidden_channels import GUILD, ME, channel_payload, member_payload, role_pay
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
+from cogs.counter import Counter  # noqa: E402
 from cogs.utils import database, resets, stored_data, swear_store  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
 
@@ -1656,6 +1657,69 @@ async def a_crawl_with_nobody_left_stops():
     check(world.given <= 2, f"nothing more is read ({world.given} messages)")
     check(not world.words and not world.analyzed and not world.runs, "and nothing is saved or left")
     check("deleted" in interaction.card.shown[-1], f"the card says so ({interaction.card.shown[-1]!r})")
+
+
+@scenario
+async def a_delete_after_an_analysis_that_didnt_read_the_channel():
+    """Deleting an old message takes out nothing when the analysis of its author passed its channel over: while it was ignored, or because it was added only during the run."""
+
+    async def deleted_later(world, message_id, text):
+        for name, value in (("user", SimpleNamespace(id=999)), ("cached_messages", [])):
+            setattr(world.bot, name, value)
+        world.bot.tree = SimpleNamespace(add_command=lambda _: None)
+        await world.db.flush_activity()
+        before = world.words
+        await Counter(world.bot).on_message_delete(
+            SimpleNamespace(
+                id=message_id,
+                created_at=discord.utils.snowflake_time(message_id),
+                guild=world.guild,
+                channel=world.guild.get_channel(MEMES),
+                content=text,
+                attachments=[],
+                stickers=[],
+                webhook_id=None,
+                is_system=lambda: False,
+                author=world.guild.get_member(ANN),
+            )
+        )
+        await world.db.flush_activity()
+        return before, world.words
+
+    for read in (False, True):
+        world = World()
+        with world.at(days=10):
+            await world.db.enable_whole_server(GUILD)
+        world.say(GENERAL, ANN, "a b c d e f g h", days=6)
+        old = world.say(MEMES, ANN, "one two", days=6)
+        with world.at(days=5):
+            await world.db.reset_counts(GUILD)
+        if not read:
+            with world.at(days=4):
+                await world.db.add_ignored_channels(GUILD, [MEMES])
+        await world.start("member")
+        await asyncio.sleep(0.005)
+        await world.db.remove_ignored_channels(GUILD, [MEMES])
+        before, after = await deleted_later(world, old, "one two")
+        want = ({ANN: 10}, {ANN: 8}) if read else ({ANN: 8}, {ANN: 8})
+        check((before, after) == want, f"ignored during the analysis, {not read}: {before}, then {after}")
+
+    world = World()
+    with world.at(days=10):
+        await world.db.add_watched_channels(GUILD, [GENERAL])
+    world.say(GENERAL, ANN, "one two three four", days=12)
+    old = world.say(MEMES, ANN, "one two", days=6)
+
+    async def add(_channel):
+        world.on_read = None
+        await asyncio.sleep(0.005)
+        await world.db.add_watched_channels(GUILD, [MEMES])
+        await asyncio.sleep(0.005)
+
+    world.on_read = add
+    await world.start("member")
+    before, after = await deleted_later(world, old, "one two")
+    check((before, after) == ({ANN: 4}, {ANN: 4}), f"added during the analysis: {before}, then {after}")
 
 
 async def main():
