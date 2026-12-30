@@ -91,6 +91,8 @@ CRAWL_ATTEMPTS = 3
 CRAWL_RETRY_SECONDS = 5.0
 CRAWL_RETRY_MAX_SECONDS = 60.0
 CRAWL_GIVE_UP_SECONDS = 15 * 60.0
+# How many thread listings in a row are given up before the ones left aren't asked for at all: after so many it is Discord that is down, and not one of its answers.
+LISTINGS_GIVEN_UP = 3
 # Start-up (opening tracking periods and resuming interrupted runs) is tried again with a wait that doubles from this up to STARTUP_RETRY_MAX_SECONDS while the database doesn't answer.
 STARTUP_RETRY_SECONDS = 5.0
 STARTUP_RETRY_MAX_SECONDS = 300.0
@@ -479,6 +481,8 @@ class Progress:
     active: set[int] = field(default_factory=set)
     unreadable: list[int] = field(default_factory=list)
     failed: list[int] = field(default_factory=list)
+    # Channels whose threads Discord wouldn't list. Not among the unreadable ones, which a run is finished with: their own messages are still read.
+    unlisted: list[int] = field(default_factory=list)
     hidden: set[int] = field(default_factory=set)
     used_history: bool = False
     rules_changed: bool = False
@@ -1600,7 +1604,7 @@ class AnalyzeChat(commands.Cog):
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
     ) -> list[HistoryChannel]:
-        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads, without the kinds the server doesn't count. Tracked channels it can't read are added to `progress.unreadable`, or to `progress.hidden` when Discord hides them from the bot and no manager put the channel itself on a list, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
+        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads, without the kinds the server doesn't count. Tracked channels it can't read are added to `progress.unreadable`, or to `progress.hidden` when Discord hides them from the bot and no manager put the channel itself on a list, and so are threads it can't read in a channel it can. Channels whose threads couldn't all be listed are added to `progress.unlisted` when Discord refused it, and to `progress.failed` when it kept failing: neither is saved, because a run that is resumed lists them all again. Raises AnalysisCancelled when the server's data was deleted or it was banned meanwhile."""
         me = guild.me
         if me is None:
             return []
@@ -1625,50 +1629,85 @@ class AnalyzeChat(commands.Cog):
 
         # The cache only has threads the bot has seen, so ask Discord for the active ones too. Archived threads are listed per channel below.
         threads: dict[int, discord.Thread] = {thread.id: thread for thread in guild.threads}
-        # One clock for all the listings, started again by each that works, so an outage is waited out once and not once per channel.
+        # One clock for all the listings, started again whenever one gets on, so an outage is waited out once and not once per channel.
         working_at = time.monotonic()
+        # How many listings in a row were given up.
+        given_up = 0
 
-        async def listed(read: Callable[[], Awaitable[None]], where: str) -> bool:
-            """Runs one listing, tried again as a channel's read is while the error can pass. Returns False when Discord kept failing; a listing it refuses is only logged."""
-            nonlocal working_at
+        def missed(ids: list[int], parent_ids: Iterable[int]) -> None:
+            ids.extend(parent_id for parent_id in parent_ids if parent_id not in ids)
+
+        async def listed(read: Callable[[], Awaitable[None]], where: str) -> bool | None:
+            """Runs one listing, tried again as a channel's read is while the error can pass. Returns True when it was read to its end, None when Discord refused it and False when Discord kept failing. Raises AnalysisCancelled when the server's data was deleted or it was banned."""
+            nonlocal working_at, given_up
             wait = CRAWL_RETRY_SECONDS
             while True:
+                if self._guild_blocked(guild.id):
+                    raise AnalysisCancelled
+                got_on_at = working_at
                 try:
                     await read()
                 except DISCORD_REST_ERRORS as error:
                     log.warning("Could not list %s: %s", where, error)
                     if not can_pass(error):
-                        return True
+                        return None
                     if time.monotonic() - working_at >= CRAWL_GIVE_UP_SECONDS:
+                        given_up += 1
                         return False
+                    if working_at != got_on_at:
+                        wait = CRAWL_RETRY_SECONDS
                     await asyncio.sleep(wait)
                     wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
                 else:
-                    working_at = time.monotonic()
+                    working_at, given_up = time.monotonic(), 0
                     return True
 
         async def active() -> None:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
 
-        threads_count = scope.counts_kind("thread") or scope.counts_kind("forum_post")
-        if threads_count and not await listed(active, f"active threads in guild {guild.id}"):
-            progress.failed.extend(parent.id for parent in parents)
+        async def archived(parent: discord.TextChannel | discord.ForumChannel, options: dict[str, Any]) -> None:
+            """Lists a channel's archived threads, newest first. `options` keeps the last one it got to, so the next try goes on from there."""
+            nonlocal working_at
+            async for thread in parent.archived_threads(limit=None, **options):
+                threads[thread.id] = thread
+                # Discord pages the joined private threads by their ids, and all others by when they were archived.
+                options["before"] = thread if options.get("joined") else thread.archive_timestamp
+                working_at = time.monotonic()
 
-        for parent in parents:
-            listings: list[dict[str, bool]] = [{}]
-            if isinstance(parent, discord.TextChannel):
+        threads_count = scope.counts_kind("thread") or scope.counts_kind("forum_post")
+        if threads_count and await listed(active, f"active threads in guild {guild.id}") is False:
+            missed(progress.failed, (parent.id for parent in parents))
+
+        for number, parent in enumerate(parents):
+            if given_up >= LISTINGS_GIVEN_UP:
+                missed(progress.failed, (left.id for left in parents[number:]))
+                break
+            listings: list[dict[str, Any]] = [{}]
+            # An announcement channel is a TextChannel too, but has no private threads.
+            if isinstance(parent, discord.TextChannel) and not parent.is_news():
                 # Private archived threads are only all listed with Manage Threads. Without it Discord lists the ones the bot has joined.
                 listings.append({"private": True, "joined": not parent.permissions_for(me).manage_threads})
             for options in listings:
+                outcome = await listed(
+                    functools.partial(archived, parent, options), f"archived threads in channel {parent.id}"
+                )
+                if outcome is None:
+                    missed(progress.unlisted, [parent.id])
+                elif not outcome:
+                    missed(progress.failed, [parent.id])
+                    break
 
-                async def archived(parent=parent, options=options) -> None:
-                    async for thread in parent.archived_threads(limit=None, **options):
-                        threads[thread.id] = thread
-
-                if not await listed(archived, f"archived threads in channel {parent.id}"):
-                    progress.failed.append(parent.id)
-
-        targets.extend(thread for thread in threads.values() if scope.check(thread)[0] and can_read(thread, me))
+        closed = progress.hidden.union(progress.unreadable)
+        for thread in threads.values():
+            if not scope.check(thread)[0]:
+                continue
+            if can_read(thread, me):
+                targets.append(thread)
+            elif thread.parent_id not in closed:
+                progress.unreadable.append(thread.id)
+                # Whether anything in it is left to count is asked by its id, which the cache may not know.
+                scope.thread_parents[thread.id] = thread.parent_id
+                scope.left_out(thread)
         return targets
 
     async def _crawl_channel(
@@ -1868,7 +1907,8 @@ class AnalyzeChat(commands.Cog):
         progress.unreadable = [
             channel_id
             for channel_id in progress.unreadable
-            if channel_id in run.finished or run.coverage.reads(channel_id, sent_in=channel_id)
+            if channel_id in run.finished
+            or run.coverage.reads(scope.thread_parents.get(channel_id, channel_id), sent_in=channel_id)
         ]
         progress.note = ""
         # Unreadable channels are recorded as finished, so a resumed run skips them.
@@ -1930,8 +1970,6 @@ class AnalyzeChat(commands.Cog):
         if progress.used_history:
             if progress.channels_total:
                 lines.append(f"Channels and threads: **{progress.channels_done:,}** of **{progress.channels_total:,}**")
-            else:
-                lines.append("Listing the server's channels and threads.")
             lines.append(f"Messages read: **{progress.read:,}**")
             if progress.active:
                 lines.append(f"Reading now: {mention_list(sorted(progress.active))}")
@@ -2004,11 +2042,10 @@ class AnalyzeChat(commands.Cog):
             again = "run this again to add the swears there."
         else:
             again = "press **Allow re-analysis** in `/settings` → Data & Reset Tools and run this again to count what is missing."
-        if progress.unreadable and progress.used_history:
+        closed = progress.unreadable + progress.unlisted
+        if closed and progress.used_history:
             needs = "The bot needs View Channel and Read Message History there, plus Connect for voice channels."
-            fields.append(
-                ("Couldn't read", f"{mention_list(progress.unreadable)}\n-# {needs} Once it has them, {again}")
-            )
+            fields.append(("Couldn't read", f"{mention_list(closed)}\n-# {needs} Once it has them, {again}"))
         elif progress.unreadable:
             fields.append(
                 (
@@ -2152,9 +2189,8 @@ class AnalyzeChat(commands.Cog):
                 # Their data was deleted during the read, and the final write left them out.
                 await status.show(member_deleted_view(who))
                 return
-            if run.counts_swears and not (
-                progress.channels_total or progress.unreadable or progress.failed or progress.hidden
-            ):
+            left_out = progress.unreadable or progress.unlisted or progress.failed or progress.hidden
+            if run.counts_swears and not (progress.channels_total or left_out):
                 await status.show(
                     create_v2_view(
                         "Nothing to do",

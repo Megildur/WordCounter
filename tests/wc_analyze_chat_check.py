@@ -488,8 +488,10 @@ async def the_progress_card_makes_sense():
     check("**120**" in text and "%" not in text and "**100**" not in text, f"more than Discord estimated ({text!r})")
     text = card(A.Progress(found=50, total=200, pages=2))
     check("**50** of **200** messages (25%)" in text, f"a usual search shows its share ({text!r})")
-    text = card(A.Progress(used_history=True))
-    check("of **0**" not in text and "Listing" in text, f"nothing is 0 of 0 while channels are listed ({text!r})")
+    text = card(A.Progress(used_history=True, note="Listing channels and threads."))
+    check(
+        "of **0**" not in text and text.count("Listing") == 1, f"nothing is 0 of 0 while channels are listed ({text!r})"
+    )
     text = card(A.Progress(used_history=True, channels_total=9, active={40, 30, 20, 10}))
     check("<#10>, <#20>, <#30>, <#40>" in text, f"all four channels being read are named, in order ({text!r})")
 

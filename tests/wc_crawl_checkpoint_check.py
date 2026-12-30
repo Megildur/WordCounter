@@ -13,7 +13,7 @@ import contextlib
 import json
 import os
 import sys
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
 from types import SimpleNamespace
 from unittest import mock
 
@@ -626,10 +626,14 @@ async def thread_listings():
     """A crawl knows an archived thread only from its channel's listing, so a listing that fails is tried again, and one that keeps failing names the channel in the summary."""
     guild, threads = server_with_threads()
 
-    async def targets(errors, down=False):
+    # What was asked for, in order: "active", or (channel id, whether its private threads, what it goes on from).
+    asked = []
+
+    async def targets(errors, down=False, readable=lambda _channel: True, cog=None):
         """Lists what to read with `errors` ({channel id, or "active": what its listing raises, in order}); with `down` each error repeats for good. Returns (thread ids listed, the progress, seconds waited)."""
         left = {key: list(given) for key, given in errors.items()}
         clock = [0.0]
+        asked.clear()
 
         def fail(key):
             given = left.get(key)
@@ -637,11 +641,16 @@ async def thread_listings():
                 raise given[0] if down else given.pop(0)
 
         async def active(_guild):
+            asked.append("active")
             fail("active")
             return []
 
-        async def archived(parent, *, private=False, **_options):
-            if not private:
+        async def archived(parent, *, private=False, before=None, **_options):
+            asked.append((parent.id, private, before))
+            if down:
+                # In an outage no thread arrives before the error.
+                fail(parent.id)
+            if not private and (before is None or threads[parent.id].archive_timestamp < before):
                 yield threads[parent.id]
             fail(parent.id)
 
@@ -654,13 +663,13 @@ async def thread_listings():
             mock.patch.object(discord.Guild, "active_threads", active),
             mock.patch.object(discord.TextChannel, "archived_threads", archived),
             mock.patch.object(discord.ForumChannel, "archived_threads", archived),
-            mock.patch.object(A, "can_read", lambda *_: True),
+            mock.patch.object(A, "can_read", lambda channel, _me: readable(channel)),
             mock.patch.object(A, "time", SimpleNamespace(monotonic=lambda: clock[0])),
             mock.patch.object(A.asyncio, "sleep", no_wait),
             mock.patch.object(discord.TextChannel, "permissions_for", lambda *_: discord.Permissions.all()),
             mock.patch.object(A.log, "warning"),
         ):
-            found = await cog_with(None)._crawl_targets(guild, scope, progress)
+            found = await (cog or cog_with(None))._crawl_targets(guild, scope, progress)
         return sorted(c.id for c in found if isinstance(c, discord.Thread)), progress, clock[0]
 
     found, progress, waited = await targets({"active": [http_error(503)], 200: [TimeoutError(), http_error(429)]})
@@ -688,6 +697,92 @@ async def thread_listings():
         set(progress.failed) == {100, 200, 300} and waited < A.CRAWL_GIVE_UP_SECONDS + A.CRAWL_RETRY_MAX_SECONDS,
         f"an outage is waited out once, not once per channel ({progress.failed}, {waited:.0f} s)",
     )
+    check(len(progress.failed) == 3, f"and no channel is noted twice ({progress.failed})")
+    # Active threads and one channel each show that Discord is down; a third listing that fails at once ends it.
+    check(
+        len([ask for ask in asked if ask[0] == 300]) == 0,
+        f"once Discord was down for that long the rest isn't asked for ({asked[-4:]})",
+    )
+
+    await targets({200: [http_error(503)]})
+    again = [before for channel_id, _, before in asked[1:] if channel_id == 200]
+    check(
+        again == [None, threads[200].archive_timestamp],
+        f"a listing tried again goes on after the last thread it gave ({again})",
+    )
+
+    # Every request of a long listing brings one more thread and then fails, for longer altogether than an outage is waited out.
+    older = [
+        SimpleNamespace(id=1000 + n, archive_timestamp=threads[200].archive_timestamp - timedelta(days=n))
+        for n in range(1, 200)
+    ]
+
+    async def slow(_forum, *, before=None, **_options):
+        rest = [thread for thread in older if before is None or thread.archive_timestamp < before]
+        for thread in rest[:1]:
+            yield thread
+        if rest[1:]:
+            raise http_error(503)
+
+    scope, progress, clock = A.ChannelScope(guild, {200}, set()), A.Progress(), [0.0]
+    scope.check = lambda channel: (channel.id != 100 and channel.id != 300, 200)
+
+    async def no_wait(seconds):
+        clock[0] += seconds
+
+    async def no_threads(_guild):
+        return []
+
+    with (
+        mock.patch.object(discord.Guild, "me", SimpleNamespace(id=999)),
+        mock.patch.object(discord.Guild, "active_threads", no_threads),
+        mock.patch.object(discord.ForumChannel, "archived_threads", slow),
+        mock.patch.object(A, "can_read", lambda *_: True),
+        mock.patch.object(A, "time", SimpleNamespace(monotonic=lambda: clock[0])),
+        mock.patch.object(A.asyncio, "sleep", no_wait),
+        mock.patch.object(A.log, "warning"),
+    ):
+        found = await cog_with(None)._crawl_targets(guild, scope, progress)
+    check(
+        len(found) == len(older) and not progress.failed and clock[0] > A.CRAWL_GIVE_UP_SECONDS,
+        f"a long listing that keeps getting on is never given up ({len(found)} of {len(older)}, {clock[0]:.0f} s)",
+    )
+
+    _, progress, _ = await targets({200: [http_error(403)], 100: [http_error(404)]})
+    text = str(
+        cog_with(None)
+        ._summary_view(
+            guild, "members", {1}, A.Tally(), 0, [], A.Progress(used_history=True, unlisted=progress.unlisted)
+        )
+        .to_components()
+    )
+    check(
+        progress.unlisted == [100, 200] and "Couldn't read" in text and "<#200>" in text,
+        f"a channel whose threads Discord won't list is named in the summary ({progress.unlisted})",
+    )
+    check(not progress.unreadable, f"and its own messages are still read ({progress.unreadable})")
+
+    _, progress, _ = await targets({}, readable=lambda channel: channel.id != 201)
+    check(progress.unreadable == [201], f"a thread that can't be read is named too ({progress.unreadable})")
+    _, progress, _ = await targets({}, readable=lambda channel: channel.id not in (200, 201))
+    check(progress.unreadable == [200], f"but not beside its own channel ({progress.unreadable})")
+
+    chat = guild.get_channel(100)
+    with mock.patch.object(chat, "_type", discord.ChannelType.news.value):
+        await targets({})
+    check(
+        [private for channel_id, private, _ in asked[1:] if channel_id == 100] == [False],
+        f"an announcement channel has no private threads to ask for ({asked})",
+    )
+
+    cog = cog_with(None)
+    cog._guild_blocked = lambda _guild_id: len(asked) > 2
+    try:
+        await targets({key: [http_error(503)] for key in ("active", 100, 200, 300)}, down=True, cog=cog)
+        stopped = False
+    except A.AnalysisCancelled:
+        stopped = True
+    check(stopped and len(asked) == 3, f"a server that is banned or deleted ends the listing ({len(asked)} asked)")
 
 
 async def channels_wordcounter_cannot_see():
