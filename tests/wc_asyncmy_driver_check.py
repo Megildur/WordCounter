@@ -882,7 +882,7 @@ async def row_batches():
     await layer.ensure_tracking_periods({number: number * 10 for number in range(1, 251)})
     inserts = [trip for trip in conn.wire.trips if "INSERT" in trip]
     check(
-        len(conn.wire.trips) == 3
+        len(conn.wire.trips) == 4
         and len(inserts) == 1
         and inserts[0].count("INSERT") == 1
         and inserts[0].count(", NULL)") == 250

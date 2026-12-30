@@ -1118,8 +1118,9 @@ class WordCounterDatabase(
         enabled = enabled_out.rows[0][0] if enabled_out.rows and enabled_out.rows[0][0] is not None else 0
         is_open = open_out.rows[0][0] if open_out.rows and open_out.rows[0][0] is not None else 0
         if enabled and not is_open:
+            # A period that ended in this very millisecond has the same key, and goes on.
             await self.db.execute(
-                "INSERT IGNORE INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL)",
+                "INSERT INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL) ON DUPLICATE KEY UPDATE ended = NULL",
                 (guild_id, now_snowflake()),
             )
         elif is_open and not enabled:
@@ -1128,41 +1129,34 @@ class WordCounterDatabase(
                 (now_snowflake(), guild_id),
             )
 
-    async def ensure_tracking_period(self, guild_id: int, started: int) -> None:
-        """Opens a period starting at the snowflake `started` when the server has tracking on but no open period. Start-up passes the time the bot joined."""
-        await self.ensure_connected()
-        async with self.db_session:
-            enabled = await self._fetch_value("SELECT COUNT(*) FROM channels WHERE guild_id = ?", (guild_id,))
-            is_open = await self._fetch_value(
-                "SELECT COUNT(*) FROM tracking_periods WHERE guild_id = ? AND ended IS NULL", (guild_id,)
-            )
-            if enabled and not is_open:
-                await self.db.execute(
-                    "INSERT IGNORE INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL)",
-                    (guild_id, started),
-                )
-                await self.db.commit()
+    async def _guilds_without_period(self) -> set[int]:
+        """The servers with tracking on and no open tracking period."""
+        cursor = await self.db.execute(
+            "SELECT DISTINCT c.guild_id FROM channels c LEFT JOIN tracking_periods tp ON tp.guild_id = c.guild_id AND tp.ended IS NULL WHERE tp.guild_id IS NULL"
+        )
+        return {guild_id for (guild_id,) in await cursor.fetchall()}
 
     async def ensure_tracking_periods(self, guild_starts: dict[int, int]) -> None:
-        """Opens initial tracking periods in one query and batch insert for servers with tracking on and no open period."""
+        """Opens a tracking period for every server in `guild_starts` with tracking on and no open one, from the snowflake given for it (start-up passes when the bot joined). They are written in one batch, under those servers' locks and only where one is still missing by then, so tracking switched on or off meanwhile keeps its own period."""
         if not guild_starts:
             return
         await self.ensure_connected()
         async with self.db_session:
-            cursor = await self.db.execute(
-                "SELECT DISTINCT c.guild_id FROM channels c LEFT JOIN tracking_periods tp ON tp.guild_id = c.guild_id AND tp.ended IS NULL WHERE tp.guild_id IS NULL"
-            )
-            missing = [
-                (guild_id, guild_starts[guild_id])
-                for (guild_id,) in await cursor.fetchall()
-                if guild_id in guild_starts
-            ]
-            if missing:
-                await self.db.executemany(
-                    "INSERT IGNORE INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL)",
-                    missing,
-                )
-                await self.db.commit()
+            missing = await self._guilds_without_period() & guild_starts.keys()
+        if not missing:
+            return
+        async with contextlib.AsyncExitStack() as held:
+            # Everything else holds one server's lock at a time, so taking several can't end in two tasks waiting for each other.
+            for guild_id in sorted(missing):
+                await held.enter_async_context(self._guild_lock(guild_id))
+            async with self.db_session:
+                missing &= await self._guilds_without_period()
+                if missing:
+                    await self.db.executemany(
+                        "INSERT INTO tracking_periods (guild_id, started, ended) VALUES (?, ?, NULL) ON DUPLICATE KEY UPDATE ended = NULL",
+                        [(guild_id, guild_starts[guild_id]) for guild_id in sorted(missing)],
+                    )
+                    await self.db.commit()
 
     async def get_count_history(self, guild_id: int) -> tuple[list[tuple[int, int | None]], dict[tuple[int, int], int]]:
         """Returns the server's tracking periods as (started, ended) and its reset markers as {(user_id, channel_id): reset_at}, with 0 meaning all users or all channels. The analysis skips messages inside a period unless a reset marker says their counts were wiped."""

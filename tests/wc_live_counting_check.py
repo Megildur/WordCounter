@@ -798,8 +798,52 @@ async def keyword_months():
         check(months == want, f"a keyword counted where nothing else is has its month and channel ({way}: {months})")
 
 
+async def tracking_periods():
+    """A server has one open tracking period while it counts and none while it doesn't, also when its tracking changes while start-up opens the missing ones, or twice in a millisecond."""
+
+    def periods(conn):
+        return conn.execute("SELECT started, ended FROM tracking_periods ORDER BY started").fetchall()
+
+    joined = ago(86400)
+    for change, still_open in (("disable_server_tracking", 0), ("enable_whole_server", 1)):
+        async with counting() as (_, db, conn):
+            conn.execute("DELETE FROM tracking_periods")
+            # A second connection of the same pool, so the change can run beside start-up's block.
+            other = D.WordCounterDatabase(None)
+            other.pool, other.db_session = db.pool, type(db.db_session)(other, conn)
+            other._guild_locks, other._flush_lock = db._guild_locks, db._flush_lock
+            with held(SqliteSession, "executemany") as (reached, go_on):
+                opening = asyncio.create_task(db.ensure_tracking_periods({GUILD: joined, GUILD + 1: joined}))
+                await reached.wait()
+                changing = asyncio.create_task(getattr(other, change)(GUILD))
+                await asyncio.sleep(0.05)
+                go_on.set()
+                await asyncio.gather(opening, changing)
+            found = periods(conn)
+            check(
+                sum(ended is None for _, ended in found) == still_open,
+                f"{change} while start-up opens the period leaves {still_open} open ({found})",
+            )
+            if still_open:
+                check(found == [(joined, None)], "and the period starts when the bot joined")
+
+    async with counting() as (_, db, conn):
+        moment = ago(10)
+        with mock.patch.object(D, "now_snowflake", lambda: moment):
+            await db.disable_server_tracking(GUILD)
+            await db.enable_whole_server(GUILD)
+            await db.disable_server_tracking(GUILD)
+            await db.enable_whole_server(GUILD)
+        found = periods(conn)
+        check(
+            [started for started, ended in found if ended is None] == [moment],
+            f"tracking switched off and on in one millisecond has an open period ({found})",
+        )
+
+
 async def main():
     for part in (
+        tracking_periods,
         keyword_months,
         events_in_turn,
         alert_channels,
