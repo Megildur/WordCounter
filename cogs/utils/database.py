@@ -1608,7 +1608,9 @@ class WordCounterDatabase(
                 committing = True
                 await self._commit_batch(session)
             except BaseException as error:
-                unknown = committing and _commit_unknown(error)
+                # A write cancelled during its commit goes by how the commit ended (`_commit_batch`).
+                failure = (error.__cause__ if isinstance(error, asyncio.CancelledError) else None) or error
+                unknown = committing and _commit_unknown(failure)
                 refused = not committing and not _counts_wait(error)
                 if refused and len(part) > 1:
                     # The database refused something in the part (a value out of range, or a mistake in the code). Holding it all back would make every database block fail until the bot restarts, so its halves are written on their own, down to the row that is refused.
@@ -1624,11 +1626,11 @@ class WordCounterDatabase(
                 elif not unknown:
                     # Nothing is wrong with the counts and none of the part were saved.
                     parts.append(part)
-                elif isinstance(error, Exception):
+                elif isinstance(failure, Exception):
                     # The server may have committed before this failed, and putting the part back could count it twice, so it is dropped and said so.
                     log.error(
                         "Waiting counts may not have been saved: the commit failed and its outcome isn't known, so they are not written again: %s",
-                        _error_summary(error),
+                        _error_summary(failure),
                     )
                 if not refused:
                     self._keep_waiting(parts)
@@ -1650,11 +1652,11 @@ class WordCounterDatabase(
 
     @staticmethod
     async def _commit_batch(session) -> None:
-        """Commits, and lets a commit that has begun finish even when the task is cancelled, so a cancellation can't leave a half-sent commit whose outcome nobody knows."""
+        """Commits, and lets a commit that has begun finish even when the task is cancelled, so a cancellation can't leave a half-sent commit whose outcome nobody knows. When that commit fails, the CancelledError raised has its error as the cause."""
         commit = asyncio.ensure_future(session.commit())
         try:
             await asyncio.shield(commit)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cut_off:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + COMMIT_WAIT_SECONDS
             while not commit.done():
@@ -1679,9 +1681,7 @@ class WordCounterDatabase(
                     # A second cancel doesn't let go of the connection while its commit is still running.
                     continue
             if commit.done() and not commit.cancelled() and commit.exception() is not None:
-                log.error(
-                    "Waiting counts couldn't be saved when the bot was stopping: %s", _error_summary(commit.exception())
-                )
+                raise cut_off from commit.exception()
             raise
 
     @staticmethod

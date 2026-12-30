@@ -33,6 +33,7 @@ from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
+from cogs.utils import sql_batch  # noqa: E402
 from cogs.utils import stored_data  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
@@ -466,6 +467,38 @@ async def refused_rows():
             )
             total = conn.execute("SELECT SUM(count) FROM server").fetchone()[0]
             check(total == 100, f"every count is saved once after rollback {stop_at} was cut off ({total} of 100)")
+
+    # A cancelled write still waits for its commit, and goes by how that ended.
+    errors = sql_batch.errors
+    for name, answer, saved, said in (
+        ("refused", errors.OperationalError(1213, "Deadlock found"), 1, 0),
+        ("lost", errors.OperationalError(2013, "Lost connection"), 0, 1),
+        ("saved", None, 1, 0),
+    ):
+        async with counting() as (_, db, conn):
+            await db.queue_activity(GUILD, 7, 5, 2026, 12, words=1)
+            real, reached, go_on = SqliteSession.commit, asyncio.Event(), asyncio.Event()
+
+            async def commit(session, answer=answer, real=real, reached=reached, go_on=go_on):
+                reached.set()
+                await go_on.wait()
+                if answer is not None:
+                    raise answer
+                await real(session)
+
+            with mock.patch.object(D.log, "error") as logged:
+                with mock.patch.object(SqliteSession, "commit", commit):
+                    task = asyncio.create_task(db.flush_activity())
+                    await asyncio.wait_for(reached.wait(), 2)
+                    task.cancel()
+                    await asyncio.sleep(0.01)
+                    go_on.set()
+                    await asyncio.wait({task})
+                await db.flush_activity()
+            check(
+                task.cancelled() and words(conn) == saved and logged.call_count == said,
+                f"a write cancelled during a commit that is then {name} leaves {words(conn)} words saved and logs {logged.call_count} errors",
+            )
 
 
 async def written_at_once():
