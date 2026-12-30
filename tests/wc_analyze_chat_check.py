@@ -402,6 +402,33 @@ async def a_deletion_ends_the_waits_of_a_search():
         check("data was deleted" in interaction.card.last, f"{where}: the card says why ({interaction.card.last!r})")
 
 
+@scenario
+async def counting_a_page_lets_the_bot_answer():
+    cog, counted, gaps = World().cog, [], []
+
+    def slow_count(_channel, _effective_id, message, *_args):
+        until = time.perf_counter() + 0.003
+        while time.perf_counter() < until:
+            pass
+        counted.append(message.id)
+
+    with mock.patch.object(cog, "_count_message", slow_count):
+        task, run = crawl(cog, GUILD, [Fake(1, [], count=99)])
+        in_step = True
+        last = time.perf_counter()
+        while not task.done():
+            await asyncio.sleep(0)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+            if counted and 1 in run.cursors:
+                in_step = in_step and run.cursors[1] == counted[-1]
+        await task
+    check(len(counted) == 99, f"every message is counted ({len(counted)})")
+    check(max(gaps) < 0.15, f"a page of slow messages never holds the bot up for long ({max(gaps) * 1000:.0f} ms)")
+    check(in_step, "whenever something else runs, the cursor is at the last counted message")
+
+
 async def main():
     for method in SCENARIOS:
         try:

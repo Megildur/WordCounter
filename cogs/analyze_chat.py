@@ -100,6 +100,8 @@ CHECKPOINT_INTERVAL = 60.0
 UNLOAD_WAIT = 1.0
 # The share of UNLOAD_WAIT a search gets to say on its card that it was cut off.
 UNLOAD_CARD_SHARE = 0.8
+# Seconds a crawl counts messages in a row before it lets everything else the bot does have a turn.
+CRAWL_BUSY_SECONDS = 0.01
 # Seconds between edits of the progress message.
 PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15
@@ -1685,6 +1687,7 @@ class AnalyzeChat(commands.Cog):
                     # One of the slots all servers share is held for one page at a time, never while waiting to try again.
                     async with self.crawl_slots:
                         room = HISTORY_PAGE_SIZE
+                        let_go = time.monotonic()
                         async for message in channel.history(limit=HISTORY_PAGE_SIZE, before=before):
                             if run.nobody_left():
                                 return
@@ -1696,6 +1699,10 @@ class AnalyzeChat(commands.Cog):
                             progress.read += 1
                             room -= 1
                             self._count_message(channel, effective_id, message, run, scope)
+                            # discord.py hands over a page's messages with no await in between, so a page of long ones would hold up everything else the bot does.
+                            if time.monotonic() - let_go >= CRAWL_BUSY_SECONDS:
+                                await asyncio.sleep(0)
+                                let_go = time.monotonic()
                     if room:
                         # A page that isn't full is the last one.
                         outcome = "done"
