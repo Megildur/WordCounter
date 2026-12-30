@@ -762,7 +762,7 @@ async def deleted_before_the_fallback():
                 await cog.forget_target(1)
             raise A.SearchUnavailable("search kept failing")
 
-        async def start(guild_id, *_args, when=when, saved=saved, started=started):
+        async def start(guild_id, *_args, should_skip, when=when, saved=saved, started=started):
             saved.append(guild_id)
             started.append(guild_id)
             if when == "saving":

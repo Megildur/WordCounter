@@ -1890,10 +1890,15 @@ class WordCounterDatabase(
         status_channel_id: int | None,
         status_message_id: int | None,
         user_ids: Iterable[int],
+        should_skip: Callable[[], bool] | None = None,
     ) -> bool:
-        """Records a new run so it can resume after a restart. `kind` is member, server or swears, `cutoff` is the snowflake the crawl reads back from, and `user_ids` are the members to mark analyzed when it finishes. Returns False, with nothing written, when a run is saved for the server already: what that one counted is in the tables, and only its rows say which channels it read, so replacing it would count them twice."""
+        """Records a new run so it can resume after a restart. `kind` is member, server or swears, `cutoff` is the snowflake the crawl reads back from, and `user_ids` are the members to mark analyzed when it finishes. Returns False, with nothing written, when a run is saved for the server already: what that one counted is in the tables, and only its rows say which channels it read, so replacing it would count them twice. The same when `should_skip` reports True.
+
+        `should_skip` and `user_ids` are only asked once the server's lock and the flush lock are held. A deletion holds the flush lock, so the rows of someone, or of a server, whose data was deleted while this waited aren't written after it."""
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self.db_session:
+        async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
+            if should_skip is not None and should_skip():
+                return False
             cursor = await self.db.execute("SELECT 1 FROM analysis_runs WHERE guild_id = ?", (guild_id,))
             if await cursor.fetchone() is not None:
                 return False
