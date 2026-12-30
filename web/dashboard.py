@@ -10,15 +10,22 @@ import math
 import time
 from datetime import datetime, UTC
 from typing import Any
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
-from cogs.utils import components, lookup, member_lookup
+from cogs.utils import components, lookup, member_lookup, resets
 from cogs.utils.config import guild_invite_url
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
-from cogs.utils.voice_time import forget_voice, with_voice_months
-from cogs.utils.server_settings import LEADERBOARDS, TRACKABLE_CHANNEL_TYPES, WIPES, analysis_state, parse_keywords
+from cogs.utils.voice_time import with_voice_months
+from cogs.utils.server_settings import (
+    LEADERBOARDS,
+    TRACKABLE_CHANNEL_TYPES,
+    WIPES,
+    analysis_running,
+    analysis_state,
+    parse_keywords,
+)
 from web import auth
 from web.core import (
     ENV,
@@ -478,17 +485,11 @@ def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> dict[str,
     }
 
 
-async def confirmed_and_free(
-    request: web.Request, form, guild: discord.Guild, running_only: bool = False
-) -> str | None:
-    """Returns the `?msg=` code for why a destructive action must not run, or None when it may.
-
-    "confirm_needed" means the confirmation box wasn't ticked. "busy" means an analysis is running or, unless `running_only` is set, a saved run exists.
-    """
+async def run_reset(form, reset: Callable[[], Awaitable[str | None]], result: str) -> str:
+    """Runs one of the resets in resets.py, when the confirmation box was ticked, and returns the `?msg=` code to show: `result` once it is done, "confirm_needed" for an empty box, or "busy" when an analysis refuses it."""
     if form.get("confirm") != "yes":
         return "confirm_needed"
-    running, busy = await analysis_state(request.app["bot"], guild.id)
-    return "busy" if (running if running_only else busy) else None
+    return "busy" if await reset() else result
 
 
 def sent_token(request: web.Request, form) -> str | None:
@@ -827,49 +828,40 @@ async def member_action(request: web.Request) -> web.Response:
             # A second press of a reset that took the last thing recorded lands here too. The answer is the same for any ID, so it tells nobody who that is.
             return done(request, guild.id, "members", "nothing_recorded", former="1")
         former = member is None
-    db = request.app["bot"].db
+    bot = request.app["bot"]
     form, csrf_ok = await read_form(request)
     action = form.get("action")
     # Nothing changes unless the CSRF token matches. Every action that ran ends in a redirect with a `?msg=` code, so refreshing the page never repeats it.
     if not csrf_ok:
         result = "expired_form"
-    elif action not in ("reset_member", "reanalyze_member", "reset_jar"):
-        result = "bad_action"
+    elif action == "reset_member":
+        # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, or hidden from this manager, say) must not become None, which resets the member in the whole server.
+        picked = form.get("channel")
+        reset_channel = valid_channel(guild, viewer, picked, include_categories=False)
+        if picked and reset_channel is None:
+            return error_page(
+                request,
+                422,
+                "That channel can't be used",
+                "The channel you picked isn't in this server any more, or you or WordCounter can't see it, so nothing was reset. Open the member's page again and pick another one.",
+            )
+        result = await run_reset(
+            form,
+            lambda: resets.reset_counts(bot, guild.id, user_id=member_id, channel_id=reset_channel),
+            "counts_reset",
+        )
+    elif action == "reanalyze_member":
+        result = await run_reset(
+            form, lambda: resets.allow_reanalysis(bot, guild.id, user_id=member_id), "reanalysis_ready"
+        )
+    elif action == "reset_jar":
+        result = await run_reset(form, lambda: resets.reset_jar_member(bot, guild.id, member_id), "jar_reset")
     else:
-        # Per-member swear jar reset waits only for a running analysis (matching /swearjar and Discord), while count resets also wait for an interrupted analysis.
-        result = await confirmed_and_free(request, form, guild, running_only=(action == "reset_jar"))
-        if result is None and action == "reset_member":
-            # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, or hidden from this manager, say) must not become None, which resets the member in the whole server.
-            picked = form.get("channel")
-            reset_channel = valid_channel(guild, viewer, picked, include_categories=False)
-            if picked and reset_channel is None:
-                return error_page(
-                    request,
-                    422,
-                    "That channel can't be used",
-                    "The channel you picked isn't in this server any more, or you or WordCounter can't see it, so nothing was reset. Open the member's page again and pick another one.",
-                )
-            forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
-            await db.reset_counts(guild.id, member_id, reset_channel)
-            forget_voice(request.app["bot"], guild.id, member_id, reset_channel)
-            result = "counts_reset"
-        elif result is None and action == "reanalyze_member":
-            await db.allow_reanalysis(guild.id, member_id)
-            result = "reanalysis_ready"
-        elif result is None and action == "reset_jar":
-            # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
-            cog = request.app["bot"].get_cog("SwearJar")
-            if cog is not None:
-                cog.forget_member(guild.id, member_id)
-            await db.jar_reset_members(guild.id, member_id)
-            if cog is not None:
-                cog.forget_member(guild.id, member_id)
-            refresh_jar(request, guild.id)
-            result = "jar_reset"
+        result = "bad_action"
     if former and result in ("counts_reset", "reanalysis_ready", "jar_reset"):
         # The reset may have taken the last thing recorded about them, and their page with it.
         return done(request, guild.id, "members", result, former="1")
-    return done(request, guild.id, f"members/{member_id}", result or "bad_action")
+    return done(request, guild.id, f"members/{member_id}", result)
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
@@ -911,7 +903,8 @@ async def settings_action(request: web.Request) -> web.Response:
     guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
-    db = request.app["bot"].db
+    bot = request.app["bot"]
+    db = bot.db
     form, csrf_ok = await read_form(request)
     action = form.get("action")
     result = "expired_form"
@@ -949,43 +942,32 @@ async def settings_action(request: web.Request) -> web.Response:
             await db.dismiss_update_notice(guild.id)
             result = "update_notice_hidden"
         elif action == "tracking_off":
-            # running_only: turning tracking off and resetting the server are blocked only by an analysis that is running now, while the count resets below also wait for an interrupted one.
-            result = await confirmed_and_free(request, form, guild, running_only=True) or "tracking_off"
-            if result == "tracking_off":
+            # Only an analysis that is running now refuses this, as for a reset of the server.
+            if form.get("confirm") != "yes":
+                result = "confirm_needed"
+            elif analysis_running(bot, guild.id):
+                result = "busy"
+            else:
                 await db.disable_server_tracking(guild.id)
+                result = "tracking_off"
         elif action == "reset_channel":
             channel_id = valid_channel(guild, viewer, form.get("channel"), include_categories=False)
-            result = await confirmed_and_free(request, form, guild) or (
-                "counts_reset" if channel_id else "nothing_selected"
+            result = (
+                await run_reset(form, lambda: resets.reset_counts(bot, guild.id, channel_id=channel_id), "counts_reset")
+                if channel_id
+                else "nothing_selected"
             )
-            if result == "counts_reset":
-                forget_voice(request.app["bot"], guild.id, None, channel_id)
-                await db.reset_counts(guild.id, None, channel_id)
-                forget_voice(request.app["bot"], guild.id, None, channel_id)
         elif action == "reanalyze_all":
-            result = await confirmed_and_free(request, form, guild) or "reanalysis_ready"
-            if result == "reanalysis_ready":
-                await db.allow_reanalysis(guild.id)
+            result = await run_reset(form, lambda: resets.allow_reanalysis(bot, guild.id), "reanalysis_ready")
         elif action == "reset_server":
             what = form.get("what")
-            result = (
-                "bad_reset"
-                if what not in WIPES
-                else await confirmed_and_free(request, form, guild, running_only=True) or f"reset_{what}"
-            )
-            if what in WIPES and result == f"reset_{what}":
+            if what in WIPES:
                 counts, jar, _ = WIPES[what]
-                cog = request.app["bot"].get_cog("SwearJar") if jar else None
-                if cog is not None:
-                    # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
-                    cog.forget(guild.id)
-                if counts:
-                    forget_voice(request.app["bot"], guild.id)
-                await db.reset_entire_server(guild.id, counts=counts, jar=jar)
-                if counts:
-                    forget_voice(request.app["bot"], guild.id)
-                if cog is not None:
-                    cog.forget(guild.id)
+                result = await run_reset(
+                    form, lambda: resets.wipe_server(bot, guild.id, counts=counts, jar=jar), f"reset_{what}"
+                )
+            else:
+                result = "bad_reset"
         # Drops the swear jar cog's cached tracking config only when a recognized action ran.
         if result != "bad_action":
             refresh_jar(request, guild.id)

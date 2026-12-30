@@ -1,11 +1,9 @@
-"""Voice time, through the real code: who counts in a channel (`voice_time.counted`), the open stretches (`Ledger`: moves, checkpoints, settling a whole server, forgetting), how a stretch is cut into days and months (`pieces`), the cog over fake servers and a fake database (`cogs/voice.py`), what one credit writes (`_plan_activity`), what a reset and a re-analysis delete (`_clear_counts`), the overall ranking (`lookup.overall`), and that every reset and the owner data delete drop open stretches before their delete and again after it (read from the parsed code). Run from the WordCounter repo root:
+"""Voice time, through the real code: who counts in a channel (`voice_time.counted`), the open stretches (`Ledger`: moves, checkpoints, settling a whole server, forgetting), how a stretch is cut into days and months (`pieces`), the cog over fake servers and a fake database (`cogs/voice.py`), what one credit writes (`_plan_activity`), what a reset and a re-analysis delete (`_clear_counts`), and the overall ranking (`lookup.overall`). That the resets drop open stretches before their delete and again after it is checked in wc_resets_check.py. Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_voice_time_check.py
 """
 
-import ast
 import asyncio
 import os
-import pathlib
 import sys
 import types
 from datetime import UTC, datetime
@@ -460,42 +458,7 @@ async def overall_checks():
     )
 
 
-def has_call(node, matches):
-    return any(isinstance(n, ast.Call) and matches(n.func) for n in ast.walk(node))
-
-
-def named(*names):
-    """Matches a call of a plain name or a method in `names`."""
-    return lambda f: (f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)) in names
-
-
-SIMPLE = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign)
-
-
-def wrapped_checks():
-    """Each delete of counts has a call that drops the open voice stretches in a statement before it and in one after it, in the same block, so a forget around one reset can't stand in for another's."""
-    paths = [
-        ("cogs/counter_cmds.py", named("reset_counts", "reset_entire_server"), named("forget_voice")),
-        ("web/dashboard.py", named("reset_counts", "reset_entire_server"), named("forget_voice")),
-    ]
-    for rel, deletes, forgets in paths:
-        tree = ast.parse(pathlib.Path(rel).read_text(encoding="utf-8"))
-        found = 0
-        for node in ast.walk(tree):
-            for field in ("body", "orelse", "finalbody"):
-                block = getattr(node, field, None)
-                if not isinstance(block, list):
-                    continue
-                for at, statement in enumerate(block):
-                    if not isinstance(statement, SIMPLE) or not has_call(statement, deletes):
-                        continue
-                    found += 1
-                    check(
-                        any(has_call(s, forgets) for s in block[:at])
-                        and any(has_call(s, forgets) for s in block[at + 1 :]),
-                        f"{rel}:{statement.lineno} drops open voice stretches before and after its delete",
-                    )
-        check(found > 0, f"{rel} has a delete to check")
+def name_checks():
     check(V.VoiceTime.__name__ == "VoiceTime", "the cog's name is VoiceTime, the name the resets ask for")
 
 
@@ -507,7 +470,7 @@ async def main():
     plan_checks()
     await clear_checks()
     await overall_checks()
-    wrapped_checks()
+    name_checks()
 
 
 asyncio.run(main())

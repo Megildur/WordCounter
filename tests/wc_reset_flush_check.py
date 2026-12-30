@@ -1,19 +1,18 @@
-"""Swear jar resets against a day-count flush already under way, through the real code: SwearJar._flush_days, jar_add_day_messages, jar_reset_members and WordCounterDatabase._write over a database that records what it runs, plus the forget calls before and after the delete in the six reset paths, what the owner's data deletion makes it forget (`forget_target`), and that nothing in the real `_write` can suspend before it queues for `_flush_lock` (the check's own session is a plain asyncio.Lock).
+"""Swear jar resets against a day-count flush already under way, through the real code: SwearJar._flush_days, jar_add_day_messages, the jar resets of resets.py, jar_reset_members and WordCounterDatabase._write over a database that records what it runs, plus what the owner's data deletion makes it forget (`forget_target`), and that nothing in the real `_write` can suspend before it queues for `_flush_lock` (the check's own session is a plain asyncio.Lock).
 
 `_write` reads the flush's rows before it queues for `_flush_lock`, with no await in between, and a reset's delete takes that lock too, so a flush that has its counts is always queued ahead of a later reset's delete and the delete removes what it wrote. The mutation run puts a wait between reading and queueing, and the check must fail then. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_reset_flush_check.py
 """
 
-import ast
 import asyncio
 import os
-import pathlib
 import sys
 import types
 
 sys.path.insert(0, os.getcwd())
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
+from cogs.utils import resets  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 
 FAILS = []
@@ -49,6 +48,15 @@ class RecordingSession:
                 self.order.append("delete")
         return []
 
+    async def execute(self, sql, params=()):
+        """The one read a reset makes, for a saved analysis: there is none."""
+
+        class Empty:
+            async def fetchone(self):
+                return None
+
+        return Empty()
+
     async def commit(self):
         pass
 
@@ -56,6 +64,7 @@ class RecordingSession:
 class Store(S.SwearJarQueries):
     _write = D.WordCounterDatabase._write
     _guild_lock = D.WordCounterDatabase._guild_lock
+    _free_for_reset = D.WordCounterDatabase._free_for_reset
 
     def __init__(self, slow_connect=False):
         self.db = RecordingSession()
@@ -76,30 +85,20 @@ class Store(S.SwearJarQueries):
 
 async def race(slow_connect, member):
     store = Store(slow_connect)
-    bot = types.SimpleNamespace(
-        db=store, tree=types.SimpleNamespace(add_command=lambda c: None), get_cog=lambda name: None
-    )
-    jar = SJ.SwearJar(bot)
+    cogs = {}
+    bot = types.SimpleNamespace(db=store, tree=types.SimpleNamespace(add_command=lambda c: None), get_cog=cogs.get)
+    jar = cogs["SwearJar"] = SJ.SwearJar(bot)
     jar.day_counts[(10, 20, 500)] = 5
     jar.day_counts[(10, 21, 500)] = 3
     # Another counter write holds the flush lock, so the flush has to wait for it.
     await store._flush_lock.acquire()
     flush = asyncio.create_task(jar._flush_days())
     await asyncio.sleep(0)
-    # The reset paths: forget, delete, forget.
-    if member:
-        jar.forget_member(10, 20)
-        reset = asyncio.create_task(store.jar_reset_members(10, 20))
-        await asyncio.sleep(0)
-        jar.forget_member(10, 20)
-    else:
-        jar.forget(10)
-        reset = asyncio.create_task(store.jar_reset_members(10))
-        await asyncio.sleep(0)
-        jar.forget(10)
+    reset = asyncio.create_task(resets.reset_jar_member(bot, 10, 20) if member else resets.reset_jar_all(bot, 10))
     await asyncio.sleep(0.05)
     store._flush_lock.release()
-    await asyncio.gather(flush, reset)
+    _, refused = await asyncio.gather(flush, reset)
+    check(refused is None, f"the reset ran ({refused})")
     return store.db.days, store.db.order, dict(jar.day_counts)
 
 
@@ -131,33 +130,6 @@ async def runtime_checks():
         order == ["delete", "insert"] and (10, 20, 500) in days,
         f"mutation (a wait between reading the rows and queueing for the flush lock) brings the wiped count back, so the runtime check bites ({days}, {order})",
     )
-
-
-def static_checks():
-    # Every reset path forgets before and after its delete: before, so a flush that starts while the delete waits leaves the IDs out; after, for counts that came in meanwhile.
-    paths = [
-        ("cogs/counter_cmds.py", "forget(", "reset_entire_server"),
-        ("cogs/swear_jar.py", "forget_member(", "jar_reset_members"),
-        ("cogs/swear_jar.py", "forget(", "jar_reset_members"),
-        ("web/dashboard.py", "forget_member(", "jar_reset_members"),
-        ("web/dashboard.py", "forget(", "reset_entire_server"),
-        ("web/swearjar.py", "forget(", "jar_reset_members"),
-    ]
-    for rel, forget_call, db_call in paths:
-        text = pathlib.Path(rel).read_text(encoding="utf-8")
-        ast.parse(text)
-        found_ok = False
-        start = 0
-        while True:
-            at = text.find(db_call, start)
-            if at < 0:
-                break
-            window_before, window_after = text[max(0, at - 900) : at], text[at : at + 600]
-            if forget_call in window_before and forget_call in window_after:
-                found_ok = True
-                break
-            start = at + 1
-        check(found_ok, f"{rel}: {forget_call} called both before and after {db_call}")
 
 
 def session_lock_check():
@@ -284,7 +256,6 @@ async def main():
         len(committed) > 2,
         f"mutation (a rollback that swallows its failure and keeps the connection): the retry commits the refused batch's statements as well as each row's, so the check bites (committed {len(committed)})",
     )
-    static_checks()
     session_lock_check()
 
 

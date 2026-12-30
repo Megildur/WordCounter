@@ -35,6 +35,7 @@ def answer(sql):
         text.startswith("SELECT swears, amount, units FROM jar_fines")
         or text.startswith("SELECT label, target")
         or text.startswith("SELECT d.user_id")
+        or text.startswith("SELECT 1 FROM analysis_runs")
     ):
         return []
     if text.startswith("UPDATE analysis_runs"):

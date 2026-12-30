@@ -726,7 +726,8 @@ async def lost_resets():
         ("allow_reanalysis", lambda db: db.allow_reanalysis(5)),
         ("reset_entire_server", lambda db: db.reset_entire_server(5)),
     ):
-        conn = W.make_connection()
+        # No analysis is saved, or the reset would be refused before it wrote anything.
+        conn = W.make_connection(lambda sql: [] if sql.lstrip().startswith("SELECT") else 0)
         failing_ok(conn, "COMMIT", errors.OperationalError(2013, "Lost connection"))
         layer = D.WordCounterDatabase(bot=None)
         layer.pool, layer.db_session = W.make_pool([conn]), M.SessionPool(layer)

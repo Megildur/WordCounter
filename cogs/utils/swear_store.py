@@ -610,10 +610,12 @@ class SwearJarQueries:
     async def jar_end_goal(self, guild_id: int) -> None:
         await self._write([("DELETE FROM jar_goals WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
 
-    async def jar_reset_members(self, guild_id: int, user_id: int | None = None) -> None:
-        """Deletes one member's jar data, or every member's when `user_id` is None.
+    async def jar_reset_members(
+        self, guild_id: int, user_id: int | None = None, *, before: Callable[[], None] | None = None
+    ) -> None:
+        """Deletes one member's jar data, or every member's when `user_id` is None. Called through resets.py, whose two functions can't mistake one for the other.
 
-        Resetting everyone also zeroes lifetime_fines and the goal's progress, which reopens a goal that was completed. Settings, words, rules and coverage stay, so past swears aren't counted again.
+        Resetting everyone also zeroes lifetime_fines and the goal's progress, which reopens a goal that was completed. Settings, words, rules and coverage stay, so past swears aren't counted again. Raises AnalysisBusy, with nothing changed, while an analysis that counts swears is saved for the server, since it would add them again when it resumes (`_free_for_reset`, which calls `before`).
         """
         scope = "guild_id = ?" + (" AND user_id = ?" if user_id is not None else "")
         params = (guild_id,) + ((user_id,) if user_id is not None else ())
@@ -625,7 +627,9 @@ class SwearJarQueries:
                 ("UPDATE jar_settings SET lifetime_fines = 0 WHERE guild_id = ?", [(guild_id,)]),
                 ("UPDATE jar_goals SET progress = 0, completed_at = NULL WHERE guild_id = ?", [(guild_id,)]),
             ]
-        await self._write(statements, guild=guild_id, drain=True)
+        await self.ensure_connected()
+        async with self._free_for_reset(guild_id, before, saved=" AND kind = 'swears'"):
+            await self._write(statements, guild=guild_id, drain=True, lock_held=True)
 
     async def jar_coverage(self, guild_id: int) -> list[tuple[int, int | None]]:
         """Returns the server's coverage periods as (started, ended) snowflakes that compare with message ids, ended being None while a period is open.

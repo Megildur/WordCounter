@@ -1,11 +1,14 @@
-"""The resets of counts and the swear jar, run on the real database methods over SQLite: what each deletes, that a clock set back never moves a marker back, and that a channel's reset stays a handful of statements however many members it has.
+"""The resets of counts and the swear jar (resets.py), run on the real database methods over SQLite: what each deletes, that a clock set back never moves a marker back, that a channel's reset stays a handful of statements however many members it has, which analyses refuse a reset, and what the cogs forget around it.
 
 Run: .venv\\Scripts\\python.exe tests\\wc_resets_check.py
 """
 
+import ast
 import asyncio
 import os
+import pathlib
 import sys
+import types
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
@@ -14,6 +17,8 @@ import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import mysql as M  # noqa: E402
+from cogs.utils import resets  # noqa: E402
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE  # noqa: E402
 
 FAILS = []
 GUILD, OTHER_GUILD = 1, 2
@@ -162,9 +167,210 @@ async def channel_reset():
     )
 
 
+class Cogs:
+    """A bot whose cogs write down what a reset asks of them, in order, with whether that was before anything was deleted or after."""
+
+    def __init__(self, db, conn, running=()):
+        self.db, self.conn, self.asked = db, conn, []
+        self.cogs = {
+            "AnalyzeChat": types.SimpleNamespace(running_guilds=set(running)),
+            "VoiceTime": types.SimpleNamespace(ledger=types.SimpleNamespace(forget_where=self.note("voice"))),
+            "SwearJar": types.SimpleNamespace(
+                forget=self.note("jar"), forget_member=self.note("jar member"), invalidate=self.note("jar refresh")
+            ),
+            "ServerBanner": types.SimpleNamespace(refresh_soon=self.note("banner")),
+        }
+
+    def get_cog(self, name):
+        return self.cogs.get(name)
+
+    def note(self, what):
+        return lambda *args: self.asked.append((what, *args, "before" if len(held(self.conn)) == 2 else "after"))
+
+
+def held(conn):
+    """Everything the resets here can delete: member 7's counts and jar in the server."""
+    return rows(conn, "SELECT 1 FROM server WHERE guild_id = 1 AND user_id = 7") + rows(
+        conn, "SELECT 1 FROM jar_members WHERE guild_id = 1 AND user_id = 7"
+    )
+
+
+# Each reset with the kinds of saved run that refuse it, and what it asks the cogs to forget before the delete and again after it.
+RESETS = {
+    "reset_counts, one member": (
+        lambda bot: resets.reset_counts(bot, GUILD, user_id=7),
+        ("server", "member", "swears"),
+        [("voice", GUILD, 7, None)],
+        [("banner", GUILD)],
+    ),
+    "reset_counts, one channel": (
+        lambda bot: resets.reset_counts(bot, GUILD, channel_id=GENERAL),
+        ("server", "member", "swears"),
+        [("voice", GUILD, None, GENERAL)],
+        [("banner", GUILD)],
+    ),
+    "allow_reanalysis": (
+        lambda bot: resets.allow_reanalysis(bot, GUILD),
+        ("server", "member", "swears"),
+        [],
+        [("banner", GUILD)],
+    ),
+    "reset_jar_member": (
+        lambda bot: resets.reset_jar_member(bot, GUILD, 7),
+        ("swears",),
+        [("jar member", GUILD, 7)],
+        [("jar refresh", GUILD)],
+    ),
+    "reset_jar_all": (lambda bot: resets.reset_jar_all(bot, GUILD), ("swears",), [("jar", GUILD)], []),
+    "wipe_server, stats": (
+        lambda bot: resets.wipe_server(bot, GUILD, counts=True, jar=False),
+        (),
+        [("voice", GUILD, None, None)],
+        [("banner", GUILD), ("jar refresh", GUILD)],
+    ),
+    "wipe_server, jar": (
+        lambda bot: resets.wipe_server(bot, GUILD, counts=False, jar=True),
+        (),
+        [("jar", GUILD)],
+        [],
+    ),
+    "wipe_server, both": (
+        lambda bot: resets.wipe_server(bot, GUILD, counts=True, jar=True),
+        (),
+        [("voice", GUILD, None, None), ("jar", GUILD)],
+        [("banner", GUILD), ("jar refresh", GUILD)],
+    ),
+}
+KINDS = ("server", "member", "swears")
+
+
+def one_member():
+    db, conn = make_db()
+    conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (1, 7, 10)")
+    table = next(channels for channels, users in D.METRIC_TABLES.values() if users == "server")
+    column = D.COUNT_TABLES[table][1]
+    conn.execute(f"INSERT INTO {table} (guild_id, user_id, channel_id, {column}) VALUES (1, 7, ?, 10)", (GENERAL,))
+    conn.execute("INSERT INTO jar_members (guild_id, user_id, balance, fines) VALUES (1, 7, -5, 5)")
+    conn.commit()
+    return db, conn
+
+
+async def refusals():
+    """No reset runs while an analysis would write back what it deletes, and one that is refused leaves the cogs' own counts alone."""
+    for name, (reset, refused_by, _, _) in RESETS.items():
+        db, conn = one_member()
+        bot = Cogs(db, conn, running=[GUILD])
+        said = await reset(bot)
+        check(
+            said == ANALYSIS_BUSY_MESSAGE and len(held(conn)) == 2 and not bot.asked,
+            f"{name}: refused while an analysis runs, with nothing deleted or forgotten ({said!r}, {bot.asked})",
+        )
+        db, conn = one_member()
+        check(await reset(Cogs(db, conn, running=[OTHER_GUILD])) is None, f"{name}: not by another server's analysis")
+        for kind in KINDS:
+            db, conn = one_member()
+            await db.start_analysis_run(GUILD, kind, 0, None, None, [])
+            bot = Cogs(db, conn)
+            said = await reset(bot)
+            if kind in refused_by:
+                check(
+                    said == ANALYSIS_BUSY_MESSAGE and len(held(conn)) == 2 and not bot.asked,
+                    f"{name}: refused while a {kind} run is saved ({said!r}, {bot.asked})",
+                )
+            else:
+                check(said is None and len(held(conn)) < 2, f"{name}: a saved {kind} run doesn't refuse it ({said!r})")
+
+        # An analysis that starts, and saves its run, while the reset waits for the server's lock.
+        db, conn = one_member()
+        bot = Cogs(db, conn)
+        async with db._guild_lock(GUILD):
+            waiting = asyncio.create_task(reset(bot))
+            await asyncio.sleep(0.01)
+            bot.cogs["AnalyzeChat"].running_guilds.add(GUILD)
+        said = await waiting
+        check(
+            said == ANALYSIS_BUSY_MESSAGE and len(held(conn)) == 2 and not bot.asked,
+            f"{name}: refused when an analysis starts while it waits its turn ({said!r}, {bot.asked})",
+        )
+    db, conn = one_member()
+    await db.start_analysis_run(GUILD, "server", 0, None, None, [])
+    await resets.wipe_server(Cogs(db, conn), GUILD, counts=True, jar=False)
+    check(not rows(conn, "SELECT 1 FROM analysis_runs"), "a reset of the stats and settings deletes the saved run")
+
+
+async def forgets():
+    """What the cogs hold is dropped before the delete and again after it, also when the answer to the commit was lost."""
+    for name, (reset, _, dropped, refreshed) in RESETS.items():
+        for lost in (False, True):
+            db, conn = one_member()
+            bot = Cogs(db, conn)
+            raised = None
+            if lost:
+                kind = wc_sqlite_db.SqliteSession
+                real = kind.commit
+
+                async def commit(self, real=real):
+                    await real(self)
+                    raise M.LostCommit(2013, "Lost connection")
+
+                with mock.patch.object(kind, "commit", commit):
+                    try:
+                        await reset(bot)
+                    except M.LostCommit as error:
+                        raised = error
+            else:
+                await reset(bot)
+            firsts = [entry[:-1] for entry in bot.asked[: len(dropped)]]
+            seconds = [entry[:-1] for entry in bot.asked[len(dropped) :]]
+            moments = [entry[-1] for entry in bot.asked]
+            check(
+                firsts == dropped
+                and seconds == dropped + refreshed
+                and moments == ["before"] * len(firsts) + ["after"] * len(seconds)
+                and lost is (raised is not None),
+                f"{name}{', the answer to its commit lost' if lost else ''}: forgets before and after, then refreshes ({bot.asked})",
+            )
+    db, conn = one_member()
+    bot = Cogs(db, conn)
+    try:
+        await resets.reset_jar_member(bot, GUILD, None)
+        refused = None
+    except ValueError as error:
+        refused = error
+    check(refused is not None and len(held(conn)) == 2, "a member's jar reset without a member never means everyone")
+    bare = types.SimpleNamespace(db=db, get_cog=lambda name: None)
+    said = [await reset(bare) for reset, *_ in RESETS.values()]
+    check(not any(said), f"every reset also works with none of those cogs loaded ({said})")
+
+
+def one_way_in():
+    """Only resets.py calls the database's resets, so no button or page can leave out what goes around them."""
+    methods = {"reset_counts", "allow_reanalysis", "jar_reset_members", "reset_entire_server"}
+    root = pathlib.Path(__file__).resolve().parent.parent
+    called, through = [], set()
+    for path in sorted([*root.glob("*.py"), *root.glob("cogs/**/*.py"), *root.glob("web/**/*.py")]):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            owner = node.func.value
+            if isinstance(owner, ast.Name) and owner.id == "resets":
+                through.add(node.func.attr)
+            elif node.func.attr in methods:
+                called.append((path.name, node.func.attr))
+    check(
+        set(called) == {("resets.py", method) for method in methods},
+        f"the database's resets are called from resets.py and nowhere else ({called})",
+    )
+    offered = {"reset_counts", "allow_reanalysis", "reset_jar_member", "reset_jar_all", "wipe_server"}
+    check(through >= offered, f"and each function of resets.py is in use ({sorted(through)})")
+
+
 async def main():
     await markers_never_go_back()
     await channel_reset()
+    await refusals()
+    await forgets()
+    one_way_in()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

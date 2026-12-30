@@ -215,7 +215,7 @@ def with_voice_months(months: list[dict[str, Any]], voice_months: dict[tuple[int
 
 
 def forget_voice(bot: Any, guild_id: int, user_id: int | None = None, channel_id: int | None = None) -> None:
-    """Drops the open voice stretches a reset of counts clears (`Ledger.forget_where`), if the voice time cog is loaded. The resets call it before their delete and again after it, as they do the swear jar's `forget`, so time from before the reset is never saved after it; a member still in a call starts a new stretch at the next settle."""
+    """Drops the open voice stretches a reset of counts clears (`Ledger.forget_where`), if the voice time cog is loaded. The resets (resets.py) call it before their delete and again after it, as they do the swear jar's `forget`, so time from before the reset is never saved after it; a member still in a call starts a new stretch at the next settle."""
     cog = bot.get_cog("VoiceTime")
     if cog is not None:
         cog.ledger.forget_where(guild_id, user_id, channel_id)

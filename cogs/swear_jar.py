@@ -76,9 +76,9 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import background, blacklist, cards, resilience
+from cogs.utils import background, blacklist, cards, resets, resilience
 from cogs.utils.menus import SectionMenu
-from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, TRACKABLE_CHANNEL_TYPES, analysis_state, parse_keywords
+from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES, parse_keywords
 from cogs.utils.swear_filter import (
     DEFAULT_KEYS,
     MAX_FINED_PER_MESSAGE,
@@ -961,28 +961,16 @@ class JarSettingsView(SectionMenu):
     def _reset(self, member_only: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
-            running, _ = await analysis_state(self.bot, self.guild.id)
-            jar = self.bot.get_cog("SwearJar")
-            if running:
-                done = self._done(ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
-            elif member_only and self.reset_user_id is None:
+            uid = self.reset_user_id
+            result = f"Reset <@{uid}>'s jar." if member_only else "The whole jar was reset."
+            if not member_only:
+                refused = await resets.reset_jar_all(self.bot, self.guild.id)
+            elif uid is None:
                 # The pick can be cleared just before its question is asked, and no member must never come to mean everyone.
-                done = self._done("Pick a member first.", WARNING_COLOR)
-            elif member_only:
-                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
-                if jar is not None:
-                    jar.forget_member(self.guild.id, self.reset_user_id)
-                await self.bot.db.jar_reset_members(self.guild.id, self.reset_user_id)
-                if jar is not None:
-                    jar.forget_member(self.guild.id, self.reset_user_id)
-                done = self._done(f"Reset <@{self.reset_user_id}>'s jar.")
+                refused = "Pick a member first."
             else:
-                if jar is not None:
-                    jar.forget(self.guild.id)
-                await self.bot.db.jar_reset_members(self.guild.id)
-                if jar is not None:
-                    jar.forget(self.guild.id)
-                done = self._done("The whole jar was reset.")
+                refused = await resets.reset_jar_member(self.bot, self.guild.id, uid)
+            done = self._done(refused, WARNING_COLOR) if refused else self._done(result)
             await self.refresh_and_edit(interaction, **done)
 
         return callback
@@ -1052,7 +1040,7 @@ class SwearJar(commands.Cog):
         self._building.pop(guild_id, None)
 
     def forget(self, target_id: int) -> None:
-        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-server resets and the data deletions (through `forget_target`) call it before their delete and again after (the per-member resets do the same with `forget_member`): a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
+        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-jar and whole-server resets (resets.py) and the data deletions (through `forget_target`) call it before their delete and again after: a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
         self.invalidate(target_id)
         for store in (self.recent, self.spam_until, self.day_counts):
             for key in [key for key in store if target_id in key]:
@@ -1065,7 +1053,7 @@ class SwearJar(commands.Cog):
         self.forget(target_id)
 
     def forget_member(self, guild_id: int, user_id: int) -> None:
-        """Drops unsaved spam tracking and day counts for one member in one server. The per-member jar resets call it before their delete and again after, for the same reason `forget` is called both sides of a delete."""
+        """Drops unsaved spam tracking and day counts for one member in one server. A member's jar reset (resets.py) calls it before its delete and again after, for the same reason `forget` is called both sides of a delete."""
         pair = (guild_id, user_id)
         self.recent.pop(pair, None)
         self.spam_until.pop(pair, None)

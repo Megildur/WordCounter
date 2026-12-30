@@ -7,6 +7,7 @@ from __future__ import annotations
 from typing import Any
 import discord
 from aiohttp import web
+from cogs.utils import resets
 from cogs.utils.components import member_can_see
 from cogs.utils.jar import (
     SPAM_NOTE,
@@ -39,12 +40,12 @@ from web.core import done, render
 from web.dashboard import (
     channel_groups,
     channel_label,
-    confirmed_and_free,
     guild_context,
     manager_only,
     member_access,
     read_form,
     refresh_jar,
+    run_reset,
     valid_channel,
     whole_number,
 )
@@ -382,16 +383,7 @@ async def swearjar_action(request: web.Request) -> web.Response:
             if result == "goal_ended":
                 await db.jar_end_goal(guild.id)
         elif action == "jar_reset":
-            # Needs confirm=yes, and is refused while an analysis is running here.
-            result = await confirmed_and_free(request, form, guild, running_only=True) or "jar_reset"
-            if result == "jar_reset":
-                # Drop unsaved day counts and spam tracking before the delete, so a flush that starts while it waits leaves them out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
-                cog = request.app["bot"].get_cog("SwearJar")
-                if cog is not None:
-                    cog.forget(guild.id)
-                await db.jar_reset_members(guild.id)
-                if cog is not None:
-                    cog.forget(guild.id)
+            result = await run_reset(form, lambda: resets.reset_jar_all(request.app["bot"], guild.id), "jar_reset")
         # Drops the bot's cached jar state only when a recognized action ran.
         if result != "bad_action":
             refresh_jar(request, guild.id)

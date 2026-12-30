@@ -27,6 +27,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
+from cogs.utils.database import AnalysisBusy  # noqa: E402
 from web import auth, dashboard, swearjar  # noqa: E402
 
 FAILS = []
@@ -198,8 +199,18 @@ async def main() -> None:
     jar_update = mock.AsyncMock()
     jar_update_goal = mock.AsyncMock()
     jar_set_goal = mock.AsyncMock()
-    jar_reset_members = mock.AsyncMock()
-    reset_counts = mock.AsyncMock()
+
+    async def fake_reset(*_args, before):
+        before()
+
+    async def fake_counts_reset(*_args, before):
+        if state["busy"]:
+            raise AnalysisBusy("a run is saved")
+        before()
+
+    # As the database's own do: a saved run (of the whole server here) refuses a counts reset and not a jar's, and `before` is called once the reset is sure to go ahead.
+    jar_reset_members = mock.AsyncMock(side_effect=fake_reset)
+    reset_counts = mock.AsyncMock(side_effect=fake_counts_reset)
 
     db = types.SimpleNamespace(
         web_session_user=mock.AsyncMock(side_effect=lambda sh: sessions.get(sh)),
@@ -493,13 +504,12 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=busy" in resp.headers.get("Location", "") and reset_counts.await_count == 0,
+                "msg=busy" in resp.headers.get("Location", ""),
                 "POST /members reset_member still blocked during interrupted analysis",
             )
 
             # A channel picked for a member's reset that can't be used is refused: passed on as None it would reset the member in the whole server.
             state["busy"] = False
-            voice_cog = mock.MagicMock()
             guild._channels[104] = types.SimpleNamespace(id=104, name="Rooms", type=discord.ChannelType.category)
             for label, picked in (
                 ("deleted", "987654321"),
@@ -509,26 +519,22 @@ async def main() -> None:
             ):
                 for script in (False, True):
                     reset_counts.reset_mock()
-                    with mock.patch.object(dashboard, "forget_voice", voice_cog):
-                        resp = await client.post(
-                            "/dashboard/1/members/42",
-                            cookies=cookies,
-                            headers={"Accept": "application/json"} if script else {},
-                            data={"csrf": csrf, "action": "reset_member", "confirm": "yes", "channel": picked},
-                            allow_redirects=False,
-                        )
+                    resp = await client.post(
+                        "/dashboard/1/members/42",
+                        cookies=cookies,
+                        headers={"Accept": "application/json"} if script else {},
+                        data={"csrf": csrf, "action": "reset_member", "confirm": "yes", "channel": picked},
+                        allow_redirects=False,
+                    )
                     body = await resp.text()
                     check(
-                        resp.status == 422
-                        and "nothing was reset" in body
-                        and reset_counts.await_count == 0
-                        and voice_cog.call_count == 0,
+                        resp.status == 422 and "nothing was reset" in body and reset_counts.await_count == 0,
                         f"a {label} channel resets nothing and says so ({'script' if script else 'plain form'}, {resp.status}, {reset_counts.await_args_list})",
                     )
             for label, fields, expected in (
-                ("the channel picked", {"channel": "101"}, mock.call(1, 42, 101)),
-                ("every channel when none is sent", {}, mock.call(1, 42, None)),
-                ("every channel when the field is empty", {"channel": ""}, mock.call(1, 42, None)),
+                ("the channel picked", {"channel": "101"}, mock.call(1, 42, 101, before=mock.ANY)),
+                ("every channel when none is sent", {}, mock.call(1, 42, None, before=mock.ANY)),
+                ("every channel when the field is empty", {"channel": ""}, mock.call(1, 42, None, before=mock.ANY)),
             ):
                 reset_counts.reset_mock()
                 resp = await client.post(

@@ -39,18 +39,15 @@ from cogs.utils.components import (
     reply_privately,
     summarize_channels,
 )
-from cogs.utils import cards, lookup
+from cogs.utils import cards, lookup, resets
 from cogs.utils.database import KEYWORD_LIMIT
 from cogs.utils.menus import SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
 from cogs.utils.settings_pages import RulesPages
-from cogs.utils.voice_time import forget_voice
 from cogs.utils.server_settings import (
-    ANALYSIS_BUSY_MESSAGE,
     LEADERBOARDS,
     TRACKABLE_CHANNEL_TYPES,
     WIPES,
-    analysis_state,
     parse_keywords,
 )
 from paginator import TabbedPaginator
@@ -613,28 +610,25 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
     async def _execute_scoped_reset(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        # Busy means an analysis is running or a saved run exists, and the reset is refused while either holds.
-        _, busy = await analysis_state(self.bot, self.guild.id)
-        if busy:
-            banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
-        elif self.selected_reset_user_id is None and self.selected_reset_channel_id is None:
+        uid, cid = self.selected_reset_user_id, self.selected_reset_channel_id
+        if uid is None and cid is None:
             # The picks can be cleared just before the question is asked.
-            banner = ("Pick a member or a channel first.", WARNING_COLOR)
+            refused = "Pick a member or a channel first."
         else:
-            forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
-            await self.bot.db.reset_counts(self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
-            forget_voice(self.bot, self.guild.id, self.selected_reset_user_id, self.selected_reset_channel_id)
+            refused = await resets.reset_counts(self.bot, self.guild.id, user_id=uid, channel_id=cid)
+        if refused:
+            banner = (refused, WARNING_COLOR)
+        else:
             banner = (f"Reset all counts for {self._reset_scope_text()}.", SUCCESS_COLOR)
         await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     async def _execute_reanalysis(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         uid = self.selected_reset_user_id
-        _, busy = await analysis_state(self.bot, self.guild.id)
-        if busy:
-            banner = (ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
+        refused = await resets.allow_reanalysis(self.bot, self.guild.id, user_id=uid)
+        if refused:
+            banner = (refused, WARNING_COLOR)
         else:
-            await self.bot.db.allow_reanalysis(self.guild.id, uid)
             banner = (
                 f"Cleared <@{uid}>'s counts. Run `/analyze_chat single_user` to rebuild them."
                 if uid is not None
@@ -649,26 +643,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
-            # Unlike the other resets, only a run going right now blocks this one, because it also deletes an interrupted run's saved progress (a swears run when the jar is reset, any other run when the stats are).
-            running, _ = await analysis_state(self.bot, self.guild.id)
-            if running:
+            refused = await resets.wipe_server(self.bot, self.guild.id, counts=counts, jar=jar)
+            if refused:
                 await self.refresh_and_edit(
-                    interaction, pending_confirmation=None, status_banner=(ANALYSIS_BUSY_MESSAGE, WARNING_COLOR)
+                    interaction, pending_confirmation=None, status_banner=(refused, WARNING_COLOR)
                 )
                 return
-            swear_jar = self.bot.get_cog("SwearJar") if jar else None
-            if swear_jar is not None:
-                # Forgotten before the delete, so a flush that starts while it waits leaves these counts out (one already waiting for the database flush lock is ahead of the delete, which removes what it wrote), and again after it for counts that came in meanwhile.
-                swear_jar.forget(self.guild.id)
-            if counts:
-                forget_voice(self.bot, self.guild.id)
-            await self.bot.db.reset_entire_server(self.guild.id, counts=counts, jar=jar)
-            if counts:
-                forget_voice(self.bot, self.guild.id)
-            if swear_jar is not None:
-                swear_jar.forget(self.guild.id)
-            elif counts:
-                self._invalidate_jar()
             start_over = (
                 {"selected_reset_user_id": None, "selected_reset_channel_id": None, "active_tab": "overview"}
                 if counts

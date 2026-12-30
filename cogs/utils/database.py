@@ -16,7 +16,7 @@ from dataclasses import replace
 from collections import OrderedDict, defaultdict
 from functools import cache
 from typing import Any
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 import logging
 from asyncmy import errors as asyncmy_errors
 
@@ -494,6 +494,10 @@ TOTALS_SECONDS = 120.0
 TOTALS_RETRY_SECONDS = 15.0
 # The most servers whose tracking settings, keywords and change counts are kept at once; the one used longest ago goes first, so a bot in many servers never grows them without end.
 MAX_KEPT_GUILDS = 5000
+
+
+class AnalysisBusy(Exception):
+    """A reset was refused, with nothing deleted, because an /analyze_chat run that is going on or saved for the server would write what it deletes back."""
 
 
 class CommitOutcomeUnknown(Exception):
@@ -2608,44 +2612,76 @@ class WordCounterDatabase(
             _user_voice(outcomes[7], outcomes[8]),
         )
 
-    async def reset_counts(self, guild_id: int, user_id: int | None = None, channel_id: int | None = None) -> None:
-        """Clears counts for the whole server, one member, one channel, or one member in one channel, and records a reset marker. Settings, the keyword list and the analyzed flags are kept."""
-        await self.ensure_connected()
-        # The counts that were waiting are written first, under the same flush lock as the clear, so none of them can land after it and bring cleared rows back.
-        try:
-            async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
-                with self.clearing(guild_id, user_id, channel_id) as reset_at:
-                    await self.flush_into(self.db)
-                    await self._clear_counts(
-                        guild_id,
-                        user_id,
-                        channel_id,
-                        reset_at=reset_at,
-                        extra_statements=[_notice_reset(guild_id)] if user_id is None and channel_id is None else (),
-                    )
-                    await self.db.commit()
-        finally:
-            # Also when it failed: a commit whose answer was lost, or that was cut off, may have cleared them.
-            self.note_counts_cleared(guild_id)
+    @contextlib.asynccontextmanager
+    async def _free_for_reset(
+        self, guild_id: int, before: Callable[[], None] | None, *, saved: str | None = ""
+    ) -> AsyncIterator[None]:
+        """Holds the server's lock for a reset, after making sure no `/analyze_chat` run would write back what it deletes. Raises AnalysisBusy when a run is saved for the server: `saved` narrows down which kind, as the end of a WHERE clause, and None is for a reset that deletes the saved run itself. A run's row is written under the same lock, so none can appear until the reset is done.
 
-    async def allow_reanalysis(self, guild_id: int, user_id: int | None = None) -> None:
-        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again. The hourly counts they were part of go with the rest, and no analysis fills those: they come from live messages only."""
+        `before` is called once the reset is sure to go ahead, with nothing written yet and before the flush lock is asked for. It drops what the caller holds in memory of the counts (nothing may be dropped for a reset that is then refused), and may raise AnalysisBusy itself."""
+        async with self._guild_lock(guild_id):
+            if saved is not None:
+                async with self.db_session:
+                    cursor = await self.db.execute(
+                        f"SELECT 1 FROM analysis_runs WHERE guild_id = ?{saved}", (guild_id,)
+                    )
+                    if await cursor.fetchone() is not None:
+                        raise AnalysisBusy(f"an analysis is saved for server {guild_id}")
+            if before is not None:
+                before()
+            yield
+
+    async def reset_counts(
+        self,
+        guild_id: int,
+        user_id: int | None = None,
+        channel_id: int | None = None,
+        *,
+        before: Callable[[], None] | None = None,
+    ) -> None:
+        """Clears counts for the whole server, one member, one channel, or one member in one channel, and records a reset marker. Settings, the keyword list and the analyzed flags are kept. Raises AnalysisBusy, with nothing changed, while an analysis is saved for the server (`_free_for_reset`, which calls `before`). Called through resets.py, which also clears what the cogs hold in memory."""
+        await self.ensure_connected()
+        async with self._free_for_reset(guild_id, before):
+            # The counts that were waiting are written first, under the same flush lock as the clear, so none of them can land after it and bring cleared rows back.
+            try:
+                async with self._flush_lock, self.db_session:
+                    with self.clearing(guild_id, user_id, channel_id) as reset_at:
+                        await self.flush_into(self.db)
+                        await self._clear_counts(
+                            guild_id,
+                            user_id,
+                            channel_id,
+                            reset_at=reset_at,
+                            extra_statements=[_notice_reset(guild_id)]
+                            if user_id is None and channel_id is None
+                            else (),
+                        )
+                        await self.db.commit()
+            finally:
+                # Also when it failed: a commit whose answer was lost, or that was cut off, may have cleared them.
+                self.note_counts_cleared(guild_id)
+
+    async def allow_reanalysis(
+        self, guild_id: int, user_id: int | None = None, *, before: Callable[[], None] | None = None
+    ) -> None:
+        """Clears the counts and the analyzed flags for the whole server or one member, so `/analyze_chat` can read their messages again. Voice time stays, since no analysis can count it again. The hourly counts they were part of go with the rest, and no analysis fills those: they come from live messages only. Refused with AnalysisBusy as `reset_counts` is."""
         await self.ensure_connected()
         if user_id is None:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ?", (guild_id,)), _notice_reset(guild_id)]
         else:
             extra = [("DELETE FROM analyzed_users WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))]
-        try:
-            async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
-                with self.clearing(guild_id, user_id) as reset_at:
-                    await self.flush_into(self.db)
-                    await self._clear_counts(
-                        guild_id, user_id, None, reset_at=reset_at, extra_statements=extra, keep_voice=True
-                    )
-                    await self.db.commit()
-        finally:
-            # As in reset_counts: a commit that failed may have cleared them.
-            self.note_counts_cleared(guild_id)
+        async with self._free_for_reset(guild_id, before):
+            try:
+                async with self._flush_lock, self.db_session:
+                    with self.clearing(guild_id, user_id) as reset_at:
+                        await self.flush_into(self.db)
+                        await self._clear_counts(
+                            guild_id, user_id, None, reset_at=reset_at, extra_statements=extra, keep_voice=True
+                        )
+                        await self.db.commit()
+            finally:
+                # As in reset_counts: a commit that failed may have cleared them.
+                self.note_counts_cleared(guild_id)
 
     async def _clear_counts(
         self,
@@ -2710,8 +2746,15 @@ class WordCounterDatabase(
         statements.extend(extra_statements)
         await self.db.run_many(statements)
 
-    async def reset_entire_server(self, guild_id: int, counts: bool = True, jar: bool = True) -> None:
-        """Deletes one server's data: with `counts` the tracking side (counts, who was analyzed, tracked and ignored channels, keywords, tracking periods, reset markers and a saved member or server analysis), with `jar` the whole swear jar (settings, words, channel rules, goal, balances, fines, swear counts, coverage and a saved swears analysis). Both is a reset of everything."""
+    async def reset_entire_server(
+        self,
+        guild_id: int,
+        counts: bool = True,
+        jar: bool = True,
+        *,
+        before: Callable[[], None] | None = None,
+    ) -> None:
+        """Deletes one server's data: with `counts` the tracking side (counts, who was analyzed, tracked and ignored channels, keywords, tracking periods, reset markers and a saved member or server analysis), with `jar` the whole swear jar (settings, words, channel rules, goal, balances, fines, swear counts, coverage and a saved swears analysis). Both is a reset of everything. `before` is called as `_free_for_reset` says."""
         if not counts and not jar:
             return
         tables = [*(TRACKING_TABLES if counts else ()), *(JAR_TABLES if jar else ())]
@@ -2739,19 +2782,20 @@ class WordCounterDatabase(
         for sql, rows in statements:
             await planned.executemany(sql, rows)
         await self.ensure_connected()
-        try:
-            async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
-                with self.clearing(guild_id) if counts else contextlib.nullcontext():
-                    await self.flush_into(self.db)
-                    if counts:
-                        self.db.kept_scope = guild_id
-                    await self.db.run_many(planned.statements)
-                    await self.db.commit()
-        finally:
-            # As in reset_counts: a commit that failed may have deleted them.
-            if counts:
-                self.note_counts_cleared(guild_id)
-                self.forget_update_notice_seen(guild_id)
+        async with self._free_for_reset(guild_id, before, saved=None):
+            try:
+                async with self._flush_lock, self.db_session:
+                    with self.clearing(guild_id) if counts else contextlib.nullcontext():
+                        await self.flush_into(self.db)
+                        if counts:
+                            self.db.kept_scope = guild_id
+                        await self.db.run_many(planned.statements)
+                        await self.db.commit()
+            finally:
+                # As in reset_counts: a commit that failed may have deleted them.
+                if counts:
+                    self.note_counts_cleared(guild_id)
+                    self.forget_update_notice_seen(guild_id)
 
     async def is_user_analyzed(self, guild_id: int, user_id: int) -> bool:
         await self.ensure_connected()

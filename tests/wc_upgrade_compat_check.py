@@ -11,6 +11,7 @@ import random
 import re
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, UTC
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -547,7 +548,7 @@ async def reanalysis_hides_note(db, conn):
     note_on(6)
     await db.reset_counts(6, user_id=1)
     check((await db.get_rules(6)).settings.update_notice_reset == 0, "resetting one member isn't a server-wide reset")
-    early = await run(6)
+    early = time.time()
     await asyncio.sleep(0.01)
     await db.allow_reanalysis(6)
     rules = (await db.get_rules(6)).settings
@@ -560,6 +561,7 @@ async def reanalysis_hides_note(db, conn):
         (await db.get_rules(6)).settings.update_notice_reset == rules.update_notice_reset,
         "a settings save keeps the noted reset",
     )
+    await run(6)
     check(
         await finish(6, early) and (await db.get_rules(6)).settings.update_notice,
         "a whole-server run that began before the reset doesn't hide it",

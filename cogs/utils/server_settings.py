@@ -51,13 +51,16 @@ def parse_keywords(raw: str) -> list[str]:
     return list(dict.fromkeys(parts))
 
 
+def analysis_running(bot, guild_id: int) -> bool:
+    """Whether an analysis of the server is going on in this process."""
+    cog = bot.get_cog("AnalyzeChat")
+    return cog is not None and guild_id in cog.running_guilds
+
+
 async def analysis_state(bot, guild_id: int) -> tuple[bool, bool]:
-    """Returns (running, busy) for a server's analysis.
+    """Returns (running, busy) for a server's analysis, for a page that shows which resets are open right now; the resets themselves ask again (resets.py).
 
     `running` is true while an analysis is going in this process. `busy` is also true when an interrupted run is saved and waits to resume.
-
-    Count resets in /settings are refused while busy. The swear jar reset and the whole-server wipe are refused only while running, and the wipe also deletes the saved run that belongs to what it resets.
     """
-    cog = bot.get_cog("AnalyzeChat")
-    running = cog is not None and guild_id in cog.running_guilds
+    running = analysis_running(bot, guild_id)
     return running, running or await bot.db.has_analysis_run(guild_id)
