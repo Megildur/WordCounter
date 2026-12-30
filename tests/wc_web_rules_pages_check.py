@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import types
+from dataclasses import replace
 from html import unescape
 from unittest import mock
 
@@ -24,7 +25,8 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
-from web import auth, core  # noqa: E402
+from cogs.utils.rules import SETTINGS  # noqa: E402
+from web import auth, core, dashboard  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 FAILS = []
@@ -109,6 +111,7 @@ class Guild:
 def calm():
     core.USER_WRITE_LIMIT.hits.clear()
     core.GUILD_WRITE_LIMIT.hits.clear()
+    dashboard.REQUESTS.hits.clear()
 
 
 async def main() -> None:
@@ -546,6 +549,79 @@ async def main() -> None:
             (await cleared.json())["ok"] and bruh.people_mode == "everyone" and not bruh.users and not bruh.roles,
             "switching ignore to everyone clears the member list even if the hidden checkbox stayed ticked",
         )
+
+        # A page left open while someone else changes the same rule or settings: only what was changed on it is saved.
+        def opened_with(html: str) -> dict:
+            found = re.search(r'name="seen" value="([^"]*)"', html)
+            return {"seen": unescape(found.group(1))} if found else {}
+
+        async def keyword_page_now() -> dict:
+            return opened_with(await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text())
+
+        plain_rule = {**base, "channel_mode": "server", "alert_mode": "off", "alert_step": "100"}
+        await post("/dashboard/1/keywords", plain_rule)
+        seen = await keyword_page_now()
+        opened = (await rules()).keyword("bruh")
+        await db.save_keyword_rule(GID, replace(opened, alert_step=7, match_mode="contains"), base=opened)
+        late = await post("/dashboard/1/keywords", {**plain_rule, **seen, "alert_reaction": "🎉"})
+        bruh = (await rules()).keyword("bruh")
+        check(
+            (await late.json())["ok"]
+            and (bruh.alert_reaction, bruh.alert_step, bruh.match_mode) == ("🎉", 7, "contains"),
+            f"a rule saved from a page opened earlier keeps what was changed meanwhile ({bruh.alert_reaction}, {bruh.alert_step}, {bruh.match_mode})",
+        )
+        await post("/dashboard/1/keywords", {**plain_rule, "people_mode": "ignore", "add_users": "pleb"})
+        seen = await keyword_page_now()
+        await db.save_keyword_rule(GID, replace(opened, people_mode="everyone"))
+        await db.save_keyword_rule(GID, replace(opened, people_mode="only", users=frozenset({42})))
+        adds = {**plain_rule, **seen, "people_mode": "ignore", "user": "43", "add_users": "spammer"}
+        clash = await post("/dashboard/1/keywords", adds)
+        bruh = (await rules()).keyword("bruh")
+        check(
+            clash.status == 422
+            and "somewhere else" in (await clash.json())["message"]
+            and (bruh.people_mode, bruh.users) == ("only", {42}),
+            f"a list picked under a mode someone else has changed is refused ({clash.status}, {bruh.people_mode}, {set(bruh.users)})",
+        )
+        again = await post("/dashboard/1/keywords", adds, as_json=False)
+        check(
+            again.status == 400 and opened_with(await again.text()) == seen,
+            "and the page that comes back without the script still knows what it was opened with",
+        )
+        broken = {**plain_rule, "alert_step": "9"}
+        for text in ("", "nonsense", "[]", '{"users": ["x"]}', '{"alert_step": true}', '{"nope": 1}', "[" * 9000):
+            answer = await post("/dashboard/1/keywords", {**broken, "seen": text})
+            check(
+                answer.status == 200 and (await rules()).keyword("bruh").alert_step == 9,
+                f"a page that sends no usable record of how it was opened saves what it shows ({text[:20]!r}, {answer.status})",
+            )
+            await db.save_keyword_rule(GID, replace((await rules()).keyword("bruh"), alert_step=100))
+
+        async def form_of(path: str) -> list:
+            """The settings page as a browser would send it back unchanged."""
+            html = await (await client.get(path, headers=boss_h)).text()
+            settings = (await rules()).settings
+            names = [s for s in SETTINGS if f'name="{s.name}"' in html]
+            sent = [(s.name, "1") for s in names if s.kind == "bool" and getattr(settings, s.name)]
+            sent += [(s.name, str(getattr(settings, s.name))) for s in names if s.kind != "bool"]
+            return sent + list(opened_with(html).items())
+
+        await db.save_settings(GID, {"count_bots": False}, ignored_users=[43], ignored_roles=[])
+        sent = await form_of("/dashboard/1/rules/who")
+        await db.save_settings(GID, {"count_bots": True}, ignored_users=[43, 44])
+        late = await post(
+            "/dashboard/1/rules/who", [*sent, ("ignored_user", "43"), ("ignored_role", "301"), ("add_users", "boss")]
+        )
+        settings = (await rules()).settings
+        check(
+            (await late.json())["ok"]
+            and settings.count_bots
+            and settings.ignored_users == {42, 43, 44}
+            and settings.ignored_roles == {301},
+            f"a settings page saves only what was changed on it, over what is saved now ({settings.count_bots}, {sorted(settings.ignored_users)}, {sorted(settings.ignored_roles)})",
+        )
+        await db.save_settings(GID, {"count_bots": False}, ignored_users=[], ignored_roles=[])
+
         gone = await post("/dashboard/1/keywords", {**base, "keyword": "nope"})
         check("isn't tracked" in (await gone.json())["message"], "a keyword removed meanwhile is reported")
         removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg"})
@@ -680,6 +756,7 @@ async def main() -> None:
                 "nothing was looked up" in page and "count-result" not in page,
                 f"the count lookup in a channel that is gone ({picked}) says so and shows no whole-server number",
             )
+        calm()
         for path in (
             "members/43",
             "members/43?channel=",

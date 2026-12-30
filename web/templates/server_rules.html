@@ -10,6 +10,7 @@
 
 <form method="post" class="settings-form" data-track aria-label="{{ title }}">
   {{ ui.csrf_field() }}
+  <input type="hidden" name="seen" value="{{ seen }}">
   {{ ui.form_problem(errors) }}
   {% for group in groups %}
     <section class="panel" aria-labelledby="group-{{ group.key }}">

@@ -180,7 +180,8 @@ class RulesPages:
         if not interaction.response.is_done():
             await interaction.response.defer()
         try:
-            await self.bot.db.save_settings(self.guild.id, changes, **lists)
+            # The settings as this menu last showed them, so a list keeps what was changed on it meanwhile elsewhere.
+            await self.bot.db.save_settings(self.guild.id, changes, base=self.rules.settings, **lists)
             banner = (done, SUCCESS_COLOR)
         except ValueError as error:
             banner = (str(error), WARNING_COLOR)

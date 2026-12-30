@@ -12,7 +12,7 @@ import contextvars
 import re
 import time
 import weakref
-from dataclasses import fields, replace
+from dataclasses import replace
 from collections import OrderedDict, defaultdict
 from functools import cache
 from typing import Any
@@ -32,6 +32,8 @@ from cogs.utils.rules import (
     ServerRules,
     counting_changed,
     matching_changed,
+    merge_keyword_rule,
+    merged,
     rule_fields,
     rules_from_rows,
     stored_text,
@@ -2343,29 +2345,31 @@ class WordCounterDatabase(
         ignored_roles: Iterable[int] | None = None,
         ignored_users: Iterable[int] | None = None,
         command_channels: Iterable[int] | None = None,
+        base: GuildRules | None = None,
     ) -> GuildRules:
-        """Saves setting changes ({setting name: value}) and, when given, replaces the ignored roles, ignored members and command channels. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved. The settings are read fresh and written back under the server's `_guild_lock`, so two saves at once both land."""
+        """Saves setting changes ({setting name: value}) and, when given, the ignored roles, ignored members and command channels: with `base`, the settings as the caller showed them, what was added to and taken off a list is done to the list as it is saved now (`merged`), and without it the list is replaced. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved. The settings are read fresh and written back under the server's `_guild_lock`, so two saves at once both land."""
         async with self._guild_lock(guild_id):
-            return await self._save_settings_held(guild_id, changes, ignored_roles, ignored_users, command_channels)
+            lists = {
+                name: frozenset(values)
+                for name, values in (
+                    ("ignored_roles", ignored_roles),
+                    ("ignored_users", ignored_users),
+                    ("command_channels", command_channels),
+                )
+                if values is not None
+            }
+            return await self._save_settings_held(guild_id, changes, lists, base)
 
     async def _save_settings_held(
-        self,
-        guild_id: int,
-        changes: Mapping[str, Any],
-        ignored_roles: Iterable[int] | None,
-        ignored_users: Iterable[int] | None,
-        command_channels: Iterable[int] | None,
+        self, guild_id: int, changes: Mapping[str, Any], lists: dict[str, frozenset[int]], base: GuildRules | None
     ) -> GuildRules:
+        """save_settings' work, with the server's lock held; `lists` holds only the lists being saved."""
         current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).settings
-        updated = with_settings(current, changes)
-        lists = {
-            "ignored_roles": frozenset(ignored_roles) if ignored_roles is not None else current.ignored_roles,
-            "ignored_users": frozenset(ignored_users) if ignored_users is not None else current.ignored_users,
-            "command_channels": frozenset(command_channels)
-            if command_channels is not None
-            else current.command_channels,
-        }
-        updated = replace(updated, **lists)
+        if base is not None:
+            lists = {
+                name: merged(getattr(current, name), getattr(base, name), picked) for name, picked in lists.items()
+            }
+        updated = replace(with_settings(current, changes), **lists)
         if counting_changed(current, updated):
             updated = replace(updated, rules_at=now_snowflake())
         statements: list[tuple[str, Sequence[Sequence[Any]]]] = [
@@ -2382,19 +2386,18 @@ class WordCounterDatabase(
             rows.append((guild_id, UPDATE_NOTICE, update_notice_value(updated.update_notice_reset)))
         if rows:
             statements.append(("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", rows))
-        for table, column, values in (
-            ("count_ignored_roles", "role_id", ignored_roles),
-            ("count_ignored_users", "user_id", ignored_users),
-            ("command_channels", "channel_id", command_channels),
+        for table, column, name in (
+            ("count_ignored_roles", "role_id", "ignored_roles"),
+            ("count_ignored_users", "user_id", "ignored_users"),
+            ("command_channels", "channel_id", "command_channels"),
         ):
-            if values is not None:
+            if name in lists:
                 statements.append((f"DELETE FROM {table} WHERE guild_id = ?", [(guild_id,)]))
-                picked = sorted(set(values))
-                if picked:
+                if lists[name]:
                     statements.append(
                         (
                             f"INSERT INTO {table} (guild_id, {column}) VALUES (?, ?)",
-                            [(guild_id, value) for value in picked],
+                            [(guild_id, value) for value in sorted(lists[name])],
                         )
                     )
         await self._write(statements, kept_guild=guild_id, lock_held=True)
@@ -2403,7 +2406,7 @@ class WordCounterDatabase(
         return updated
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule, base: KeywordRule | None = None) -> str | None:
-        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu), only the fields changed from it are written, onto the rule as it is saved now, so a change saved meanwhile elsewhere, such as on the website, isn't undone. Without it (a website form, which sends every field) the whole rule is written."""
+        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu or website page), only what was changed from it is written, onto the rule as it is saved now (`merge_keyword_rule`), so a change saved meanwhile elsewhere isn't undone; a list picked under a mode that was changed meanwhile is refused. Without it the whole rule is written."""
         problems = validate_keyword_rule(rule)
         if problems:
             return " ".join(problems)
@@ -2418,14 +2421,10 @@ class WordCounterDatabase(
         if current is None:
             return f"{rule.keyword} isn't tracked any more."
         if base is not None:
-            rule = replace(
-                current,
-                **{
-                    item.name: getattr(rule, item.name)
-                    for item in fields(KeywordRule)
-                    if item.name not in ("keyword", "rules_at") and getattr(rule, item.name) != getattr(base, item.name)
-                },
-            )
+            try:
+                rule = merge_keyword_rule(current, base, rule)
+            except ValueError as error:
+                return str(error)
             problems = validate_keyword_rule(rule)
             if problems:
                 return " ".join(problems)

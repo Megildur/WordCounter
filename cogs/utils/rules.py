@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
 from typing import Any
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 
 from cogs.utils.counting import CUSTOM_EMOJI_PATTERN, LINK_PREFIXES, MessageStats, UNICODE_EMOJI_PATTERN
 
@@ -522,6 +522,39 @@ def validate_keyword_rule(rule: KeywordRule) -> list[str]:
     if max(len(rule.channels), len(rule.roles), len(rule.users)) > MAX_RULE_TARGETS:
         problems.append(f"Pick at most {MAX_RULE_TARGETS} channels, roles and members each.")
     return problems
+
+
+def merged[T](now: Collection[T], was: Collection[T], picked: Collection[T]) -> frozenset[T]:
+    """A list as it will be: what is saved `now`, with the entries this person added to and took off the list as they saw it (`was`). Worked out under the lock, so what somebody else changed since then stays."""
+    return (frozenset(now) - (frozenset(was) - frozenset(picked))) | (frozenset(picked) - frozenset(was))
+
+
+# What each of a keyword rule's modes gives a meaning to: the same members are left out under one mode and the only ones counted under another, so a mode and its lists are saved together or not at all.
+RULE_LISTS: dict[str, tuple[str, ...]] = {"channel_mode": ("channels",), "people_mode": ("roles", "users")}
+RULE_CONFLICTS: dict[str, str] = {
+    "channel_mode": "Where this keyword is counted was changed somewhere else since you opened it, so nothing was saved. Open the keyword again to see it as it is now, then make your change.",
+    "people_mode": "Whose messages this keyword counts was changed somewhere else since you opened it, so nothing was saved. Open the keyword again to see it as it is now, then make your change.",
+}
+
+
+def merge_keyword_rule(now: KeywordRule, was: KeywordRule, picked: KeywordRule) -> KeywordRule:
+    """The rule as it is saved `now`, with what this person changed (`picked`) from the rule as they saw it (`was`). Under the same mode, what they added to and took off a list is done to the list as it is now; a new mode takes the lists they picked for it. Raises ValueError, with a sentence for the person, when they changed a mode or its lists and somebody else has changed that mode."""
+    tied = {name for mode, lists in RULE_LISTS.items() for name in (mode, *lists)}
+    changes = {
+        item.name: getattr(picked, item.name)
+        for item in fields(KeywordRule)
+        if item.name not in ("keyword", "rules_at", *tied) and getattr(picked, item.name) != getattr(was, item.name)
+    }
+    for mode, lists in RULE_LISTS.items():
+        mine = {name: getattr(picked, name) for name in (mode, *lists)}
+        if any(all(getattr(rule, name) == value for name, value in mine.items()) for rule in (was, now)):
+            continue
+        if getattr(now, mode) != getattr(was, mode):
+            raise ValueError(RULE_CONFLICTS[mode])
+        if mine[mode] == getattr(was, mode):
+            mine |= {name: merged(getattr(now, name), getattr(was, name), mine[name]) for name in lists}
+        changes |= mine
+    return replace(now, **changes)
 
 
 def matching_changed(old: KeywordRule, new: KeywordRule) -> bool:

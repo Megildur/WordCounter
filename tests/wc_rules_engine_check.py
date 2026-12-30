@@ -402,6 +402,86 @@ async def database_round_trip():
     )
 
 
+async def edits_side_by_side():
+    """Two managers with the same keyword or settings open: what each changed is saved, and a list is never saved under a mode it wasn't picked for."""
+    db, _ = make_db()
+    guild = 1
+    await db.add_keywords(guild, ["bruh"])
+
+    async def saved_as(**fields):
+        """Saves the rule as it is before anyone edits, and returns it."""
+        await db.save_keyword_rule(guild, R.KeywordRule("bruh"))
+        problem = await db.save_keyword_rule(guild, R.KeywordRule("bruh", **fields))
+        assert problem is None, problem
+        return await now()
+
+    async def now():
+        return (await db.get_rules(guild)).keyword("bruh")
+
+    def ids(*numbers):
+        return frozenset(numbers)
+
+    # Member 10 was left out. Someone counts everyone, then only member 20; a menu opened before that adds member 11 to the members left out.
+    opened = await saved_as(people_mode="ignore", users=ids(10))
+    await saved_as(people_mode="only", users=ids(20))
+    problem = await db.save_keyword_rule(guild, R.replace(opened, users=ids(10, 11)), base=opened)
+    rule = await now()
+    check(
+        problem and rule.people_mode == "only" and rule.users == {20},
+        f"members picked to leave out are never saved as the only ones counted ({problem}, {rule.people_mode}, {set(rule.users)})",
+    )
+    opened = await saved_as(people_mode="only", roles=ids(30))
+    await saved_as(people_mode="ignore", roles=ids(31))
+    problem = await db.save_keyword_rule(guild, R.replace(opened, roles=ids(30, 32)), base=opened)
+    rule = await now()
+    check(
+        problem and rule.people_mode == "ignore" and rule.roles == {31},
+        f"roles picked to count are never saved as left out ({problem}, {set(rule.roles)})",
+    )
+    opened = await saved_as(channel_mode="exclude", channels=ids(100))
+    await saved_as(channel_mode="only", channels=ids(200))
+    problem = await db.save_keyword_rule(guild, R.replace(opened, channels=ids(100, 101)), base=opened)
+    rule = await now()
+    check(
+        problem and rule.channel_mode == "only" and rule.channels == {200},
+        f"channels picked to leave out are never saved as the only ones counted ({problem}, {set(rule.channels)})",
+    )
+    problem = await db.save_keyword_rule(guild, R.replace(opened, alert_step=7), base=opened)
+    rule = await now()
+    check(
+        problem is None and rule.alert_step == 7 and rule.channels == {200},
+        f"a change to something else still saves beside it ({problem}, {rule.alert_step}, {set(rule.channels)})",
+    )
+
+    opened = await saved_as(people_mode="ignore", users=ids(10, 12), channel_mode="only", channels=ids(1, 2))
+    await db.save_keyword_rule(guild, R.replace(opened, users=ids(10, 12, 13), channels=ids(1, 2, 3)), base=opened)
+    problem = await db.save_keyword_rule(guild, R.replace(opened, users=ids(10, 11), channels=ids(2, 4)), base=opened)
+    rule = await now()
+    check(
+        problem is None and rule.users == {10, 11, 13} and rule.channels == {2, 3, 4},
+        f"what two people add to and take off the same list both count ({problem}, {sorted(rule.users)}, {sorted(rule.channels)})",
+    )
+    opened = await saved_as(people_mode="ignore", users=ids(10))
+    await db.save_keyword_rule(guild, R.replace(opened, users=ids(10, 11)), base=opened)
+    problem = await db.save_keyword_rule(guild, R.replace(opened, people_mode="only", users=ids(20)), base=opened)
+    rule = await now()
+    check(
+        problem is None and rule.people_mode == "only" and rule.users == {20},
+        f"a new mode takes the list picked for it and nothing of the old one ({problem}, {set(rule.users)})",
+    )
+
+    # The settings' own lists.
+    await db.save_settings(guild, {}, ignored_users=[1, 2], ignored_roles=[5], command_channels=[8])
+    opened = (await db.get_rules(guild)).settings
+    await db.save_settings(guild, {}, ignored_users=[1, 2, 3], command_channels=[8, 9], base=opened)
+    await db.save_settings(guild, {}, ignored_users=[2, 4], ignored_roles=[5, 6], command_channels=[], base=opened)
+    settings = (await db.get_rules(guild)).settings
+    check(
+        settings.ignored_users == {2, 3, 4} and settings.ignored_roles == {5, 6} and settings.command_channels == {9},
+        f"and so do the ignored members and roles and the command channels ({sorted(settings.ignored_users)}, {sorted(settings.ignored_roles)}, {sorted(settings.command_channels)})",
+    )
+
+
 async def main():
     parity()
     metrics()
@@ -411,6 +491,7 @@ async def main():
     settings_values()
     planner()
     await database_round_trip()
+    await edits_side_by_side()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

@@ -4,8 +4,9 @@ They read and save through the same database calls as /settings in Discord (`get
 """
 
 from __future__ import annotations
+import json
 import re
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any
 from collections.abc import Iterable, Sequence
 from urllib.parse import quote, urlencode
@@ -87,6 +88,47 @@ UTC_OFFSETS = tuple(range(SETTING_BY_NAME["utc_offset"].low, SETTING_BY_NAME["ut
 COUNT_ROWS = 50
 ALERT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.voice)
 MENTION = re.compile(r"^<@!?(\d{15,20})>$")
+
+
+def seen_text(saved: GuildRules | KeywordRule, names: Iterable[str]) -> str:
+    """What a form was opened with, sent back in its hidden `seen` field, so a save can tell what was changed on the page from what was changed meanwhile somewhere else."""
+    values = {name: getattr(saved, name) for name in names}
+    return json.dumps(
+        {name: sorted(value) if isinstance(value, frozenset) else value for name, value in values.items()},
+        separators=(",", ":"),
+    )
+
+
+def seen_in[T: (GuildRules, KeywordRule)](form, saved: T, names: Iterable[str]) -> T | None:
+    """`saved` with what the form's `seen` field says it was opened with, or None when it holds nothing usable. It comes from the browser, so it only ever says what not to save: what is picked is checked as it always is."""
+    try:
+        values = json.loads(str(form.get("seen", "")))
+    except ValueError, RecursionError:
+        return None
+    names = tuple(names)
+    if not isinstance(values, dict) or set(values) != set(names):
+        return None
+    seen: dict[str, Any] = {}
+    for name in names:
+        value, kind = values[name], type(getattr(saved, name))
+        if kind is frozenset:
+            if not isinstance(value, list) or not all(type(item) is int for item in value):
+                return None
+            value = frozenset(value)
+        elif type(value) is not kind:
+            return None
+        seen[name] = value
+    return replace(saved, **seen)
+
+
+def page_fields(page: str) -> tuple[str, ...]:
+    """The settings and lists a settings page edits."""
+    _, groups, _, lists = PAGES[page]
+    return (*(setting.name for setting in SETTINGS if setting.group in groups), *lists)
+
+
+# What the keyword rule form edits: everything but the keyword itself and when its matching last changed.
+RULE_FIELDS = tuple(item.name for item in fields(KeywordRule) if item.name not in ("keyword", "rules_at"))
 
 
 def on_off(value: Any) -> str:
@@ -292,6 +334,8 @@ def rules_page(
         "title": title,
         "intro": intro,
         "errors": errors or {},
+        # A page that comes back with a problem keeps what it was first opened with.
+        "seen": typed.get("seen", "") if typed is not None else seen_text(settings, page_fields(page)),
         "groups": [
             {"key": group, "title": GROUPS[group], "fields": setting_fields(settings, group, typed, errors)}
             for group in groups
@@ -344,17 +388,20 @@ async def rules_post(request: web.Request) -> web.Response:
             changes[setting.name] = setting_value(setting, raw)
         except ValueError as error:
             errors[setting.name] = str(error)
+    opened = seen_in(form, rules.settings, page_fields(page))
+    if opened is not None:
+        changes = {name: value for name, value in changes.items() if value != getattr(opened, name)}
     saved_lists: dict[str, list[int]] = {}
     if "ignored_roles" in lists:
         saved_lists["ignored_roles"] = picked_roles(guild, form, "ignored_role", errors)
         saved_lists["ignored_users"] = picked_people(guild, form, "ignored_user", "add_users", errors)
     if "command_channels" in lists:
         saved_lists["command_channels"] = picked_channels(
-            guild, member, form, "command_channel", False, errors, known=rules.settings.command_channels
+            guild, member, form, "command_channel", False, errors, known=(opened or rules.settings).command_channels
         )
     if not errors:
         try:
-            await db.save_settings(guild.id, changes, **saved_lists)
+            await db.save_settings(guild.id, changes, base=opened, **saved_lists)
         except ValueError as error:
             errors["_"] = str(error)
     if errors:
@@ -388,7 +435,9 @@ def alert_options(guild: discord.Guild, member: discord.Member, saved: int | Non
 
 def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRule, typed=None) -> dict[str, Any]:
     """The rule builder's fields for one keyword, holding what was typed when the form comes back with a problem."""
+    seen = typed.get("seen", "") if typed is not None else seen_text(rule, RULE_FIELDS)
     if typed is not None:
+        rule = seen_in(typed, rule, RULE_FIELDS) or rule
 
         def ids(field: str) -> list[int]:
             return [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]
@@ -410,6 +459,7 @@ def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRu
         )
     return {
         "rule": rule,
+        "seen": seen,
         "match_modes": MATCH_MODES,
         "channel_modes": CHANNEL_MODES,
         "people_modes": PEOPLE_MODES,
@@ -532,6 +582,9 @@ async def keywords_post(request: web.Request) -> web.Response:
         return done(request, guild.id, "keywords", "keyword_removed")
     if action != "rule":
         return done(request, guild.id, "keywords", "bad_action")
+    # The form is read against the rule it was opened with; save_keyword_rule puts what was changed on it over the rule as it is saved now.
+    opened = seen_in(form, current, RULE_FIELDS)
+    current = opened or current
     errors: dict[str, str] = {}
     step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
     cooldown = whole_field(form, "alert_cooldown", *ALERT_COOLDOWN_RANGE, "The cooldown", errors)
@@ -582,7 +635,7 @@ async def keywords_post(request: web.Request) -> web.Response:
         if trouble:
             errors["_"] = " ".join(trouble)
         else:
-            saved = await db.save_keyword_rule(guild.id, rule)
+            saved = await db.save_keyword_rule(guild.id, rule, base=opened)
             if saved:
                 errors["_"] = saved
     if errors:
