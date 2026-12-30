@@ -1058,6 +1058,7 @@ async def confirmations(state):
     claimed = set()
     cog = SimpleNamespace(
         bot=SimpleNamespace(db=None),
+        _closed=False,
         _guild_blocked=lambda guild_id: False,
         _reserve=lambda guild_id: guild_id not in claimed and not claimed.add(guild_id),
         _finished=freed.append,
