@@ -4,6 +4,7 @@ Shared by `/count`, the context menus and the website, so a lookup gives the sam
 """
 
 from __future__ import annotations
+import asyncio
 import calendar
 from collections import OrderedDict
 import re
@@ -13,6 +14,7 @@ from datetime import date, datetime, timedelta, UTC
 from typing import Any
 from collections.abc import Callable, Sequence
 
+from cogs.utils import resilience
 from cogs.utils.components import member_can_see, safe_name
 from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.rules import TIMEFRAMES
@@ -60,6 +62,8 @@ RANK_LIMIT = 1000
 _global_kept: OrderedDict[str, tuple[float, int, int]] = OrderedDict()
 # How many times they were forgotten, so a read that began before one doesn't bring its number back.
 _global_epoch = 0
+# The global reads going on now, by the key they are kept under, each with the epoch it began in.
+_global_reads: dict[str, tuple[int, asyncio.Future[tuple[int, int]]]] = {}
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -206,6 +210,21 @@ def window(
     return Window("all")
 
 
+def months_clause(win: Window) -> tuple[str, list[Any]]:
+    """The WHERE clause and parameters for a window of months. It compares the `year` and `month` columns themselves: with arithmetic on them the database can't use the indexes that hold them, and reads every month there is."""
+    (first_year, first_month), (last_year, last_month) = divmod(win.low, 100), divmod(win.high, 100)
+    if first_year != last_year:
+        return (
+            "year BETWEEN ? AND ? AND (year > ? OR month >= ?) AND (year < ? OR month <= ?)",
+            [first_year, last_year, first_year, first_month, last_year, last_month],
+        )
+    if first_month == last_month:
+        return "year = ? AND month = ?", [first_year, first_month]
+    if (first_month, last_month) == (1, 12):
+        return "year = ?", [first_year]
+    return "year = ? AND month BETWEEN ? AND ?", [first_year, first_month, last_month]
+
+
 def plan(query: Query, win: Window) -> tuple[str, str, list[str], list[Any], bool]:
     """Returns (table, value column, WHERE clauses, parameters, has a channel column) for a server lookup. Table and column names come from METRICS and fixed names only, never from what someone typed."""
     keyword = query.keyword
@@ -233,8 +252,9 @@ def plan(query: Query, win: Window) -> tuple[str, str, list[str], list[Any], boo
             if keyword is not None
             else MONTHLY_TABLES.get(query.metric, ("monthly_user_stats", METRICS[query.metric][4]))
         )
-        where.append("year * 100 + month BETWEEN ? AND ?")
-        params += [win.low, win.high]
+        clause, values = months_clause(win)
+        where.append(clause)
+        params += values
         has_channel = True
     elif keyword is not None:
         table, column, has_channel = (
@@ -350,6 +370,52 @@ async def overall(db: Any, query: Query) -> Result:
     return result
 
 
+async def _read_global(db: Any, metric: str, cache_key: str, epoch: int) -> tuple[int, int]:
+    await db.ensure_connected()
+    await db.flush_activity()
+    async with db.db_session:
+        (outcome,) = await db.db.run_many([global_statement(metric)])
+    row = outcome.rows[0] if outcome.rows else (0, 0)
+    servers, total = int(row[0] or 0), int(row[1] or 0)
+    if epoch == _global_epoch:
+        _global_kept[cache_key] = (time.monotonic(), servers, total)
+        _global_kept.move_to_end(cache_key)
+        while len(_global_kept) > MAX_GLOBAL_KEPT:
+            _global_kept.popitem(last=False)
+    return servers, total
+
+
+async def _global_numbers(db: Any, query: Query) -> tuple[int, int]:
+    """(sharing servers, their total) for a global lookup. Each reads a whole table, so the answer is kept for GLOBAL_SECONDS, and everyone who asks for the same one while it is read shares that read (one that began before the numbers were last forgotten isn't joined). While the database can't be reached, the last answer is given instead, however old, unless it was forgotten meanwhile."""
+    # Only A to Z are folded: the database's LOWER() leaves letters like ß alone where casefold() makes it ss, so a wider fold would give one keyword another's cached count.
+    cache_key = KEYWORD_PREFIX + query.keyword.translate(_ASCII_LOWER) if query.keyword is not None else query.metric
+    kept, epoch, outage = _global_kept.get(cache_key), _global_epoch, resilience.tracker("database")
+    if kept is not None and (time.monotonic() - kept[0] < GLOBAL_SECONDS or outage.offline):
+        _global_kept.move_to_end(cache_key)
+        return kept[1], kept[2]
+    flight = _global_reads.get(cache_key)
+    if flight is None or flight[0] != epoch:
+        task = asyncio.ensure_future(_read_global(db, query.metric, cache_key, epoch))
+        flight = _global_reads[cache_key] = (epoch, task)
+
+        def done(finished: asyncio.Future[Any], flight: tuple[int, asyncio.Future[Any]] = flight) -> None:
+            if _global_reads.get(cache_key) is flight:
+                del _global_reads[cache_key]
+            # Fetched here so an error that every caller stopped waiting for isn't reported as never retrieved.
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(done)
+    try:
+        # Shielded, so one caller that is cancelled doesn't end the read for the others.
+        return await asyncio.shield(flight[1])
+    except Exception as error:
+        if kept is None or epoch != _global_epoch or not resilience.is_transient_error(error):
+            raise
+        outage.record_failure(error, "a global count")
+        return kept[1], kept[2]
+
+
 async def _run_global(db: Any, query: Query, win: Window) -> Result:
     result = Result(replace(query, view="total", channel_ids=(), user_id=None), Window("all"))
     notes = []
@@ -357,25 +423,7 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
         notes.append(
             "Global numbers are all-time totals for every server, so the time frame, channel, member and ranking were left out."
         )
-    # Only A to Z are folded: the database's LOWER() leaves letters like ß alone where casefold() makes it ss, so a wider fold would give one keyword another's cached count.
-    cache_key = KEYWORD_PREFIX + query.keyword.translate(_ASCII_LOWER) if query.keyword is not None else query.metric
-    kept = _global_kept.get(cache_key)
-    if kept is not None and time.monotonic() - kept[0] < GLOBAL_SECONDS:
-        _global_kept.move_to_end(cache_key)
-        servers, total = kept[1], kept[2]
-    else:
-        epoch = _global_epoch
-        await db.ensure_connected()
-        await db.flush_activity()
-        async with db.db_session:
-            (outcome,) = await db.db.run_many([global_statement(query.metric)])
-        row = outcome.rows[0] if outcome.rows else (0, 0)
-        servers, total = int(row[0] or 0), int(row[1] or 0)
-        if epoch == _global_epoch:
-            _global_kept[cache_key] = (time.monotonic(), servers, total)
-            _global_kept.move_to_end(cache_key)
-            while len(_global_kept) > MAX_GLOBAL_KEPT:
-                _global_kept.popitem(last=False)
+    servers, total = await _global_numbers(db, query)
     result.servers = servers
     if query.keyword is not None and servers < GLOBAL_MIN_SERVERS:
         result.refused = f"Fewer than {GLOBAL_MIN_SERVERS} servers that share their numbers count this keyword, so its global count stays private."
@@ -397,8 +445,9 @@ async def keyword_leaders(
         where.append("day BETWEEN ? AND ?")
         params += [win.low, win.high]
     elif win.kind == "months":
-        where.append("year * 100 + month BETWEEN ? AND ?")
-        params += [win.low, win.high]
+        clause, values = months_clause(win)
+        where.append(clause)
+        params += values
     if channel_ids:
         where.append(f"channel_id IN ({', '.join('?' * len(channel_ids))})")
         params += list(channel_ids)

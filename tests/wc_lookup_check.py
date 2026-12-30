@@ -15,11 +15,13 @@ from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
-from wc_sqlite_db import make_db  # noqa: E402
+from asyncmy import errors  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
 from cogs.utils import components as UI  # noqa: E402
 from cogs.utils import database  # noqa: E402
 from cogs.utils import lookup as L  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 
 FAILS = []
@@ -100,6 +102,120 @@ def tables():
         f"filters become parameters ({sql[0]})",
     )
     check("bruh" not in sql[0][0], "a keyword is never written into the SQL")
+
+
+async def months():
+    """A window of months reads exactly those months, for a lookup and for the keyword leaderboard, with the year and month columns compared as they are, which is what lets their indexes be used."""
+    db, conn = make_db()
+    # A different power of two for each month from November 2023 to February 2027, so a sum says which months it holds.
+    values = {}
+    for index in range(40):
+        year, month = divmod(2023 * 12 + 10 + index, 12)
+        values[year * 100 + month + 1] = 1 << index
+    for stamp, value in values.items():
+        conn.execute(
+            "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words) VALUES (1, 7, 5, ?, ?, ?)",
+            (*divmod(stamp, 100), value),
+        )
+        conn.execute(
+            "INSERT INTO monthly_user_keywords (guild_id, user_id, channel_id, keyword, year, month, count) VALUES (1, 7, 5, 'bruh', ?, ?, ?)",
+            (*divmod(stamp, 100), value),
+        )
+    conn.commit()
+    wrong, computed, stamps = [], [], sorted(values)
+    for low in stamps:
+        for high in stamps[stamps.index(low) :]:
+            win = L.Window("months", low, high)
+            want = sum(value for stamp, value in values.items() if low <= stamp <= high)
+            sql, params = L.statements(L.Query(1), win)[0]
+            got = conn.execute(sql, params).fetchone()[0]
+            if got != want:
+                wrong.append((low, high))
+            if "*" in sql.replace("COUNT(*)", "") or "+" in sql:
+                computed.append(sql)
+    check(not wrong, f"each window of months adds up those months and no others ({len(wrong)} wrong, {wrong[:3]})")
+    check(not computed, f"no lookup does arithmetic on the year and month columns ({computed[:1]})")
+    asked = []
+    real = SqliteSession.run_many
+
+    async def noted(session, statements):
+        asked.extend(sql for sql, _ in statements)
+        return await real(session, statements)
+
+    with mock.patch.object(SqliteSession, "run_many", noted):
+        for low, high in ((202612, 202612), (202601, 202612), (202603, 202605), (202511, 202602)):
+            leaders = await L.keyword_leaders(db, 1, (), L.Window("months", low, high))
+            want = sum(value for stamp, value in values.items() if low <= stamp <= high)
+            check(leaders == [("bruh", [(7, want)])], f"the keyword leaderboard reads {low} to {high} ({leaders})")
+    asked = [sql for sql in asked if "monthly_user_keywords" in sql]
+    check(
+        len(asked) == 4 and not any("*" in sql or "+" in sql for sql in asked),
+        f"nor does the keyword leaderboard do arithmetic on them ({asked[:1]})",
+    )
+
+
+async def global_reads_shared():
+    """A global number reads a whole table, so people who ask at the same time share one read, and the last number is shown while the database can't be reached."""
+    db, conn = make_db()
+    conn.executemany("INSERT INTO server (guild_id, user_id, count) VALUES (?, 7, 100)", [(n,) for n in range(1, 7)])
+    conn.commit()
+    L.forget_global()
+    sent, gate = [], asyncio.Event()
+    real = SqliteSession.run_many
+
+    async def held(session, statements):
+        if any("COUNT(DISTINCT guild_id)" in sql for sql, _ in statements):
+            sent.append(len(statements))
+            await gate.wait()
+        return await real(session, statements)
+
+    query = L.Query(1, "words", scope="global")
+    with mock.patch.object(SqliteSession, "run_many", held):
+        asking = [asyncio.create_task(L.run(db, query)) for _ in range(5)]
+        await asyncio.sleep(0.02)
+        asking[0].cancel()
+        gate.set()
+        answers = await asyncio.gather(*asking, return_exceptions=True)
+    check(len(sent) == 1, f"five people who ask for the same global number at once share one read ({len(sent)})")
+    check(
+        isinstance(answers[0], asyncio.CancelledError) and [found.total for found in answers[1:]] == [600] * 4,
+        f"and one who stops waiting doesn't end it for the others ({answers})",
+    )
+
+    lost = errors.OperationalError(2013, "Lost connection to MySQL server during query")
+
+    async def failing(session, statements):
+        raise lost
+
+    def expire():
+        kept = L._global_kept["words"]
+        L._global_kept["words"] = (kept[0] - L.GLOBAL_SECONDS - 1, *kept[1:])
+
+    try:
+        expire()
+        with mock.patch.object(SqliteSession, "run_many", failing):
+            (found,) = await asyncio.gather(L.run(db, query), return_exceptions=True)
+            check(
+                getattr(found, "total", None) == 600, f"while the database is away the last number is shown ({found!r})"
+            )
+            (found,) = await asyncio.gather(L.run(db, L.Query(1, "messages", scope="global")), return_exceptions=True)
+            check(found is lost, f"one that was never read still fails ({found!r})")
+        # The outage is over, so the next one asks the database again.
+        resilience._trackers.clear()
+
+        async def forgotten_then_failing(session, statements):
+            L.forget_global()
+            raise lost
+
+        with mock.patch.object(SqliteSession, "run_many", forgotten_then_failing):
+            (found,) = await asyncio.gather(L.run(db, query), return_exceptions=True)
+            check(
+                found is lost,
+                f"a number that was forgotten while it was read again isn't shown after all, since a server may have left it ({found!r})",
+            )
+    finally:
+        resilience._trackers.clear()
+        L.forget_global()
 
 
 def guild(channels):
@@ -431,6 +547,8 @@ async def global_numbers_forgotten():
 async def main():
     windows()
     tables()
+    await months()
+    await global_reads_shared()
     await end_to_end()
     await global_numbers_forgotten()
     print()

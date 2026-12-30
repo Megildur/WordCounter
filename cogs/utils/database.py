@@ -287,12 +287,14 @@ SCHEMA = tuple(
         attachments BIGINT NOT NULL DEFAULT 0, emojis BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id, channel_id, year, month),
         INDEX idx_monthly_user (guild_id, user_id, year, month),
-        INDEX idx_monthly_channel (guild_id, channel_id, year, month))""",
+        INDEX idx_monthly_channel (guild_id, channel_id, year, month),
+        INDEX idx_monthly_month (guild_id, year, month))""",
         """CREATE TABLE IF NOT EXISTS monthly_user_keywords (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, keyword VARCHAR(255) NOT NULL,
         year INT NOT NULL, month INT NOT NULL, count BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id, channel_id, keyword, year, month),
-        INDEX idx_monthly_kw_channel (guild_id, channel_id))""",
+        INDEX idx_monthly_kw_channel (guild_id, channel_id),
+        INDEX idx_monthly_kw_month (guild_id, year, month, keyword))""",
         # started and ended are snowflakes (see now_snowflake), so they compare directly with message IDs. ended is NULL while counting is on.
         """CREATE TABLE IF NOT EXISTS tracking_periods (
         guild_id BIGINT NOT NULL, started BIGINT NOT NULL, ended BIGINT,
@@ -551,6 +553,9 @@ ADDED_INDEXES = (
     ("jar_fines", "idx_jar_fines_at", "fined_at"),
     ("jar_fines", "idx_jar_fines_member", "guild_id, user_id, fined_at"),
     ("monthly_user_keywords", "idx_monthly_kw_channel", "guild_id, channel_id"),
+    # A lookup of a month or a year reads those rows of every member and channel (`lookup.months_clause`).
+    ("monthly_user_stats", "idx_monthly_month", "guild_id, year, month"),
+    ("monthly_user_keywords", "idx_monthly_kw_month", "guild_id, year, month, keyword"),
     # `prune_daily` deletes old days of every server at once, holding the flush lock.
     ("daily_counts", "idx_daily_counts_prune", "day, metric, guild_id"),
     ("daily_keywords", "idx_daily_keywords_prune", "day"),
