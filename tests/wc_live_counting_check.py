@@ -24,8 +24,10 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 from cogs import counter as CT  # noqa: E402
+from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import activity_buffer as AB  # noqa: E402
 from cogs.utils import alerts as AL  # noqa: E402
+from cogs.utils import components  # noqa: E402
 from cogs.utils import config  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
@@ -841,8 +843,124 @@ async def tracking_periods():
         )
 
 
+async def channel_changes():
+    """A message from a channel that wasn't counted when it was sent takes nothing out of the counts once the channel is, and one that was counted still does."""
+    whole, picked = [(1,)], [(10,)]
+    for name, watched, ignored, change in (
+        ("a channel added to the tracked ones", picked, (), lambda db: db.add_watched_channels(GUILD, [20])),
+        ("a channel no longer ignored", whole, (20,), lambda db: db.remove_ignored_channels(GUILD, [20])),
+        ("an ignore list that was cleared", whole, (20,), lambda db: db.clear_ignored_channels(GUILD)),
+        ("a switch to the whole server", picked, (), lambda db: db.enable_whole_server(GUILD)),
+    ):
+        async with counting() as (counter, db, conn):
+            conn.execute("DELETE FROM channels")
+            conn.executemany(f"INSERT INTO channels (guild_id, channel_id) VALUES ({GUILD}, ?)", watched)
+            conn.executemany(
+                f"INSERT INTO `ignore` (guild_id, channel_id) VALUES ({GUILD}, ?)", [(i,) for i in ignored]
+            )
+            db.forget_kept()
+            guild = SimpleNamespace(id=GUILD, get_channel=lambda _: None)
+            with mock.patch.object(CT, "place_of", components.place_of):
+                before = message("one two three four five", channel=20)
+                counted = message("one two three", channel=10)
+                before.guild = counted.guild = guild
+                await counter.on_message(before)
+                await counter.on_message(counted)
+                await asyncio.sleep(0.005)
+                await change(db)
+                await asyncio.sleep(0.005)
+                await counter.on_message_delete(before)
+                await db.flush_activity()
+                check(words(conn) == 3, f"{name}: deleting an older message there takes nothing out ({words(conn)})")
+                after = message("one two", channel=20)
+                after.guild = guild
+                await counter.on_message(after)
+                await db.flush_activity()
+                check(words(conn) == 5, f"{name}: a new message there counts ({words(conn)})")
+                await counter.on_message_delete(after)
+                await db.flush_activity()
+                check(words(conn) == 3, f"{name}: and deleting that one takes its words out ({words(conn)})")
+
+    async with counting() as (_, db, conn):
+        await db.add_ignored_channels(GUILD, [20])
+        await db.disable_server_tracking(GUILD)
+        await db.enable_whole_server(GUILD)
+        moved = (await db.get_rules(GUILD)).settings.rules_at
+        check(not moved, f"counting fewer channels, or turning tracking on, leaves older messages followed ({moved})")
+
+
+async def unknown_threads():
+    """A message in a thread discord.py doesn't hold is counted by its parent channel's rules, and left out while Discord doesn't say which channel that is."""
+    parent, thread_id = 20, 55
+    for name, answer, ignored, settings, want in (
+        ("a thread of a counted channel", "thread", (), {}, {parent: 3}),
+        ("a thread of an ignored channel", "thread", (parent,), {}, {}),
+        ("a thread where threads aren't counted", "thread", (), {"count_threads": False}, {}),
+        ("a thread Discord doesn't show", refusal(discord.Forbidden, 403), (), {}, {}),
+        ("a thread asked about in an outage", aiohttp.ClientConnectionError(), (), {}, {}),
+    ):
+        components.looked_up.clear()
+        async with counting(**settings) as (counter, db, conn):
+            if ignored:
+                await db.add_ignored_channels(GUILD, ignored)
+            thread = mock.Mock(spec=discord.Thread, id=thread_id, parent_id=parent, parent=None)
+
+            async def fetched(_):
+                await asyncio.sleep(0)
+                return thread
+
+            guild = SimpleNamespace(
+                id=GUILD,
+                get_channel=lambda _: None,
+                get_channel_or_thread=lambda _: None,
+                fetch_channel=mock.AsyncMock(side_effect=fetched if answer == "thread" else answer),
+            )
+            sent = [message(text) for text in ("one", "two", "three")]
+            for number, one in enumerate(sent):
+                one.id += number
+                one.guild, one.channel = guild, discord.PartialMessageable(state=None, id=thread_id, guild_id=GUILD)
+            with mock.patch.object(CT, "place_of", components.place_of):
+                await asyncio.gather(*(counter.on_message(one) for one in sent))
+                await db.flush_activity()
+                found = dict(conn.execute("SELECT channel_id, SUM(words) FROM monthly_user_stats GROUP BY channel_id"))
+                check(found == want, f"{name}: the words are counted under {want or 'nothing'} ({found})")
+                check(guild.fetch_channel.await_count == 1, f"{name}: a burst asks Discord once")
+                await counter.on_message_delete(sent[0])
+                await db.flush_activity()
+                left = words(conn)
+                check(left == max(0, sum(want.values()) - 1), f"{name}: a delete takes out what was counted ({left})")
+
+    # The swear jar's own rules go by the parent channel too.
+    for rule, listens in (({}, True), ({parent: "exclude"}, False)):
+        components.looked_up.clear()
+        guild = SimpleNamespace(
+            id=GUILD,
+            get_channel=lambda _: None,
+            get_channel_or_thread=lambda _: None,
+            fetch_channel=mock.AsyncMock(return_value=mock.Mock(spec=discord.Thread, id=thread_id, parent_id=parent)),
+        )
+        jar = SJ.SwearJar(SimpleNamespace(blacklisted=set(), tree=SimpleNamespace(add_command=lambda _: None)))
+        state = SJ.JarState({"skip_age_restricted": False}, object(), rule, {1}, set())
+        for act in (jar.on_message, lambda one: jar.on_message_edit(message("one"), one)):
+            one = message("a swear")
+            one.guild, one.channel = guild, discord.PartialMessageable(state=None, id=thread_id, guild_id=GUILD)
+            with (
+                mock.patch.object(jar, "state", mock.AsyncMock(return_value=state)),
+                mock.patch.object(jar, "_fine", mock.AsyncMock()) as fine,
+                mock.patch.object(SJ, "_find_swears", mock.AsyncMock(return_value=[1])),
+            ):
+                await act(one)
+            under = [call.args[1] for call in fine.await_args_list]
+            check(
+                under == ([parent] if listens else []),
+                f"the swear jar in such a thread goes by its channel's rule ({rule or 'none'}: fined under {under})",
+            )
+
+
 async def main():
     for part in (
+        unknown_threads,
+        channel_changes,
         tracking_periods,
         keyword_months,
         events_in_turn,

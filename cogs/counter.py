@@ -25,6 +25,7 @@ from cogs.utils.components import (
     can_attach,
     create_v2_container,
     error_view,
+    find_channel,
     keyword_summary,
     place_of,
     private_followup,
@@ -261,14 +262,14 @@ class Counter(commands.Cog):
     async def _context(self, message: discord.Message) -> tuple[ServerRules, Place] | None:
         """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, WordCounter's own message, tracking off).
 
-        Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel. Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
+        Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel, and one in a thread that can't be looked up isn't counted (`find_channel`). Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
         """
         if message.guild is None or message.is_system():
             return None
         if self.bot.user is not None and message.author.id == self.bot.user.id:
             return None
         watched, ignored = await self.bot.db.get_guild_tracking_config(message.guild.id)
-        if not watched:
+        if not watched or not await find_channel(message):
             return None
         return await self.bot.db.get_rules(message.guild.id), place_of(message.guild, message.channel, watched, ignored)
 
@@ -302,7 +303,7 @@ class Counter(commands.Cog):
 
     @staticmethod
     def _still_under_rules(rules: ServerRules, message: discord.Message, stats: MessageStats) -> MessageStats:
-        """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules was counted under other rules, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
+        """The part of a message's counts that was counted under the rules in force now, so an edit or a delete may change it. A message older than the server's last change to its counting rules, or the last one that made more channels count, was counted under other rules or not at all, so it is left alone entirely; a keyword whose rule changed (or that was added) after the message is left out."""
         if message.id < rules.settings.rules_at:
             return NOTHING
         keywords = {

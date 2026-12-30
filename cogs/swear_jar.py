@@ -30,6 +30,7 @@ from cogs.utils.components import (
     create_v2_container,
     create_v2_view,
     error_view,
+    find_channel,
     format_channel_or_category,
     make_button,
     manager_check_error,
@@ -1164,7 +1165,7 @@ class SwearJar(commands.Cog):
         if message.guild is None or message.author.bot or message.is_system():
             return
         state = await self.state(message.guild.id)
-        if state.matcher is None:
+        if state.matcher is None or not await find_channel(message):
             return
         allowed, channel_id = self._checks(message.guild, message.channel, state)
         # Banned users are dropped here, after the channel check, so only their swearing where the jar listens is removed.
@@ -1184,7 +1185,7 @@ class SwearJar(commands.Cog):
             return
         state = await self.state(after.guild.id)
         # Edits to messages from before the jar was last turned on are skipped, so past messages can't be fined.
-        if state.matcher is None or after.id < state.live_since:
+        if state.matcher is None or after.id < state.live_since or not await find_channel(after):
             return
         allowed, channel_id = self._checks(after.guild, after.channel, state)
         if not allowed or await self._banned(after, state):

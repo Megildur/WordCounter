@@ -1248,9 +1248,18 @@ class WordCounterDatabase(
         watched, _ = await self.get_guild_tracking_config(guild_id)
         return bool(watched)
 
+    @staticmethod
+    def _more_channels_count(guild_id: int) -> tuple[str, Sequence[Sequence[Any]]]:
+        """The statement that goes before a change after which more channels count: it moves the server's `rules_at` to now, so an edit or a delete of an older message, which may come from a channel that didn't count yet, leaves the counts alone. A server whose tracking is off has nothing to move, because its tracking periods tell its older messages apart."""
+        return (
+            "INSERT INTO guild_settings (guild_id, name, value) SELECT guild_id, 'rules_at', ? FROM channels WHERE guild_id = ? LIMIT 1 ON DUPLICATE KEY UPDATE value = VALUES(value)",
+            [(str(now_snowflake()), guild_id)],
+        )
+
     async def enable_whole_server(self, guild_id: int) -> None:
         await self._write(
             [
+                self._more_channels_count(guild_id),
                 ("DELETE FROM channels WHERE guild_id = ?", [(guild_id,)]),
                 ("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", [(guild_id,)]),
             ],
@@ -1276,12 +1285,15 @@ class WordCounterDatabase(
         )
 
     async def add_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
+        if not channel_ids:
+            return
         await self._write(
             [
+                self._more_channels_count(guild_id),
                 (
                     "INSERT IGNORE INTO channels (guild_id, channel_id) VALUES (?, ?)",
                     [(guild_id, cid) for cid in channel_ids],
-                )
+                ),
             ],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
@@ -1313,13 +1325,24 @@ class WordCounterDatabase(
         )
 
     async def remove_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
+        if not channel_ids:
+            return
         await self._write(
-            [("DELETE FROM `ignore` WHERE guild_id = ? AND channel_id = ?", [(guild_id, cid) for cid in channel_ids])],
+            [
+                self._more_channels_count(guild_id),
+                (
+                    "DELETE FROM `ignore` WHERE guild_id = ? AND channel_id = ?",
+                    [(guild_id, cid) for cid in channel_ids],
+                ),
+            ],
             kept_guild=guild_id,
         )
 
     async def clear_ignored_channels(self, guild_id: int) -> None:
-        await self._write([("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])], kept_guild=guild_id)
+        await self._write(
+            [self._more_channels_count(guild_id), ("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])],
+            kept_guild=guild_id,
+        )
 
     @staticmethod
     def _plan_activity(

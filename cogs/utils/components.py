@@ -964,6 +964,50 @@ def place_of(
     return Place(effective_id, frozenset(related), kind, tracked, bool(watched_ids))
 
 
+# Channels Discord was asked about, each as (when to ask again, the channel or None), and one lock per channel being asked about, so a burst in one thread asks once.
+looked_up: OrderedDict[int, tuple[float, Any]] = OrderedDict()
+_lookups: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+MAX_LOOKED_UP = 500
+LOOKED_UP_SECONDS = 60.0
+LOOKUP_WAIT = 10.0
+
+
+async def find_channel(message: discord.Message) -> bool:
+    """Makes sure a server message carries its real channel, for the rules that go by a thread's parent, its category or the kind of channel. discord.py gives a message from a thread it doesn't hold (one that was archived, or that opened during a reconnect) a stand-in with nothing but the ID, so the thread is looked up and put on the message, where a later edit or delete finds it too.
+
+    Returns False when Discord doesn't say what the channel is; leave the message out then, because nothing tells whether the server's rules allow it. That answer is kept for LOOKED_UP_SECONDS too.
+    """
+    if not isinstance(message.channel, discord.PartialMessageable):
+        return True
+    channel_id = message.channel.id
+    lock = _lookups.get(channel_id)
+    if lock is None:
+        lock = _lookups[channel_id] = asyncio.Lock()
+    async with lock:
+        channel = message.guild.get_channel_or_thread(channel_id)
+        if channel is None:
+            ask_again, channel = looked_up.get(channel_id, (0.0, None))
+            if time.monotonic() >= ask_again:
+                channel = None
+                try:
+                    async with asyncio.timeout(LOOKUP_WAIT):
+                        channel = await message.guild.fetch_channel(channel_id)
+                except (*DISCORD_REST_ERRORS, discord.InvalidData) as error:
+                    log.info(
+                        "Channel %s couldn't be looked up, so its messages are left out for a minute: %s",
+                        channel_id,
+                        error,
+                    )
+                looked_up[channel_id] = (time.monotonic() + LOOKED_UP_SECONDS, channel)
+                looked_up.move_to_end(channel_id)
+                while len(looked_up) > MAX_LOOKED_UP:
+                    looked_up.popitem(last=False)
+    if channel is None:
+        return False
+    message.channel = channel
+    return True
+
+
 def author_of(user: discord.Member | discord.User | discord.abc.User, webhook: bool = False) -> Author:
     """Who sent a message, for the counting rules: their id, role ids (none outside the member cache) and whether they are a bot or a webhook."""
     roles = getattr(user, "roles", None) or ()
