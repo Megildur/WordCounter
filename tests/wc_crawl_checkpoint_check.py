@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 
 import discord  # noqa: E402
 from asyncmy import errors as mysql_errors  # noqa: E402
-from hidden_channels import GUILD, channel_payload, server  # noqa: E402
+from hidden_channels import GUILD, channel_payload, server, thread_in  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
@@ -415,8 +415,14 @@ async def archived_threads():
         run, progress = new_run(), A.Progress()
         for channel in await cog._crawl_targets(guild, scope, progress):
             await cog._crawl_channel(channel, run, [], scope, progress)
-        if progress.read != 3 or any(run.finished.get(thread.id) != "done" for thread in threads.values()):
-            check(False, f"the crawl reads the three archived threads ({progress.read}, {run.finished})")
+        # Threads of a kind that isn't counted aren't read at all.
+        expected = {
+            thread.id
+            for parent_id, thread in threads.items()
+            if settings.get("count_threads" if parent_id == 100 else "count_forums", True)
+        }
+        if progress.read != len(expected) or run.finished.keys() & {t.id for t in threads.values()} != expected:
+            check(False, f"the crawl reads the archived threads that count ({progress.read}, {run.finished})")
         tally = run.tally(1)
         words = {channel_id: counts[0] for (channel_id, _, _), counts in tally.monthly.items()}
         return words, {(channel_id, word) for channel_id, word, _, _ in tally.monthly_keywords}
@@ -756,6 +762,55 @@ async def channels_wordcounter_cannot_see():
     check("1 channel WordCounter can't view" in text, "one is counted as one")
 
 
+async def kinds_the_server_does_not_count():
+    """Threads, forum posts and voice chats that are turned off are not asked for, not read and not missed when they can't be read. The swear jar has no such settings."""
+    limited = 1 << 10 | 1 << 16
+    # A text channel and a forum with an active thread each, and voice and stage channels the bot can't connect to.
+    kinds = {600: "text", 700: "forum", 800: "voice", 900: "stage"}
+
+    async def listed(jar_rules=None, **settings):
+        """Returns (ids to read, the listings asked for, the channels named as unreadable)."""
+        guild = server([channel_payload(kind, cid) for cid, kind in kinds.items()], limited)[2]
+        for parent_id in (600, 700):
+            guild._add_thread(thread_in(guild, parent_id))
+        asked = []
+
+        async def active(_guild):
+            asked.append("active")
+            return []
+
+        async def archived(parent, **_options):
+            asked.append(parent.id)
+            return
+            yield
+
+        scope, progress = A.ChannelScope(guild, {1}, set(), jar_rules), A.Progress()
+        scope.rules = R.ServerRules(R.GuildRules(**settings))
+        with (
+            mock.patch.object(discord.Guild, "active_threads", active),
+            mock.patch.object(discord.TextChannel, "archived_threads", archived),
+            mock.patch.object(discord.ForumChannel, "archived_threads", archived),
+        ):
+            targets = await cog_with(None)._crawl_targets(guild, scope, progress)
+        return sorted(channel.id for channel in targets), asked, sorted(progress.unreadable)
+
+    off = {"count_threads": False, "count_forums": False, "count_voice_chats": False}
+    for name, given, expected in (
+        ("every kind", {}, ([600, 1600, 1700], ["active", 600, 600, 700], [800, 900])),
+        ("no threads", {"count_threads": False}, ([600, 1700], ["active", 700], [800, 900])),
+        ("no forum posts", {"count_forums": False}, ([600, 1600], ["active", 600, 600], [800, 900])),
+        ("no voice chats", {"count_voice_chats": False}, ([600, 1600, 1700], ["active", 600, 600, 700], [])),
+        ("none of them", off, ([600], [], [])),
+        (
+            "none of them, for the jar",
+            {**off, "jar_rules": {}},
+            ([600, 1600, 1700], ["active", 600, 600, 700], [800, 900]),
+        ),
+    ):
+        found = await listed(**given)
+        check(found == expected, f"{name}: what is read, asked for and named as unreadable ({found})")
+
+
 async def deleted_before_the_fallback():
     """The owner deletes a member's data while a search that then gives up is still waiting: no run may be left saved for them, or a restart would resume it and count them again."""
     for when in ("never", "searching", "saving"):
@@ -938,6 +993,7 @@ async def main():
     await threads_search_leaves_out()
     await thread_listings()
     await channels_wordcounter_cannot_see()
+    await kinds_the_server_does_not_count()
     await deleted_before_the_fallback()
     await deleted_while_reading()
     await deleted_during_the_search_write()

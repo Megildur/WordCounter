@@ -418,6 +418,15 @@ class GuildRules:
     def prefixes(self) -> tuple[str, ...]:
         return _split_prefixes(self.ignore_prefixes)
 
+    def counts_kind(self, kind: str) -> bool:
+        """Whether messages in this kind of place (`Place.kind`) are counted."""
+        off = {
+            "thread": not self.count_threads,
+            "forum_post": not self.count_forums,
+            "voice": not self.count_voice_chats,
+        }
+        return not off.get(kind, False)
+
     def counts_only_keywords(self) -> bool:
         """Whether the server counts its keywords and nothing else, as the Keyword tracker quick setup leaves it."""
         return self.track_keywords and not any(
@@ -708,6 +717,10 @@ class ServerRules:
     def keyword(self, name: str) -> KeywordRule | None:
         return next((rule for rule in self.keywords if rule.keyword == name), None)
 
+    def counts_anything(self) -> bool:
+        """Whether a message can add anything by these rules. Counting only keywords adds nothing while there are none."""
+        return self.settings.counts_anything() and (bool(self.keywords) or not self.settings.counts_only_keywords())
+
     @property
     def uses_roles(self) -> bool:
         """Whether any rule goes by the roles a message's author has."""
@@ -726,11 +739,7 @@ class ServerRules:
             return False
         if author.user_id in settings.ignored_users or author.role_ids & settings.ignored_roles:
             return False
-        if (
-            (place.kind == "thread" and not settings.count_threads)
-            or (place.kind == "forum_post" and not settings.count_forums)
-            or (place.kind == "voice" and not settings.count_voice_chats)
-        ):
+        if not settings.counts_kind(place.kind):
             return False
         prefixes = settings.prefixes()
         return not (prefixes and (content or "").lstrip().startswith(prefixes))

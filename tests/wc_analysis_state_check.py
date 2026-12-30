@@ -1215,6 +1215,44 @@ async def settings_changed_while_a_run_was_interrupted():
             )
 
 
+# WC-C06-09
+
+
+@scenario
+async def nothing_is_analyzed_while_nothing_is_counted():
+    """With every kind of count off, or only keywords counted and none set, a run would mark everyone analyzed with nothing counted for them."""
+    kinds = ("words", "messages", "files", "stickers", "links", "unicode_emojis", "custom_emojis")
+    only_keywords = {f"track_{kind}": False for kind in kinds}
+    for name, changes, keywords, refuses in (
+        ("everything off", {**only_keywords, "track_keywords": False}, ["gg"], True),
+        ("only keywords, and none", only_keywords, [], True),
+        ("only keywords, with one", only_keywords, ["gg"], False),
+        ("a new server", {}, [], False),
+    ):
+        for how in ("whole_server", "single_user", "start", "resume"):
+            world = World()
+            with world.at(days=5):
+                await world.db.enable_whole_server(GUILD)
+                await world.db.add_keywords(GUILD, keywords)
+            if how == "resume":
+                await world.save_run("server", cutoff=ago(seconds=1))
+            await world.db.save_settings(GUILD, changes)
+            if how == "resume":
+                with world.discord():
+                    await world.cog._resume(world.guild)
+                shown = world.status.last
+            elif how == "start":
+                shown = (await world.start("server")).card.last
+            else:
+                shown = said(await world.command(how, *([world.guild.get_member(BOB)] if how == "single_user" else [])))
+            check(
+                ("Every kind of count is off" in shown) == refuses and not (refuses and world.analyzed),
+                f"{name}, {how}: {'refused' if refuses else 'goes on'} ({shown[:80]!r})",
+            )
+            if how == "resume" and refuses:
+                check(world.runs == [(GUILD, "server")], f"{name}: the interrupted run is kept for later")
+
+
 async def main():
     for method in SCENARIOS:
         try:

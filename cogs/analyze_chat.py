@@ -67,6 +67,7 @@ from cogs.utils.resilience import DISCORD_REST_ERRORS
 
 log = logging.getLogger(__name__)
 
+NOTHING_COUNTED_MESSAGE = "Every kind of count is off in this server, so there is nothing to analyze. An admin can turn one on in `/settings`."
 # The most members Discord sends by their IDs in one request. For more, the whole list is asked for.
 MEMBERS_PER_QUERY = 100
 # Results asked for per search request. A page with fewer hits than this may have been cut short.
@@ -497,10 +498,18 @@ class ChannelScope:
             stats = replace(stats, keywords={name: n for name, n in stats.keywords.items() if name not in reach})
         return stats
 
+    def counts_kind(self, kind: str) -> bool:
+        """Whether anything in this kind of place (`Place.kind`) is counted. The swear jar has no such setting."""
+        return self.jar_rules is not None or self.rules.settings.counts_kind(kind)
+
     def check(self, channel: discord.abc.GuildChannel | discord.Thread) -> tuple[bool, int]:
+        """Returns (is anything in it counted, the channel id its counts are stored under)."""
         if self.jar_rules is not None:
             return self.check_jar(channel)
-        return check_channel_with_config(self.guild, channel, self.watched, self.ignored)
+        place = place_of(self.guild, channel, self.watched, self.ignored)
+        # A forum has no messages of its own, only its posts'.
+        kind = "forum_post" if isinstance(channel, discord.ForumChannel) else place.kind
+        return place.tracked and self.counts_kind(kind), place.channel_id
 
     def learn_threads(self, threads: Iterable[dict[str, Any]]) -> None:
         for thread in threads:
@@ -1087,7 +1096,7 @@ class AnalyzeChat(commands.Cog):
             self._finished(guild.id)
 
     async def _blocked_reason(self, interaction: discord.Interaction) -> str | None:
-        """Returns why the command can't run (not a manager, tracking is off, or an analysis is already running), or None when it can."""
+        """Returns why the command can't run (not a manager, tracking is off, nothing is counted, or an analysis is already running), or None when it can."""
         reason = manager_check_error(interaction)
         if reason:
             return reason
@@ -1099,10 +1108,13 @@ class AnalyzeChat(commands.Cog):
         return None
 
     async def _off_reason(self, guild_id: int, kind: str) -> str | None:
-        """Why a run of this kind has nothing it may read: tracking is off, or for swears the jar is. None when it may."""
+        """Why a run of this kind has nothing to read: tracking is off or no kind of count is on, or for swears the jar is off. None when it has."""
         if kind == "swears":
             return None if (await self.bot.db.jar_settings(guild_id))["enabled"] else JAR_OFF_MESSAGE
-        return None if await self.bot.db.has_tracking_enabled(guild_id) else TRACKING_OFF_MESSAGE
+        if not await self.bot.db.has_tracking_enabled(guild_id):
+            return TRACKING_OFF_MESSAGE
+        # Members analyzed while nothing counts would be left out of the next analysis, with nothing counted for them.
+        return None if (await self.bot.db.get_rules(guild_id)).counts_anything() else NOTHING_COUNTED_MESSAGE
 
     async def _begin(self, interaction: discord.Interaction) -> bool:
         """The start of every analysis command. Someone who isn't a manager is turned away at once, with no database read. Everyone else's interaction is deferred, because the checks that follow read the database and can wait behind a running analysis' saves, which would push the first answer past Discord's 3 seconds. Returns False after refusing."""
@@ -1409,7 +1421,7 @@ class AnalyzeChat(commands.Cog):
     async def _crawl_targets(
         self, guild: discord.Guild, scope: ChannelScope, progress: Progress
     ) -> list[HistoryChannel]:
-        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads. Tracked channels it can't read are added to `progress.unreadable`, or to `progress.hidden` when Discord hides them from the bot and no manager put the channel itself on a list, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
+        """Lists every channel and thread to read: the tracked channels the bot can read and their active and archived threads, without the kinds the server doesn't count. Tracked channels it can't read are added to `progress.unreadable`, or to `progress.hidden` when Discord hides them from the bot and no manager put the channel itself on a list, and channels whose threads couldn't all be listed because Discord kept failing to `progress.failed`."""
         me = guild.me
         if me is None:
             return []
@@ -1427,7 +1439,9 @@ class AnalyzeChat(commands.Cog):
                 continue
             if isinstance(channel, HISTORY_CHANNEL_TYPES):
                 targets.append(channel)
-            if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+            if isinstance(channel, discord.ForumChannel) or (
+                isinstance(channel, discord.TextChannel) and scope.counts_kind("thread")
+            ):
                 parents.append(channel)
 
         # The cache only has threads the bot has seen, so ask Discord for the active ones too. Archived threads are listed per channel below.
@@ -1457,7 +1471,8 @@ class AnalyzeChat(commands.Cog):
         async def active() -> None:
             threads.update((thread.id, thread) for thread in await guild.active_threads())
 
-        if not await listed(active, f"active threads in guild {guild.id}"):
+        threads_count = scope.counts_kind("thread") or scope.counts_kind("forum_post")
+        if threads_count and not await listed(active, f"active threads in guild {guild.id}"):
             progress.failed.extend(parent.id for parent in parents)
 
         for parent in parents:
@@ -2099,7 +2114,7 @@ class AnalyzeChat(commands.Cog):
         return True
 
     async def _stop_if_not_startable(self, status: StatusMessage, guild_id: int, kind: str) -> bool:
-        """Shows why a run of this kind can't start any more, and returns True, when tracking or the swear jar was turned off or another run was saved after its question was asked. The question can wait for minutes, and somebody else's can be open beside it."""
+        """Shows why a run of this kind can't start any more, and returns True, when it has nothing to read any more (`_off_reason`) or another run was saved after its question was asked. The question can wait for minutes, and somebody else's can be open beside it."""
         reason = await self._off_reason(guild_id, kind)
         saved = None if reason else await self.bot.db.saved_analysis(guild_id)
         if reason is None and saved is None:
