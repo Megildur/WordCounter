@@ -1,7 +1,7 @@
 """What WordCounter does when the host loses its internet or the database stops answering. Botzilla's Source/Utils/Resilience.py does the same jobs under the same names.
 
 - `is_transient_error` says whether waiting can fix an error (a lost connection, a timeout, a database that went away), as opposed to a bug or a wrong setting (`tls_setting_error` finds a database TLS handshake that can't succeed under the 2003 asyncmy wraps it in), and `dependency_of` names what couldn't be reached: "database" for MySQL and for the bot's own `DatabaseUnavailable` (WordCounter only), and "network" for the rest. "discord" is the gateway and the login, which `start_with_retry` and the log filter name themselves.
-- `Backoff` is the wait between tries: doubling from `base` up to `cap`, each wait a random point in the top half, so tries from many places don't all land at once. `sleep_or_stop` waits it out unless the bot is stopping. `GuildBackoff` keeps such a wait per server, for a loop that goes on with the other servers meanwhile.
+- `Backoff` is the wait between tries: doubling from `base` up to `cap`, each wait a random point in the top half, so tries from many places don't all land at once. `retry_after` is the wait Discord itself asked for, which it can be given to keep. `sleep_or_stop` waits it out unless the bot is stopping. `GuildBackoff` keeps such a wait per server, for a loop that goes on with the other servers meanwhile.
 - `OutageTracker`, one per dependency from `tracker(name)`, turns a run of failures into a few log lines: one warning when the outage starts, a summary every SUMMARY_SECONDS while failures go on, and one line when it is over.
 - `OutageLogFilter` sits on the root log handler and hands a transient error's traceback to its tracker instead of the log: a database error from anywhere, anything discord.py logs (its gateway reconnects, its loop retries and an event listener that raised), and a network error from anywhere while Discord is known to be unreachable. Every other error, and every bug, is logged as before.
 - `keep_running` goes under every `@tasks.loop`, so a failed run never ends the loop, and `start_with_retry` logs in and connects, waiting and trying again while Discord can't be reached.
@@ -37,10 +37,10 @@ T = TypeVar("T")
 
 # A wrong token or privileged intents the Developer Portal hasn't turned on: waiting never fixes these, so the run ends at once.
 FATAL_LOGIN_ERRORS = (discord.LoginFailure, discord.PrivilegedIntentsRequired)
-# What a call to Discord's REST API can raise. discord.py re-raises a dropped connection or a timeout as it is, without wrapping it in HTTPException, so code that only caught HTTPException let those escape.
-DISCORD_REST_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
+# What a call to Discord's REST API can raise. discord.py re-raises a dropped connection or a timeout as it is, without wrapping it in HTTPException, so code that only caught HTTPException let those escape. RateLimited is no HTTPException either: it is raised for a wait longer than the client's `max_ratelimit_timeout`, when that is set.
+DISCORD_REST_ERRORS = (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, TimeoutError)
 # The same without HTTPException, for a handler that reads an HTTPException's status in its own clause.
-NETWORK_ERRORS = (aiohttp.ClientError, OSError, TimeoutError)
+NETWORK_ERRORS = (discord.RateLimited, aiohttp.ClientError, OSError, TimeoutError)
 # What discord.py's tasks.loop already runs again by itself, after a wait that grows. Its own log line for the retry goes through OutageLogFilter.
 RETRIED_BY_DISCORD_PY = (
     OSError,
@@ -147,7 +147,7 @@ def is_transient_error(error: BaseException) -> bool:
     if isinstance(error, aiohttp.ClientSSLError) and tls_setting_error(error.os_error):
         # `os_error` is the ssl error under it. aiohttp's own ClientConnectorSSLError is an ssl.SSLError whatever that was, so asking about it would call a handshake cut short a wrong setting too.
         return False
-    if isinstance(error, (discord.GatewayNotFound, aiohttp.ClientError)):
+    if isinstance(error, (discord.GatewayNotFound, discord.RateLimited, aiohttp.ClientError)):
         return True
     if DNSError is not None and isinstance(error, DNSError):
         return True
@@ -174,6 +174,20 @@ def dependency_of(error: BaseException) -> str:
     return "database" if isinstance(error, (mysql_errors.MySQLError, DatabaseUnavailable)) else "network"
 
 
+def retry_after(error: BaseException) -> float:
+    """How many seconds Discord asked to be left alone for in this error, or 0 when it said nothing. discord.py waits out an ordinary rate limit by itself, so a 429 that reaches the code is Discord blocking this machine's address for a while, with the wait in its Retry-After header."""
+    if isinstance(error, discord.RateLimited):
+        return max(0.0, error.retry_after)
+    if not isinstance(error, discord.HTTPException) or error.status != 429:
+        return 0.0
+    headers = getattr(error.response, "headers", None) or {}
+    try:
+        seconds = float(headers.get("Retry-After", 0))
+    except TypeError, ValueError:
+        return 0.0
+    return seconds if 0 < seconds < float("inf") else 0.0
+
+
 def describe(error: BaseException) -> str:
     """The error's type and text on one line, short enough for a log line and with any secret in it hidden (before it is cut, or half of one could be left)."""
     text = " ".join(redact_secrets(str(error)).split())
@@ -190,7 +204,7 @@ def _failures(count: int) -> str:
 
 
 class Backoff:
-    """The waits between tries: the first is up to `base` seconds, each one after up to `factor` times longer, never more than `cap`. Each wait is a random point between half of that and all of it (jitter), so many tries that failed together don't all try again together. `reset()` starts over after a try worked."""
+    """The waits between tries: the first is up to `base` seconds, each one after up to `factor` times longer, never more than `cap`. Each wait is a random point between half of that and all of it (jitter), so many tries that failed together don't all try again together. `tries` is how many waits there were since the last `reset()`, which starts over after a try worked."""
 
     def __init__(
         self, base: float = 2.0, factor: float = 2.0, cap: float = 60.0, *, rand: Callable[[], float] = random.random
@@ -199,13 +213,16 @@ class Backoff:
         self._rand = rand
         self.tries = 0
 
-    def next_delay(self) -> float:
+    def next_delay(self, at_least: float = 0.0) -> float:
+        """The next wait. `at_least` is one that was asked for (retry_after), which it is never shorter than, with up to `base` seconds on top for the jitter."""
         try:
             top = min(self.cap, self.base * self.factor ** min(self.tries, 64))
         except OverflowError:
             top = self.cap
         self.tries += 1
-        return top * (0.5 + 0.5 * self._rand())
+        point = self._rand()
+        delay = top * (0.5 + 0.5 * point)
+        return max(delay, at_least + self.base * point) if at_least > 0 else delay
 
     def reset(self) -> None:
         self.tries = 0

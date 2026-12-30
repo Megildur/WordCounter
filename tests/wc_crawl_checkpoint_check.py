@@ -560,8 +560,9 @@ async def threads_search_leaves_out():
 
     for error in (http_error(503), http_error(429), TimeoutError(), ConnectionResetError()):
         words, progress, asked, waits = await search({101: [error, error, threads[100]]}, count_threads=False)
+        in_range = len(waits) == 2 and 5 <= waits[0] <= 10 <= waits[1] <= 20
         check(
-            words == {} and len(asked) == 3 and waits == [10.0, 20.0] and not progress.unreadable,
+            words == {} and len(asked) == 3 and in_range and not progress.unreadable,
             f"a look-up that fails for a moment ({type(error).__name__}) is tried again and the thread then follows its settings ({words}, {len(asked)} tries, waits {waits})",
         )
         try:
@@ -674,7 +675,7 @@ async def thread_listings():
 
     found, progress, waited = await targets({"active": [http_error(503)], 200: [TimeoutError(), http_error(429)]})
     check(
-        found == [101, 201, 301] and not progress.failed and waited == 20.0,
+        found == [101, 201, 301] and not progress.failed and 10.0 <= waited <= 20.0,
         f"a listing of threads that fails for a moment is tried again ({found}, {progress.failed}, {waited:.0f} s)",
     )
     found, progress, waited = await targets({200: [http_error(403)]})
@@ -714,7 +715,7 @@ async def thread_listings():
     # Every request of a long listing brings one more thread and then fails, for longer altogether than an outage is waited out.
     older = [
         SimpleNamespace(id=1000 + n, archive_timestamp=threads[200].archive_timestamp - timedelta(days=n))
-        for n in range(1, 200)
+        for n in range(1, 400)
     ]
 
     async def slow(_forum, *, before=None, **_options):

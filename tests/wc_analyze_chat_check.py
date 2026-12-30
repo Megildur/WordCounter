@@ -6,6 +6,7 @@ Run from the WordCounter repo root:
 
 import asyncio
 import itertools
+import logging
 import os
 import sys
 import time
@@ -22,6 +23,7 @@ from hidden_channels import GUILD, member_payload, role_payload  # noqa: E402
 from wc_analysis_state_check import ANN, BOB, CAT, GENERAL, MEMES, World, ago, jar_on, refused, said  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
 from cogs.utils.database import CommitOutcomeUnknown  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 
@@ -708,6 +710,96 @@ async def a_long_database_outage_stops_the_reading():
         check(len(log) >= last + 5, f"and the reading goes on once one is saved ({last}, {len(log)})")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+# WC-C07-10
+
+
+def limited(seconds):
+    """A 429 that discord.py doesn't wait out itself, with how long Discord says to stay away."""
+    error = refused(429)
+    error.response.headers = {"Retry-After": str(seconds)}
+    return error
+
+
+async def waits_of(what, *errors):
+    """Has each of these errors answer one try of `what` ("channel", "listing", "search" or "lookup"). Returns the waits before the next tries."""
+    world, left, waits, sleep = World(), list(errors), [], asyncio.sleep
+
+    async def answer(*_args, **_options):
+        if left:
+            raise left.pop(0)
+        return {"messages": []} if what == "search" else []
+
+    async def no_wait(seconds):
+        if seconds:
+            waits.append(seconds)
+        await sleep(0)
+
+    world.bot.http.request = answer
+    with (
+        world.discord(),
+        mock.patch.object(discord.Guild, "active_threads", answer),
+        mock.patch.object(discord.Guild, "fetch_channel", answer),
+        mock.patch.object(A.asyncio, "sleep", no_wait),
+        mock.patch.object(A, "CRAWL_RETRY_SECONDS", 5.0),
+    ):
+        if what == "channel":
+            await crawl(world.cog, GUILD, [Fake(1, [], errors=errors)])[0]
+        elif what == "search":
+            await world.cog._search(GUILD, ANN, 10**18, A.Progress())
+        else:
+            scope = A.ChannelScope(world.guild, {1}, set())
+            if what == "listing":
+                await world.cog._crawl_targets(world.guild, scope, A.Progress())
+            else:
+                await scope._look_up(4242)
+    return waits
+
+
+@scenario
+async def a_try_waits_as_long_as_discord_says():
+    for what in ("channel", "listing", "search", "lookup"):
+        for error in (limited(130), discord.RateLimited(130.0)):
+            name = f"{what}, {type(error).__name__}"
+            try:
+                waits = await waits_of(what, error)
+            except Exception as raised:
+                check(False, f"{name}: it is waited out ({raised!r})")
+                continue
+            check(len(waits) == 1 and 130 <= waits[0] < 150, f"{name}: the wait is what Discord asked for ({waits})")
+        waits = await waits_of(what, limited(10**6))
+        check(len(waits) == 1 and waits[0] < 1000, f"{what}: but never days ({waits})")
+        waits = await waits_of(what, limited("soon"), refused(503))
+        check(len(waits) == 2 and max(waits) <= 60, f"{what}: without a number the usual waits apply ({waits})")
+        first = {(await waits_of(what, refused(503)))[0] for _ in range(4)}
+        check(len(first) == 4, f"{what}: tries that failed together don't come back together ({first})")
+
+
+@scenario
+async def an_outage_is_told_once_in_the_log():
+    lines = []
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = lambda record: lines.append(record.getMessage())
+    network = resilience.tracker("network")
+    network.record_recovery()
+    logging.getLogger("cogs").addHandler(handler)
+    try:
+        for what in ("channel", "listing", "search", "lookup"):
+            lines.clear()
+            await waits_of(what, *[refused(503)] * 4)
+            check(len(lines) == 1 and "Outage" in lines[0], f"{what}: an outage is one line, not one per try ({lines})")
+            check(not network.offline, f"{what}: and it is over once Discord answers")
+        lines.clear()
+        failing = [Fake(n, [], errors=[refused(503)] * 8) for n in range(1, 5)]
+        with mock.patch.object(A, "CRAWL_RETRY_MAX_SECONDS", 0.02):
+            await crawl(World().cog, GUILD, failing)[0]
+        check(len(lines) <= 4, f"four channels that fail 8 times each don't fill the log ({len(lines)} lines)")
+        lines.clear()
+        await waits_of("channel", *[refused(400)] * 2)
+        check(len(lines) == 2 and "Outage" not in "".join(lines), f"a refusal is no outage ({lines})")
+    finally:
+        logging.getLogger("cogs").removeHandler(handler)
 
 
 async def main():

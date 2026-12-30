@@ -31,7 +31,6 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -76,7 +75,9 @@ MEMBERS_PER_QUERY = 100
 SEARCH_PAGE_SIZE = 25
 # The least time between the starts of two search requests, for all servers together (`_search_turn`).
 SEARCH_INTERVAL = 6.0
+# How often a search request, or the look-up of a channel it named, may fail before search is given up, with a wait that doubles from SEARCH_RETRY_SECONDS up to CRAWL_RETRY_MAX_SECONDS in between.
 SEARCH_MAX_FAILURES = 5
+SEARCH_RETRY_SECONDS = 10.0
 # Extra passes over the windows that came back short while the search's own total says more messages exist.
 SEARCH_RECHECKS = 2
 MAX_RECHECK_WINDOWS = 15
@@ -109,8 +110,6 @@ CRAWL_BUSY_SECONDS = 0.01
 PROGRESS_INTERVAL = 8.0
 LIST_LIMIT = 15
 
-# Errors treated as temporary. Forbidden and NotFound are HTTPException subclasses too, so code that handles both catches those first.
-NETWORK_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError)
 HISTORY_CHANNEL_TYPES = (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)
 # Forum channels have no messages of their own, only posts (threads), so they are searched for threads and never read directly.
 TRACKABLE_TYPES = (*HISTORY_CHANNEL_TYPES, discord.ForumChannel)
@@ -257,6 +256,19 @@ def search_cut_off_view(who: str, saving: bool) -> discord.ui.LayoutView:
 def can_pass(error: Exception) -> bool:
     """Whether a failed call to Discord can work later: a network error, a 429 or an error of Discord's own, as opposed to a refusal."""
     return not isinstance(error, discord.HTTPException) or error.status == 429 or error.status >= 500
+
+
+def wait_after(error: Exception, backoff: resilience.Backoff, what: str) -> float:
+    """How long to wait before a call that failed with an error that can pass is tried again: the backoff's next wait, or the one Discord asked for if that is longer (up to CRAWL_GIVE_UP_SECONDS, after which it is asked again anyway). The failure is counted on the network's outage, which logs one line for all of them, and `what` says there what failed."""
+    resilience.tracker("network").record_failure(error, what)
+    return backoff.next_delay(min(resilience.retry_after(error), CRAWL_GIVE_UP_SECONDS))
+
+
+def answered(backoff: resilience.Backoff) -> None:
+    """Notes that Discord answered. Only a call that had failed before ends the network's outage, or one channel that keeps failing would start a new one after every page of the others."""
+    if backoff.tries:
+        resilience.tracker("network").record_recovery()
+        backoff.reset()
 
 
 def can_read(channel: discord.abc.GuildChannel | discord.Thread, me: discord.Member) -> bool:
@@ -649,21 +661,23 @@ class ChannelScope:
 
     async def _look_up(self, channel_id: int) -> discord.abc.GuildChannel | discord.Thread | None:
         """Asks Discord for a channel the cache doesn't hold. Returns None when it is gone, closed to the bot or of a kind discord.py doesn't know. An error that can pass is tried again as the search's own are, and one that doesn't pass raises SearchUnavailable: the member is analyzed only once, so leaving the messages out would lose them for good, while the channel history the run then reads needs no lookup and waits out a longer outage."""
-        failures = 0
+        backoff = resilience.Backoff(SEARCH_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
         while True:
             try:
-                return await self.guild.fetch_channel(channel_id)
+                channel = await self.guild.fetch_channel(channel_id)
             except discord.InvalidData:
-                return None
+                channel = None
             except DISCORD_REST_ERRORS as error:
-                if not can_pass(error):
-                    return None
-                failures += 1
-                if failures >= SEARCH_MAX_FAILURES:
-                    raise SearchUnavailable(f"channel {channel_id} couldn't be looked up: {error}") from error
-                self.stop_if_over()
-                await asyncio.sleep(min(60.0, 5.0 * 2**failures))
-                self.stop_if_over()
+                if can_pass(error):
+                    if backoff.tries + 1 >= SEARCH_MAX_FAILURES:
+                        raise SearchUnavailable(f"channel {channel_id} couldn't be looked up: {error}") from error
+                    self.stop_if_over()
+                    await asyncio.sleep(wait_after(error, backoff, "looking up a channel that search named"))
+                    self.stop_if_over()
+                    continue
+                channel = None
+            answered(backoff)
+            return channel
 
     async def resolve(self, channel_id: int) -> int | None:
         """Returns the channel a search hit is credited to, or None when it isn't tracked or can't be known (it is in `unknown` then). Answers are cached, since a search returns many hits from the same channel. Raises SearchUnavailable when Discord keeps failing to say what the channel is."""
@@ -1513,7 +1527,7 @@ class AnalyzeChat(commands.Cog):
             "include_nsfw": "true",
         }
         waited = 0.0
-        failures = 0
+        backoff = resilience.Backoff(SEARCH_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
         while True:
             asked_at = time.monotonic()
             try:
@@ -1521,16 +1535,16 @@ class AnalyzeChat(commands.Cog):
                 self._stop_if_over(guild_id, author_id)
                 # Not given a time limit of its own: discord.py waits out a rate limit in here, and one for the whole bot stays on for good when its wait is cancelled.
                 data = await self.bot.http.request(route, params=params)
-            except NETWORK_ERRORS as error:
+            except DISCORD_REST_ERRORS as error:
                 # A refusal won't fix itself, so give up on search. Rate limits, server errors and lost connections are retried with a growing delay.
                 if not can_pass(error):
                     raise SearchUnavailable(f"search was rejected: {error}") from error
-                failures += 1
-                if failures >= SEARCH_MAX_FAILURES:
+                if backoff.tries + 1 >= SEARCH_MAX_FAILURES:
                     raise SearchUnavailable(f"search kept failing: {error}") from error
                 self._stop_if_over(guild_id, author_id)
-                await asyncio.sleep(min(60.0, 5.0 * 2**failures))
+                await asyncio.sleep(wait_after(error, backoff, "searching a member's messages"))
                 continue
+            answered(backoff)
 
             # A response without a `messages` field, or with doing_deep_historical_index set, means Discord is still building the index. Wait and ask again.
             if isinstance(data, dict) and "messages" in data and not data.get("doing_deep_historical_index"):
@@ -1688,7 +1702,7 @@ class AnalyzeChat(commands.Cog):
         async def listed(read: Callable[[], Awaitable[None]], where: str) -> bool | None:
             """Runs one listing, tried again as a channel's read is while the error can pass. Returns True when it was read to its end, None when Discord refused it and False when Discord kept failing. Raises AnalysisCancelled when the server's data was deleted or it was banned."""
             nonlocal working_at, given_up
-            wait = CRAWL_RETRY_SECONDS
+            backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
             while True:
                 if self._guild_blocked(guild.id):
                     raise AnalysisCancelled
@@ -1696,17 +1710,19 @@ class AnalyzeChat(commands.Cog):
                 try:
                     await read()
                 except DISCORD_REST_ERRORS as error:
-                    log.warning("Could not list %s: %s", where, error)
                     if not can_pass(error):
+                        log.warning("Discord refused to list %s: %s", where, error)
                         return None
-                    if time.monotonic() - working_at >= CRAWL_GIVE_UP_SECONDS:
+                    failing_for = time.monotonic() - working_at
+                    if failing_for >= CRAWL_GIVE_UP_SECONDS:
+                        log.warning("Giving up on listing %s after %.0f s: %s", where, failing_for, error)
                         given_up += 1
                         return False
                     if working_at != got_on_at:
-                        wait = CRAWL_RETRY_SECONDS
-                    await asyncio.sleep(wait)
-                    wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
+                        answered(backoff)
+                    await asyncio.sleep(wait_after(error, backoff, f"listing {where}"))
                 else:
+                    answered(backoff)
                     working_at, given_up = time.monotonic(), 0
                     return True
 
@@ -1775,7 +1791,7 @@ class AnalyzeChat(commands.Cog):
         progress.active.add(channel.id)
         try:
             attempt = 0
-            wait = CRAWL_RETRY_SECONDS
+            backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
             failing_since: float | None = None
             while not run.nobody_left():
                 await run.may_read.wait()
@@ -1801,11 +1817,12 @@ class AnalyzeChat(commands.Cog):
                             if time.monotonic() - let_go >= CRAWL_BUSY_SECONDS:
                                 await asyncio.sleep(0)
                                 let_go = time.monotonic()
+                    answered(backoff)
                     if room:
                         # A page that isn't full is the last one.
                         outcome = "done"
                         return
-                    attempt, wait, failing_since = 0, CRAWL_RETRY_SECONDS, None
+                    attempt, failing_since = 0, None
                 except discord.Forbidden, discord.NotFound:
                     # Access was lost or the channel was deleted during the run, so it isn't retried, unless WordCounter was removed from the whole server.
                     if await self._was_removed(run.guild_id):
@@ -1813,13 +1830,15 @@ class AnalyzeChat(commands.Cog):
                     outcome = "unreadable"
                     progress.unreadable.append(channel.id)
                     return
-                except NETWORK_ERRORS as error:
+                except DISCORD_REST_ERRORS as error:
                     now = time.monotonic()
                     if before.id != started_from:
                         # Messages were read before this failure, so the clock and the wait start again.
-                        failing_since, wait, attempt = None, CRAWL_RETRY_SECONDS, 1
+                        answered(backoff)
+                        failing_since, attempt = None, 1
                     failing_since = now if failing_since is None else failing_since
-                    if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if can_pass(error) else attempt >= CRAWL_ATTEMPTS:
+                    passes = can_pass(error)
+                    if (now - failing_since >= CRAWL_GIVE_UP_SECONDS) if passes else attempt >= CRAWL_ATTEMPTS:
                         log.warning(
                             "Reading channel %s failed; giving up on it after %.0f s (%s)",
                             channel.id,
@@ -1829,15 +1848,18 @@ class AnalyzeChat(commands.Cog):
                         outcome = "failed"
                         progress.failed.append(channel.id)
                         return
-                    log.warning(
-                        "Reading channel %s failed (attempt %s): %s; trying again in %.0f s",
-                        channel.id,
-                        attempt,
-                        error,
-                        wait,
-                    )
+                    if passes:
+                        wait = wait_after(error, backoff, f"reading channel {channel.id}")
+                    else:
+                        wait = backoff.next_delay()
+                        log.warning(
+                            "Discord refused to have channel %s read (attempt %s): %s; trying again in %.0f s",
+                            channel.id,
+                            attempt,
+                            error,
+                            wait,
+                        )
                     await asyncio.sleep(wait)
-                    wait = min(wait * 2, CRAWL_RETRY_MAX_SECONDS)
         finally:
             progress.active.discard(channel.id)
             # A cancelled task leaves outcome as None, so the channel isn't marked finished and resumes from its last checkpointed cursor.

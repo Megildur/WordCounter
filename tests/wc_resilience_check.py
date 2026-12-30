@@ -171,9 +171,11 @@ def classification():
         "any other error belongs to the network",
     )
     check(
-        R.DISCORD_REST_ERRORS == (discord.HTTPException, aiohttp.ClientError, OSError, TimeoutError),
-        "DISCORD_REST_ERRORS is what a Discord REST call can raise, raw network errors included",
+        set(R.DISCORD_REST_ERRORS)
+        == {discord.HTTPException, discord.RateLimited, aiohttp.ClientError, OSError, TimeoutError},
+        "DISCORD_REST_ERRORS is what a Discord REST call can raise, raw network errors and a refused wait included",
     )
+    check(R.is_transient_error(discord.RateLimited(5.0)), "a rate limit discord.py wouldn't wait out passes too")
     check(
         R.FATAL_LOGIN_ERRORS == (discord.LoginFailure, discord.PrivilegedIntentsRequired),
         "FATAL_LOGIN_ERRORS is a wrong token and intents that aren't allowed",
