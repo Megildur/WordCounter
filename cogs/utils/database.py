@@ -698,8 +698,9 @@ class WordCounterDatabase(
         self._counts_cleared: OrderedDict[int, int] = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: dict[tuple[str, int], tuple[tuple[int, int], asyncio.Future[Any]]] = {}
-        # The totals every status line and home page view asks for, which sum whole tables, the last read that failed, and the lock that makes callers share one read.
+        # The totals every status line and home page view asks for, which sum whole tables, how many times they were forgotten (`forget_global_totals`), the last read that failed, and the lock that makes callers share one read.
         self._totals_kept: tuple[float, tuple[int, int]] | None = None
+        self._totals_epoch = 0
         self._totals_failed: tuple[float, Exception] | None = None
         self._totals_lock = asyncio.Lock()
         # Counts waiting to be written (see activity_buffer.py), the task that writes them every few seconds, and when a loss was last logged.
@@ -733,12 +734,19 @@ class WordCounterDatabase(
         self.session_var.set(None if session is None else (running_task(), session))
 
     def note_counts_cleared(self, guild_id: int | None = None) -> None:
-        """Records that one server's counts, or anyone's (None), were just deleted."""
+        """Records that one server's counts, or anyone's (None), were just deleted, and drops the numbers added up over every server, which held them."""
+        self.forget_global_totals()
         if guild_id is None:
             self._counts_cleared_all += 1
         elif _keep_bounded(self._counts_cleared, guild_id, self._counts_cleared.get(guild_id, 0) + 1):
             # A dropped server's count reads as 0 again, which a total kept before its first deletion would match; moving the shared count on makes every kept total be read again instead.
             self._counts_cleared_all += 1
+
+    def forget_global_totals(self) -> None:
+        """Drops the kept totals of the status line and home page and the kept global lookups, so a server that stopped sharing its numbers or had counts deleted is out of them at once. One still being read isn't kept either."""
+        self._totals_epoch += 1
+        self._totals_kept = None
+        forget_global()
 
     def counts_version(self, guild_id: int) -> tuple[int, int]:
         """Changes whenever the server's counts are deleted, and now and then when another server's are; a total kept beside an older version is read again."""
@@ -1019,14 +1027,17 @@ class WordCounterDatabase(
 
     async def dismiss_update_notice(self, guild_id: int) -> None:
         """Hides the update note for the server, on /settings, the website and after commands, and deletes the record of who has seen it."""
-        await self._write(
-            [
-                ("DELETE FROM guild_settings WHERE guild_id = ? AND name = ?", [(guild_id, UPDATE_NOTICE)]),
-                ("DELETE FROM update_notice_seen WHERE guild_id = ?", [(guild_id,)]),
-            ],
-            kept_guild=guild_id,
-        )
-        self.forget_update_notice_seen(guild_id)
+        try:
+            await self._write(
+                [
+                    ("DELETE FROM guild_settings WHERE guild_id = ? AND name = ?", [(guild_id, UPDATE_NOTICE)]),
+                    ("DELETE FROM update_notice_seen WHERE guild_id = ?", [(guild_id,)]),
+                ],
+                kept_guild=guild_id,
+            )
+        finally:
+            # Also when it failed: a commit whose answer was lost may have saved it.
+            self.forget_update_notice_seen(guild_id)
 
     async def update_notice_seen(self, guild_id: int, user_id: int) -> bool:
         """Whether the member has seen the update note in the server. A yes is kept in memory, unless the note was hidden or data deleted while it was read; a no is read again next time."""
@@ -2159,6 +2170,7 @@ class WordCounterDatabase(
                     # The same error again, without the frames of everyone it was raised for before: they would pile up and keep those requests in memory.
                     raise failed[1].with_traceback(None)
                 return kept[1]
+            epoch = self._totals_epoch
             try:
                 await self.ensure_connected()
                 await self.flush_activity()
@@ -2171,17 +2183,18 @@ class WordCounterDatabase(
                     )
                 messages = messages_out.rows[0][0] if messages_out.rows and messages_out.rows[0][0] is not None else 0
                 words = words_out.rows[0][0] if words_out.rows and words_out.rows[0][0] is not None else 0
-            # A RuntimeError is the connection pool while it closes.
-            except (DatabaseError, OSError, RuntimeError) as error:
+            # A RuntimeError is the connection pool while it closes, and an EOFError a server that hung up mid-answer.
+            except (DatabaseError, OSError, EOFError, RuntimeError) as error:
                 # Before the bot has connected this says nothing about the database, which is there a moment later.
                 if not self.waiting_at_start:
                     self._totals_failed = (time.monotonic(), error)
-                if kept is None:
+                if kept is None or epoch != self._totals_epoch:
                     raise
                 log.warning("Could not read the totals, so the last ones are shown", exc_info=True)
                 return kept[1]
             self._totals_failed = None
-            self._totals_kept = (time.monotonic(), (messages, words))
+            if epoch == self._totals_epoch:
+                self._totals_kept = (time.monotonic(), (messages, words))
             return messages, words
 
     async def get_keywords(self, guild_id: int) -> list[str]:
@@ -2419,9 +2432,12 @@ class WordCounterDatabase(
                             [(guild_id, value) for value in sorted(lists[name])],
                         )
                     )
-        await self._write(statements, kept_guild=guild_id, lock_held=True)
-        if updated.contribute_global != current.contribute_global:
-            forget_global()
+        try:
+            await self._write(statements, kept_guild=guild_id, lock_held=True)
+        finally:
+            # Also when it failed: a commit whose answer was lost may have saved it.
+            if updated.contribute_global != current.contribute_global:
+                self.forget_global_totals()
         return updated
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule, base: KeywordRule | None = None) -> str | None:

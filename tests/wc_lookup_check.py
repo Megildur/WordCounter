@@ -311,10 +311,128 @@ async def end_to_end():
     )
 
 
+async def global_numbers_forgotten():
+    """The numbers added up over every server are kept for minutes, so a server or a member that resets, deletes its data or stops sharing has to leave them at once, also when the answer to the save was lost."""
+    db, conn = make_db()
+
+    def fill():
+        for table in ("server", "message_user", "keyword_user", "guild_settings", "count_resets", "blacklist"):
+            conn.execute(f"DELETE FROM {table}")
+        for gid in range(1, 6):
+            conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (?, 7, 100)", (gid,))
+            conn.execute("INSERT INTO message_user (guild_id, user_id, messages) VALUES (?, 7, 10)", (gid,))
+            conn.execute(
+                "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 7, 'bruh', 10)", (gid,)
+            )
+        conn.commit()
+        db.forget_kept()
+        L.forget_global()
+        db._totals_kept = None
+
+    async def everywhere():
+        """(messages, words) of the status line, and the servers and count of a global keyword."""
+        found = await L.run(db, L.Query(1, "kw:bruh", scope="global"))
+        return (*await db.get_global_totals(), found.servers, found.total)
+
+    before, less = (50, 500, 5, 50), (40, 400, 4, 0)
+    real_exit = type(db.db_session).__aexit__
+
+    async def answer_lost(block, *exc):
+        wrote = conn.in_transaction
+        await real_exit(block, *exc)
+        if wrote:
+            raise database.asyncmy_errors.OperationalError(2013, "Lost connection to MySQL server during query")
+
+    changes = {
+        "stops sharing": lambda: db.save_settings(5, {"contribute_global": False}),
+        "resets its counts": lambda: db.reset_counts(5),
+        "is analyzed again": lambda: db.allow_reanalysis(5),
+        "resets everything": lambda: db.reset_entire_server(5),
+        "deletes its data": lambda: db.delete_by_id(5, "server"),
+    }
+    for lost in (False, True):
+        for what, change in changes.items():
+            if lost and what == "deletes its data":
+                # It saves batch by batch, so the first lost answer stops it.
+                continue
+            fill()
+            check(await everywhere() == before, f"the global numbers are kept before a server {what}")
+            if lost:
+                with (
+                    mock.patch.object(type(db.db_session), "__aexit__", answer_lost),
+                    mock.patch("wc_sqlite_db.SqliteSession.commit", mock.AsyncMock()),
+                ):
+                    try:
+                        await change()
+                    except database.DatabaseError:
+                        pass
+                    else:
+                        check(False, f"the save's lost answer is raised when a server {what}")
+            else:
+                await change()
+            after = await everywhere()
+            check(
+                after == less,
+                f"a server that {what} is out of the global numbers at once{', also when the answer was lost' if lost else ''} ({after})",
+            )
+    fill()
+    conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (1, 8, 3)")
+    conn.commit()
+    await everywhere()
+    await db.delete_by_id(7, "user")
+    after = await everywhere()
+    check(after == (0, 3, 0, 0), f"a member who deletes their data is out of them too ({after})")
+
+    # A read that began before the change and ends after it.
+    for name, read in (
+        ("global lookup", lambda: L.run(db, L.Query(1, "words", scope="global"))),
+        ("totals", db.get_global_totals),
+    ):
+        fill()
+        reading, go_on = asyncio.Event(), asyncio.Event()
+
+        async def slow_exit(block, *exc, reading=reading, go_on=go_on):
+            await real_exit(block, *exc)
+            reading.set()
+            await go_on.wait()
+
+        with mock.patch.object(type(db.db_session), "__aexit__", slow_exit):
+            task = asyncio.create_task(read())
+            await reading.wait()
+        await db.reset_counts(5)
+        go_on.set()
+        await task
+        found = await L.run(db, L.Query(1, "words", scope="global"))
+        totals = await db.get_global_totals()
+        check(
+            (found.servers, found.total, totals) == (4, 400, (40, 400)),
+            f"a {name} read under way during a reset isn't kept ({found.servers}, {found.total}, {totals})",
+        )
+
+    fill()
+    await everywhere()
+    db._remember_notice_seen((5, 9))
+    with (
+        mock.patch.object(type(db.db_session), "__aexit__", answer_lost),
+        mock.patch("wc_sqlite_db.SqliteSession.commit", mock.AsyncMock()),
+    ):
+        await asyncio.gather(db.dismiss_update_notice(5), return_exceptions=True)
+    check(
+        (5, 9) not in db._notice_seen, "hiding the update note forgets who has seen it, also when the answer was lost"
+    )
+
+    # A server that hangs up mid-answer ends the read with EOFError, which is neither a database error nor an OSError.
+    db._totals_kept = (time.monotonic() - database.TOTALS_SECONDS - 1, (42, 999))
+    with mock.patch.object(db, "ensure_connected", mock.AsyncMock(side_effect=EOFError)):
+        answer = (await asyncio.gather(db.get_global_totals(), return_exceptions=True))[0]
+    check(answer == (42, 999), f"the last totals are shown when the connection ends mid-answer ({answer!r})")
+
+
 async def main():
     windows()
     tables()
     await end_to_end()
+    await global_numbers_forgotten()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

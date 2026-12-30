@@ -631,7 +631,7 @@ class StoredDataQueries:
         return deleted
 
     def forget_copies(self, target_id: int, kind: Kind) -> None:
-        """Drops what memory keeps of rows a deletion of this ID removes, so nothing goes on being answered from them: the servers' settings and rules, running totals, website logins and server lists, and who has seen the update note."""
+        """Drops what memory keeps of rows a deletion of this ID removes, so nothing goes on being answered from them: the servers' settings and rules, running totals, the numbers added up over every server, website logins and server lists, and who has seen the update note."""
         self.forget_kept()
         # A person's counts are in every server, so every kept running total is out of date.
         self.note_counts_cleared()

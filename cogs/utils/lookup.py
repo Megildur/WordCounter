@@ -58,6 +58,8 @@ MAX_GLOBAL_KEPT = 1000
 # The most members or channels a ranking holds.
 RANK_LIMIT = 1000
 _global_kept: OrderedDict[str, tuple[float, int, int]] = OrderedDict()
+# How many times they were forgotten, so a read that began before one doesn't bring its number back.
+_global_epoch = 0
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -284,7 +286,9 @@ def global_statement(metric: str) -> tuple[str, tuple[Any, ...]]:
 
 
 def forget_global() -> None:
-    """Drops every global number kept, so a server that stops sharing its numbers is out of them at once rather than after GLOBAL_SECONDS."""
+    """Drops every global number kept, so a server that stops sharing its numbers, or counts that were deleted, are out of them at once rather than after GLOBAL_SECONDS. A number still being read isn't kept either. The database layer calls it (`forget_global_totals`)."""
+    global _global_epoch
+    _global_epoch += 1
     _global_kept.clear()
 
 
@@ -360,16 +364,18 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
         _global_kept.move_to_end(cache_key)
         servers, total = kept[1], kept[2]
     else:
+        epoch = _global_epoch
         await db.ensure_connected()
         await db.flush_activity()
         async with db.db_session:
             (outcome,) = await db.db.run_many([global_statement(query.metric)])
         row = outcome.rows[0] if outcome.rows else (0, 0)
         servers, total = int(row[0] or 0), int(row[1] or 0)
-        _global_kept[cache_key] = (time.monotonic(), servers, total)
-        _global_kept.move_to_end(cache_key)
-        while len(_global_kept) > MAX_GLOBAL_KEPT:
-            _global_kept.popitem(last=False)
+        if epoch == _global_epoch:
+            _global_kept[cache_key] = (time.monotonic(), servers, total)
+            _global_kept.move_to_end(cache_key)
+            while len(_global_kept) > MAX_GLOBAL_KEPT:
+                _global_kept.popitem(last=False)
     result.servers = servers
     if query.keyword is not None and servers < GLOBAL_MIN_SERVERS:
         result.refused = f"Fewer than {GLOBAL_MIN_SERVERS} servers that share their numbers count this keyword, so its global count stays private."
