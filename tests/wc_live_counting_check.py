@@ -386,6 +386,41 @@ async def counted_by_an_analysis():
             )
 
 
+async def sent_before_its_channel_was_added():
+    """A message sent while the server was counted and its channel wasn't counted for its far-reaching keywords only, until an analysis from after the channel was added counted the rest."""
+    now = datetime.datetime.now(datetime.UTC)
+    for what, analyzed, left in (
+        ("with no analysis", None, 10),
+        ("with one from before its channel was added", ago(600), 10),
+        ("with one from after", ago(100), 6),
+    ):
+        async with counting() as (counter, db, conn):
+            await db.add_keywords(GUILD, ["bruh"], "everywhere")
+            conn.execute("UPDATE keyword SET rules_at = 0")
+            db.forget_kept()
+            await counter.on_message(message("bruh bruh bruh four five six seven eight nine ten"))
+            await db.flush_activity()
+            conn.execute("DELETE FROM list_history")
+            conn.executemany(
+                "INSERT INTO list_history (guild_id, list_name, channel_id, started, ended) VALUES (?, ?, ?, ?, NULL)",
+                [(GUILD, "known", 0, 0), (GUILD, "watched", 5, ago(300))],
+            )
+            if analyzed:
+                conn.execute(
+                    "INSERT INTO analyzed_users (user_id, guild_id, analyzed_at) VALUES (7, ?, ?)", (GUILD, analyzed)
+                )
+            conn.commit()
+            db.forget_kept()
+            sent = message("bruh b c d", sent=now - datetime.timedelta(minutes=30))
+            await counter.on_message_delete(sent)
+            await db.flush_activity()
+            hits = conn.execute("SELECT SUM(count) FROM keyword_user").fetchone()[0]
+            check(
+                (words(conn), hits) == (left, 2),
+                f"deleting a message from before its channel was added, {what}, leaves {words(conn)} words and {hits} hits",
+            )
+
+
 @contextlib.contextmanager
 def refusing(db, conn, *members):
     """The database refuses every batch that holds the words of one of these members. Yields the round trips that writing the waiting counts takes, by name."""
@@ -1740,6 +1775,7 @@ async def main():
         deleted_counts_stay_deleted,
         following_changes,
         counted_by_an_analysis,
+        sent_before_its_channel_was_added,
         refused_rows,
         written_at_once,
     ):

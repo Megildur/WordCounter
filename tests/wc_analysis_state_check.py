@@ -20,11 +20,12 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 import discord  # noqa: E402
+from fake_mysql import translate  # noqa: E402
 from hidden_channels import GUILD, ME, channel_payload, member_payload, server  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
-from cogs.utils import resets  # noqa: E402
+from cogs.utils import database, resets, swear_store  # noqa: E402
 
 FAILS = []
 GENERAL, MEMES = 1000, 2000
@@ -71,8 +72,6 @@ class World:
 
     def __init__(self, members=(ANN, BOB, CAT), channels=(GENERAL, MEMES)):
         self.db, self.conn = make_db()
-        # MySQL's one-row table, which SQLite doesn't have.
-        self.conn.executescript("CREATE TABLE DUAL (x); INSERT INTO DUAL VALUES (1);")
         _, self.state, self.guild = server(
             [channel_payload("text", channel_id, name=f"c{channel_id}") for channel_id in channels],
             members=[member_payload(user_id) for user_id in members],
@@ -119,7 +118,8 @@ class World:
         return self.cog
 
     def say(self, channel_id, user_id, text, **when):
-        message_id = ago(**when)
+        # No two messages have the same id, also when they are sent in the same millisecond.
+        message_id = ago(**when) + sum(map(len, self.history.values()))
         self.history.setdefault(channel_id, []).append((message_id, user_id, text))
         return message_id
 
@@ -208,6 +208,16 @@ class World:
 
     def rows(self, sql, *args):
         return self.conn.execute(sql, args).fetchall()
+
+    @contextlib.contextmanager
+    def at(self, **when):
+        """Has the database take this long ago for now, so a setting can have been changed then."""
+        moment = ago(**when)
+        with (
+            mock.patch.object(database, "now_snowflake", lambda: moment),
+            mock.patch.object(swear_store, "now_snowflake", lambda: moment),
+        ):
+            yield
 
     @property
     def words(self):
@@ -892,6 +902,238 @@ async def a_resume_reads_the_saved_run_once():
             reads.await_count == 1 and world.words == {ANN: 2},
             f"{'a restart' if restart else 'the command'} reads the saved run once ({reads.await_count})",
         )
+
+
+# WC-C06-05
+
+
+@scenario
+async def a_channel_added_later_is_counted_up_to_then():
+    """GENERAL was tracked from 10 days ago and MEMES from 4: what was sent in MEMES between the two was never counted."""
+    for kind in ("server", "member"):
+        world = World()
+        with world.at(days=10):
+            await world.db.add_watched_channels(GUILD, [GENERAL])
+        with world.at(days=4):
+            await world.db.add_watched_channels(GUILD, [MEMES])
+        for days in (12, 6, 2):
+            world.say(GENERAL, ANN, "one", days=days)
+            world.say(MEMES, ANN, "one two three", days=days)
+        name, target = ("whole_server", ()) if kind == "server" else ("single_user", [world.guild.get_member(ANN)])
+        asked = await world.command(name, *target)
+        check("counted up to when they did" in said(asked), f"{kind}: the question says so ({said(asked)!r})")
+        await world.start(kind)
+        check(world.words == {ANN: 7}, f"{kind}: MEMES is counted up to when it was added ({world.words})")
+
+
+@scenario
+async def a_search_starts_where_the_last_channel_was_added():
+    """Discord's search is read from when the newest counted channel was added, also when that is an archived thread the cache doesn't hold, and counts what a crawl would."""
+    old_thread = 7000
+    for added, words in ((MEMES, 7), (old_thread, 7)):
+        world = World()
+        with world.at(days=10):
+            await world.db.add_watched_channels(GUILD, [GENERAL])
+        with world.at(days=4):
+            await world.db.add_watched_channels(GUILD, [added])
+        for days in (12, 6, 2):
+            world.say(GENERAL, ANN, "one", days=days)
+            world.say(added, ANN, "one two three", days=days)
+        asked = []
+
+        async def search(_route, *, params, world=world, asked=asked):
+            asked.append(params["max_id"])
+            hits = [
+                {"id": str(at), "channel_id": str(channel_id), "content": text, "type": 0, "author": {"id": str(ANN)}}
+                for channel_id, said_there in world.history.items()
+                for at, _user, text in said_there
+                if at < params["max_id"]
+            ]
+            hits.sort(key=lambda hit: -int(hit["id"]))
+            return {
+                "messages": [[hit | {"hit": True}] for hit in hits[: params["limit"]]],
+                "total_results": len(hits),
+                "threads": [{"id": str(old_thread), "parent_id": str(MEMES)}],
+            }
+
+        world.bot.http.request = search
+        with mock.patch.object(A, "SEARCH_INTERVAL", 0):
+            await world.start("member")
+        check(world.words == {ANN: words}, f"a search counts {added} up to when it was added ({world.words})")
+        check(
+            asked and ago(days=4, minutes=1) < asked[0] < ago(days=4, minutes=-1),
+            "and starts there, not at the command",
+        )
+
+
+@scenario
+async def a_channel_no_longer_ignored_is_counted_too():
+    world = World()
+    with world.at(days=10):
+        await world.db.enable_whole_server(GUILD)
+        await world.db.add_ignored_channels(GUILD, [MEMES])
+    with world.at(days=4):
+        await world.db.remove_ignored_channels(GUILD, [MEMES])
+    for days in (12, 6, 2):
+        world.say(GENERAL, ANN, "one", days=days)
+        world.say(MEMES, ANN, "one two three", days=days)
+    await world.start()
+    check(world.words == {ANN: 7}, f"what was sent while MEMES was ignored is counted ({world.words})")
+
+
+@scenario
+async def a_channel_taken_off_and_put_back():
+    world = World()
+    with world.at(days=10):
+        await world.db.add_watched_channels(GUILD, [GENERAL, MEMES])
+    with world.at(days=6):
+        await world.db.remove_watched_channels(GUILD, [MEMES])
+    with world.at(days=4):
+        await world.db.add_watched_channels(GUILD, [MEMES])
+    for days in (8, 5, 2):
+        world.say(MEMES, ANN, "one two three", days=days)
+    await world.start()
+    check(world.words == {ANN: 3}, f"only the days it was off the list are counted ({world.words})")
+
+
+@scenario
+async def the_swear_jars_channels_over_time():
+    """What the jar didn't listen to is counted by a swear run, whichever rule kept it out, and only once."""
+
+    async def excluded(world, on):
+        await world.db.jar_set_channel_rule(GUILD, [MEMES], "exclude" if on else None)
+
+    async def ignored(world, on):
+        await (world.db.add_ignored_channels if on else world.db.remove_ignored_channels)(GUILD, [MEMES])
+
+    async def aged(world, on):
+        world.guild.get_channel(MEMES).nsfw = True
+        await world.db.jar_update(GUILD, skip_age_restricted=int(on))
+
+    for name, rule in (("a jar rule", excluded), ("the ignore list", ignored), ("its age restriction", aged)):
+        world = World()
+        with world.at(days=10):
+            await jar_on(world, "blorp")
+            await rule(world, True)
+        with world.at(days=4):
+            await rule(world, False)
+        for days in (12, 6, 2):
+            world.say(GENERAL, ANN, "blorp", days=days)
+            world.say(MEMES, BOB, "blorp", days=days)
+        await world.start("swears")
+        check(world.swears == {ANN: 1, BOB: 2}, f"a channel {name} kept out is counted ({world.swears})")
+        world.read.clear()
+        await world.start("swears")
+        check(world.swears == {ANN: 1, BOB: 2}, f"{name}: and not again ({world.swears})")
+        check(not world.read, f"{name}: nothing is read again ({world.read})")
+
+    # Tracking that is reset while the jar stays on leaves it with no channel until tracking is set up again.
+    world = World()
+    with world.at(days=10):
+        await jar_on(world, "blorp")
+    with world.at(days=6):
+        await world.db.reset_entire_server(GUILD, counts=True, jar=False)
+    with world.at(days=4):
+        await world.db.enable_whole_server(GUILD)
+    for days in (8, 5, 2):
+        world.say(GENERAL, ANN, "blorp", days=days)
+    await world.start("swears")
+    check(world.swears == {ANN: 1}, f"after a reset of tracking only the days without channels count ({world.swears})")
+    await world.db.reset_entire_server(GUILD)
+    left = world.rows("SELECT * FROM list_history")
+    check(not left, f"a reset of everything leaves no list history ({left})")
+
+
+@scenario
+async def a_keyword_counted_everywhere_isnt_counted_twice():
+    """A keyword set to every channel was counted live in MEMES before the server counted MEMES, so an analysis adds the rest of those messages only."""
+    world = World()
+    with world.at(days=10):
+        await world.db.add_watched_channels(GUILD, [GENERAL])
+        await world.db.add_keywords(GUILD, ["bruh"], "everywhere")
+        await world.db.add_keywords(GUILD, ["yeet"], "server")
+    with world.at(days=4):
+        await world.db.add_watched_channels(GUILD, [MEMES])
+    world.say(MEMES, ANN, "bruh yeet", days=6)
+    world.say(MEMES, ANN, "bruh bruh yeet", days=12)
+    await world.start()
+    found = dict(world.rows("SELECT keyword, count FROM keyword_user WHERE guild_id = ?", GUILD))
+    check(found == {"bruh": 2, "yeet": 2}, f"the hits it was heard with aren't added again ({found})")
+    check(world.words == {ANN: 5}, f"and the words are ({world.words})")
+
+
+@scenario
+async def an_older_database_keeps_its_counts():
+    """The lists of a server from before they were recorded are taken as what they always were, and a channel that holds counts as counted until the update, so nothing is counted twice."""
+    from cogs.utils import list_history
+
+    world = World(channels=(GENERAL, MEMES, 3000))
+    with world.at(days=10):
+        await world.db.add_watched_channels(GUILD, [GENERAL])
+    world.conn.execute("DELETE FROM list_history")
+    # MEMES was tracked once and taken off again.
+    world.conn.execute(
+        "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis) VALUES (?, ?, ?, 2026, 1, 3, 1, 0, 0)",
+        (GUILD, ANN, MEMES),
+    )
+    for sql, params in list_history.first_statements(ago(days=5)):
+        world.conn.execute(translate(sql), params)
+    world.conn.commit()
+    world.db.forget_kept(GUILD)
+    with world.at(days=3):
+        await world.db.add_watched_channels(GUILD, [MEMES, 3000])
+    for days in (8, 4, 1):
+        world.say(GENERAL, ANN, "one", days=days)
+        world.say(MEMES, BOB, "one two", days=days)
+        world.say(3000, CAT, "one two three", days=days)
+    await world.start()
+    check(ANN not in world.words, f"a channel that was listed all along isn't counted again ({world.words})")
+    check(world.words.get(BOB) == 2, f"one that held counts is counted from the update on ({world.words})")
+    check(world.words.get(CAT) == 6, f"and one that held none is counted whole ({world.words})")
+
+
+@scenario
+async def lists_changed_at_random():
+    """Whatever was done to the lists, live counting and an analysis together count each message of a counted channel once."""
+    picks = random.Random(5)
+    channels = (GENERAL, MEMES, 3000)
+    wrong = []
+    for round_number in range(40):
+        world = World(channels=channels)
+        by_live, by_analysis, sent = 0, 0, []
+        for hours in range(60, 0, -4):
+            changes = [
+                lambda world=world: world.db.enable_whole_server(GUILD),
+                lambda world=world: world.db.switch_to_specific_mode(GUILD),
+                lambda world=world: world.db.disable_server_tracking(GUILD),
+                lambda world=world: world.db.clear_ignored_channels(GUILD),
+                lambda world=world: world.db.clear_watched_channels(GUILD),
+                *(
+                    lambda world=world, change=change, channel_id=channel_id: change(GUILD, [channel_id])
+                    for change in (world.db.add_watched_channels, world.db.add_ignored_channels) * 2
+                    + (world.db.remove_watched_channels, world.db.remove_ignored_channels)
+                    for channel_id in channels
+                ),
+            ]
+            if picks.random() < 0.6:
+                with world.at(hours=hours):
+                    await picks.choice(changes)()
+            lists = await world.db.get_guild_tracking_config(GUILD)
+            for channel_id in channels:
+                world.say(channel_id, ANN, "one", hours=hours - 2)
+                live = A.check_channel_with_config(world.guild, channel_id, *lists)[0]
+                sent.append((channel_id, live))
+        if not lists[0]:
+            await world.db.enable_whole_server(GUILD)
+            lists = await world.db.get_guild_tracking_config(GUILD)
+        for channel_id, live in sent:
+            if A.check_channel_with_config(world.guild, channel_id, *lists)[0]:
+                by_live += live
+                by_analysis += not live
+        await world.start(picks.choice(("server", "member")))
+        if world.words.get(ANN, 0) != by_analysis:
+            wrong.append((round_number, world.words.get(ANN, 0), by_analysis, by_live))
+    check(not wrong, f"40 random histories are counted once each ({wrong[:4]})")
 
 
 async def main():

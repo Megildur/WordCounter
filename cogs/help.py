@@ -161,7 +161,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "Nothing counted twice",
-                "Messages sent while tracking was on are already counted, so only older messages and any gaps when tracking was off are added. Each member is analyzed once.",
+                "Messages sent while tracking was on are already counted, so only older messages, any gaps when tracking was off, and the older messages of channels you added later are added. Each member is analyzed once.",
             ),
             (
                 "Set keywords first",

@@ -29,6 +29,7 @@ from cogs.utils import lookup as L  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
+from cogs.utils.list_history import LIST_HISTORY_SCHEMA  # noqa: E402
 from cogs.utils.stored_data import META_SCHEMA  # noqa: E402
 
 FAILS = []
@@ -130,8 +131,9 @@ def old_database():
     for statement in D.SCHEMA:
         if D.CREATED_TABLE.match(statement).group(1) in new_tables:
             conn.execute(sqlite_table(statement))
-    for statement in (*META_SCHEMA, *D.BANNER_SCHEMA):
+    for statement in (*META_SCHEMA, *D.BANNER_SCHEMA, *D.JAR_SCHEMA, *LIST_HISTORY_SCHEMA):
         conn.execute(sqlite_table(statement))
+    conn.executescript("CREATE TEMP TABLE DUAL (x); INSERT INTO DUAL VALUES (1);")
     added = 0
     for table, column, definition in D.ADDED_COLUMNS:
         present = {row[1] for row in conn.execute(f"PRAGMA table_info(`{table}`)")}

@@ -128,6 +128,8 @@ def make_db():
     conn.create_function("GREATEST", -1, max)
     for statement in D.EVERY_TABLE:
         conn.execute(sqlite_table(statement))
+    # MySQL's stand-in for "no table", which has one row. A temporary table isn't listed with the bot's own.
+    conn.executescript("CREATE TEMP TABLE DUAL (x); INSERT INTO DUAL VALUES (1);")
     db = D.WordCounterDatabase(None)
     db.pool = object()
     db.db_session = Block(db, conn)

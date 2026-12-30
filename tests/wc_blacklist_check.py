@@ -356,7 +356,7 @@ async def what_was_under_way():
         async def ban_now(*_):
             if banning is not None:
                 bot.blacklisted.add(banning)
-            return True
+            return 0, True
 
         bot.db = SimpleNamespace(
             get_guild_tracking_config=AsyncMock(return_value=({CHANNEL}, set())),

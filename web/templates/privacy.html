@@ -90,7 +90,7 @@
               </div>
               <div>
                 <dt>Records that keep counts accurate</dt>
-                <dd>When tracking was turned on or off and when counts were reset, so past messages are never counted twice. While <code>/analyze_chat</code> is running, the ID of the last message read in each channel and which members the run has counted so far (their user IDs), so it can pick up where it left off after a restart. These checkpoints are deleted when the analysis finishes, and when your data is deleted your ID is taken out of a running or interrupted analysis's list of counted members.</dd>
+                <dd>When tracking was turned on or off, when counts were reset, and when each channel or category was put on or taken off the server's tracked and ignored lists and the swear jar's channel exceptions (and which channels already had counts when we began to keep this), so past messages are never counted twice. While <code>/analyze_chat</code> is running, the ID of the last message read in each channel and which members the run has counted so far (their user IDs), so it can pick up where it left off after a restart. These checkpoints are deleted when the analysis finishes, and when your data is deleted your ID is taken out of a running or interrupted analysis's list of counted members.</dd>
               </div>
               <div>
                 <dt>Who has seen the update note</dt>
@@ -151,7 +151,7 @@
               </div>
               <div>
                 <dt>Swear jar settings</dt>
-                <dd>Whether the jar is on, how fines work and look, changes to the word list, channel exceptions, the roles it hands out, and the server's goal and its progress. We also record when the jar was on or off and which past messages <code>/analyze_chat swears</code> has read, so past swears are never counted twice.</dd>
+                <dd>Whether the jar is on, how fines work and look, changes to the word list, channel exceptions, the roles it hands out, and the server's goal and its progress. We also record when the jar was on or off, when it listened in age-restricted channels, and which past messages <code>/analyze_chat swears</code> has read, so past swears are never counted twice.</dd>
               </div>
             </dl>
           </section>

@@ -27,6 +27,7 @@ from cogs.utils.components import (
     can_attach,
     create_v2_container,
     error_view,
+    family_tracked,
     find_channel,
     keyword_summary,
     member_can_see,
@@ -35,7 +36,7 @@ from cogs.utils.components import (
     reply_privately,
     safe_name,
 )
-from cogs.analyze_chat import LiveCoverage
+from cogs.analyze_chat import LiveCoverage, within
 from cogs.utils import background, blacklist, cards, lookup, resilience
 from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
@@ -401,38 +402,51 @@ class Counter(commands.Cog):
             or NOTHING
         )
 
-    async def _counted_at(self, message: discord.Message, channel_id: int) -> int | None:
-        """Returns when the message was counted for what the tables hold, or None when they don't hold it: 0 for one counted as it arrived, and the time (a snowflake) of the member's analysis for one that counted it later. A message sent while tracking was on was counted as it arrived, unless `left_out` has it. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages. Only such an older message is looked up in the database; the rest are told apart by the server's kept tracking periods and resets."""
-        periods, resets = await self.bot.db.get_kept_history(message.guild.id)
+    async def _counted_at(self, message: discord.Message, place: Place) -> tuple[int, bool] | None:
+        """Returns (when, everywhere) for a message whose counts the tables hold, or None when they don't hold it. `when` is 0 for one counted as it arrived, and the time (a snowflake) of the member's analysis for one that counted it later. `everywhere` is False when its channel wasn't counted as it arrived, so that only the keywords set to reach such channels were. A message sent while tracking was on was counted as it arrived, unless `left_out` has it. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages. The same goes for one sent before its channel was added, which only an analysis after that counted in full. Only such an older message is looked up in the database; the rest are told apart by the server's kept tracking periods, resets and lists."""
+        channel_id = place.channel_id
+        periods, resets, lists = await self.bot.db.get_kept_history(message.guild.id)
+        spans = lists.left_out(lambda then: family_tracked(place.related, then.watched, then.ignored), channel_id)
+        # When the server began to count the channel this message was sent in, None while it still doesn't, and 0 for a message whose channel was counted all along.
+        added = next((end for start, end in spans if within([(start, end)], message.id)), 0)
         coverage = LiveCoverage(periods, resets, message.id)
         if message.id >= coverage.reset_marker(message.author.id, channel_id) and not coverage.counts(
             message.author.id, channel_id, message.id
         ):
-            return 0
+            if added == 0:
+                return 0, True
+            if added is None:
+                return 0, False
         periods, resets, analyzed, analyzed_at = await self.bot.db.get_member_coverage(
             message.guild.id, message.author.id
         )
         coverage = LiveCoverage(periods, resets, message.id)
         reset_marker = coverage.reset_marker(message.author.id, channel_id)
+        counted_live = not coverage.counts(message.author.id, channel_id, message.id)
+        if added != 0:
+            if added and analyzed and analyzed_at is not None and analyzed_at > max(reset_marker, added):
+                return analyzed_at, True
+            return (0, False) if counted_live and message.id >= reset_marker else None
         if message.id < reset_marker:
-            return analyzed_at if analyzed_at is not None and analyzed_at > reset_marker else None
-        if not coverage.counts(message.author.id, channel_id, message.id):
-            return 0
+            return (analyzed_at, True) if analyzed_at is not None and analyzed_at > reset_marker else None
+        if counted_live:
+            return 0, True
         # A member analyzed before the time was kept has none; the analysis is then taken to be later than the message, and 1 stands for a time before any edit seen since.
         if analyzed and analyzed_at is None:
-            return 1
-        return analyzed_at if analyzed and analyzed_at > message.id else None
+            return 1, True
+        return (analyzed_at, True) if analyzed and analyzed_at > message.id else None
 
     async def _counted(
         self, rules: ServerRules, place: Place, message: discord.Message
     ) -> tuple[MessageStats, Place] | None:
-        """Returns what the message counted for in the tables and the place it counted by, or None when they don't hold it. Both can differ from what its text and channel say now: the text may have been edited since (`counted_as`), and the channel may not have been counted yet when it was sent (`left_out`)."""
-        counted_at = await self._counted_at(message, place.channel_id)
-        if counted_at is None:
+        """Returns what the message counted for in the tables and the place it counted by, or None when they don't hold it. Both can differ from what its text and channel say now: the text may have been edited since (`counted_as`), and the channel may not have been counted yet when it was sent (`left_out`, and `_counted_at` for a message that isn't in it)."""
+        counted = await self._counted_at(message, place)
+        if counted is None:
             return None
-        if counted_at == 0 and message.id in self.left_out:
-            if not self.left_out[message.id]:
-                return None
+        counted_at, everywhere = counted
+        if counted_at == 0 and not self.left_out.get(message.id, True):
+            return None
+        if not everywhere or (counted_at == 0 and message.id in self.left_out):
             place = replace(place, tracked=False)
         for changed_at, stats in self.counted_as.get(message.id, ()):
             if changed_at > counted_at:

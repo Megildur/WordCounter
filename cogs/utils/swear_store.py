@@ -7,7 +7,8 @@ from __future__ import annotations
 import time
 from typing import Any
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from cogs.utils import sql_batch
+from cogs.utils import list_history, sql_batch
+from cogs.utils.list_history import ListHistory
 from cogs.utils.mysql import TABLE_OPTIONS, now_snowflake
 
 # jar_prune_fines deletes a message's fine record after this many days. After that the message menu says the message wasn't fined.
@@ -161,6 +162,8 @@ class SwearJarQueries:
                 )
             ],
             guild=guild_id,
+            kept_guild=guild_id if "skip_age_restricted" in fields else None,
+            sync_lists="skip_age_restricted" in fields,
         )
 
     async def jar_set_language(self, guild_id: int, column: str, enabled: bool) -> bool:
@@ -213,7 +216,8 @@ class SwearJarQueries:
                 ("UPDATE jar_settings SET enabled = 0 WHERE guild_id = ?", [(guild_id,)]),
                 ("UPDATE jar_coverage SET ended = ? WHERE guild_id = ? AND ended IS NULL", [(stamp, guild_id)]),
             ]
-        await self._write(statements, guild=guild_id)
+        # The jar's lists too: a wipe of the jar takes them without a note, and only a jar that is on needs them.
+        await self._write(statements, kept_guild=guild_id, sync_lists=True)
 
     async def jar_enabled_guilds(self) -> list[int]:
         await self.ensure_connected()
@@ -276,7 +280,8 @@ class SwearJarQueries:
                         [(guild_id, cid) for cid in channel_ids],
                     )
                 ],
-                guild=guild_id,
+                kept_guild=guild_id,
+                sync_lists=True,
             )
             return
         await self._write(
@@ -287,7 +292,8 @@ class SwearJarQueries:
                     [(guild_id, cid, rule) for cid in channel_ids],
                 )
             ],
-            guild=guild_id,
+            kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def jar_member(self, guild_id: int, user_id: int, week_start: float) -> dict[str, Any]:
@@ -653,20 +659,23 @@ class SwearJarQueries:
             cursor = await self.db.execute("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,))
             return [(row[0], row[1]) for row in await cursor.fetchall()]
 
-    async def jar_counted(self, guild_id: int) -> tuple[list[tuple[int, int | None]], dict[int, list[tuple[int, int]]]]:
-        """Returns everything the swear counts already include, in one round trip: the coverage periods (as `jar_coverage`), and for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}. Read under the server's lock, so a reset that was let through before the analysis claimed the server is finished."""
+    async def jar_counted(
+        self, guild_id: int
+    ) -> tuple[list[tuple[int, int | None]], dict[int, list[tuple[int, int]]], ListHistory]:
+        """Returns what the swear counts already include, in one round trip: the coverage periods (as `jar_coverage`), for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}, and which channels the jar listened in when. Read under the server's lock, so a reset that was let through before the analysis claimed the server is finished."""
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
-            periods, stretches = await self.db.run_many(
+            periods, stretches, lists = await self.db.run_many(
                 [
                     ("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,)),
                     ("SELECT channel_id, started, ended FROM jar_history WHERE guild_id = ?", (guild_id,)),
+                    list_history.read_statement(guild_id),
                 ]
             )
         history: dict[int, list[tuple[int, int]]] = {}
         for channel_id, started, ended in stretches.rows:
             history.setdefault(channel_id, []).append((started, ended))
-        return [(row[0], row[1]) for row in periods.rows], history
+        return [(row[0], row[1]) for row in periods.rows], history, ListHistory(lists.rows)
 
     async def _write_swear_counts(self, session: Any, guild_id: int, counts: SwearCounts) -> None:
         """Adds swears found by /analyze_chat to the stored counts. `counts` is {user_id: {channel_id: swears}}. `session` is the caller's open block, or a batch planned for it."""

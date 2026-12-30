@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 import logging
 from asyncmy import errors as asyncmy_errors
 
-from cogs.utils import background, config, resilience, sql_batch
+from cogs.utils import background, config, list_history, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import (
     CHANNEL_MODES,
@@ -57,6 +57,7 @@ from cogs.utils.analytics_store import (
     event_change,
     member_hours_delete,
 )
+from cogs.utils.list_history import LIST_HISTORY_SCHEMA, ListHistory
 from cogs.utils.lookup import forget_global
 from cogs.utils.mysql import (
     TABLE_OPTIONS,
@@ -97,8 +98,8 @@ def _error_summary(error: BaseException) -> str:
 UserActivity = tuple[Mapping[Any, Any], ...]
 # What `_write` takes: pairs of an SQL statement and the rows to run it with.
 Statements = Sequence[tuple[str, Sequence[Sequence[Any]]]]
-# A server's tracking periods and reset markers, as `get_count_history` returns them.
-CountHistory = tuple[list[tuple[int, int | None]], dict[tuple[int, int], int]]
+# A server's tracking periods, reset markers and list history, as `get_count_history` returns them.
+CountHistory = tuple[list[tuple[int, int | None]], dict[tuple[int, int], int], ListHistory]
 
 # Every counter table with a single count column (monthly_user_stats has four and uses the MONTHLY_* statements): its key columns in the order the INSERT and `_key_values` use, and the column that holds the count. The statements for these tables are built from this, so a new counter table starts here.
 COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
@@ -354,6 +355,7 @@ EVERY_TABLE = (
     *WEB_SESSION_SCHEMA,
     *STATS_PANEL_SCHEMA,
     *BANNER_SCHEMA,
+    *LIST_HISTORY_SCHEMA,
 )
 
 # Everything a counts reset clears: the counted activity, but none of the settings.
@@ -410,6 +412,7 @@ TRACKING_TABLES = (
     "keyword",
     "tracking_periods",
     "count_resets",
+    "list_history",
     *RULE_TABLES,
     "update_notice_seen",
     "server_banners",
@@ -726,7 +729,7 @@ class WordCounterDatabase(
         self._keywords_kept: OrderedDict[int, tuple[float, list[str]]] = OrderedDict()
         # The same for a server's counting rules (rules.ServerRules: its settings and keyword rules).
         self._rules_kept: OrderedDict[int, tuple[float, ServerRules]] = OrderedDict()
-        # The same for its tracking periods and reset markers, which every edit and delete asks for (`get_kept_history`).
+        # The same for its tracking periods, reset markers and list history, which every edit and delete asks for (`get_kept_history`).
         self._history_kept: OrderedDict[int, tuple[float, CountHistory]] = OrderedDict()
         # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
@@ -925,7 +928,7 @@ class WordCounterDatabase(
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: int | None = None) -> None:
-        """Drops what is kept in memory of the tracking settings, keywords, counting rules, tracking periods and reset markers, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
+        """Drops what is kept in memory of the tracking settings, keywords, counting rules, tracking periods, reset markers and list history, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
@@ -1026,6 +1029,10 @@ class WordCounterDatabase(
                 if table.lower() in existing and (table.lower(), index_name.lower()) not in present_indexes
             ]
             await self._change_tables(creates, additions)
+            if "channels" in existing and "list_history" not in existing:
+                # A stop between the two leaves the table empty, which takes every channel as counted since its server was.
+                await self.db.run_many(list_history.first_statements(now_snowflake()))
+                await self.db.commit()
         return startup
 
     async def initialize_database(self) -> set[int]:
@@ -1136,8 +1143,9 @@ class WordCounterDatabase(
         guild: int | None = None,
         drain: bool = False,
         lock_held: bool = False,
+        sync_lists: bool = False,
     ) -> None:
-        """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction. With no rows to write it returns at once, without a connection, unless `drain` asks for the waiting counts to be written.
+        """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction, and `sync_lists` with `kept_guild` when they change any of `list_history.LISTS`, so the change is noted there. With no rows to write it returns at once, without a connection, unless `drain` asks for the waiting counts to be written.
 
         The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for statements that write or delete counter or jar day rows, so they are ordered against the counts. Pass `lock_held` when the caller already holds the server's `_guild_lock` (it isn't re-entrant) because it read what it writes under it.
         """
@@ -1158,6 +1166,9 @@ class WordCounterDatabase(
             async with self.db_session:
                 if kept_guild is not None:
                     self.db.kept_scope = kept_guild
+                if sync_lists:
+                    for sql, rows in list_history.sync_statements(kept_guild, now_snowflake()):
+                        await planned.executemany(sql, rows)
                 if planned.statements:
                     await self.db.run_many(planned.statements)
                 if sync_tracking_for is not None:
@@ -1235,18 +1246,19 @@ class WordCounterDatabase(
         )
 
     async def get_count_history(self, guild_id: int) -> CountHistory:
-        """Returns the server's tracking periods as (started, ended) and its reset markers as {(user_id, channel_id): reset_at}, with 0 meaning all users or all channels. The analysis skips messages inside a period unless a reset marker says their counts were wiped."""
+        """Returns the server's tracking periods as (started, ended), its reset markers as {(user_id, channel_id): reset_at}, with 0 meaning all users or all channels, and which channels its lists counted when. The analysis skips messages inside a period unless a reset marker says their counts were wiped or the lists of that time left their channel out."""
         await self.ensure_connected()
         async with self.db_session:
-            period_rows, reset_rows = await self.db.run_many(
+            period_rows, reset_rows, list_rows = await self.db.run_many(
                 [
                     ("SELECT started, ended FROM tracking_periods WHERE guild_id = ?", (guild_id,)),
                     ("SELECT user_id, channel_id, reset_at FROM count_resets WHERE guild_id = ?", (guild_id,)),
+                    list_history.read_statement(guild_id),
                 ]
             )
         periods = [(row[0], row[1]) for row in period_rows.rows]
         resets = {(row[0], row[1]): row[2] for row in reset_rows.rows}
-        return periods, resets
+        return periods, resets, ListHistory(list_rows.rows)
 
     async def get_settled_history(self, guild_id: int) -> CountHistory:
         """The same as `get_count_history`, for an analysis: read under the server's lock, so a reset that was let through before the analysis claimed the server has written its markers. A reset that asks later is refused."""
@@ -1346,6 +1358,7 @@ class WordCounterDatabase(
             ],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def switch_to_specific_mode(self, guild_id: int) -> None:
@@ -1353,6 +1366,7 @@ class WordCounterDatabase(
             [("DELETE FROM channels WHERE guild_id = ? AND channel_id = 1", [(guild_id,)])],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def disable_server_tracking(self, guild_id: int) -> None:
@@ -1363,6 +1377,7 @@ class WordCounterDatabase(
             ],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def add_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
@@ -1377,6 +1392,7 @@ class WordCounterDatabase(
             ],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def remove_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
@@ -1384,6 +1400,7 @@ class WordCounterDatabase(
             [("DELETE FROM channels WHERE guild_id = ? AND channel_id = ?", [(guild_id, cid) for cid in channel_ids])],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def clear_watched_channels(self, guild_id: int) -> None:
@@ -1391,6 +1408,7 @@ class WordCounterDatabase(
             [("DELETE FROM channels WHERE guild_id = ? AND channel_id != 1", [(guild_id,)])],
             sync_tracking_for=guild_id,
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def add_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
@@ -1402,6 +1420,7 @@ class WordCounterDatabase(
                 )
             ],
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def remove_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
@@ -1415,12 +1434,14 @@ class WordCounterDatabase(
                 ),
             ],
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     async def clear_ignored_channels(self, guild_id: int) -> None:
         await self._write(
             [("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])],
             kept_guild=guild_id,
+            sync_lists=True,
         )
 
     @staticmethod
@@ -2814,6 +2835,15 @@ class WordCounterDatabase(
             else (f"DELETE FROM `{table}` WHERE guild_id = ?", [(guild_id,)])
             for table in tables
         ]
+        if counts and not jar:
+            # The swear jar goes on with nothing tracked, so its record of which channels were counted goes on too, from now.
+            statements += list_history.sync_statements(guild_id, now_snowflake())
+            statements.append(
+                (
+                    "DELETE FROM list_history WHERE guild_id = ? AND NOT EXISTS (SELECT 1 FROM jar_settings WHERE jar_settings.guild_id = ?)",
+                    [(guild_id, guild_id)],
+                )
+            )
         if counts:
             reset_sql, reset_params = _notice_reset(guild_id)
             statements.append((reset_sql, [reset_params]))

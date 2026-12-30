@@ -104,8 +104,6 @@ async def fill(bot) -> None:
     )
     check(trouble is None, f"the keyword's rule is saved ({trouble})")
     await db.save_settings(GUILD, {}, command_channels=[LOUNGE, SAFE, DESK])
-    # MySQL's one-row table, which SQLite doesn't have.
-    conn.executescript("CREATE TABLE DUAL (x); INSERT INTO DUAL VALUES (1)")
     await db.jar_set_enabled(GUILD, True, utc_day(), 0)
     await db.jar_set_channel_rule(GUILD, [LOUNGE, STAFF_AREA, SAFE, VAULT, DESK], "exclude")
     await db.jar_set_goal(GUILD, "Movie night", 500, LOUNGE, False)
