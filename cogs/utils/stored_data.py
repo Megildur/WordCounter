@@ -358,8 +358,8 @@ def _text(value: Any) -> str:
     return bytes(value).decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else str(value)
 
 
-def _object(raw: Any) -> dict[str, Any] | None:
-    """The JSON object in a stored column, or None when there is none or it isn't an object, which `CrawlRun` couldn't read either."""
+def json_object(raw: Any) -> dict[str, Any] | None:
+    """The JSON object in a stored column, or None when there is none or it isn't an object. `CrawlRun` reads its saved totals with it too."""
     if not raw:
         return None
     try:
@@ -371,7 +371,7 @@ def _object(raw: Any) -> dict[str, Any] | None:
 
 def _holding(raw: Any, entry: IdList, target_id: int) -> list[str]:
     """The names of the entry's lists that have the id as one whole item, so 12 never matches 123."""
-    data = _object(raw) or {}
+    data = json_object(raw) or {}
     return [
         name
         for name in entry.lists
@@ -535,7 +535,7 @@ class StoredDataQueries:
                 holding = _holding(raw, entry, target_id)
                 if not holding:
                     break
-                data = _object(raw)
+                data = json_object(raw)
                 for name in holding:
                     data[name] = [item for item in data[name] if str(item) != str(target_id)]
                 cursor = await self.db.execute(

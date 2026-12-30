@@ -60,6 +60,7 @@ from cogs.utils.list_history import ListHistory, Lists, Span
 from cogs.utils.mysql import LostCommit, now_snowflake
 from cogs.utils.rules import Author, Place, ServerRules, day_number, ignored_reason
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
+from cogs.utils.stored_data import json_object
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 
@@ -140,6 +141,7 @@ RUN_COMMAND = {
     "swears": "/analyze_chat swears",
 }
 UNREACHABLE_MESSAGE = "Discord can't reach this server right now, or WordCounter isn't in it. Everything counted up to the last checkpoint is saved, and the analysis goes on by itself once the server is back."
+DATABASE_GONE_MESSAGE = "The database can't be reached right now. Everything counted up to the last checkpoint is saved, and the analysis goes on by itself once it is back."
 
 
 class SearchUnavailable(Exception):
@@ -234,6 +236,13 @@ def card_refusal(interaction: discord.Interaction) -> str | None:
         return None
     where = "thread" if in_thread else "channel"
     return f"WordCounter needs **{' and '.join(missing)}** in this {where} to show how far the analysis is. Allow it here, or run this in another channel."
+
+
+def goes_on_after(error: BaseException) -> bool:
+    """Whether a saved run that stopped on this error can go on once the database answers again. That includes a write that may or may not have been saved, because a run goes on from what the database holds."""
+    if isinstance(error, CommitOutcomeUnknown) and error.__cause__ is not None:
+        error = error.__cause__
+    return resilience.is_transient_error(error) and resilience.dependency_of(error) == "database"
 
 
 def stopped_text(error: Exception) -> str:
@@ -778,7 +787,8 @@ class CrawlRun:
     """
 
     def __init__(self, guild_id: int, record: dict[str, Any], coverage: LiveCoverage, forgotten: set[int]) -> None:
-        state = json.loads(record["totals"] or "{}")
+        # Totals that can't be read are only missing from the numbers on the card: what they add up is in the counters already, and the channels, saved apart from them, say where to go on.
+        state = json_object(record["totals"]) or {}
         self.guild_id = guild_id
         self.forgotten = forgotten
         self.kind: str = record["kind"]
@@ -1285,7 +1295,15 @@ class AnalyzeChat(commands.Cog):
         """Continues an interrupted run after a restart. Only the saved message IDs survive a restart, so progress is shown by editing that message."""
         self._reserve(guild.id)
         try:
-            record = await self.bot.db.get_analysis_run(guild.id)
+            try:
+                record = await self.bot.db.get_analysis_run(guild.id)
+            except Exception as error:
+                if not goes_on_after(error):
+                    raise
+                # Nothing can be said on the card, because only the saved run knows which message that is.
+                resilience.tracker("database").record_failure(error, "resuming an analysis")
+                self._spawn(self._resume_later(guild.id))
+                return
             if record is None:
                 return
             channel = guild.get_channel_or_thread(record["status_channel_id"] or 0)
@@ -1295,6 +1313,22 @@ class AnalyzeChat(commands.Cog):
             await self._run_crawl(guild, StatusMessage(message), record)
         finally:
             self._finished(guild.id)
+
+    async def _resume_later(self, guild_id: int) -> None:
+        """Goes on with a server's saved run once the database answers again, unless it is gone by then or somebody's command went on with it."""
+        backoff = resilience.Backoff(CRAWL_RETRY_SECONDS, 2.0, CRAWL_RETRY_MAX_SECONDS)
+        while not self._closed:
+            await asyncio.sleep(backoff.next_delay())
+            try:
+                saved = await self.bot.db.saved_analysis(guild_id)
+            except Exception as error:
+                if not goes_on_after(error):
+                    raise
+                resilience.tracker("database").record_failure(error, "resuming an analysis")
+                continue
+            if saved is not None:
+                self._resume_when_there(guild_id)
+            return
 
     async def _blocked_reason(self, interaction: discord.Interaction) -> str | None:
         """Returns why the command can't run (not a manager, tracking is off, nothing is counted, or an analysis is already running), or None when it can."""
@@ -2167,8 +2201,8 @@ class AnalyzeChat(commands.Cog):
     ) -> None:
         """Runs the saved analysis for a server to the end and shows the result. What it counts comes from the saved run's `record`, read here unless the caller has just read it, so a new run and a resume after a restart take the same path. `target` is the member of a new one-member run, as the command gave them."""
         self._reserve(guild.id)
-        # Whether the run stopped for something Discord will say when it is over, and whether the server was already out of reach then.
-        waits = was_gone = False
+        # Whether the run stopped for something Discord will say when it is over, whether the server was already out of reach then, and whether it stopped because the database can't be reached.
+        waits = was_gone = database_gone = False
         try:
             record = record or await self.bot.db.get_analysis_run(guild.id)
             if record is None:
@@ -2237,17 +2271,28 @@ class AnalyzeChat(commands.Cog):
                     if self._guild_blocked(guild.id):
                         raise AnalysisCancelled
                     self._pause_if_unreachable(guild.id)
-                    return await self.bot.db.finish_analysis_run(
-                        guild.id,
-                        WithoutForgotten(run.flush(), run.forgotten),
-                        self._still_counted(guild.id, run.authors),
-                        WithoutForgotten(run.flush_swears(), run.forgotten),
-                        run.swear_history() if run.counts_swears else (),
-                        should_skip=lambda: self._guild_blocked(guild.id),
-                        # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
-                        reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
-                        read_at=scope.read_at,
-                    )
+                    try:
+                        return await self.bot.db.finish_analysis_run(
+                            guild.id,
+                            WithoutForgotten(run.flush(), run.forgotten),
+                            self._still_counted(guild.id, run.authors),
+                            WithoutForgotten(run.flush_swears(), run.forgotten),
+                            run.swear_history() if run.counts_swears else (),
+                            should_skip=lambda: self._guild_blocked(guild.id),
+                            # A whole-server run that started after a server-wide reset is the re-analysis the update note asks for, and hides it.
+                            reanalysis_since=record["started_at"] if record["kind"] == "server" else None,
+                            read_at=scope.read_at,
+                        )
+                    except CommitOutcomeUnknown:
+                        # The run is deleted in the same transaction, so whether it is still there says whether the rest was saved.
+                        if await self._save_when_it_can(
+                            still_there, progress, "looking up whether an analysis was saved"
+                        ):
+                            raise
+                        return not self._guild_blocked(guild.id)
+
+                async def still_there() -> bool:
+                    return await self.bot.db.saved_analysis(guild.id) is not None
 
                 # Whatever is still unsaved goes in with this write, which also marks the members analyzed. A swear run records what it read of each channel too, so later runs skip it. Stopping the bot while the write waits for the database leaves the run to resume from its last checkpoint.
                 if not await self._save_when_it_can(finish, progress, "the final /analyze_chat write", run.restore):
@@ -2295,16 +2340,24 @@ class AnalyzeChat(commands.Cog):
             log.info("Paused the analysis in guild %s", guild.id)
             waits, was_gone = paused.waits, self._unreachable(guild.id)
             await status.show(create_v2_view("Analysis paused", str(paused), color=NEUTRAL_COLOR))
-        except Exception:
+        except Exception as error:
             # The run stays saved, so it resumes from its last checkpoint.
-            log.exception("Analysis in guild %s failed", guild.id)
-            await status.show(
-                error_view(
-                    "The analysis hit an unexpected error. Everything up to the last checkpoint is saved, and it picks up from there when the bot restarts or you run the command again."
+            database_gone = goes_on_after(error)
+            if database_gone:
+                resilience.tracker("database").record_failure(error, "running an analysis")
+                paused_view = create_v2_view("Analysis paused", DATABASE_GONE_MESSAGE, color=NEUTRAL_COLOR)
+                await status.show(paused_view)
+            else:
+                log.exception("Analysis in guild %s failed", guild.id)
+                await status.show(
+                    error_view(
+                        "The analysis hit an unexpected error. Everything up to the last checkpoint is saved, and it picks up from there when the bot restarts or you run the command again."
+                    )
                 )
-            )
         finally:
             self._finished(guild.id)
+            if database_gone and not self._closed:
+                self._spawn(self._resume_later(guild.id))
             if waits:
                 self._away.add(guild.id)
                 if was_gone and not self._closed:

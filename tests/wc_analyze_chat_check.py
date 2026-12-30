@@ -25,6 +25,7 @@ from wc_analysis_state_check import ANN, BOB, CAT, GENERAL, MEMES, World, ago, j
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 from cogs.utils.database import CommitOutcomeUnknown  # noqa: E402
+from cogs.utils.mysql import LostCommit  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 
 FAILS = []
@@ -820,6 +821,108 @@ async def a_server_banned_during_a_search_saves_nothing():
     check("Analysis stopped" in interaction.card.last, f"the card says it stopped ({interaction.card.last!r})")
     check(not world.words and not world.analyzed, f"and nothing is saved ({world.words}, {world.analyzed})")
     check(GUILD not in world.cog.running_guilds, "the server's place is free again")
+
+
+# What is saved of an interrupted run, and going on with it
+
+
+async def interrupted_world():
+    """A server whose run was cut off by a restart before it read ANN's two words."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    await world.save_run("server", {ANN})
+    world.new_cog()
+    return world
+
+
+def failing_first(db, name, *errors, saves=False):
+    """Has the first calls of this database method raise `errors`, in order, after doing their work when it `saves`."""
+    method, left = getattr(db, name), list(errors)
+
+    async def call(*args, **options):
+        if left:
+            if saves:
+                await method(*args, **options)
+            raise left.pop(0)
+        return await method(*args, **options)
+
+    setattr(db, name, call)
+
+
+async def until(world, done):
+    """Waits up to 2 seconds for what the cog does by itself."""
+    for _ in range(200):
+        if done():
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+LOST = (2013, "Lost connection to MySQL server during query")
+
+
+@scenario
+async def totals_nobody_can_read_stop_no_run():
+    for raw in ("null", "[]", '"text"', "{broken", ""):
+        world = await interrupted_world()
+        await world.db.checkpoint_analysis_run(GUILD, {}, {}, 5, lambda raw=raw: raw)
+        with mock.patch.object(A.log, "exception"):
+            answer = said(await world.command("whole_server"))
+        check(
+            world.words == {ANN: 2} and world.analyzed == {ANN} and not world.runs,
+            f"a run saved with the totals {raw!r} is finished ({world.words}, {world.runs}, {answer[-90:]!r})",
+        )
+
+
+@scenario
+async def a_lost_connection_at_the_start_isnt_the_end():
+    for name, errors in (
+        ("get_analysis_run", 1),
+        ("get_analysis_run", 3),
+        ("get_rules", 1),
+        ("get_settled_history", 1),
+    ):
+        world = await interrupted_world()
+        check(hasattr(world.db, name), f"{name} is there")
+        failing_first(world.db, name, *[OperationalError(*LOST)] * errors)
+        with (
+            world.discord(),
+            mock.patch.object(A, "CRAWL_RETRY_MAX_SECONDS", 0.02),
+            mock.patch.object(A.log, "exception") as crashed,
+        ):
+            world.cog._resume_when_there(GUILD)
+            finished = await until(world, lambda world=world: not world.runs and not world.cog.running_guilds)
+        check(finished and world.words == {ANN: 2}, f"{name}, {errors} failures: the run goes on ({world.words})")
+        check(not crashed.called, f"{name}: a lost connection is no unexpected error")
+        if name != "get_analysis_run":
+            first = world.status.shown[0] if world.status.shown else ""
+            check("by itself" in first, f"{name}: the card says that it goes on by itself ({first!r})")
+
+
+@scenario
+async def a_commit_without_an_answer_is_looked_up():
+    for saves in (True, False):
+        world = await interrupted_world()
+        unknown = CommitOutcomeUnknown("the end of an /analyze_chat run")
+        unknown.__cause__ = LostCommit(*LOST)
+        failing_first(world.db, "finish_analysis_run", unknown, saves=saves)
+        failing_first(world.db, "saved_analysis", OperationalError(*LOST))
+        with (
+            world.discord(),
+            mock.patch.object(A, "CRAWL_RETRY_MAX_SECONDS", 0.02),
+            mock.patch.object(A.log, "exception"),
+        ):
+            world.cog._resume_when_there(GUILD)
+            await until(
+                world,
+                lambda world=world: (
+                    not world.runs and not world.cog.running_guilds and "Past messages added" in world.status.last
+                ),
+            )
+        name = "saved" if saves else "not saved"
+        check(world.words == {ANN: 2}, f"{name}: everything is counted once ({world.words})")
+        check("Past messages added" in world.status.last, f"{name}: the card tells the result ({world.status.last!r})")
 
 
 async def main():
