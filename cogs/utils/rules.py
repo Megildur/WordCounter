@@ -617,12 +617,27 @@ KEYWORDS_PER_SERVER = 500
 
 
 class KeywordChange(NamedTuple):
-    """What came of the keywords somebody typed: the ones added, the ones the server already had, and the ones left out for being longer than KEYWORD_LIMIT or past KEYWORDS_PER_SERVER."""
+    """What came of the keywords somebody typed: the ones added, the ones the server already had, the ones left out for being longer than KEYWORD_LIMIT or past KEYWORDS_PER_SERVER, and, for a whole list, what somebody else changed after it was opened: the ones they added, which were `kept`, and the ones they took off, which were `dropped` from this list too."""
 
     added: list[str]
     known: list[str]
     too_long: list[str]
     no_room: list[str]
+    kept: list[str]
+    dropped: list[str]
+
+    def total(self) -> int:
+        """How many keywords the server has after a whole list was saved."""
+        return len({folded(keyword) for keyword in (*self.added, *self.known, *self.kept)})
+
+    def meanwhile(self) -> str:
+        """A sentence for the person about what somebody else changed while they had the list open, or nothing."""
+        what = [
+            f"{len(keywords)} {did}"
+            for keywords, did in ((self.kept, "added"), (self.dropped, "taken off"))
+            if keywords
+        ]
+        return f"What somebody else changed meanwhile stays: {' and '.join(what)}." if what else ""
 
     def left_out(self) -> str:
         """A sentence or two for the person about the keywords that were left out, or nothing."""

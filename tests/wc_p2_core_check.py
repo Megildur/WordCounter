@@ -68,7 +68,7 @@ async def test_keywords_budget_and_web() -> None:
     # Web allows > 2000 chars up to 16000 without truncating and rejects > 16000 cleanly.
     db = MagicMock()
     db.get_guild_tracking_config = AsyncMock(return_value=({1}, set()))
-    db.replace_keywords = AsyncMock(return_value=KeywordChange([], [], [], []))
+    db.replace_keywords = AsyncMock(return_value=KeywordChange([], [], [], [], [], []))
     app = {"bot": SimpleNamespace(db=db, blacklisted=set(), get_cog=lambda _: None)}
 
     import web.dashboard as dash

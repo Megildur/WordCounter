@@ -90,6 +90,7 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="keywords">
+    <input type="hidden" name="seen" value="{{ keywords|join(", ") }}">
     <div class="form-row">
       <label for="keywords">Tracked keywords</label>
       <textarea class="input" id="keywords" name="keywords" maxlength="16000" spellcheck="false">{{ keywords|join(", ") }}</textarea>

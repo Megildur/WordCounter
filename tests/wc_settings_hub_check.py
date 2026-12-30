@@ -445,6 +445,30 @@ async def lists_changed_elsewhere(db):
         check(not await saved(), f"{name}: which the next menu shows, so it can be emptied too")
 
 
+async def keyword_list_changed_elsewhere(db):
+    """The Edit list form while somebody else adds and removes keywords, and one holding a keyword with a comma in it, which the form can't show as one."""
+    await db.add_keywords(GUILD_ID, ["alpha", "beta", "one, two"])
+    menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild(), 1))
+    await render(menu, "keywords", banner=False)
+    opened = interaction()
+    await menu._open_bulk_keyword_modal(opened)
+    form = opened.response.send_modal.await_args.args[0]
+    before = set(await db.get_keywords(GUILD_ID))
+    await db.add_keywords(GUILD_ID, ["theirs"])
+    await db.remove_keywords(GUILD_ID, ["beta"])
+    form.keywords_input._value = form.keywords_input.default.replace("alpha, ", "") + ", mine"
+    sent = interaction()
+    sent.guild_id = GUILD_ID
+    await form.handle_submit(sent)
+    now = set(await db.get_keywords(GUILD_ID))
+    check(
+        now == before - {"alpha", "beta"} | {"mine", "theirs"},
+        f"only what this person changed is changed ({sorted(now ^ before)})",
+    )
+    said = menu.status_banner[0]
+    check(f"Tracking {len(now)} keyword" in said and "somebody else" in said, f"and the answer says so ({said})")
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -452,6 +476,7 @@ async def main():
     db, _ = make_db()
     await handlers(db)
     await lists_changed_elsewhere(db)
+    await keyword_list_changed_elsewhere(db)
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

@@ -2251,15 +2251,26 @@ class WordCounterDatabase(
             raise ValueError(f"{channel_mode} isn't a way to pick a keyword's channels")
         return await self._change_keywords(guild_id, keywords, channel_mode, replacing=False)
 
-    async def replace_keywords(self, guild_id: int, keywords: Sequence[str]) -> KeywordChange:
-        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added as `add_keywords` does, and the ones already there (in any case) keep their spelling, rule and counts."""
-        return await self._change_keywords(guild_id, keywords, None, replacing=True)
+    async def replace_keywords(
+        self, guild_id: int, keywords: Sequence[str], seen: Sequence[str] | None = None
+    ) -> KeywordChange:
+        """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added as `add_keywords` does, and the ones already there (in any case) keep their spelling, rule and counts.
+
+        `seen` is the list the person changed, as their form showed it. What somebody else added since then stays and what they took off stays off, as `rules.merged` does for the settings' lists. Without it the list is replaced whole."""
+        return await self._change_keywords(guild_id, keywords, None, replacing=True, seen=seen)
 
     async def _change_keywords(
-        self, guild_id: int, keywords: Sequence[str], channel_mode: str | None, *, replacing: bool
+        self,
+        guild_id: int,
+        keywords: Sequence[str],
+        channel_mode: str | None,
+        *,
+        replacing: bool,
+        seen: Sequence[str] | None = None,
     ) -> KeywordChange:
         """The work of add_keywords and replace_keywords. The list is read fresh and changed in one transaction under the server's `_guild_lock`, so it ends up as asked for, or as it was when anything fails. Nothing is written when nothing changes."""
-        change = KeywordChange([], [], [], [])
+        change = KeywordChange([], [], [], [], [], [])
+        shown = None if seen is None else {folded(keyword) for keyword in seen}
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
             self.db.kept_scope = guild_id
@@ -2279,10 +2290,15 @@ class WordCounterDatabase(
                     continue
                 if folded(keyword) in have or folded(keyword) in asked:
                     change.known.append(keyword)
+                elif shown is not None and folded(keyword) in shown:
+                    change.dropped.append(keyword)
                 else:
                     wanted[folded(keyword)] = keyword
                 asked.add(folded(keyword))
             gone = [keyword for keyword in listed if folded(keyword) not in asked] if replacing else []
+            if shown is not None:
+                change.kept.extend(keyword for keyword in gone if folded(keyword) not in shown)
+                gone = [keyword for keyword in gone if folded(keyword) in shown]
             room = max(0, KEYWORDS_PER_SERVER - len(listed) + len(gone))
             change.no_room.extend(list(wanted.values())[room:])
             # The spelling each keyword's counts are kept under, the one with the most when there are several.

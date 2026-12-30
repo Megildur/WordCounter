@@ -349,7 +349,7 @@ async def database_round_trip():
 
     change = await db.add_keywords(guild, ["Bruh", "bruh", "LOL"])
     check(
-        change == (["Bruh", "LOL"], ["bruh"], [], []),
+        change == (["Bruh", "LOL"], ["bruh"], [], [], [], []),
         f"keywords keep their spelling and repeats in another case are skipped ({change})",
     )
     problem = await db.save_keyword_rule(
@@ -526,9 +526,27 @@ async def keyword_list_saved_whole():
         )
     conn.execute("DROP TRIGGER refuse")
 
+    # What the person had in front of them (`seen`) tells their own changes from somebody else's.
+    change = await db.replace_keywords(guild, ["alpha", "mine", "Gone"], ["alpha", "gamma", "gone"])
+    check(
+        tracked() == ["alpha", "mine"] and change.dropped == ["Gone"] and not change.kept,
+        f"one taken off by somebody else meanwhile isn't put back, in any case ({tracked()}, {change})",
+    )
+    await db.add_keywords(guild, ["theirs"])
+    change = await db.replace_keywords(guild, ["mine", "gamma"], ["alpha", "MINE"])
+    check(
+        tracked() == ["gamma", "mine", "theirs"] and change.kept == ["theirs"] and change.total() == 3,
+        f"one added by somebody else meanwhile stays, and is said ({tracked()}, {change})",
+    )
+    said = change.meanwhile()
+    check("1 added" in said and "taken off" not in said, f"and the person is told ({said})")
+    await db.remove_keywords(guild, ["mine", "theirs"])
+    await db.add_keywords(guild, ["alpha"])
+    await db.save_keyword_rule(guild, R.KeywordRule("gamma", channel_mode="only", channels=frozenset({60})))
+
     change = await db.replace_keywords(guild, ["Alpha", "x" * 256, "new", "NEW", " "])
     check(
-        change == (["new"], ["Alpha", "NEW"], ["x" * 256], []) and tracked() == ["alpha", "new"],
+        change == (["new"], ["Alpha", "NEW"], ["x" * 256], [], [], []) and tracked() == ["alpha", "new"],
         f"a keyword too long to keep is told about, the rest are saved ({change.added}, {change.known}, {tracked()})",
     )
     check(
@@ -536,7 +554,7 @@ async def keyword_list_saved_whole():
         "a keyword taken off the list drops its rule's lists",
     )
     check(
-        await db.replace_keywords(guild, []) == ([], [], [], []) and tracked() == [],
+        not any(await db.replace_keywords(guild, [])) and tracked() == [],
         "an empty list removes every keyword",
     )
 
@@ -579,7 +597,7 @@ async def keywords_there_is_room_for():
     )
     change = await db.add_keywords(1, ["one more", "WORD000", "x" * 256])
     check(
-        change == ([], ["WORD000"], ["x" * 256], ["one more"]),
+        change == ([], ["WORD000"], ["x" * 256], ["one more"], [], []),
         f"on a full list each is said for its own reason ({change[:2]}, {change.no_room})",
     )
     text = change.left_out()

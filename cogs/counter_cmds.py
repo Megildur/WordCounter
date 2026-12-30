@@ -117,15 +117,22 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
     def __init__(self, menu_view: SettingsMenuView, current_keywords: list[str]) -> None:
         super().__init__()
         self.menu_view = menu_view
-        # Cut to the input's 2000 character limit. Saving a list longer than that loses the keywords that were cut off, and a keyword cut in half is saved as a new one.
-        self.keywords_input.default = ", ".join(current_keywords)[:2000]
+        # A list longer than the input's 2,000 characters never gets here (`_open_bulk_keyword_modal`).
+        self.shown = ", ".join(current_keywords)
+        self.keywords_input.default = self.shown
 
     async def handle_submit(self, interaction: discord.Interaction) -> None:
         keywords = parse_keywords(self.keywords_input.value or "")
-        change = await self.menu_view.bot.db.replace_keywords(interaction.guild_id, keywords)
-        done = f"Keyword list saved. Tracking {len(change.added) + len(change.known)} keyword(s)."
-        if left_out := change.left_out():
-            done += f" {left_out}"
+        change = await self.menu_view.bot.db.replace_keywords(
+            interaction.guild_id, keywords, parse_keywords(self.shown)
+        )
+        left_out = change.left_out()
+        done = " ".join(
+            filter(
+                None,
+                (f"Keyword list saved. Tracking {change.total()} keyword(s).", change.meanwhile(), left_out),
+            )
+        )
         await self.menu_view.refresh_and_edit(
             interaction, status_banner=(done, WARNING_COLOR if left_out else SUCCESS_COLOR)
         )

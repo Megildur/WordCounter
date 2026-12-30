@@ -679,6 +679,20 @@ async def main() -> None:
         listed = await post("/dashboard/1/settings", {"action": "keywords", "keywords": f"bruh, wow, {'x' * 256}"})
         message = (await listed.json())["message"]
         check("over 255 characters" in message, f"and says when it left out a keyword that is too long ({message})")
+        # Two people with the form open: what the second one changed is worked out from the list they were shown.
+        page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        opened = re.search(r'name="seen" value="([^"]*)"', page)
+        opened = unescape(opened[1]) if opened else ""
+        check(opened == "bruh, wow", f"the form carries the list it was opened with ({opened!r})")
+        await bot.db.add_keywords(1, ["theirs"])
+        await bot.db.remove_keywords(1, ["wow"])
+        merged = await post(
+            "/dashboard/1/settings", {"action": "keywords", "keywords": "bruh, wow, mine", "seen": opened}
+        )
+        now, message = await bot.db.get_keywords(1), (await merged.json())["message"]
+        check(now == ["bruh", "mine", "theirs"], f"somebody else's changes to the keyword list stay ({now})")
+        check("somebody else" in message, f"and the person is told ({message})")
+        await bot.db.replace_keywords(1, ["bruh", "wow"])
         unconfirmed = await post("/dashboard/1/settings", {"action": "reanalyze_all"})
         check((await unconfirmed.json())["ok"] is False, "a reset without its box ticked is refused in JSON")
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()

@@ -939,8 +939,15 @@ async def settings_action(request: web.Request) -> web.Response:
             if len(raw_keywords) > 16000:
                 result = "keywords_too_long"
             else:
-                change = await db.replace_keywords(guild.id, parse_keywords(raw_keywords))
-                result = "keywords_saved_some" if change.left_out() else "keywords_saved"
+                # The list the form was opened with. It comes from the browser, so it only tells this person's changes from somebody else's.
+                seen = form.get("seen")
+                change = await db.replace_keywords(
+                    guild.id, parse_keywords(raw_keywords), None if seen is None else parse_keywords(str(seen))
+                )
+                if change.left_out():
+                    result = "keywords_saved_some"
+                else:
+                    result = "keywords_merged" if change.meanwhile() else "keywords_saved"
         elif action == "dismiss_update_notice":
             await db.dismiss_update_notice(guild.id)
             result = "update_notice_hidden"

@@ -121,6 +121,10 @@ MESSAGES = {
     "tracking_off": ("success", "Tracking is off. Existing stats stay."),
     "channels_saved": ("success", "Channel list saved."),
     "keywords_saved": ("success", "Keyword list saved."),
+    "keywords_merged": (
+        "success",
+        "Keyword list saved. What somebody else changed while you had it open stays, so check the list below.",
+    ),
     "keywords_saved_some": (
         "success",
         f"Keyword list saved, without the keywords that are over {KEYWORD_LIMIT} characters or past the {KEYWORDS_PER_SERVER} a server can have.",
