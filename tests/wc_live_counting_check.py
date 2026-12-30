@@ -1087,8 +1087,63 @@ async def private_channels():
     check(seen == [asking, None], "the answer's own privacy decides who its readers are")
 
 
+async def full_pages():
+    """A /stats user page keeps the month and the channels however many keywords there are, and says what a member without words has instead."""
+    guild = SimpleNamespace(id=GUILD, name="Lab")
+    guild.default_role = SimpleNamespace(id=GUILD, guild=guild)
+    guild.get_channel_or_thread = lambda number: SimpleNamespace(
+        id=number, guild=guild, name=str(number), permissions_for=lambda _: discord.Permissions(view_channel=True)
+    )
+    member = SimpleNamespace(id=8, mention="<@8>", display_name="Ann")
+
+    def data(**counts):
+        return {"words": 0, "messages": 0, "attachments": 0, "emojis": 0, "keywords": {}, **counts}
+
+    for length in (8, 60):
+        keywords = {f"{number:03}".ljust(length, "k"): number for number in range(1, 251)}
+        channels = {number: data(words=number, messages=1, keywords=keywords) for number in range(1, 41)}
+        month = month_of(channels, keywords=keywords)
+        pages = CT.UserStatsPaginator(guild, member, 7, (9000, 40, 0, 0, list(keywords.items())), [month])
+        text = page_text(pages, month)
+        check(
+            all(part in text for part in ("December 2026", "Channels in", "<#40>", "Month 1 of 1"))
+            and len(text) <= components.TEXT_BUDGET,
+            f"250 keywords of {length} letters leave the month and its channels on the page ({len(text)} characters)",
+        )
+        check(text.count("`250k") >= 3 and "`001k" not in text, "with the most said keywords first")
+        named = text.count("<#")
+        check(
+            named and f"…and {40 - named} more channel(s)" in text,
+            f"and the number of channels left out is right ({named} of 40 shown)",
+        )
+        in_all = text.split("Keywords**\n")[1].split("\n")[0]
+        left = 250 - in_all.count("`") // 2
+        check(f"and {left} more" in in_all, f"and so is the number of keywords left out ({in_all[-30:]})")
+
+    voice = (54000, {(2026, 12): 54000})
+    for name, overall, month, spoken, headline, option in (
+        ("words", (5, 0, 0, 0, []), month_of({1: data(words=5)}), None, "**5** words", "5 words"),
+        ("only messages", (0, 2, 0, 0, []), month_of({1: data(messages=2)}), None, "**2** messages", "2 messages"),
+        ("only voice time", (0, 0, 0, 0, []), month_of({}), voice, "**15h 00m** in voice", "15h 00m in voice"),
+        ("only keywords", (0, 0, 0, 0, [("k", 3)]), month_of({}, keywords={"k": 3}), None, "stats", "3 keyword uses"),
+        ("only attachments", (0, 0, 4, 0, []), month_of({}, attachments=4), None, "stats", "4 attachments"),
+    ):
+        pages = CT.UserStatsPaginator(guild, member, 7, overall, [month, month], spoken or (0, {}))
+        first = page_text(pages, month).split("\n### ")[0].split("All time")[0]
+        select = pages.extra_rows()[0].children[0]
+        said_there = select.options[0].description
+        check(headline in first and " **0**" not in first, f"a member with {name} is introduced by that ({first!r})")
+        check(said_there == option, f"and so is their month in the menu ({said_there})")
+
+    order = month_of({1: data(messages=1), 2: data(messages=9), 3: data(attachments=1), 4: data(keywords={"k": 1})})
+    pages = CT.UserStatsPaginator(guild, member, 7, (0, 10, 1, 0, []), [order])
+    found = [int(line[2 : line.index(">")]) for line in page_text(pages, order).split("\n") if line.startswith("<#")]
+    check(found == [2, 1, 3, 4], f"without words the channels go by what was counted there ({found})")
+
+
 async def main():
     for part in (
+        full_pages,
         private_channels,
         stats_in_time,
         unknown_threads,

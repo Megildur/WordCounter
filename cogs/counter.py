@@ -10,7 +10,7 @@ import datetime
 import functools
 import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 import discord
 from discord import app_commands
@@ -51,6 +51,8 @@ NO_BOT_STATS = "Bots don't have stats."
 COUNTED = ("words", "messages", "attachments", "emojis")
 OTHERS_PUBLIC = "Deleted channels and ones not everyone in this server can see."
 OTHERS_PRIVATE = "Deleted channels and ones you can't see."
+# The characters a month's channel lines may take, so they leave room for the totals above them and the footer.
+CHANNELS_ROOM = 2000
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
 OverallStats = tuple[int, int, int, int, list[tuple[str, int]]]
 
@@ -64,6 +66,11 @@ def in_turn(listener: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable
             await listener(self, message, *rest)
 
     return run
+
+
+def amounts(data: Mapping[str, Any]) -> tuple[int, ...]:
+    """What was counted in a month or a channel, words first and keyword uses last, for putting them in order."""
+    return *(data.get(name, 0) for name in COUNTED), sum(data.get("keywords", {}).values())
 
 
 class UserStatsPaginator(ButtonPaginator):
@@ -117,7 +124,7 @@ class UserStatsPaginator(ButtonPaginator):
 
             channel_lines = []
             others: list[dict[str, Any]] = []
-            for channel_id, data in sorted(month["channels"].items(), key=lambda item: item[1]["words"], reverse=True):
+            for channel_id, data in sorted(month["channels"].items(), key=lambda item: amounts(item[1]), reverse=True):
                 if not member_can_see(
                     self.viewer or self.guild.default_role, self.guild.get_channel_or_thread(channel_id)
                 ):
@@ -128,11 +135,16 @@ class UserStatsPaginator(ButtonPaginator):
                 )
                 channel_keywords = [(k, v) for k, v in data.get("keywords", {}).items() if v > 0]
                 if channel_keywords:
-                    line += f"\n-# Keywords: {keyword_summary(channel_keywords)}"
+                    line += f"\n-# Keywords: {keyword_summary(channel_keywords, most=5, room=200)}"
                 channel_lines.append(line)
-            shown_channels = channel_lines[:20]
-            if len(channel_lines) > 20:
-                shown_channels.append(f"…and {len(channel_lines) - 20} more channel(s)")
+            shown_channels, room = [], CHANNELS_ROOM
+            for line in channel_lines[:20]:
+                room -= len(line) + 1
+                if room < 0:
+                    break
+                shown_channels.append(line)
+            if len(channel_lines) > len(shown_channels):
+                shown_channels.append(f"…and {len(channel_lines) - len(shown_channels)} more channel(s)")
             if others:
                 added_up = [sum(data.get(name, 0) for data in others) for name in COUNTED]
                 shown_channels.append(f"Other channels: {activity_line(*added_up, bold=False)}")
@@ -141,9 +153,17 @@ class UserStatsPaginator(ButtonPaginator):
                 fields.append((f"Channels in {label}", "\n".join(shown_channels)))
             footer = f"Month {self.current_page + 1} of {len(self.months)}, newest first · {safe_name(self.guild.name)}"
 
+        if words:
+            headline = f"{self.member.mention} has written **{words:,}** words in this server."
+        elif messages:
+            headline = f"{self.member.mention} has sent **{messages:,}** messages in this server."
+        elif self.voice_total:
+            headline = f"{self.member.mention} has spent **{duration(self.voice_total)}** in voice channels here."
+        else:
+            headline = f"{self.member.mention}'s stats in this server."
         container = create_v2_container(
             title="User stats",
-            description=f"{self.member.mention} has written **{words:,}** words in this server.",
+            description=headline,
             fields=fields,
             footer=footer,
             color=BRAND_COLOR,
@@ -153,6 +173,21 @@ class UserStatsPaginator(ButtonPaginator):
             cards.STATS_FILE, f"{self.member.display_name}'s stats card: {words:,} words on WordCounter's flip counter"
         )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
+
+    def _month_in_menu(self, month: MonthRecord) -> str:
+        """A month's words and messages, or what it has when it has neither."""
+        words, messages, attachments, emojis, hits = amounts(month)
+        voice = self.voice_months.get((month["year"], month["month"]), 0)
+        parts = [f"{value:,} {name}" for value, name in ((words, "words"), (messages, "messages")) if value]
+        if not parts:
+            parts = [
+                f"{value:,} {name}"
+                for value, name in ((attachments, "attachments"), (emojis, "emojis"), (hits, "keyword uses"))
+                if value
+            ]
+            if voice:
+                parts.append(f"{duration(voice)} in voice")
+        return " · ".join(parts)[:100] or "Nothing counted"
 
     def extra_rows(self) -> list[discord.ui.ActionRow]:
         if len(self.months) < 2:
@@ -165,7 +200,7 @@ class UserStatsPaginator(ButtonPaginator):
             select.add_option(
                 label=f"{calendar.month_name[month['month']]} {month['year']}",
                 value=str(index),
-                description=f"{month['words']:,} words · {month['messages']:,} messages"[:100],
+                description=self._month_in_menu(month),
                 default=index == self.current_page,
             )
 

@@ -320,8 +320,17 @@ def code_list(names: Iterable[str], limit: int = 1500) -> str:
     return f"{text} and {len(spans) - shown:,} more" if shown < len(spans) else text
 
 
-def keyword_summary(counts: Iterable[tuple[str, int]]) -> str:
-    return " · ".join(f"{code_span(keyword)} {count:,}" for keyword, count in counts)
+def keyword_summary(counts: Iterable[tuple[str, int]], most: int = 20, room: int = 500) -> str:
+    """Keywords with their counts on one line, the most used first: at most `most` of them, in at most `room` characters, then how many more there are. The first always shows. A line of any length could push everything below it out of a reply (`fit_container_text`)."""
+    parts = [
+        f"{code_span(keyword)} {count:,}" for keyword, count in sorted(counts, key=lambda pair: pair[1], reverse=True)
+    ]
+    room -= len(f" · and {len(parts):,} more")
+    text, shown = "".join(parts[:1]), 1
+    while shown < min(most, len(parts)) and len(text) + 3 + len(parts[shown]) <= room:
+        text += f" · {parts[shown]}"
+        shown += 1
+    return f"{text} · and {len(parts) - shown:,} more" if shown < len(parts) else text
 
 
 def is_member_timed_out(member: Any) -> bool:
