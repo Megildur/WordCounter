@@ -1,4 +1,4 @@
-"""Lookups: the time frames, which table each lookup reads, the sums on real rows, global numbers (sharing servers only, and a keyword only once five servers count it, rounded until 20 do), the reply rules (private setting, command channels), and the r/discordbots case end to end: count one word in every channel and nothing else, keep the bot's answers in one channel, and get one channel's count with no global number unless asked.
+"""Lookups: the time frames, which table each lookup reads, the sums on real rows, global numbers (sharing servers only, and anything but words and messages only once five servers have counted it, rounded until 20 have), the reply rules (private setting, command channels), and the r/discordbots case end to end: count one word in every channel and nothing else, keep the bot's answers in one channel, and get one channel's count with no global number unless asked.
 
 Counts go in through the real measure (`rules.ServerRules.measure`) and `apply_activity`, and come out through `lookup.run`, on SQLite. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_lookup_check.py
@@ -376,7 +376,41 @@ async def end_to_end():
     )
     conn.execute("INSERT INTO attachments_users (guild_id, user_id, count) VALUES (1, 1, 3), (2, 1, 0)")
     globally = await L.run(db, L.Query(1, "attachments", scope="global"))
-    check((globally.servers, globally.figure()) == (1, "3"), f"nor for any other number ({globally.servers})")
+    check(globally.servers == 1, f"nor for any other number ({globally.servers})")
+    # The other numbers wait for as many servers as a keyword does. Every server here has 8 of one, or 12 hours in voice, and server 99 has none.
+    expected = {
+        4: ("refused", "refused"),
+        5: ("under 100", "under 100h"),
+        19: ("about 200", "about 200h"),
+        20: ("160", "240h 00m"),
+    }
+    for metric, table, column in (
+        ("attachments", "attachments_users", "count"),
+        ("emojis", "emojis_users", "count"),
+        ("voice", "voice_users", "seconds"),
+    ):
+        for servers, figures in expected.items():
+            conn.execute(f"DELETE FROM {table}")
+            each = 43200 if metric == "voice" else 8
+            conn.executemany(
+                f"INSERT INTO {table} (guild_id, user_id, {column}) VALUES (?, 1, ?)",
+                [(99, 0), *((n, each) for n in range(1, servers + 1))],
+            )
+            L._global_kept.clear()
+            shown = await L.run(db, L.Query(1, metric, scope="global"))
+            said = "refused" if shown.refused and not shown.total else shown.figure()
+            check(
+                said == figures[metric == "voice"] and ("Rounded" in shown.note) == (servers in (5, 19)),
+                f"{metric} counted in {servers} servers: {said} ({shown.refused or shown.note!r})",
+            )
+        conn.execute(f"DELETE FROM {table}")
+    L._global_kept.clear()
+    for metric in ("words", "messages"):
+        shown = await L.run(db, L.Query(1, metric, scope="global"))
+        check(
+            not shown.refused and not shown.about,
+            f"{metric}: the same total the status line and the website show is given as it is ({shown.servers} servers)",
+        )
     swears = await L.run(db, L.Query(1, "swears", scope="global"))
     check(
         swears.refused.startswith("Swears are only counted within each server"),

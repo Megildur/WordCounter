@@ -216,7 +216,7 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         True,
         "Share this server's numbers",
-        "Add this server's counts to the global numbers (WordCounter's totals and global lookups). Only totals are shared, never names, and a word needs at least five servers before its global count is shown, rounded until 20 count it.",
+        "Add this server's counts to the global numbers (WordCounter's totals and global lookups). Only totals are shared, never names. Except for words and messages, a number is shown only once at least five servers have counted it, and rounded until 20 have.",
         "global",
         counting=False,
     ),

@@ -766,7 +766,7 @@ async def main() -> None:
         )
         page = await (await client.get("/dashboard/1/count?what=kw:bruh&scope=global", headers=boss_h)).text()
         check(
-            "Fewer than 5 servers that share their numbers count this keyword" in page,
+            "Fewer than 5 servers that share their numbers have counted this keyword" in page,
             "a global keyword lookup keeps its five-server privacy floor",
         )
         for other in range(301, 308):

@@ -1,6 +1,6 @@
 """Count lookups: one metric or keyword, in any channels or the whole server (or across servers), for one member or everyone, over any time frame, as a total, a ranking of members or a ranking of channels.
 
-Shared by `/count`, the context menus and the website, so a lookup gives the same number everywhere. The time frame decides the table: all time reads the running totals, a window inside the last DAILY_KEEP_DAYS reads the daily tables, and longer windows read the monthly tables (whole months, by UTC). Global lookups add up every server that shares its numbers (the `contribute_global` setting) and answer for a keyword only once at least GLOBAL_MIN_SERVERS count it, so a word one server tracks never shows that server's numbers, and only roughly until GLOBAL_EXACT_SERVERS do.
+Shared by `/count`, the context menus and the website, so a lookup gives the same number everywhere. The time frame decides the table: all time reads the running totals, a window inside the last DAILY_KEEP_DAYS reads the daily tables, and longer windows read the monthly tables (whole months, by UTC). Global lookups add up every server that shares its numbers (the `contribute_global` setting) and, for anything but PUBLIC_TOTALS, answer only once at least GLOBAL_MIN_SERVERS have a count, so what one server alone counts never shows that server's numbers, and only roughly until GLOBAL_EXACT_SERVERS do.
 """
 
 from __future__ import annotations
@@ -63,10 +63,12 @@ SCOPES = {"server": "This server", "global": "Every server"}
 DAILY_DAYS = 120
 # The year Discord started: no message is older.
 FIRST_DAY = date(2015, 1, 1)
+# The global totals WordCounter shows everybody anyway, in its status and on the website (`get_global_totals`).
+PUBLIC_TOTALS = ("words", "messages")
 GLOBAL_MIN_SERVERS = 5
-# A keyword's global count is rounded until this many servers count it. Somebody with a few servers of their own can fill up the least number and take their own counts off the total, and an exact one would leave them the count of a single server.
+# Any other global count is rounded until this many servers have one. Somebody with a few servers of their own can fill up the least number and take their own counts off the total, and an exact one would leave them the count of a single server.
 GLOBAL_EXACT_SERVERS = 20
-# A rounded count under this is only said to be under it.
+# A rounded count (of hours, for voice time) under this is only said to be under it.
 ROUNDED_FROM = 100
 GLOBAL_SECONDS = 600.0
 # The most global metric/keyword results kept in memory at once, oldest evicted first so arbitrary keyword lookups can't grow the cache without bound.
@@ -124,10 +126,11 @@ class Result:
     about: bool = False
 
     def figure(self) -> str:
-        """The total as people read it: "1,204", or "about 1,000" and "under 100" for a rounded one."""
+        """The total as people read it: "1,204", or "about 1,000" and "under 100" for a rounded one ("about 1,000h" and "under 100h" for voice time)."""
         if not self.about:
             return number(self.query.metric, self.total)
-        return f"about {self.total:,}" if self.total else f"under {ROUNDED_FROM}"
+        count, hours = (self.total // 3600, "h") if self.query.metric == "voice" else (self.total, "")
+        return f"about {count:,}{hours}" if count else f"under {ROUNDED_FROM}{hours}"
 
 
 def metric_label(metric: str) -> str:
@@ -487,11 +490,13 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
         )
     servers, total = await _global_numbers(db, query)
     result.servers = servers
-    if query.keyword is not None and servers < GLOBAL_MIN_SERVERS:
-        result.refused = f"Fewer than {GLOBAL_MIN_SERVERS} servers that share their numbers count this keyword, so its global count stays private."
-    elif query.keyword is not None and servers < GLOBAL_EXACT_SERVERS:
-        result.total, result.about = rounded(total), True
-        notes.append(f"Rounded, because fewer than {GLOBAL_EXACT_SERVERS} servers count this keyword.")
+    what = "this keyword" if query.keyword is not None else metric_label(query.metric).lower()
+    if query.metric not in PUBLIC_TOTALS and servers < GLOBAL_MIN_SERVERS:
+        result.refused = f"Fewer than {GLOBAL_MIN_SERVERS} servers that share their numbers have counted {what}, so the global count stays private."
+    elif query.metric not in PUBLIC_TOTALS and servers < GLOBAL_EXACT_SERVERS:
+        result.total = rounded(total // 3600) * 3600 if query.metric == "voice" else rounded(total)
+        result.about = True
+        notes.append(f"Rounded, because fewer than {GLOBAL_EXACT_SERVERS} servers have counted {what}.")
     else:
         result.total = total
     result.note = " ".join(notes)
