@@ -37,7 +37,7 @@ from live_site import (  # noqa: E402
 import web as wc_web  # noqa: E402
 from cogs.utils import discord_shims  # noqa: E402
 from cogs.utils.jar import utc_day  # noqa: E402
-from web import core, dashboard  # noqa: E402
+from web import core, dashboard, rules_pages  # noqa: E402
 
 FAILS = []
 GUILD, OPEN = 1, 101
@@ -359,7 +359,7 @@ async def keyword_rule(site: Site) -> None:
     db = site.bot.db
     before = (await db.get_rules(GUILD)).keyword(KEYWORD)
 
-    async def send(channel, alert):
+    async def send(channel, alert, **more):
         return await site.post(
             "/keywords",
             MANAGER,
@@ -373,6 +373,7 @@ async def keyword_rule(site: Site) -> None:
             alert_cooldown=str(before.alert_cooldown),
             alert_channel=str(alert),
             channel=str(channel),
+            **more,
         )
 
     _, text = await site.get(f"/keywords?keyword={KEYWORD}", MANAGER)
@@ -394,6 +395,30 @@ async def keyword_rule(site: Site) -> None:
             f"a manager can't {what} a channel they can't see ({status}, {now.channels}, {now.alert_channel_id})",
         )
         check(SECRET[1] not in text, "and the refusal doesn't name it")
+    # The record of how the page was opened comes from the browser, so a channel written into it by hand is no more allowed than one ticked by hand.
+    desk_rule = replace((await db.get_rules(GUILD)).keyword(KEYWORD), channel_mode="server", channels=frozenset())
+    await db.save_keyword_rule(GUILD, desk_rule)
+    forged = replace(desk_rule, channels=frozenset({LOUNGE}), alert_channel_id=LOUNGE)
+    status, _ = await send(LOUNGE, LOUNGE, seen=rules_pages.seen_text(forged, rules_pages.RULE_FIELDS))
+    now = (await db.get_rules(GUILD)).keyword(KEYWORD)
+    check(
+        status == 422 and not now.channels and now.alert_channel_id == DESK,
+        f"nor by saying the page was opened with it ({status}, {now.channels}, {now.alert_channel_id})",
+    )
+    await db.save_settings(GUILD, {}, command_channels=[DESK])
+    settings = (await db.get_rules(GUILD)).settings
+    forged = replace(settings, command_channels=frozenset({LOUNGE}))
+    names = rules_pages.page_fields("display")
+    sent = {name: str(getattr(settings, name)) for name in names if type(getattr(settings, name)) in (int, str)}
+    for opened, channel, wanted in ((settings, DESK, 200), (forged, LOUNGE, 422)):
+        seen = rules_pages.seen_text(opened, names)
+        status, _ = await site.post("/rules/display", MANAGER, **sent, command_channel=str(channel), seen=seen)
+        now = (await db.get_rules(GUILD)).settings
+        check(
+            status == wanted and now.command_channels == {DESK},
+            f"command channels are checked against the saved ones too ({status}, {now.command_channels})",
+        )
+    await db.save_settings(GUILD, {}, command_channels=[LOUNGE, SAFE, DESK])
     await db.save_keyword_rule(GUILD, before)
 
 

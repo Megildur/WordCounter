@@ -101,7 +101,7 @@ def seen_text(saved: GuildRules | KeywordRule, names: Iterable[str]) -> str:
 
 
 def seen_in[T: (GuildRules, KeywordRule)](form, saved: T, names: Iterable[str]) -> T | None:
-    """`saved` with what the form's `seen` field says it was opened with, or None when it holds nothing usable. It comes from the browser, so it only ever says what not to save: what is picked is checked as it always is."""
+    """`saved` with what the form's `seen` field says it was opened with, or None when it holds nothing usable. It comes from the browser, so it only tells what was changed on the page: which channels may be picked goes by what is saved, never by this."""
     try:
         values = json.loads(str(form.get("seen", "")))
     except ValueError, RecursionError:
@@ -296,7 +296,7 @@ def picked_channels(
     errors: dict[str, str],
     known: Iterable[int] = (),
 ) -> list[int]:
-    """The channels ticked, each checked to be in this server and seen by `member`. One already saved that has since been deleted, or that they can't see, may stay ticked (`known`), so saving doesn't fail over it."""
+    """The channels ticked, each checked to be in this server and seen by `member`. One already saved that has since been deleted, or that they can't see, may stay ticked (`known`, the list as it is saved now), so saving doesn't fail over it."""
     allowed = set(known)
     ids = [whole_number(value) for value in form.getall(field, [])]
     channels = [cid for cid in ids if cid and (valid_channel(guild, member, cid, include_categories) or cid in allowed)]
@@ -398,7 +398,7 @@ async def rules_post(request: web.Request) -> web.Response:
         saved_lists["ignored_users"] = picked_people(guild, form, "ignored_user", "add_users", errors)
     if "command_channels" in lists:
         saved_lists["command_channels"] = picked_channels(
-            guild, member, form, "command_channel", False, errors, known=(opened or rules.settings).command_channels
+            guild, member, form, "command_channel", False, errors, known=rules.settings.command_channels
         )
     if not errors:
         try:
@@ -592,6 +592,7 @@ async def keywords_post(request: web.Request) -> web.Response:
         return done(request, guild.id, "keywords", "bad_action")
     # The form is read against the rule it was opened with; save_keyword_rule puts what was changed on it over the rule as it is saved now.
     opened = seen_in(form, current, RULE_FIELDS)
+    saved_channels = current.channels
     current = opened or current
     errors: dict[str, str] = {}
     step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
@@ -620,7 +621,7 @@ async def keywords_post(request: web.Request) -> web.Response:
         case_sensitive="case_sensitive" in form,
         once_per_message="once_per_message" in form,
         channel_mode=str(form.get("channel_mode", "")),
-        channels=frozenset(picked_channels(guild, member, form, "channel", True, errors, known=current.channels)),
+        channels=frozenset(picked_channels(guild, member, form, "channel", True, errors, known=saved_channels)),
         people_mode=people_mode,
         roles=rule_roles,
         users=rule_users,
