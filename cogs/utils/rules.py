@@ -8,7 +8,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field, fields, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, UTC
 from functools import cached_property, lru_cache
 from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
@@ -1014,15 +1014,22 @@ def rules_from_rows(
     return ServerRules(guild, tuple(keyword_rules))
 
 
-def day_number(moment: Any, utc_offset: int = 0) -> int:
+def _local(moment: datetime, utc_offset: int) -> datetime:
+    """A moment in a time zone `utc_offset` minutes from UTC. One without a time zone of its own is taken as UTC."""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return moment + timedelta(minutes=utc_offset)
+
+
+def day_number(moment: datetime, utc_offset: int = 0) -> int:
     """The day a moment falls on in a time zone `utc_offset` minutes from UTC, as YYYYMMDD, the `day` of the daily tables."""
-    local = moment + timedelta(minutes=utc_offset)
+    local = _local(moment, utc_offset)
     return local.year * 10000 + local.month * 100 + local.day
 
 
-def hour_number(moment: Any, utc_offset: int = 0) -> int:
+def hour_number(moment: datetime, utc_offset: int = 0) -> int:
     """The hour (0 to 23) of a moment in a time zone `utc_offset` minutes from UTC, the `hour` of hourly_counts."""
-    return ((moment.hour * 60 + moment.minute + utc_offset) // 60) % 24
+    return _local(moment, utc_offset).hour
 
 
 def format_utc_offset(minutes: int) -> str:

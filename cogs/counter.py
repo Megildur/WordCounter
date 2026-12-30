@@ -51,7 +51,7 @@ from paginator import ButtonPaginator
 log = logging.getLogger(__name__)
 
 MonthRecord = dict[str, Any]
-# The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
+# The most messages `Counter.counted_as` and `Counter.zones` hold. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
 MAX_COUNTED_AS = 1000
 # The most texts of one message it holds: past them one from the middle goes, never the first or the last.
 MAX_TEXTS = 20
@@ -280,6 +280,8 @@ class Counter(commands.Cog):
         self.counted_as: OrderedDict[int, list[tuple[int, MessageStats]]] = OrderedDict()
         # Message id to whether its keywords were counted, for the messages whose counts didn't all reach the tables as they arrived, or were deleted with their author's or server's data: sent where the server's channel rules don't count (its keywords may count there all the same), while the database didn't answer, in a thread that couldn't be looked up, and so on. Channel rules can change later, so a message's channel no longer says it.
         self.left_out: OrderedDict[int, bool] = OrderedDict()
+        # Message id to the time zone (minutes from UTC) its day and hour were counted in, so an edit or a delete changes those after the server set another one.
+        self.zones: OrderedDict[int, int] = OrderedDict()
         # Message id to the lock its events take their turn with (`in_turn`), for as long as one of them runs.
         self.turns: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -449,6 +451,9 @@ class Counter(commands.Cog):
         counted_at, everywhere = counted
         if counted_at == 0 and not self.left_out.get(message.id, True):
             return None
+        if counted_at:
+            # The analysis put it under the day of the time zone the server had by then.
+            self.zones.pop(message.id, None)
         if not everywhere or (counted_at == 0 and message.id in self.left_out):
             place = replace(place, tracked=False)
         for changed_at, stats in self.counted_as.get(message.id, ()):
@@ -480,6 +485,7 @@ class Counter(commands.Cog):
         for message in self.bot.cached_messages:
             if target_id in (message.author.id, message.guild and message.guild.id):
                 self.counted_as.pop(message.id, None)
+                self.zones.pop(message.id, None)
                 self._leave_out(message.id)
 
     @staticmethod
@@ -494,22 +500,29 @@ class Counter(commands.Cog):
         }
         return MessageStats(stats.words, stats.attachments, stats.emojis, keywords, messages=stats.messages)
 
+    def _zone_of(self, message_id: int, rules: ServerRules) -> int:
+        """The time zone a message's day and hour go by: the one it was first counted in, and the server's own for one that wasn't counted yet, which is then kept."""
+        zone = self.zones.setdefault(message_id, rules.settings.utc_offset)
+        if len(self.zones) > MAX_COUNTED_AS:
+            self.zones.popitem(last=False)
+        return zone
+
     async def _apply(
         self, message: discord.Message, rules: ServerRules, channel_id: int, since: int | None = None, **changes: Any
     ) -> bool:
         """Puts a message's changes with the waiting counts. Returns False, with nothing counted, when its author or server was banned while the rules were read, since their data is being deleted by then, or when `queue_activity` turned them away (`since` is for an edit or a delete, see there)."""
         if blacklist.blocked_by(self.bot, (message,)):
             return False
-        # The month (UTC) and the day and hour (in the server's time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
-        created = message.created_at
+        # The month (UTC) and the day and hour (in a time zone) are the ones the message was created in, so an edit or delete later adjusts the ones it was first counted in.
+        created, zone = message.created_at, self._zone_of(message.id, rules)
         return await self.bot.db.queue_activity(
             message.guild.id,
             message.author.id,
             channel_id,
             created.year,
             created.month,
-            day=day_number(created, rules.settings.utc_offset),
-            hour=hour_number(created, rules.settings.utc_offset),
+            day=day_number(created, zone),
+            hour=hour_number(created, zone),
             message_id=message.id,
             since=since,
             **changes,
@@ -563,10 +576,9 @@ class Counter(commands.Cog):
             counted = await self._counted(rules, place, message)
         self.counted_as.pop(message.id, None)
         self.left_out.pop(message.id, None)
-        if counted is None:
-            return
-        stats = self._still_under_rules(rules, message, counted[0])
+        stats = NOTHING if counted is None else self._still_under_rules(rules, message, counted[0])
         if stats == NOTHING:
+            self.zones.pop(message.id, None)
             return
         await self._apply(
             message,
@@ -579,6 +591,7 @@ class Counter(commands.Cog):
             emojis=-stats.emojis,
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
+        self.zones.pop(message.id, None)
 
     # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts the tables don't hold (see `_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`) if the server follows deletes, so a delete takes out that and not the new text's counts.
     @commands.Cog.listener()

@@ -116,8 +116,9 @@ async def counting_checks() -> None:
     message = types.SimpleNamespace(
         id=1, guild=types.SimpleNamespace(id=1), author=types.SimpleNamespace(id=7), created_at=moment
     )
-    await counter.Counter._apply(
-        types.SimpleNamespace(bot=bot),
+    counting = counter.Counter.__new__(counter.Counter)
+    counting.bot, counting.zones = bot, {}
+    await counting._apply(
         message,
         R.ServerRules(R.GuildRules(utc_offset=60)),
         5,

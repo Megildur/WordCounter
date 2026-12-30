@@ -356,6 +356,55 @@ async def following_changes():
             )
 
 
+async def time_zone_changes():
+    """An edit or a delete changes the day and hour a message was counted in, whatever time zone the server set since, and one an analysis counted again since is in the days of the time zone it read."""
+    now = datetime.datetime.now(datetime.UTC)
+    minutes = now.hour * 60 + now.minute
+    # A time zone a few minutes past the day's edge, so the same moment falls on another day.
+    zone = -(minutes + 5) if minutes <= 715 else 1440 - minutes + 5
+    home, moved = R.day_number(now), R.day_number(now, zone)
+
+    def days(conn):
+        hours = conn.execute("SELECT day, SUM(count) FROM hourly_counts GROUP BY day HAVING SUM(count) > 0")
+        rows = conn.execute(
+            "SELECT day, metric, SUM(count) FROM daily_counts WHERE metric IN ('words', 'messages') GROUP BY day, metric"
+        )
+        found = {(day, what): count for day, what, count in rows}
+        return found | {(day, "by the hour"): count for day, count in hours}
+
+    def day(number, words, messages):
+        return {(number, "words"): words, (number, "messages"): messages, (number, "by the hour"): messages}
+
+    check(home != moved, f"the time zone puts this moment on another day ({home} and {moved})")
+    for what in ("delete", "edit", "delete after an analysis"):
+        async with counting() as (counter, db, conn):
+            first, second = message("one two three", sent=now), message("four five", author=8, sent=now)
+            second.id = first.id + 1
+            await counter.on_message(first)
+            await db.save_settings(GUILD, {"utc_offset": zone})
+            await counter.on_message(second)
+            if what == "edit":
+                await counter.on_message_edit(first, edited(first, "one"))
+                wanted = day(home, 1, 1) | day(moved, 2, 1)
+            elif what == "delete":
+                await counter.on_message_delete(first)
+                wanted = day(moved, 2, 1)
+            else:
+                with mock.patch.object(counter, "_counted_at", mock.AsyncMock(return_value=(first.id + 9, True))):
+                    await counter.on_message_edit(first, edited(first, "one two three four"))
+                wanted = day(home, 3, 1) | day(moved, 3, 1)
+            await db.flush_activity()
+            check(days(conn) == wanted, f"{what}: {days(conn)}")
+            await counter.on_message_delete(edited(first, "one"))
+            check(list(counter.zones) == [second.id], f"and nothing is kept of a deleted message ({counter.zones})")
+
+    async with counting() as (counter, db, conn):
+        with mock.patch.object(CT, "MAX_COUNTED_AS", 3):
+            for number in range(6):
+                await counter.on_message(message("hi", message_id=ago(10) + number))
+        check(len(counter.zones) == 3, f"only the newest messages' time zones are kept ({len(counter.zones)})")
+
+
 async def counted_by_an_analysis():
     """A message from a gap in the tracking was counted only by an analysis that ran after it, so an edit or a delete changes nothing otherwise."""
     now = datetime.datetime.now(datetime.UTC)
@@ -1810,6 +1859,7 @@ async def main():
         full_buffer,
         deleted_counts_stay_deleted,
         following_changes,
+        time_zone_changes,
         counted_by_an_analysis,
         sent_before_its_channel_was_added,
         refused_rows,

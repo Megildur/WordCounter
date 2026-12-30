@@ -276,7 +276,7 @@ async def still_uncounted(db, conn):
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
-    counter.turns = {}
+    counter.zones, counter.turns = {}, {}
     sent = [0]
 
     def message(guild_id, author_id, content):

@@ -12,7 +12,7 @@ import re
 import sys
 import time
 from dataclasses import replace
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, timezone, UTC
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
@@ -368,6 +368,9 @@ def settings_values():
         and R.day_number(datetime(2026, 1, 1, 0, 30, tzinfo=UTC), -60) == 20251231,
         "day in the server's time zone",
     )
+    elsewhere = datetime(2026, 12, 18, 23, 30, tzinfo=timezone(timedelta(hours=2)))
+    found = [(R.day_number(when, 60), R.hour_number(when, 60)) for when in (elsewhere, elsewhere.astimezone(UTC))]
+    check(found == [(20261218, 22)] * 2, f"a moment given in another time zone is the same moment ({found})")
 
 
 def stored_rules(keywords=(), settings=(), ignored=(), scope=(), roles=(), users=()):

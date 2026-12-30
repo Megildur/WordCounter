@@ -752,7 +752,7 @@ async def edits_and_deletes():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
-    counter.counted_as, counter.left_out, counter.turns = {}, {}, {}
+    counter.counted_as, counter.left_out, counter.zones, counter.turns = {}, {}, {}, {}
     guild = SimpleNamespace(id=GUILD_ID)
     sent = [0]
 
@@ -826,7 +826,7 @@ async def prefix_edits():
         counter = CT.Counter.__new__(CT.Counter)
         counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
         counter.alerts = SimpleNamespace(heard=lambda *a: None)
-        counter.counted_as, counter.left_out, counter.turns = {}, {}, {}
+        counter.counted_as, counter.left_out, counter.zones, counter.turns = {}, {}, {}, {}
 
         def message(content, author=7, after=0):
             sent = when + timedelta(milliseconds=after)
@@ -1071,7 +1071,7 @@ async def scoped_forgetting():
 
 
 async def daily_floor_after_time_zone_change():
-    """An edit or delete files its day under the server's time zone at that moment, so after a time zone change it can take a message's counts off the neighbouring day (review finding 10, left as is). Such a decrement stops at zero and empties the row, and never leaves a day below zero."""
+    """An edit or a delete of a message whose time zone is no longer kept (`Counter.zones`) goes by the server's own, so after a time zone change it can take the counts off the neighbouring day. Such a decrement stops at zero and empties the row, and never leaves a day below zero."""
     from datetime import datetime, timedelta
     from cogs import counter as CT
     from cogs.utils import config as CFG
@@ -1089,7 +1089,7 @@ async def daily_floor_after_time_zone_change():
     counter = CT.Counter.__new__(CT.Counter)
     counter.bot = SimpleNamespace(db=db, user=SimpleNamespace(id=999))
     counter.alerts = SimpleNamespace(heard=lambda *a: None)
-    counter.counted_as, counter.left_out, counter.turns = {}, {}, {}
+    counter.counted_as, counter.left_out, counter.zones, counter.turns = {}, {}, {}, {}
     sent = [0]
     now = datetime.now(UTC)
     minutes = now.hour * 60 + now.minute
@@ -1136,6 +1136,7 @@ async def daily_floor_after_time_zone_change():
             "a time zone change doesn't stop edits and deletes of older messages",
         )
         await counter.on_message(message("x"))
+        counter.zones.clear()
         await counter.on_message_delete(first)
         counts = day_rows("daily_counts")
         check(
@@ -1147,6 +1148,7 @@ async def daily_floor_after_time_zone_change():
         third = message("a b c d e bruh bruh")
         await counter.on_message(third)
         await db.save_settings(GUILD_ID, {"utc_offset": 0})
+        counter.zones.clear()
         await counter.on_message_edit(third, SimpleNamespace(**{**vars(third), "content": "a"}))
         counts, keywords = day_rows("daily_counts"), day_rows("daily_keywords")
         check(
