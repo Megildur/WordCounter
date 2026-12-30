@@ -97,6 +97,8 @@ LISTINGS_GIVEN_UP = 3
 STARTUP_RETRY_SECONDS = 5.0
 STARTUP_RETRY_MAX_SECONDS = 300.0
 CHECKPOINT_INTERVAL = 60.0
+# How many checkpoints in a row can fail before a crawl stops reading until one is saved. Everything read since the last one is kept in memory, which an outage of hours would fill.
+CHECKPOINTS_MISSED = 3
 # How long unloading waits for the analyses it cancelled to stop; part of main.py's shutdown budget. A crawl stops at its next await, and what it counted since its last checkpoint is read again when the run resumes.
 UNLOAD_WAIT = 1.0
 # The share of UNLOAD_WAIT a search gets to say on its card that it was cut off.
@@ -437,6 +439,8 @@ class LiveCoverage:
 
     def reset_marker(self, user_id: int, channel_id: int) -> int:
         """Returns the snowflake of the newest reset that covers this member in this channel, or 0 when none does. Messages older than it lost their counts."""
+        if not self.resets:
+            return 0
         key = (user_id, channel_id)
         reset_before = self._reset_before.get(key)
         if reset_before is None:
@@ -775,6 +779,10 @@ class CrawlRun:
             cid: status for cid, (_, status) in record["channels"].items() if status != "reading"
         }
         self.matcher: SwearMatcher | None = None
+        # Cleared while the database has been out of reach for so many checkpoints that nothing more is read.
+        self.may_read = asyncio.Event()
+        self.may_read.set()
+        self.missed_checkpoints = 0
         # The member a manager just picked, with their roles, for when the server's cache doesn't have them. A resumed run knows only their ID.
         self.target: discord.Member | None = None
         self.swears: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
@@ -1421,11 +1429,11 @@ class AnalyzeChat(commands.Cog):
         scope.rules = await self.bot.db.get_rules(guild.id)
         return scope, [rule.keyword for rule in scope.rules.keywords if scope.rules.settings.track_keywords]
 
-    async def _load_jar_scope(self, guild: discord.Guild) -> ChannelScope:
-        watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
-        settings = await self.bot.db.jar_settings(guild.id)
-        rules = await self.bot.db.jar_channel_rules(guild.id)
-        return ChannelScope(guild, watched, ignored, rules, bool(settings["skip_age_restricted"]))
+    async def _load_jar_scope(self, guild: discord.Guild) -> tuple[ChannelScope, dict[str, Any]]:
+        """Returns where the server's swear jar listens, and the jar as read for it (`jar_bundle`)."""
+        jar = await self.bot.db.jar_bundle(guild.id, include_tracking=True)
+        skips = bool(jar["settings"]["skip_age_restricted"])
+        return ChannelScope(guild, jar["watched"], jar["ignored"], jar["rules"], skips), jar
 
     async def _coverage(self, scope: ChannelScope, cutoff: int, authors: Collection[int]) -> LiveCoverage:
         periods, resets, scope.lists = await self.bot.db.get_settled_history(scope.guild.id)
@@ -1770,6 +1778,7 @@ class AnalyzeChat(commands.Cog):
             wait = CRAWL_RETRY_SECONDS
             failing_since: float | None = None
             while not run.nobody_left():
+                await run.may_read.wait()
                 attempt += 1
                 started_from = before.id
                 try:
@@ -1876,12 +1885,11 @@ class AnalyzeChat(commands.Cog):
         )
         run.tally(author_id).add(effective_id, message.created_at, stats, scope.day_of(message.created_at))
 
-    async def _load_jar_matcher(self, guild_id: int) -> SwearMatcher:
-        """Builds or fetches the cached swear matcher for a server's current word list and languages."""
-        overrides = tuple(await self.bot.db.jar_word_overrides(guild_id))
-        languages = languages_for(await self.bot.db.jar_settings(guild_id))
+    async def _load_jar_matcher(self, guild_id: int, jar: dict[str, Any] | None = None) -> SwearMatcher:
+        """Builds or fetches the cached swear matcher for a server's current word list and languages, from `jar` (`jar_bundle`) when the caller has just read it."""
+        jar = jar or await self.bot.db.jar_bundle(guild_id)
         # Built in a thread so it can't hold up the event loop.
-        return await asyncio.to_thread(matcher_for, overrides, languages)
+        return await asyncio.to_thread(matcher_for, tuple(jar["overrides"]), languages_for(jar["settings"]))
 
     async def _checkpoint(self, run: CrawlRun, progress: Progress) -> None:
         """Saves the crawl's progress. Raises AnalysisCancelled when the run was deleted, and AnalysisPaused with nothing saved while the server can't be reached, since its channels may only look closed. Either stops the crawl."""
@@ -1905,13 +1913,20 @@ class AnalyzeChat(commands.Cog):
         except Exception as error:
             if not resilience.is_transient_error(error):
                 raise
-            # The database can't be reached and nothing was saved (a failed COMMIT is CommitOutcomeUnknown, which isn't transient), so the counts go back into the run and the crawl reads on; the next checkpoint, CHECKPOINT_INTERVAL later, saves them with everything read since.
+            # The database can't be reached and nothing was saved (a failed COMMIT is CommitOutcomeUnknown, which isn't transient), so the counts go back into the run and the crawl reads on, until CHECKPOINTS_MISSED of them failed; the next checkpoint, CHECKPOINT_INTERVAL later, saves them with everything read since.
             run.restore()
             resilience.tracker("database").record_failure(error, "an /analyze_chat checkpoint")
+            run.missed_checkpoints += 1
+            if run.missed_checkpoints >= CHECKPOINTS_MISSED:
+                run.may_read.clear()
+                progress.note = "Waiting for the database to save what was read so far."
             return
         if not saved:
             raise AnalysisCancelled
         run.confirm_saved(channels)
+        if run.missed_checkpoints:
+            run.missed_checkpoints, progress.note = 0, ""
+            run.may_read.set()
         if run.counts_swears:
             try:
                 run.matcher = await self._load_jar_matcher(run.guild_id)
@@ -2147,13 +2162,17 @@ class AnalyzeChat(commands.Cog):
             self._pause_if_unreachable(guild.id)
             # A reconnect replaces every server's object, and only the newest is kept up to date.
             guild = self.bot.get_guild(guild.id)
-            off = await self._off_reason(guild.id, record["kind"])
+            if record["kind"] == "swears":
+                scope, jar = await self._load_jar_scope(guild)
+                keywords = []
+                off = None if jar["settings"]["enabled"] else JAR_OFF_MESSAGE
+            else:
+                off = await self._off_reason(guild.id, record["kind"])
             if off:
                 raise AnalysisPaused(
                     f"{off} Everything counted up to the last checkpoint is saved. Once it is on again, run `{RUN_COMMAND[record['kind']]}` to go on."
                 )
             if record["kind"] == "swears":
-                scope, keywords = await self._load_jar_scope(guild), []
                 coverage = await self._jar_coverage(scope, record["cutoff"])
             else:
                 guild = await self._with_roles(guild, record["members"])
@@ -2171,7 +2190,7 @@ class AnalyzeChat(commands.Cog):
                 await status.show(member_deleted_view(who))
                 return
             if run.counts_swears:
-                run.matcher = await self._load_jar_matcher(guild.id)
+                run.matcher = await self._load_jar_matcher(guild.id, jar)
             # The clock starts where the run first began, so a resumed run shows its full running time.
             progress = Progress(
                 started=time.monotonic() - max(0.0, time.time() - record["started_at"]),
@@ -2520,7 +2539,7 @@ class AnalyzeChat(commands.Cog):
             return
         if await self._resume_interrupted(interaction, "swears"):
             return
-        scope = await self._load_jar_scope(interaction.guild)
+        scope, _ = await self._load_jar_scope(interaction.guild)
         coverage = await self._jar_coverage(scope, discord.utils.time_snowflake(interaction.created_at))
         view = AnalyzeConfirmView(
             self,

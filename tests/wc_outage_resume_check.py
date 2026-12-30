@@ -102,7 +102,9 @@ async def crawl(failures, give_up=1.0):
         nobody_left=lambda: False,
         authors=set(),
         forgotten=set(),
+        may_read=asyncio.Event(),
     )
+    run.may_read.set()
     channel = Channel(failures)
     progress = A.Progress()
     scope = SimpleNamespace(check=lambda c: (True, c.id))

@@ -638,6 +638,78 @@ async def a_run_that_cant_go_on_says_why():
     )
 
 
+# WC-C07-09
+
+
+@scenario
+async def a_swear_run_reads_its_settings_together():
+    world, asked = World(), []
+    await jar_on(world, "blorp")
+    world.say(GENERAL, ANN, "blorp", days=2)
+    for name in (
+        "get_guild_tracking_config",
+        "jar_settings",
+        "jar_channel_rules",
+        "jar_word_overrides",
+        "jar_bundle",
+        "jar_counted",
+    ):
+        read = getattr(world.db, name)
+
+        async def noted(*args, name=name, read=read, **options):
+            asked.append(name)
+            return await read(*args, **options)
+
+        setattr(world.db, name, noted)
+    await world.save_run("swears", ())
+    with world.discord():
+        await world.cog._run_crawl(world.guild, A.StatusMessage(None))
+    check(world.swears == {ANN: 1}, f"the run counts as before ({world.swears})")
+    check(asked == ["jar_bundle", "jar_counted"], f"with two reads before it starts ({asked})")
+    asked.clear()
+    await world.cog._load_jar_matcher(GUILD)
+    check(asked == ["jar_bundle"], f"and one for the words after a checkpoint ({asked})")
+
+
+@scenario
+async def a_server_without_resets_remembers_none():
+    coverage = A.LiveCoverage([], {}, 10**18)
+    for user_id in range(100):
+        coverage.reset_marker(user_id, GENERAL)
+    check(not coverage._reset_before, f"nothing is kept for each member ({len(coverage._reset_before)})")
+    coverage = A.LiveCoverage([], {(ANN, 0): 77}, 10**18)
+    check((coverage.reset_marker(ANN, GENERAL), coverage.reset_marker(BOB, GENERAL)) == (77, 0), "resets still count")
+
+
+@scenario
+async def a_long_database_outage_stops_the_reading():
+    cog, log, tried = World().cog, [], []
+    down = [True]
+
+    async def save(*_args, **_options):
+        tried.append(len(log))
+        if down[0]:
+            raise OperationalError(2013, "Lost connection to MySQL server during query")
+        return True
+
+    cog.bot.db.checkpoint_analysis_run = save
+    with (
+        mock.patch.object(A, "CHECKPOINT_INTERVAL", 0.02),
+        mock.patch.object(cog, "_count_message", lambda *_args: time.sleep(0.0002)),
+    ):
+        task, _run = crawl(cog, GUILD, [Fake(1, log, count=100_000)])
+        while len(tried) < 8:
+            await asyncio.sleep(0.005)
+        first, last = tried[A.CHECKPOINTS_MISSED], tried[-1]
+        check(last <= first + 1, f"after {A.CHECKPOINTS_MISSED} failed checkpoints nothing more is read ({tried})")
+        down[0] = False
+        while len(log) < last + 5 and not task.done():
+            await asyncio.sleep(0.005)
+        check(len(log) >= last + 5, f"and the reading goes on once one is saved ({last}, {len(log)})")
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def main():
     for method in SCENARIOS:
         try:
