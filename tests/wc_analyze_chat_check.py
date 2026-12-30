@@ -429,6 +429,105 @@ async def counting_a_page_lets_the_bot_answer():
     check(in_step, "whenever something else runs, the cursor is at the last counted message")
 
 
+def shown(view):
+    """The text of a card, its parts one below the other."""
+    return "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+
+def tally(words=0, messages=0, **keywords):
+    totals = A.Tally()
+    totals.words, totals.messages = words, messages
+    totals.keywords.update(keywords)
+    return totals
+
+
+@scenario
+async def the_summary_keeps_its_warnings():
+    world = World()
+    totals = tally(5, 2, keyword_249=7)
+    keywords = [f"keyword_{n:03}" for n in range(250)]
+    progress = A.Progress(used_history=True, channels_total=9, unreadable=[1000], failed=[1001])
+    text = shown(world.cog._summary_view(world.guild, "server", {ANN}, totals, 1, keywords, progress))
+    check("`keyword_249` 7" in text and "more" in text, "250 keywords: the used one is named, the rest are a number")
+    check(
+        all(part in text for part in ("**Read**", "Couldn't read", "<#1000>", "Stopped early", "<#1001>")),
+        f"and no warning is pushed off the card ({len(text)} characters)",
+    )
+    check(text.count("Allow re-analysis") == 2, f"both warnings say how to count those channels later ({text!r})")
+    text = shown(world.cog._summary_view(world.guild, "swears", {ANN}, A.Tally(), 0, [], progress, swears=(3, 1)))
+    check(
+        "Allow re-analysis" not in text and text.count("run this again") == 2,
+        f"past swears only need another run for that ({text!r})",
+    )
+
+
+@scenario
+async def the_summary_leaves_out_what_isnt_counted():
+    world, done = World(), A.Progress(used_history=True, channels_total=1)
+
+    def summary(totals, keywords=()):
+        return shown(world.cog._summary_view(world.guild, "server", {ANN}, totals, 1, list(keywords), done))
+
+    text = summary(tally(hello=3), ["hello"])
+    check("`hello` 3" in text and "**0**" not in text, f"a server that only counts keywords sees no zeros ({text!r})")
+    text = summary(tally(4, 1))
+    check("**4** words · **1** messages" in text and "**0**" not in text, f"only what was added is listed ({text!r})")
+    text = summary(A.Tally())
+    check("Added" in text and "**0**" not in text and "othing" in text, f"nothing added is said in words ({text!r})")
+
+
+@scenario
+async def the_progress_card_makes_sense():
+    world = World()
+
+    def card(progress):
+        kind = "server" if progress.used_history else "member"
+        return shown(world.cog._progress_view(world.guild, kind, {ANN}, A.Tally(), 0, progress))
+
+    text = card(A.Progress(found=120, total=100, pages=5))
+    check("**120**" in text and "%" not in text and "**100**" not in text, f"more than Discord estimated ({text!r})")
+    text = card(A.Progress(found=50, total=200, pages=2))
+    check("**50** of **200** messages (25%)" in text, f"a usual search shows its share ({text!r})")
+    text = card(A.Progress(used_history=True))
+    check("of **0**" not in text and "Listing" in text, f"nothing is 0 of 0 while channels are listed ({text!r})")
+    text = card(A.Progress(used_history=True, channels_total=9, active={40, 30, 20, 10}))
+    check("<#10>, <#20>, <#30>, <#40>" in text, f"all four channels being read are named, in order ({text!r})")
+
+
+@scenario
+async def waiting_for_the_index_isnt_in_the_time_left():
+    world, clock = World(), [1000.0]
+    answers = [
+        {"retry_after": 60},
+        refused(503),
+        {"messages": [], "total_results": 0},
+        {"messages": [], "total_results": 0},
+    ]
+
+    async def request(*_args, **_options):
+        clock[0] += 6
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    world.bot.http.request = request
+    with (
+        mock.patch.object(A.time, "monotonic", lambda: clock[0]),
+        mock.patch.object(A.asyncio, "sleep", sleep),
+    ):
+        progress = A.Progress(started=clock[0])
+        for _page in range(2):
+            await world.cog._search(world.guild.id, ANN, 10**18, progress)
+        progress.pages, progress.found, progress.total = 2, 50, 250
+        text = shown(world.cog._progress_view(world.guild, "member", {ANN}, A.Tally(), 0, progress))
+    # Eight pages of 25 are left, at 6 seconds each.
+    check("about 48s left" in text, f"8 pages at 6 s each are 48 s, whatever was waited before ({text!r})")
+
+
 async def main():
     for method in SCENARIOS:
         try:

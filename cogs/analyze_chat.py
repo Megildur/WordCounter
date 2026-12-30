@@ -43,7 +43,6 @@ from cogs.utils.components import (
     TRACKING_OFF_MESSAGE,
     WARNING_COLOR,
     ConfirmPanel,
-    activity_line,
     author_of,
     channel_family,
     check_channel_with_config,
@@ -176,6 +175,13 @@ def mention_list(channel_ids: Iterable[int]) -> str:
     if len(ids) > LIST_LIMIT:
         text += f" and {len(ids) - LIST_LIMIT} more"
     return text
+
+
+def tally_line(totals: Tally, nothing: str) -> str:
+    """What a tally holds, without the kinds it has none of, since a server can turn off counting each of them. `nothing` is said when no kind is left."""
+    counts = ((totals.words, "words"), (totals.messages, "messages"))
+    counts += ((totals.attachments, "attachments"), (totals.emojis, "emojis"))
+    return " · ".join(f"**{value:,}** {label}" for value, label in counts if value) or nothing
 
 
 def member_deleted_view(who: str) -> discord.ui.LayoutView:
@@ -465,6 +471,8 @@ class Progress:
     found: int = 0
     total: int = 0
     pages: int = 0
+    # Seconds the answered searches took, each with the wait for its turn. Waits for the index or after an error aren't in it, so they don't stretch the time that is left.
+    searching: float = 0.0
     channels_done: int = 0
     channels_total: int = 0
     read: int = 0
@@ -1455,6 +1463,7 @@ class AnalyzeChat(commands.Cog):
         waited = 0.0
         failures = 0
         while True:
+            asked_at = time.monotonic()
             try:
                 await self._search_turn()
                 self._stop_if_over(guild_id, author_id)
@@ -1474,6 +1483,7 @@ class AnalyzeChat(commands.Cog):
             # A response without a `messages` field, or with doing_deep_historical_index set, means Discord is still building the index. Wait and ask again.
             if isinstance(data, dict) and "messages" in data and not data.get("doing_deep_historical_index"):
                 progress.note = ""
+                progress.searching += time.monotonic() - asked_at
                 return data
 
             delay = max(5.0, float(data.get("retry_after") or 0)) if isinstance(data, dict) else 5.0
@@ -1918,22 +1928,30 @@ class AnalyzeChat(commands.Cog):
 
         footer = f"Running for {format_duration(progress.elapsed)}"
         if progress.used_history:
-            lines.append(f"Channels and threads: **{progress.channels_done:,}** of **{progress.channels_total:,}**")
+            if progress.channels_total:
+                lines.append(f"Channels and threads: **{progress.channels_done:,}** of **{progress.channels_total:,}**")
+            else:
+                lines.append("Listing the server's channels and threads.")
             lines.append(f"Messages read: **{progress.read:,}**")
             if progress.active:
-                lines.append(f"Reading now: {mention_list(list(progress.active)[:3])}")
+                lines.append(f"Reading now: {mention_list(sorted(progress.active))}")
+        elif progress.found > progress.total or not progress.total:
+            # Discord's total is an estimate, and a search can find more than it.
+            lines.append(f"Found **{progress.found:,}** messages")
         else:
-            percent = f" ({progress.found * 100 // progress.total}%)" if progress.total else ""
-            lines.append(f"Found **{progress.found:,}** of **{progress.total:,}** messages{percent}")
+            percent = progress.found * 100 // progress.total
+            lines.append(f"Found **{progress.found:,}** of **{progress.total:,}** messages ({percent}%)")
             if progress.pages >= 2 and progress.total > progress.found:
                 pages_left = math.ceil((progress.total - progress.found) / SEARCH_PAGE_SIZE)
-                footer += f" · about {format_duration(pages_left * progress.elapsed / progress.pages)} left"
+                footer += f" · about {format_duration(pages_left * progress.searching / progress.pages)} left"
 
         if swears is not None:
             lines.append(f"Past swears found: **{swears[0]:,}** from {swears[1]:,} member(s)")
         else:
-            counted = activity_line(totals.words, totals.messages, totals.attachments, totals.emojis)
-            lines.append(f"Counted for {credited:,} member(s): {counted}" if kind == "server" else counted)
+            counted = tally_line(totals, "nothing yet")
+            lines.append(
+                f"Counted for {credited:,} member(s): {counted}" if kind == "server" else f"Counted: {counted}"
+            )
         if progress.note:
             lines.append(f"-# {progress.note}")
         return create_v2_view(
@@ -1972,18 +1990,25 @@ class AnalyzeChat(commands.Cog):
             )
 
         if swears is None:
-            fields = [("Added", activity_line(totals.words, totals.messages, totals.attachments, totals.emojis))]
+            nothing = (
+                "Only the keywords below." if any(totals.keywords.values()) else "Nothing that wasn't counted already."
+            )
+            fields = [("Added", tally_line(totals, nothing))]
         if keywords and swears is None:
             fields.append(("Keywords", keyword_summary((k, totals.keywords.get(k, 0)) for k in keywords)))
         if progress.used_history:
             fields.append(
                 ("Read", f"{progress.read:,} messages across {progress.channels_total:,} channels and threads")
             )
+        if swears is not None:
+            again = "run this again to add the swears there."
+        else:
+            again = "press **Allow re-analysis** in `/settings` → Data & Reset Tools and run this again to count what is missing."
         if progress.unreadable and progress.used_history:
             needs = "The bot needs View Channel and Read Message History there, plus Connect for voice channels."
-            if swears is not None:
-                needs += " Once it has them, run this again to add the swears there."
-            fields.append(("Couldn't read", f"{mention_list(progress.unreadable)}\n-# {needs}"))
+            fields.append(
+                ("Couldn't read", f"{mention_list(progress.unreadable)}\n-# {needs} Once it has them, {again}")
+            )
         elif progress.unreadable:
             fields.append(
                 (
@@ -1998,7 +2023,7 @@ class AnalyzeChat(commands.Cog):
             fields.append(
                 (
                     "Stopped early",
-                    f"{mention_list(progress.failed)}\n-# Discord kept returning errors for these, so some of their messages may be missing.",
+                    f"{mention_list(progress.failed)}\n-# Discord kept returning errors for these, so some of their messages may be missing. Later, {again}",
                 )
             )
         if progress.rules_changed:
