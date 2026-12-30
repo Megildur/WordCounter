@@ -1,0 +1,623 @@
+"""Checks what /analyze_chat starts, saves, pauses and resumes, with the real cog on the real database methods (over SQLite) and a server read by discord.py itself. Only Discord's answers are made up: each channel's history, the thread listings and the interaction.
+
+A run never replaces an interrupted one, never starts or goes on with tracking or the swear jar off, and never marks anyone analyzed for a server it couldn't read. Data deleted while a run is being started or read doesn't come back, and a deletion in one server's run says and changes nothing in another's.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_analysis_state_check.py
+"""
+
+import asyncio
+import contextlib
+import os
+import sys
+import traceback
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+
+import discord  # noqa: E402
+from hidden_channels import GUILD, ME, channel_payload, member_payload, server  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
+
+from cogs import analyze_chat as A  # noqa: E402
+from cogs.utils import resets  # noqa: E402
+
+FAILS = []
+GENERAL, MEMES = 1000, 2000
+ANN, BOB, CAT = 11, 12, 13
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def ago(**time):
+    """The snowflake of a moment this long ago."""
+    return discord.utils.time_snowflake(discord.utils.utcnow() - timedelta(**time))
+
+
+def text_of(view):
+    return "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+
+def refused(status, code=0):
+    response = SimpleNamespace(status=status, reason="refused")
+    kind = {403: discord.Forbidden, 404: discord.NotFound}.get(status, discord.HTTPException)
+    return kind(response, {"code": code, "message": "refused"})
+
+
+class Card:
+    """A message in a channel that keeps every view it was edited to show."""
+
+    def __init__(self, card_id=5000, channel_id=GENERAL):
+        self.id, self.channel, self.shown = card_id, SimpleNamespace(id=channel_id), []
+
+    async def edit(self, *, view):
+        self.shown.append(text_of(view))
+
+    @property
+    def last(self):
+        return self.shown[-1] if self.shown else ""
+
+
+class World:
+    """One server with the channels GENERAL and MEMES, the members ANN, BOB and CAT, and the cog on a real database layer."""
+
+    def __init__(self, members=(ANN, BOB, CAT), channels=(GENERAL, MEMES)):
+        self.db, self.conn = make_db()
+        # MySQL's one-row table, which SQLite doesn't have.
+        self.conn.executescript("CREATE TABLE DUAL (x); INSERT INTO DUAL VALUES (1);")
+        _, self.state, self.guild = server(
+            [channel_payload("text", channel_id, name=f"c{channel_id}") for channel_id in channels],
+            members=[member_payload(user_id) for user_id in members],
+        )
+        self.guilds = {GUILD: self.guild}
+        # {channel id: [(message id, author id, text)]}, and what a channel's history raises instead.
+        self.history = {}
+        self.refuses = {}
+        # {channel id: how many of its messages are given before it closes}
+        self.closes_after = {}
+        self.read = []
+        self.on_read = None
+        # The members the next chunk() brings, and what the saved status message was edited to after a restart.
+        self.guild._member_count = len(self.guild.members)
+        self.status = Card()
+
+        async def no_search(_route, *, params):
+            raise refused(403)
+
+        async def fetch_guild(guild_id, *, with_counts=True):
+            if self.removed:
+                raise refused(403, 50001)
+            return self.guild
+
+        # Whether Discord says WordCounter was removed from the server.
+        self.removed = False
+        self.bot = SimpleNamespace(
+            fetch_guild=fetch_guild,
+            db=self.db,
+            blacklisted=set(),
+            guilds=self.guilds.values(),
+            get_guild=self.guilds.get,
+            get_cog=lambda name: self.cog if name == "AnalyzeChat" else None,
+            is_ready=lambda: False,
+            http=SimpleNamespace(request=no_search),
+        )
+        self.cog = A.AnalyzeChat(self.bot)
+
+    def new_cog(self):
+        """What a restart leaves: the database and nothing in memory."""
+        self.cog = A.AnalyzeChat(self.bot)
+        return self.cog
+
+    def say(self, channel_id, user_id, text, **when):
+        message_id = ago(**when)
+        self.history.setdefault(channel_id, []).append((message_id, user_id, text))
+        return message_id
+
+    def interaction(self, card=None):
+        sent = []
+
+        async def send(**kwargs):
+            message = Card(5000 + len(sent) + 1)
+            message.shown.append(text_of(kwargs["view"]))
+            sent.append(message)
+            return message
+
+        async def nothing(*_args, **_kwargs):
+            return None
+
+        async def edit_original(*, view):
+            card.shown.append(text_of(view))
+
+        card = card or Card()
+        return SimpleNamespace(
+            guild=self.guild,
+            guild_id=GUILD,
+            user=self.guild.get_member(ANN),
+            permissions=discord.Permissions.all(),
+            channel=SimpleNamespace(id=GENERAL, get_partial_message=lambda _id: card),
+            message=card,
+            created_at=discord.utils.utcnow(),
+            extras={},
+            client=self.bot,
+            sent=sent,
+            card=card,
+            response=SimpleNamespace(is_done=lambda: True, defer=nothing, edit_message=edit_original),
+            followup=SimpleNamespace(send=send),
+            delete_original_response=nothing,
+            edit_original_response=edit_original,
+        )
+
+    @contextlib.contextmanager
+    def discord(self):
+        """Discord's side: each channel's history newest first, and no threads."""
+        world = self
+
+        async def history(channel, *, limit=None, before=None, **_options):
+            world.read.append(channel.id)
+            if world.on_read is not None:
+                await world.on_read(channel)
+            if channel.id in world.refuses:
+                raise world.refuses[channel.id]
+            for given, (message_id, user_id, text) in enumerate(
+                sorted(world.history.get(channel.id, ()), reverse=True)
+            ):
+                if given == world.closes_after.get(channel.id):
+                    raise refused(403)
+                if before is not None and message_id >= before.id:
+                    continue
+                author = world.guild.get_member(user_id) or SimpleNamespace(id=user_id, bot=False)
+                yield SimpleNamespace(
+                    id=message_id,
+                    author=author,
+                    content=text,
+                    attachments=[],
+                    stickers=[],
+                    webhook_id=None,
+                    created_at=discord.utils.snowflake_time(message_id),
+                    is_system=lambda: False,
+                )
+
+        async def no_threads(*_args, **_options):
+            return
+            yield
+
+        async def none_active(_guild):
+            return []
+
+        async def edit_status(_message, *, view):
+            world.status.shown.append(text_of(view))
+
+        with (
+            mock.patch.object(discord.PartialMessage, "edit", edit_status),
+            mock.patch.object(discord.abc.Messageable, "history", history),
+            mock.patch.object(discord.TextChannel, "archived_threads", no_threads),
+            mock.patch.object(discord.Guild, "active_threads", none_active),
+        ):
+            yield
+
+    def rows(self, sql, *args):
+        return self.conn.execute(sql, args).fetchall()
+
+    @property
+    def words(self):
+        return dict(self.rows("SELECT user_id, count FROM server WHERE guild_id = ?", GUILD))
+
+    @property
+    def analyzed(self):
+        return {user_id for (user_id,) in self.rows("SELECT user_id FROM analyzed_users WHERE guild_id = ?", GUILD)}
+
+    @property
+    def runs(self):
+        return self.rows("SELECT guild_id, kind FROM analysis_runs")
+
+    @property
+    def swears(self):
+        return dict(self.rows("SELECT user_id, count FROM swears_users WHERE guild_id = ?", GUILD))
+
+    async def save_run(self, kind="server", members=(ANN, BOB), cutoff=None):
+        cutoff = cutoff or ago(seconds=1)
+        await self.db.start_analysis_run(GUILD, kind, cutoff, GENERAL, 5000, list(members))
+
+    async def start(self, kind="server", card=None, target=ANN):
+        """Presses Start on a confirm card of this kind, as the bot does."""
+        interaction = self.interaction(card)
+        with self.discord():
+            coverage = A.LiveCoverage([], {}, ago(seconds=1))
+            view = A.AnalyzeConfirmView(
+                self.cog,
+                ANN,
+                [],
+                coverage,
+                target=self.guild.get_member(target) if kind == "member" else None,
+                swears=kind == "swears",
+            )
+            await view._confirm(interaction)
+        return interaction
+
+
+SCENARIOS = []
+
+
+def scenario(method):
+    SCENARIOS.append(method)
+    return method
+
+
+# WC-C06-01
+
+
+@scenario
+async def start_keeps_an_interrupted_run():
+    """A second confirm card that was already open doesn't throw the interrupted run's checkpoint away, which would count its channels twice."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two three", days=2)
+    await world.save_run()
+    saved = await world.db.checkpoint_analysis_run(
+        GUILD, {ANN: ({(GENERAL, 2026, 1): [3, 1, 0, 0]}, {})}, {}, {GENERAL: "done"}, 1, lambda: "{}"
+    )
+    interaction = await world.start()
+    check(saved and world.words == {ANN: 3}, f"the interrupted run's channel isn't counted twice ({world.words})")
+    record = await world.db.get_analysis_run(GUILD)
+    check(
+        record is not None and record["channels"] == {GENERAL: (None, "done")},
+        "the interrupted run and its channels are still saved",
+    )
+    check("interrupted analysis" in interaction.card.last, f"the card says why ({interaction.card.last!r})")
+    check(not world.cog.running_guilds, "the server is free again")
+    started = await world.db.start_analysis_run(GUILD, "swears", ago(seconds=1), None, None, [])
+    check(started is False and world.runs == [(GUILD, "server")], "the database refuses to replace a saved run")
+
+
+@scenario
+async def start_asks_about_tracking_again():
+    """Tracking that was turned off while the card was open leaves nothing to read, so nobody may be marked analyzed."""
+    for kind in ("server", "member"):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+        world.say(GENERAL, ANN, "one two three", days=2)
+        await world.db.disable_server_tracking(GUILD)
+        interaction = await world.start(kind)
+        check(not world.analyzed, f"{kind}: nobody is marked analyzed with tracking off ({world.analyzed})")
+        check(A.TRACKING_OFF_MESSAGE[:20] in interaction.card.last, f"{kind}: the card says tracking is off")
+        check(not world.runs and not world.cog.running_guilds, f"{kind}: no run is saved or left running")
+
+
+@scenario
+async def start_asks_about_the_jar_again():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    interaction = await world.start("swears")
+    covered = world.rows("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", GUILD)
+    check(not covered, f"a jar that is off covers no history ({covered})")
+    check(A.JAR_OFF_MESSAGE[:20] in interaction.card.last, "the card says the jar is off")
+    check(not world.runs and not world.cog.running_guilds, "no run is saved or left running")
+
+
+# WC-C06-02
+
+
+async def paused_run(world, card, *, kind="server", members=(ANN, BOB)):
+    await world.save_run(kind, members)
+    with world.discord():
+        await world.cog._run_crawl(world.guild, A.StatusMessage(card))
+
+
+@scenario
+async def a_server_discord_cant_reach_pauses():
+    def unavailable(world):
+        world.guild.unavailable = True
+
+    def no_member(world):
+        world.guild._members.pop(ME)
+
+    def gone(world):
+        world.guilds.clear()
+
+    for name, change in {"unavailable": unavailable, "without the bot's member": no_member, "left": gone}.items():
+        world, card = World(), Card()
+        await world.db.enable_whole_server(GUILD)
+        change(world)
+        await paused_run(world, card)
+        check(not world.analyzed, f"a server that is {name} marks nobody analyzed ({world.analyzed})")
+        check(world.runs == [(GUILD, "server")], f"a server that is {name} keeps its run")
+        check("Analysis paused" in card.last, f"a server that is {name}: the card says it is paused")
+
+
+@scenario
+async def a_run_waits_for_its_setting():
+    world, card = World(), Card()
+    await world.db.enable_whole_server(GUILD)
+    await world.db.disable_server_tracking(GUILD)
+    await paused_run(world, card)
+    check(not world.analyzed and world.runs == [(GUILD, "server")], "a run resumed with tracking off stays saved")
+    check("racking" in card.last and "Analysis paused" in card.last, f"and says what to do ({card.last!r})")
+
+    world, card = World(), Card()
+    await world.db.enable_whole_server(GUILD)
+    await paused_run(world, card, kind="swears", members=())
+    covered = world.rows("SELECT started FROM jar_coverage WHERE guild_id = ?", GUILD)
+    check(not covered and world.runs == [(GUILD, "swears")], "a swear run resumed with the jar off stays saved")
+
+
+@scenario
+async def leaving_a_server_pauses_its_run():
+    """Kicked in the middle, every channel left to read answers 403, which must not finish the run."""
+    world, card = World(), Card()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    await world.save_run()
+    reading, go_on = asyncio.Event(), asyncio.Event()
+
+    async def on_read(_channel):
+        reading.set()
+        await go_on.wait()
+
+    world.on_read = on_read
+    world.refuses = {GENERAL: refused(403), MEMES: refused(403)}
+    with world.discord():
+        task = asyncio.create_task(world.cog._run_crawl(world.guild, A.StatusMessage(card)))
+        await reading.wait()
+        world.guilds.clear()
+        listener = getattr(world.cog, "on_guild_remove", None)
+        check(listener is not None, "the cog hears that the bot left a server")
+        if listener is not None:
+            await listener(world.guild)
+        go_on.set()
+        await asyncio.wait({task}, timeout=2)
+    check(task.done(), "the run ends when the bot is removed")
+    check(not world.analyzed and world.runs == [(GUILD, "server")], "nobody is marked analyzed and the run is kept")
+    check(not world.cog.running_guilds, "the server isn't left running")
+
+    # Invited back, it goes on from the checkpoint without anyone asking.
+    world.guilds[GUILD] = world.guild
+    world.on_read, world.refuses = None, {}
+    with world.discord():
+        joined = getattr(world.cog, "on_guild_join", None)
+        if joined is not None:
+            await joined(world.guild)
+            await asyncio.gather(*world.cog._tasks)
+    check(world.words == {ANN: 2} and world.analyzed == {ANN, BOB}, f"invited back, the run finishes ({world.words})")
+
+
+@scenario
+async def removed_before_the_gateway_says_so():
+    """The refusals of a removal can arrive before the event does, and then every channel only looks closed."""
+    world, card = World(), Card()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    world.refuses, world.removed = {GENERAL: refused(403), MEMES: refused(403)}, True
+    await paused_run(world, card)
+    check(not world.analyzed and world.runs == [(GUILD, "server")], "nobody is marked analyzed after a removal")
+    check(not world.rows("SELECT * FROM analysis_run_channels"), "and no channel is saved as unreadable")
+    world.refuses, world.removed = {}, False
+    with world.discord():
+        await world.cog.on_guild_join(world.guild)
+        await asyncio.gather(*world.cog._tasks)
+    check(world.words == {ANN: 2}, f"invited back, it goes on ({world.words})")
+
+
+@scenario
+async def a_server_back_while_its_card_is_edited():
+    """The one event that says the server is back can come before the paused run has ended."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    world.guild.unavailable = True
+
+    class SlowCard(Card):
+        async def edit(self, *, view):
+            await super().edit(view=view)
+            world.guild.unavailable = False
+            await world.cog.on_guild_available(world.guild)
+
+    await world.save_run()
+    with world.discord():
+        await world.cog._run_crawl(world.guild, A.StatusMessage(SlowCard()))
+        await asyncio.gather(*world.cog._tasks)
+    check(world.words == {ANN: 2} and not world.runs, f"the run still goes on ({world.words})")
+
+
+@scenario
+async def a_swear_run_stopped_partway_counts_the_rest_later():
+    """A channel closed in the middle is covered down to where it was read."""
+    world, card = World(), Card()
+    await jar_on(world, "blorp")
+    for days in (2, 3, 4):
+        world.say(MEMES, BOB, "blorp", days=days)
+    world.closes_after = {MEMES: 2}
+    await world.start("swears", card)
+    check(world.swears == {BOB: 2}, f"what was read before it closed is counted ({world.swears})")
+    check("run this again" in card.last, "the card says a later run adds the rest")
+    world.closes_after = {}
+    await world.start("swears", card)
+    check(world.swears == {BOB: 3}, f"a later run adds the rest, once ({world.swears})")
+
+
+@scenario
+async def a_server_that_comes_back_goes_on():
+    """A run skipped at start-up because Discord had no data for its server is resumed when the server is there."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    await world.save_run()
+    world.guild.unavailable = True
+    with world.discord():
+        await world.cog._start_up_once()
+        await asyncio.gather(*world.cog._tasks)
+        check(world.runs == [(GUILD, "server")] and not world.analyzed, "start-up leaves an unavailable server's run")
+        world.guild.unavailable = False
+        back = getattr(world.cog, "on_guild_available", None)
+        if back is not None:
+            await back(world.guild)
+            await asyncio.gather(*world.cog._tasks)
+    check(world.words == {ANN: 2} and not world.runs, f"the run finishes when the server is back ({world.words})")
+
+
+async def jar_on(world, *words):
+    await world.db.enable_whole_server(GUILD)
+    await world.db.jar_set_enabled(GUILD, True, 20260101, 202601)
+    await world.db.jar_set_words(GUILD, [(word, 1, False) for word in words])
+
+
+@scenario
+async def swears_in_unread_channels_can_be_counted_later():
+    """A channel the bot couldn't read isn't covered, so a later run counts it, and only it."""
+    world, card = World(), Card()
+    await jar_on(world, "blorp")
+    world.say(GENERAL, ANN, "blorp", days=2)
+    world.say(MEMES, BOB, "blorp blorp", days=3)
+    world.refuses = {MEMES: refused(403)}
+    await world.start("swears", card)
+    check(world.swears == {ANN: 1}, f"the readable channel is counted ({world.swears})")
+    world.refuses = {}
+    await world.start("swears", card)
+    check(world.swears == {ANN: 1, BOB: 2}, f"the other one is counted once it can be read ({world.swears})")
+    world.read.clear()
+    await world.start("swears", card)
+    check(world.swears == {ANN: 1, BOB: 2}, f"and neither is counted again ({world.swears})")
+
+
+# WC-C06-03
+
+
+@scenario
+async def deleted_while_the_run_starts():
+    """Someone's data, or the server's, deleted while the run reads its coverage doesn't come back with the run's rows."""
+    from cogs.utils import stored_data
+
+    for target, kind in ((BOB, "user"), (GUILD, "server")):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+        world.say(GENERAL, BOB, "one two", days=2)
+        real = world.cog._coverage
+
+        async def coverage(*args, world=world, target=target, kind=kind, real=real, **kwargs):
+            found = await real(*args, **kwargs)
+            await stored_data.delete(world.bot, target, kind)
+            return found
+
+        world.bot.cogs = {"AnalyzeChat": world.cog}
+        with mock.patch.object(world.cog, "_coverage", coverage):
+            await world.start()
+        members = world.rows("SELECT user_id FROM analysis_run_members")
+        check(BOB not in world.words and (BOB,) not in members, f"{kind}: the deleted data stays deleted")
+        check(BOB not in world.analyzed, f"{kind}: and they aren't marked analyzed")
+        check(not world.runs, f"{kind}: no run is left behind ({world.runs})")
+
+
+@scenario
+async def a_banned_member_in_a_saved_run():
+    world, card = World(), Card()
+    await world.db.enable_whole_server(GUILD)
+    await world.save_run()
+    world.bot.blacklisted.add(BOB)
+    with world.discord():
+        await world.cog._run_crawl(world.guild, A.StatusMessage(card))
+    check(world.analyzed == {ANN}, f"a member banned before the restart isn't marked analyzed ({world.analyzed})")
+
+
+@scenario
+async def a_banned_servers_run_isnt_resumed():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    await world.save_run()
+    world.bot.blacklisted.add(GUILD)
+    with world.discord():
+        await world.cog._start_up_once()
+        await asyncio.gather(*world.cog._tasks)
+    check(not world.runs and not world.read, f"a banned server's run is removed at start-up, unread ({world.runs})")
+
+
+@scenario
+async def starting_waits_for_a_deletion():
+    """`start_analysis_run` takes the flush lock a deletion holds, and reads its members once it has it."""
+    world = World()
+    left_out = set()
+    async with world.db._flush_lock:
+        task = asyncio.create_task(
+            world.db.start_analysis_run(
+                GUILD, "server", 1, None, None, (user_id for user_id in (ANN, BOB) if user_id not in left_out)
+            )
+        )
+        await asyncio.sleep(0.01)
+        check(not task.done(), "a run isn't saved while a deletion holds the flush lock")
+        left_out.add(BOB)
+    await task
+    members = world.rows("SELECT user_id FROM analysis_run_members")
+    check(members == [(ANN,)], f"a member forgotten while it waited isn't saved with the run ({members})")
+
+
+# WC-C06-04
+
+
+@scenario
+async def a_deletion_stays_in_its_own_run():
+    """With another server's analysis running, a deletion there says nothing here and stops nothing here."""
+    world, elsewhere = World(), 501
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    world.cog._reserve(elsewhere)
+    await world.cog.forget_target(ANN)
+    await world.cog.forget_target(GUILD)
+    check(not world.cog._guild_blocked(GUILD), "a server deleted before its run started can run one")
+    interaction = await world.start()
+    check(world.words == {ANN: 2}, f"a member whose data was deleted before the run is counted ({world.words})")
+    check("deleted" not in "".join(interaction.card.shown), "and nothing tells this server about the deletion")
+    world.cog._finished(elsewhere)
+
+    world = World()
+    world.cog._reserve(GUILD)
+    await world.cog.forget_target(ANN)
+    world.cog._finished(GUILD)
+    world.cog._reserve(GUILD)
+    check(not world.cog.running_guilds[GUILD], "the next run of the same server starts with nobody left out")
+
+
+# The tracker's note from W029: an analysis that starts during a reset.
+
+
+@scenario
+async def an_analysis_reads_its_coverage_after_a_reset():
+    """A reset that passed its own check before the analysis was claimed holds the server's lock, so the analysis reads the markers after it."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    # Tracking has been on for a week, and ANN's messages of it were counted live.
+    world.conn.execute("UPDATE tracking_periods SET started = ?", (ago(days=7),))
+    world.conn.commit()
+    world.db.forget_kept()
+    world.say(GENERAL, ANN, "one two", days=2)
+    async with world.db._flush_lock:
+        reset = asyncio.create_task(resets.allow_reanalysis(world.bot, GUILD))
+        await asyncio.sleep(0.02)
+        analysis = asyncio.create_task(world.start())
+        await asyncio.sleep(0.02)
+        check(not reset.done(), "the analysis starts while the reset waits for the flush lock")
+    answer = await reset
+    await analysis
+    check(answer is None, f"the reset goes ahead ({answer})")
+    check(world.words == {ANN: 2}, f"the analysis counts what the reset cleared ({world.words})")
+
+
+async def main():
+    for method in SCENARIOS:
+        try:
+            await asyncio.wait_for(method(), 10)
+        except Exception as error:
+            traceback.print_exc()
+            check(False, f"{method.__name__} ran to its end ({type(error).__name__}: {error})")
+    print(f"\n{len(FAILS)} failed" if FAILS else "\nAll checks passed.")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    # Set before the cog is used, so no check waits for a retry or a progress edit.
+    A.CRAWL_RETRY_SECONDS = 0.01
+    sys.exit(asyncio.run(main()))

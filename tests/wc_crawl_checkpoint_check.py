@@ -154,7 +154,7 @@ def cog_with(db):
         get_guild=lambda guild_id: SimpleNamespace(**vars(here), id=guild_id),
         fetch_guild=mock.AsyncMock(return_value=here),
     )
-    cog.forgotten = set()
+    cog.running_guilds = {}
     cog._tasks, cog._reading, cog._away, cog._closed = set(), {}, set(), False
     return cog
 
@@ -290,7 +290,6 @@ async def final_write_retries():
             return True
 
     cog = cog_with(Db())
-    cog.running_guilds = set()
     cog._closed, cog._tasks = False, set()
     shown, waits, ran = [], [], []
 
@@ -783,7 +782,6 @@ async def deleted_before_the_fallback():
         cog = cog_with(
             SimpleNamespace(is_user_analyzed=is_user_analyzed, start_analysis_run=start, finish_analysis_run=finish)
         )
-        cog.running_guilds, cog._tasks, cog._closed = set(), set(), False
         cog._guild_blocked = lambda guild_id: False
         cog._load_scope = mock.AsyncMock(return_value=(None, []))
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
@@ -848,7 +846,7 @@ async def deleted_while_reading():
             cards.append(card_text(view))
 
         cog = cog_with(SimpleNamespace(get_analysis_run=get_analysis_run, finish_analysis_run=finish))
-        cog.running_guilds, cog._tasks, cog._closed = {77}, set(), False
+        cog._reserve(77)
         cog._guild_blocked = lambda guild_id: False
         cog._load_scope = mock.AsyncMock(return_value=(None, []))
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))
@@ -907,7 +905,6 @@ async def deleted_during_the_search_write():
         cog = cog_with(
             SimpleNamespace(is_user_analyzed=mock.AsyncMock(return_value=False), save_retroactive_results=save)
         )
-        cog.running_guilds, cog._tasks, cog._closed = set(), set(), False
         cog._guild_blocked = lambda guild_id: False
         cog._load_scope = mock.AsyncMock(return_value=(None, []))
         cog._coverage = mock.AsyncMock(return_value=A.LiveCoverage([], {}, 10**18))

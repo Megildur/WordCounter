@@ -184,7 +184,8 @@ async def test_analyze_chat_fixes() -> None:
     assert "/analyze_chat whole_server" in _text_dumps(sent_view)
 
     # _search_window stops immediately when target is forgotten.
-    cog.forgotten.add(42)
+    cog._reserve(guild.id)
+    await cog.forget_target(42)
     cog._search = AsyncMock()
     try:
         await cog._search_window(
@@ -194,6 +195,7 @@ async def test_analyze_chat_fixes() -> None:
     except AnalysisCancelled:
         pass
     cog._search.assert_not_awaited()
+    cog._finished(guild.id)
 
     # run_server and run_swears catch setup errors and update status instead of sticking on Starting.
     cog._pending_members = AsyncMock(side_effect=RuntimeError("boom"))

@@ -654,9 +654,9 @@ class SwearJarQueries:
             return [(row[0], row[1]) for row in await cursor.fetchall()]
 
     async def jar_counted(self, guild_id: int) -> tuple[list[tuple[int, int | None]], dict[int, list[tuple[int, int]]]]:
-        """Returns everything the swear counts already include, in one round trip: the coverage periods (as `jar_coverage`), and for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}."""
+        """Returns everything the swear counts already include, in one round trip: the coverage periods (as `jar_coverage`), and for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}. Read under the server's lock, so a reset that was let through before the analysis claimed the server is finished."""
         await self.ensure_connected()
-        async with self.db_session:
+        async with self._guild_lock(guild_id), self.db_session:
             periods, stretches = await self.db.run_many(
                 [
                     ("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,)),

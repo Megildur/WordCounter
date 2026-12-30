@@ -1248,6 +1248,12 @@ class WordCounterDatabase(
         resets = {(row[0], row[1]): row[2] for row in reset_rows.rows}
         return periods, resets
 
+    async def get_settled_history(self, guild_id: int) -> CountHistory:
+        """The same as `get_count_history`, for an analysis: read under the server's lock, so a reset that was let through before the analysis claimed the server has written its markers. A reset that asks later is refused."""
+        await self.ensure_connected()
+        async with self._guild_lock(guild_id):
+            return await self.get_count_history(guild_id)
+
     async def get_member_coverage(
         self, guild_id: int, user_id: int
     ) -> tuple[list[tuple[int, int | None]], dict[tuple[int, int], int], bool, int | None]:

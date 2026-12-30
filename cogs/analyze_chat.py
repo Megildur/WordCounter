@@ -798,10 +798,8 @@ class AnalyzeChat(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        # Servers with an analysis running in this process, whether it is searching or reading history. Other cogs read it through server_settings.analysis_state.
-        self.running_guilds: set[int] = set()
-        # IDs whose stored data the owner deleted, or who were banned, while an analysis was running. Only kept until the last running analysis ends (`_finished`), because a later one starts from the database, where they are gone.
-        self.forgotten: set[int] = set()
+        # Servers with an analysis running in this process, whether it is searching or reading history, each with the IDs that run leaves out: whose stored data the owner deleted, or who were banned, since it started. A set goes with its run (`_finished`), because a later one starts from the database, where they are gone. Other cogs read the servers through server_settings.analysis_state.
+        self.running_guilds: dict[int, set[int]] = {}
         # Search requests from every server go through one lock and one clock, so they stay SEARCH_INTERVAL apart.
         self.search_lock = asyncio.Lock()
         self.last_search = 0.0
@@ -930,32 +928,33 @@ class AnalyzeChat(commands.Cog):
         """Synchronously claims `guild_id` in `running_guilds` before any await, returning False if already running."""
         if guild_id in self.running_guilds:
             return False
-        self.running_guilds.add(guild_id)
+        self.running_guilds[guild_id] = set()
         return True
 
-    def _guild_blocked(self, guild_id: int) -> bool:
-        """Whether this server's data was deleted during the run or the server is blacklisted."""
-        return guild_id in self.forgotten or guild_id in blacklist.ids(self.bot)
+    def _forgotten(self, guild_id: int) -> set[int]:
+        """The IDs this server's running analysis leaves out, or an empty set when none runs."""
+        return self.running_guilds.get(guild_id, set())
 
-    def _still_counted(self, user_ids: Iterable[int]) -> Iterator[int]:
-        """The members whose data wasn't deleted meanwhile and who aren't banned. A generator, so a database write asks once it holds the flush lock, which a deletion holds too."""
-        return (
-            user_id for user_id in user_ids if user_id not in self.forgotten and user_id not in blacklist.ids(self.bot)
-        )
+    def _guild_blocked(self, guild_id: int) -> bool:
+        """Whether this server's data was deleted during its run or the server is blacklisted."""
+        return guild_id in self._forgotten(guild_id) or guild_id in blacklist.ids(self.bot)
+
+    def _still_counted(self, guild_id: int, user_ids: Iterable[int]) -> Iterator[int]:
+        """The members whose data wasn't deleted during this server's run and who aren't banned. A generator, so a database write asks once it holds the flush lock, which a deletion holds too."""
+        forgotten = self._forgotten(guild_id)
+        return (user_id for user_id in user_ids if user_id not in forgotten and user_id not in blacklist.ids(self.bot))
 
     async def is_busy(self, guild_id: int) -> bool:
         return guild_id in self.running_guilds or await self.bot.db.saved_analysis(guild_id) is not None
 
     async def forget_target(self, target_id: int) -> None:
-        """Makes a running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
-        if self.running_guilds:
-            self.forgotten.add(target_id)
+        """Makes every running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
+        for forgotten in self.running_guilds.values():
+            forgotten.add(target_id)
 
     def _finished(self, guild_id: int) -> None:
-        """Marks a server's analysis as over. The forgotten IDs go once nothing is running, since a new analysis reads its members from the database."""
-        self.running_guilds.discard(guild_id)
-        if not self.running_guilds:
-            self.forgotten.clear()
+        """Marks a server's analysis as over, with the IDs it left out."""
+        self.running_guilds.pop(guild_id, None)
 
     async def _resume(self, guild: discord.Guild) -> None:
         """Continues an interrupted run after a restart. Only the saved message IDs survive a restart, so progress is shown by editing that message."""
@@ -1075,7 +1074,7 @@ class AnalyzeChat(commands.Cog):
         return ChannelScope(guild, watched, ignored, rules, bool(settings["skip_age_restricted"]))
 
     async def _coverage(self, guild_id: int, command_cutoff: int) -> LiveCoverage:
-        periods, resets = await self.bot.db.get_count_history(guild_id)
+        periods, resets = await self.bot.db.get_settled_history(guild_id)
         return LiveCoverage(periods, resets, command_cutoff)
 
     async def _jar_coverage(self, guild_id: int, command_cutoff: int) -> LiveCoverage:
@@ -1187,10 +1186,10 @@ class AnalyzeChat(commands.Cog):
         progress: Progress,
     ) -> tuple[dict[int, dict[str, Any]], int]:
         """Fetches one search page and tallies the hits not seen before. Returns the page's hits and how many were new. `seen` holds the message IDs already handled, so windows that overlap don't count a message twice."""
-        if author_id in self.forgotten or self._guild_blocked(guild.id):
+        if author_id in self._forgotten(guild.id) or self._guild_blocked(guild.id):
             raise AnalysisCancelled()
         data = await self._search(guild.id, author_id, before, progress)
-        if author_id in self.forgotten or self._guild_blocked(guild.id):
+        if author_id in self._forgotten(guild.id) or self._guild_blocked(guild.id):
             raise AnalysisCancelled()
         progress.pages += 1
         if not progress.total:
@@ -1363,7 +1362,7 @@ class AnalyzeChat(commands.Cog):
                             run.cursors[channel.id] = message.id
                             progress.read += 1
                             author_id = message.author.id
-                            if author_id in self.bot.blacklisted or author_id in self.forgotten:
+                            if author_id in self.bot.blacklisted or author_id in run.forgotten:
                                 continue
                             if run.counts_swears:
                                 if (
@@ -1450,8 +1449,8 @@ class AnalyzeChat(commands.Cog):
         if self._guild_blocked(run.guild_id):
             raise AnalysisCancelled
         self._pause_if_unreachable(run.guild_id)
-        results = WithoutForgotten(run.flush(), self.forgotten)
-        swears = WithoutForgotten(run.flush_swears(), self.forgotten)
+        results = WithoutForgotten(run.flush(), run.forgotten)
+        swears = WithoutForgotten(run.flush_swears(), run.forgotten)
         try:
             saved = await self.bot.db.checkpoint_analysis_run(
                 run.guild_id,
@@ -1646,7 +1645,7 @@ class AnalyzeChat(commands.Cog):
     @tracked
     async def _run_crawl(self, guild: discord.Guild, status: StatusMessage) -> None:
         """Runs the saved analysis for a server to the end and shows the result. Everything is read from the saved run record, so a new run and a resume after a restart take the same path."""
-        self.running_guilds.add(guild.id)
+        self._reserve(guild.id)
         # Whether the run stopped for something Discord will say when it is over, and whether the server was already out of reach then.
         waits = was_gone = False
         try:
@@ -1670,8 +1669,9 @@ class AnalyzeChat(commands.Cog):
                 scope, keywords = await self._load_scope(guild)
                 coverage = await self._coverage(guild.id, record["cutoff"])
             # Someone banned while the run was interrupted is left out like someone whose data is deleted while it goes on.
-            self.forgotten |= record["members"] & blacklist.ids(self.bot)
-            run = CrawlRun(guild.id, record, coverage, self.forgotten)
+            forgotten = self._forgotten(guild.id)
+            forgotten |= record["members"] & blacklist.ids(self.bot)
+            run = CrawlRun(guild.id, record, coverage, forgotten)
             # A deletion takes the member out of the saved run too, so a run resumed after one has nobody left in it.
             who = f"<@{next(iter(run.authors))}>" if run.authors else "This member"
             if run.kind == "member" and not run.kept_authors():
@@ -1709,13 +1709,13 @@ class AnalyzeChat(commands.Cog):
                     if self._guild_blocked(guild.id):
                         raise AnalysisCancelled
                     self._pause_if_unreachable(guild.id)
-                    results = WithoutForgotten(run.flush(), self.forgotten)
-                    swear_counts = WithoutForgotten(run.flush_swears(), self.forgotten)
+                    results = WithoutForgotten(run.flush(), run.forgotten)
+                    swear_counts = WithoutForgotten(run.flush_swears(), run.forgotten)
                     try:
                         finished = await self.bot.db.finish_analysis_run(
                             guild.id,
                             results,
-                            self._still_counted(run.authors),
+                            self._still_counted(guild.id, run.authors),
                             swear_counts,
                             run.swear_history() if run.counts_swears else (),
                             should_skip=lambda: self._guild_blocked(guild.id),
@@ -1745,7 +1745,7 @@ class AnalyzeChat(commands.Cog):
                 await status.show(member_deleted_view(who))
                 return
             swears = (run.swear_total, len(run.swear_members)) if run.counts_swears else None
-            credited = len(run.credited - self.forgotten)
+            credited = len(run.credited - run.forgotten)
             await status.show(
                 self._summary_view(
                     guild, run.kind, run.kept_authors(), run.totals, credited, keywords, progress, swears
@@ -1794,6 +1794,7 @@ class AnalyzeChat(commands.Cog):
                 interaction, error_view("An analysis is already running in this server. Wait for it to finish.")
             )
             return
+        forgotten = self._forgotten(guild.id)
         try:
             if self._guild_blocked(guild.id):
                 await status.show(
@@ -1828,7 +1829,7 @@ class AnalyzeChat(commands.Cog):
                 async with self._live_status(status, render):
                     await self._search_member(guild, target.id, coverage, tally, scope, keywords, progress)
             except AnalysisCancelled:
-                if target.id in self.forgotten and not self._guild_blocked(guild.id):
+                if target.id in forgotten and not self._guild_blocked(guild.id):
                     await status.show(member_deleted_view(target.mention))
                 else:
                     await status.show(
@@ -1849,25 +1850,25 @@ class AnalyzeChat(commands.Cog):
                         )
                     )
                     return
-                if target.id not in self.forgotten:
+                if target.id not in forgotten:
                     log.info("Search unavailable in guild %s (%s); reading channel history instead", guild.id, reason)
                     # Saving a run first lets the history crawl checkpoint and resume like a server run.
                     if not await self._start_run(status, guild.id, "member", coverage.scan_before, members):
                         return
-                    if target.id not in self.forgotten:
+                    if target.id not in forgotten:
                         await self._run_crawl(guild, status)
                         return
                     # Their data was deleted while the run was being saved, so the run goes too: resumed after a restart, which knows nothing of the deletion, it would count them again.
                     await self.bot.db.finish_analysis_run(guild.id, {}, ())
 
-            if target.id in self.forgotten or self._guild_blocked(guild.id):
+            if target.id in forgotten or self._guild_blocked(guild.id):
                 await status.show(member_deleted_view(target.mention))
                 return
             # Both are read when the write holds the flush lock, so an ID forgotten while it waited is left out.
             wrote = await self.bot.db.save_retroactive_results(
                 guild.id,
-                WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, self.forgotten),
-                self._still_counted(members),
+                WithoutForgotten({target.id: tally.activity} if tally.has_counts else {}, forgotten),
+                self._still_counted(guild.id, members),
                 should_skip=lambda: self._guild_blocked(guild.id),
             )
             if not wrote:
@@ -1879,7 +1880,7 @@ class AnalyzeChat(commands.Cog):
                     )
                 )
                 return
-            if target.id in self.forgotten:
+            if target.id in forgotten:
                 # Deleted while the write waited for the database, which left them out.
                 await status.show(member_deleted_view(target.mention))
                 return
@@ -1928,7 +1929,7 @@ class AnalyzeChat(commands.Cog):
             kind,
             cutoff,
             *status.ids,
-            self._still_counted(user_ids),
+            self._still_counted(guild_id, user_ids),
             should_skip=lambda: self._guild_blocked(guild_id),
         ):
             return True

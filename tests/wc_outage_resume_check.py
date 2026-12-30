@@ -52,7 +52,7 @@ async def startup_retries():
 
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
     cog.bot = SimpleNamespace(db=Db(), guilds=[], get_guild=lambda gid: None, is_ready=lambda: True)
-    cog._started_up, cog._closed, cog._tasks, cog.running_guilds = False, False, set(), set()
+    cog._started_up, cog._closed, cog._tasks, cog.running_guilds = False, False, set(), {}
     with (
         mock.patch.object(A, "STARTUP_RETRY_SECONDS", 0.001),
         mock.patch.object(A, "STARTUP_RETRY_MAX_SECONDS", 0.002),
@@ -92,8 +92,10 @@ class Channel:
 async def crawl(failures, give_up=1.0):
     cog = A.AnalyzeChat.__new__(A.AnalyzeChat)
     cog.bot = SimpleNamespace(blacklisted=set())
-    cog.forgotten, cog.crawl_slots = set(), asyncio.Semaphore(1)
-    run = SimpleNamespace(cursors={}, scan_before=10**18, finished={}, counts_swears=False, authors=set())
+    cog.crawl_slots = asyncio.Semaphore(1)
+    run = SimpleNamespace(
+        cursors={}, scan_before=10**18, finished={}, counts_swears=False, authors=set(), forgotten=set()
+    )
     channel = Channel(failures)
     progress = A.Progress()
     scope = SimpleNamespace(check=lambda c: (True, c.id))
