@@ -38,7 +38,7 @@ class KeywordAlerts:
     def __init__(self, bot: discord.Client) -> None:
         self.bot = bot
         # (server, keyword) to (time read, total, the server's counts_version when it was read, its counts_added just before).
-        self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int], int]] = OrderedDict()
+        self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int], tuple[int, int]]] = OrderedDict()
         self.last_reply: OrderedDict[tuple[int, str], float] = OrderedDict()
         # The channels Discord refused a post in (AutoMod, a permission lost), each left alone for a while. The waits are by channel ID here.
         self.refused = GuildBackoff(FIRST_WAIT, MAX_WAIT)

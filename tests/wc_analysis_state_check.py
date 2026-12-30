@@ -1349,6 +1349,7 @@ async def a_final_write_whose_commit_was_lost():
     world.conn.commit()
     await world.db.mark_update_notice_seen(GUILD, ANN)
     await world.save_run()
+    added = world.db.counts_added(GUILD)
     committed = world.conn.commit
 
     async def lost(session):
@@ -1369,7 +1370,23 @@ async def a_final_write_whose_commit_was_lost():
     check(isinstance(raised, database.CommitOutcomeUnknown), f"nobody can say whether it was saved ({raised!r})")
     check(world.words == {ANN: 1}, "and it was")
     check(not await world.db.update_notice_seen(GUILD, ANN), "who has seen the update note is read again")
-    check(world.db.counts_added(GUILD) == 1, "and so are the keyword totals kept")
+    check(world.db.counts_added(GUILD) != added, "and so are the keyword totals kept")
+
+
+@scenario
+async def counts_added_in_more_servers_than_are_kept():
+    """A server dropped from the list never reads as if nothing was added to it, which a keyword total kept from before would match."""
+    db = World().db
+    results = {ANN: ({(GENERAL, 2026, 1): [1, 1, 0, 0]}, {(GENERAL, "gg", 2026, 1): 1})}
+    with mock.patch.object(database, "MAX_KEPT_GUILDS", 1):
+        seen = [db.counts_added(GUILD)]
+        for guild_id in (GUILD, GUILD + 1, GUILD, GUILD + 1):
+            db._note_counts_added(guild_id, results)
+            if guild_id == GUILD:
+                seen.append(db.counts_added(GUILD))
+        seen.append(db.counts_added(GUILD))
+    check(len(set(seen[:3])) == 3, f"each time counts were added has its own number ({seen})")
+    check(seen[-1] not in seen[:2], f"and a dropped server's isn't one from before ({seen})")
 
 
 @scenario

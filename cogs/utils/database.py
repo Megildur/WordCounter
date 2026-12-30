@@ -738,7 +738,8 @@ class WordCounterDatabase(
         # How many times counts were deleted (a reset, a re-analysis, a server wipe, a data deletion), for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0), so what keeps a running total (keyword alerts) knows to read it again (`counts_version`).
         self._counts_cleared_all = 0
         self._counts_cleared: OrderedDict[int, int] = OrderedDict()
-        # How many times /analyze_chat added keyword counts, per server (`counts_added`; MAX_KEPT_GUILDS servers at most, one not listed counts as 0).
+        # The same for the times /analyze_chat added keyword counts (`counts_added`).
+        self._counts_added_all = 0
         self._counts_added: OrderedDict[int, int] = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: dict[tuple[str, int], tuple[tuple[int, int], asyncio.Future[Any]]] = {}
@@ -798,12 +799,15 @@ class WordCounterDatabase(
 
     def _note_counts_added(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
         """Records that analysis results with keyword counts were written, or may have been when their COMMIT failed."""
-        if any(activity[1] for activity in results.values()):
-            _keep_bounded(self._counts_added, guild_id, self._counts_added.get(guild_id, 0) + 1)
+        if any(activity[1] for activity in results.values()) and _keep_bounded(
+            self._counts_added, guild_id, self._counts_added.get(guild_id, 0) + 1
+        ):
+            # A dropped server reads as 0 again, as in `note_counts_cleared`.
+            self._counts_added_all += 1
 
-    def counts_added(self, guild_id: int) -> int:
-        """Changes whenever /analyze_chat adds keyword counts of old messages; a total kept beside an older number is read again. It isn't part of `counts_version`, because nothing that was counted is gone."""
-        return self._counts_added.get(guild_id, 0)
+    def counts_added(self, guild_id: int) -> tuple[int, int]:
+        """Changes whenever /analyze_chat adds keyword counts of old messages, and now and then when it does in another server; a total kept beside an older version is read again. It isn't part of `counts_version`, because nothing that was counted is gone."""
+        return (self._counts_added_all, self._counts_added.get(guild_id, 0))
 
     @contextlib.contextmanager
     def clearing(self, guild_id: int = 0, user_id: int | None = None, channel_id: int | None = None) -> Iterator[int]:
