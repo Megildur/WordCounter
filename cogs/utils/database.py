@@ -1677,6 +1677,8 @@ class WordCounterDatabase(
                 if remaining <= 0:
                     # It is stuck. The connection can't be handed on with a commit still running on it, so it is closed.
                     commit.cancel()
+                    # Whatever it still ends with is fetched, so Python doesn't report an error nobody asked for.
+                    commit.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
                     try:
                         session.connection.close()
                     except Exception:
@@ -1714,6 +1716,8 @@ class WordCounterDatabase(
         monthly_rows: list[tuple[Any, ...]] = []
         in_order: list[tuple[str, tuple[Any, ...], list[Any]]] = []
         for (table, key), changes in taken.items():
+            if not any(any(change) if table == MONTHLY_TABLE else change for change in changes):
+                continue
             if table == MONTHLY_TABLE:
                 if all(min(change) >= 0 for change in changes):
                     monthly_rows.append((*key, *(sum(column) for column in zip(*changes))))
@@ -2517,7 +2521,7 @@ class WordCounterDatabase(
                 async with self._flush_lock:
                     async with self.db_session:
                         cursor = await self.db.execute(
-                            f"DELETE FROM {table} WHERE day < ? LIMIT {int(batch)}", (before_day,)
+                            f"DELETE FROM `{table}` WHERE day < ? LIMIT {int(batch)}", (before_day,)
                         )
                         gone = cursor.rowcount or 0
                         await self.db.commit()

@@ -233,8 +233,9 @@ async def counter_unload():
     cog.bot = bot
     cog.alerts = alerts
     cog.user_stats_menu = types.SimpleNamespace(name="User Stats", type=None)
-    cog.prune_daily.start()
-    await asyncio.sleep(0.01)
+    with mock.patch("cogs.counter.PRUNE_AFTER_SECONDS", 0):
+        cog.prune_daily.start()
+        await asyncio.sleep(0.01)
     prune_task = cog.prune_daily.get_task()
     await cog.cog_unload()
     check(

@@ -9,6 +9,7 @@ Run from the WordCounter repo root:
 import asyncio
 import contextlib
 import datetime
+import gc
 import os
 import random
 import sys
@@ -1214,8 +1215,96 @@ async def cheap_events():
         check(looked.called, "and text still is")
 
 
+async def pruning_and_commits():
+    """Old rows go from every table that can be pruned, some minutes after a start, and a commit nobody waits for any more ends without a stray error."""
+    db, conn = make_db()
+    long_ago, today = 20250101, R.day_number(discord.utils.utcnow(), 0)
+    for table in (*D.DAILY_TABLES, *CT.ANALYTICS_TABLES):
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        for day in (long_ago, today):
+            values = [
+                day if column == "day" else "a" if column in ("metric", "item", "keyword") else 1 for column in columns
+            ]
+            conn.execute(f"INSERT INTO {table} VALUES ({', '.join('?' * len(columns))})", values)
+    execute, statements = SqliteSession.execute, []
+
+    async def locked(session, sql, *args, **kwargs):
+        statements.append(sql)
+        if "DELETE FROM" in sql and "daily_counts" in sql:
+            raise resilience.DatabaseUnavailable("the wait for a lock took too long")
+        return await execute(session, sql, *args, **kwargs)
+
+    counter = CT.Counter.__new__(CT.Counter)
+    counter.bot = SimpleNamespace(db=db, wait_until_ready=mock.AsyncMock())
+    with mock.patch.object(SqliteSession, "execute", locked):
+        try:
+            await CT.Counter.prune_daily.coro.__wrapped__(counter)
+            failed = None
+        except resilience.DatabaseUnavailable as error:
+            failed = error
+    left = {
+        table: [row[0] for row in conn.execute(f"SELECT day FROM {table} ORDER BY day")]
+        for table in (*D.DAILY_TABLES, *CT.ANALYTICS_TABLES)
+    }
+    check(
+        left.pop("daily_counts") == [long_ago, today] and all(days == [today] for days in left.values()),
+        f"a table that can't be pruned now doesn't keep the others from it ({left})",
+    )
+    check(failed is not None, "and the error still reaches the loop, which tries again")
+    deletes = [sql for sql in statements if sql.startswith("DELETE FROM")]
+    check(deletes and all("DELETE FROM `" in sql for sql in deletes), "table names are quoted")
+
+    with mock.patch.object(CT.asyncio, "sleep", mock.AsyncMock()) as slept:
+        await CT.Counter._before_prune(counter)
+    check(
+        counter.bot.wait_until_ready.await_count == 1 and slept.await_args_list == [mock.call(300)],
+        f"the first prune waits until the start is over ({slept.await_args_list})",
+    )
+
+    loop, stray = asyncio.get_running_loop(), []
+    loop.set_exception_handler(lambda _, context: stray.append(context))
+
+    async def stuck():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            raise RuntimeError("the socket is closed") from None
+
+    session = SimpleNamespace(commit=stuck, connection=SimpleNamespace(close=lambda: None))
+    try:
+        with mock.patch.object(D, "COMMIT_WAIT_SECONDS", 0.02), mock.patch.object(D.log, "error"):
+            write = asyncio.create_task(D.WordCounterDatabase._commit_batch(session))
+            await asyncio.sleep(0.01)
+            write.cancel()
+            await asyncio.wait({write})
+            await asyncio.sleep(0.01)
+            cancelled = write.cancelled()
+            # Python reports an error nobody fetched when the last reference to its task goes.
+            del write
+            gc.collect()
+        check(cancelled and not stray, f"a commit cut off at a stop leaves no stray error ({stray})")
+    finally:
+        loop.set_exception_handler(None)
+
+    async def refused():
+        raise RuntimeError("no")
+
+    try:
+        await D.WordCounterDatabase._commit_batch(SimpleNamespace(commit=refused))
+        raised = False
+    except RuntimeError:
+        raised = True
+    check(raised, "a commit that fails still tells its caller")
+
+    plan = D._Planned()
+    await db._plan_batch(plan, {(D.MONTHLY_TABLE, (1, 2, 3, 2026, 11)): [(0, 0, 0, 0)], ("counters", (1, 2, 3)): [0]})
+    check(not plan.statements, f"changes that add up to nothing write nothing ({plan.statements})")
+
+
 async def main():
     for part in (
+        pruning_and_commits,
         cheap_events,
         full_pages,
         private_channels,

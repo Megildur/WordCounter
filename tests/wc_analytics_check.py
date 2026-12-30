@@ -338,7 +338,11 @@ async def deletion_checks() -> None:
     fake = types.SimpleNamespace(bot=types.SimpleNamespace(db=db))
     with mock.patch.object(db, "prune_daily", wraps=db.prune_daily) as pruned:
         await counter.Counter.prune_daily.coro(fake)
-    check(pruned.await_count == 2, "the six-hourly prune covers the daily counts and the analytics tables")
+    covered = sorted(table for call in pruned.await_args_list for table in call.kwargs["tables"])
+    check(
+        covered == sorted(("daily_counts", "daily_keywords", *A.ANALYTICS_TABLES)),
+        "the six-hourly prune covers the daily counts and the analytics tables",
+    )
     for table in A.ANALYTICS_TABLES:
         kept = {row[0] for row in conn.execute(f"SELECT day FROM {table}")}
         check(kept == {day(back) for back in (0, 89, 90, 91)}, f"{table} keeps 90 days and a day for other time zones")

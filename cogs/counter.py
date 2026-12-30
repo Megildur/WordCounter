@@ -8,6 +8,7 @@ import asyncio
 import calendar
 import datetime
 import functools
+import logging
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
@@ -38,14 +39,18 @@ from cogs.utils import background, blacklist, cards, resilience
 from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
-from cogs.utils.database import DAILY_KEEP_DAYS
+from cogs.utils.database import DAILY_KEEP_DAYS, DAILY_TABLES
 from cogs.utils.rules import Place, ServerRules, day_number, hour_number
 from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
+log = logging.getLogger(__name__)
+
 MonthRecord = dict[str, Any]
 # The most messages `Counter.counted_as` holds. discord.py only reports edits and deletes of the last 1,000 messages it saw, so older ones aren't needed.
 MAX_COUNTED_AS = 1000
+# How long after a start the first prune of old daily rows runs.
+PRUNE_AFTER_SECONDS = 300
 NO_BOT_STATS = "Bots don't have stats."
 # What a month or a channel holds, in the order `activity_line` takes it.
 COUNTED = ("words", "messages", "attachments", "emojis")
@@ -501,16 +506,27 @@ class Counter(commands.Cog):
     @tasks.loop(hours=6)
     @resilience.keep_running
     async def prune_daily(self) -> None:
-        """Deletes daily counts older than DAILY_KEEP_DAYS and the analytics tables' rows older than ANALYTICS_KEEP_DAYS (each a day more, for servers behind UTC); months and all-time totals stay."""
+        """Deletes daily counts older than DAILY_KEEP_DAYS and the analytics tables' rows older than ANALYTICS_KEEP_DAYS (each a day more, for servers behind UTC); months and all-time totals stay. A table that fails doesn't keep the others from being pruned; its error is raised at the end, so the loop tries again."""
         now = discord.utils.utcnow()
-        await self.bot.db.prune_daily(day_number(now - datetime.timedelta(days=DAILY_KEEP_DAYS + 1), 0))
-        await self.bot.db.prune_daily(
-            day_number(now - datetime.timedelta(days=ANALYTICS_KEEP_DAYS + 1), 0), tables=ANALYTICS_TABLES
-        )
+        failed: Exception | None = None
+        for tables, keep_days in ((DAILY_TABLES, DAILY_KEEP_DAYS), (ANALYTICS_TABLES, ANALYTICS_KEEP_DAYS)):
+            before = day_number(now - datetime.timedelta(days=keep_days + 1), 0)
+            for table in tables:
+                try:
+                    await self.bot.db.prune_daily(before, tables=(table,))
+                except Exception as error:
+                    if failed is None:
+                        failed = error
+                    else:
+                        log.warning("Pruning %s failed too: %s", table, resilience.describe(error))
+        if failed is not None:
+            raise failed
 
     @prune_daily.before_loop
     async def _before_prune(self) -> None:
+        """Waits until the reads and message bursts of a start are over, because a prune holds the flush lock while it looks through whole tables."""
         await self.bot.wait_until_ready()
+        await asyncio.sleep(PRUNE_AFTER_SECONDS)
 
 
 async def setup(bot: commands.Bot) -> None:
