@@ -29,6 +29,7 @@ from hidden_channels import (  # noqa: E402
 
 import Errors  # noqa: E402
 from cogs.count import Count  # noqa: E402
+from cogs.counter import UserStatsPaginator  # noqa: E402
 from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator, SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView, SwearJar  # noqa: E402
 from cogs.utils import components, discord_shims, lookup  # noqa: E402
@@ -435,6 +436,126 @@ async def what_readers_see():
     )
 
 
+async def access_lost_meanwhile():
+    """An answer that is left open goes by what its readers can see at each press, not by what they could when it was sent."""
+
+    def world_of(member_2_is_admin=True, lobby_is_open=True):
+        client, _, guild = mixed_world()
+        if not lobby_is_open:
+            guild.get_channel(SEEN)._overwrites = list(guild.get_channel(INSIDE)._overwrites)
+        if not member_2_is_admin:
+            guild.get_member(2)._roles = discord.utils.SnowflakeList([])
+        return client, guild
+
+    rows = [(LOUNGE, 40), (SEEN, 30), (INSIDE, 20)]
+
+    async def press(asked, view, guild, pressed):
+        """One press by member 2, checked by the view first as discord.py does, with the server and the member as they are by then."""
+        asked.guild = guild
+        asked.queries.clear(), asked.answers.clear()
+        interaction = asked.by(2)
+        with mock.patch.object(lookup, "run", asked.run):
+            if await view.interaction_check(interaction):
+                await pressed(interaction)
+        return shown(asked.answers[-1][0]) if asked.answers else ""
+
+    def today(card):
+        async def picked(interaction):
+            interaction.data = {"values": ["today"]}
+            await card._on_timeframe(interaction)
+
+        return picked
+
+    client, guild = world_of()
+    asked = Asked(client, guild, rows)
+    _, card = await asked.count(2, show="channels", private=True)
+    check(f"<#{LOUNGE}>" in shown(card), "a private list names the staff channels while the person sees them")
+    _, lost = world_of(member_2_is_admin=False)
+    text = await press(asked, card, lost, today(card))
+    check(
+        f"<#{SEEN}>" in text and f"<#{LOUNGE}>" not in text and "Other channels: **60" in text,
+        f"and no longer once they lost the role ({text})",
+    )
+
+    asked = Asked(client, guild, [(SEEN, 90 - n) for n in range(12)] + rows[:1])
+    _, card = await asked.count(2, show="channels", private=True)
+    text = await press(asked, card, lost, card._next)
+    check(
+        f"<#{SEEN}>" in text and f"<#{LOUNGE}>" not in text and "Other channels: **40" in text,
+        f"the next page of a list drawn before that doesn't name them either ({text})",
+    )
+
+    asked = Asked(client, guild, rows)
+    _, card = await asked.count(2, SEEN_CATEGORY, private=True)
+    text = await press(asked, card, lost, today(card))
+    check(
+        [query.channel_ids for query in asked.queries] == [(SEEN,)] and "aren't counted here" in text,
+        f"a category then counts only what they still see, and says so ({asked.queries}, {text})",
+    )
+    _, private_lobby = world_of(lobby_is_open=False)
+    asked = Asked(client, guild, rows)
+    _, card = await asked.count(2, SEEN_CATEGORY)
+    await press(asked, card, private_lobby, today(card))
+    check(
+        [query.channel_ids for query in asked.queries] == [(SEEN_CATEGORY,)],
+        f"a public one leaves out a channel made private meanwhile ({asked.queries})",
+    )
+    asked = Asked(client, guild, rows)
+    _, card = await asked.count(2, LOUNGE, private=True)
+    text = await press(asked, card, lost, today(card))
+    check(
+        not asked.queries and "can't see that channel" in text and asked.answers[-1][1],
+        f"the count of one channel stops when they can't see it any more ({asked.queries}, {text})",
+    )
+
+    boards = []
+
+    async def start(board, interaction):
+        boards.append(board)
+
+    async def board_of(channel_id):
+        with mock.patch.object(LeaderboardPaginator, "start", start), mock.patch.object(lookup, "run", asked.run):
+            await Counter_Cmds.leaderboard.callback(
+                types.SimpleNamespace(bot=asked.client),
+                asked.by(2),
+                channel=asked.guild.get_channel(channel_id),
+                private=True,
+            )
+        return boards[-1]
+
+    async def read_messages(interaction):
+        found = await board.read("messages")
+        notes.append(found["note"])
+
+    notes = []
+    asked = Asked(client, guild, rows)
+    board = await board_of(SEEN_CATEGORY)
+    await press(asked, board, lost, read_messages)
+    check(
+        [query.channel_ids for query in asked.queries] == [(SEEN,)] and "aren't counted here" in notes[-1],
+        f"another tab of an open leaderboard ranks what they still see ({asked.queries}, {notes})",
+    )
+    asked = Asked(client, guild, rows)
+    board = await board_of(LOUNGE)
+    text = await press(asked, board, lost, read_messages)
+    check(
+        not asked.queries and "can't see that channel" in text,
+        f"and one of a channel they lost isn't read again ({asked.queries}, {text})",
+    )
+
+    month = {"year": 2026, "month": 12, "words": 9, "messages": 9, "attachments": 0, "emojis": 0, "keywords": {}}
+    month["channels"] = {LOUNGE: {"words": 9, "messages": 9, "attachments": 0, "emojis": 0, "keywords": {}}}
+    stats = UserStatsPaginator(guild, guild.get_member(3), 2, (9, 9, 0, 0, []), [month], viewer=guild.get_member(2))
+    check(f"<#{LOUNGE}>" in shown(stats.format_page(month)), "member stats name the staff channels too")
+    asked = Asked(client, guild)
+
+    async def turn(interaction):
+        notes.append(shown(stats.format_page(month)))
+
+    await press(asked, stats, lost, turn)
+    check(f"<#{LOUNGE}>" not in notes[-1], f"and stop once the role is gone ({notes[-1]})")
+
+
 async def error_log():
     client, _, guild = world()
     client.is_owner = lambda _: asyncio.sleep(0, False)
@@ -483,6 +604,7 @@ async def main():
     on_the_website()
     await places()
     await what_readers_see()
+    await access_lost_meanwhile()
     await error_log()
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 

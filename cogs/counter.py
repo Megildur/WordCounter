@@ -100,7 +100,7 @@ def with_listed_keywords(
     return (*amounts_said, [(word, count) for word, count in said if folded(word) in listed]), shown
 
 
-class UserStatsPaginator(ButtonPaginator):
+class UserStatsPaginator(lookup.SeenAtEachPress, ButtonPaginator):
     """One page per month, newest first, each under the member's all-time totals, and with two or more months a select to jump to one. Voice time (when the server counts it) shows beside the totals and on each month.
 
     `viewer` is the one person who sees the pages, or None when everyone in the channel does. A channel is named, with its numbers and keywords, only when they can see it (for None, when the whole server can); the others are added up on one line, without their keywords. The totals of all time and of a month hold every channel, but don't name a keyword that was said only in those others.

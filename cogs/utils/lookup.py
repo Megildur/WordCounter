@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable, Sequence
 
 import discord
 from cogs.utils import resilience
-from cogs.utils.components import member_can_see, safe_name
+from cogs.utils.components import error_view, member_can_see, safe_name, send_ephemeral
 from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.rules import TIMEFRAMES, folded
 from cogs.utils.voice_time import duration
@@ -583,3 +583,37 @@ def can_ask_about(member: Any, channel: Any) -> bool:
     return member_can_see(member, channel) or any(
         member_can_see(member, child) for child in getattr(channel, "channels", ())
     )
+
+
+class SeenAtEachPress:
+    """For an answer with buttons that names channels or counts in them, listed before the view's own base class (an AuthorOnlyView): it goes by what its readers can see at each press, not by what they could when it was sent, because the member and the server a view was made with never change.
+
+    `viewer` is the member who alone sees the answer, or None when everybody can, and `picked_id` the channel or category that was asked about, or None for the whole server.
+    """
+
+    guild: discord.Guild
+    viewer: discord.Member | None = None
+    picked_id: int | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not await super().interaction_check(interaction):
+            return False
+        self.guild = interaction.guild or self.guild
+        if self.viewer is not None:
+            self.viewer = interaction.user
+        channel = self.guild.get_channel_or_thread(self.picked_id) if self.picked_id is not None else None
+        if channel is not None and not can_ask_about(interaction.user, channel):
+            await send_ephemeral(interaction, error_view(CANT_ASK))
+            return False
+        return True
+
+    def channels_now(self, channel_ids: tuple[int, ...]) -> tuple[tuple[int, ...], str]:
+        """What to read for the picked channel or category: (the channel ids, a note when a category has channels the readers can't see). Only a category's channels depend on who reads, so for anything else, and for a category deleted since, `channel_ids` come back as they are."""
+        channel = self.guild.get_channel(self.picked_id) if self.picked_id is not None else None
+        if getattr(channel, "channels", None) is None:
+            return channel_ids, ""
+        readers = self.viewer or self.guild.default_role
+        note = ""
+        if leaves_out(channel, readers):
+            note = LEFT_OUT_PRIVATE if self.viewer else LEFT_OUT_PUBLIC
+        return expand_channels(self.guild, channel.id, viewer=readers)[0], note

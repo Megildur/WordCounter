@@ -662,7 +662,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         return callback
 
 
-class LeaderboardPaginator(TabbedPaginator):
+class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     """Pages of ranked members for one metric, with a podium picture on the first page and a row of buttons to switch metric.
 
     Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. All time for the server or one channel reads the running totals directly; a category or a time frame goes through the lookups (cogs/utils/lookup.py), the same numbers /count gives. Swears are kept all time only, so their tab ignores the time frame and says so.
@@ -687,20 +687,16 @@ class LeaderboardPaginator(TabbedPaginator):
         include_left: bool = True,
         viewer: discord.Member | None = None,
     ) -> None:
-        """`viewer` is the member who alone sees the board, or None when everybody can. A category ranks the channels the readers can see."""
+        """`viewer` is the member who alone sees the board, or None when everybody can. A category ranks the channels the readers can see when a board is read."""
         super().__init__(author_id=author_id)
         self.denied_message = "Only the person who ran /leaderboard can use these buttons."
         self.bot = bot
         self.guild = guild
         self.channel = channel
         self.is_category = isinstance(channel, discord.CategoryChannel)
-        readers = (viewer or guild.default_role) if self.is_category else None
-        self.channel_ids, self.place_label = lookup.expand_channels(
-            guild, channel.id if channel else None, viewer=readers
-        )
-        self.left_out = ""
-        if self.is_category and lookup.leaves_out(channel, readers):
-            self.left_out = lookup.LEFT_OUT_PRIVATE if viewer else lookup.LEFT_OUT_PUBLIC
+        self.viewer = viewer
+        self.picked_id = channel.id if channel else None
+        self.channel_ids, self.place_label = lookup.expand_channels(guild, self.picked_id)
         self.window = lookup.window(timeframe, utc_offset)
         self.timeframe = timeframe
         self.utc_offset = utc_offset
@@ -727,9 +723,10 @@ class LeaderboardPaginator(TabbedPaginator):
                     self.history = [("Monthly history, newest first", "\n".join(lines))]
             self._history_loaded = True
 
+        channel_ids, left_out = self.channels_now(self.channel_ids)
         notes = []
         if category == "keywords":
-            rankings = await lookup.keyword_leaders(self.bot.db, self.guild.id, self.channel_ids, self.window)
+            rankings = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, self.window)
             listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
             entries: list = [
                 (ranking.keyword, ranking.rows) for ranking in rankings if folded(ranking.keyword) in listed
@@ -741,7 +738,7 @@ class LeaderboardPaginator(TabbedPaginator):
             query = lookup.Query(
                 self.guild.id,
                 "messages" if category == lookup.OVERALL else category,
-                self.channel_ids,
+                channel_ids,
                 timeframe="all" if swears else self.timeframe,
                 view="members",
                 utc_offset=self.utc_offset,
@@ -766,7 +763,7 @@ class LeaderboardPaginator(TabbedPaginator):
         return {
             "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
             "entry_count": len(entries),
-            "note": " ".join(part for part in (*notes, self.left_out) if part),
+            "note": " ".join(part for part in (*notes, left_out) if part),
             "podium": await self._draw_podium(category, entries[:3]) if category != "keywords" and entries else None,
         }
 
