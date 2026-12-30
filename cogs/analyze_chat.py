@@ -162,12 +162,16 @@ def member_deleted_view(who: str) -> discord.ui.LayoutView:
     )
 
 
-def interrupted_view(kind: str) -> discord.ui.LayoutView:
+def run_label(kind: str, member_id: int | None = None) -> str:
+    """What a saved run counts, in words. A run of one member names them when `member_id` is known."""
+    return RUN_KIND_LABEL[kind] if member_id is None else f"<@{member_id}>'s messages"
+
+
+def interrupted_view(kind: str, member_id: int | None = None) -> discord.ui.LayoutView:
     """What to do about an interrupted run that is saved for the server and stands in the way of another one."""
-    label = RUN_KIND_LABEL.get(kind, "past messages")
-    command = RUN_COMMAND.get(kind, "/analyze_chat")
+    who = "" if member_id is None else f" for <@{member_id}>"
     return error_view(
-        f"An interrupted analysis of {label} is still saved for this server. Run `{command}` to resume it before starting a different one."
+        f"An interrupted analysis of {run_label(kind, member_id)} is still saved for this server. Run `{RUN_COMMAND[kind]}`{who} to resume it before starting a different one."
     )
 
 
@@ -1006,24 +1010,32 @@ class AnalyzeChat(commands.Cog):
         return await interaction.original_response()
 
     @tracked
-    async def _resume_interrupted(self, interaction: discord.Interaction, expected_kind: str | None = None) -> bool:
-        """Every command calls this after its checks and before starting a run. When a run was interrupted in this server it is continued here if it matches `expected_kind`, or explained without starting a conflicting run."""
+    async def _resume_interrupted(
+        self, interaction: discord.Interaction, expected_kind: str, target_id: int | None = None
+    ) -> bool:
+        """Every command calls this after its checks and before starting a run. A run that was interrupted in this server is continued here when it is of `expected_kind` and, for one member, of `target_id`; another one is explained instead. Returns False when nothing stands in the way of a new run, which includes a run with no member left to count: that one is removed."""
         if not self._reserve(interaction.guild.id):
             await private_followup(
                 interaction,
                 error_view("An analysis is already running in this server. Wait for it to finish."),
             )
             return True
-        resumed = False
+        guild = interaction.guild
         try:
-            record = await self.bot.db.get_analysis_run(interaction.guild.id)
+            record = await self.bot.db.get_analysis_run(guild.id)
             if record is None:
                 return False
-            kind = record.get("kind") or "server"
-            if expected_kind is not None and kind != expected_kind:
-                await private_followup(interaction, interrupted_view(kind))
+            kind = record["kind"]
+            left = record["members"] - blacklist.ids(self.bot)
+            if kind != "swears" and not left:
+                await self.bot.db.finish_analysis_run(guild.id, {}, ())
+                return False
+            member_id = next(iter(left)) if kind == "member" else None
+            # Someone who left can't be picked in the command, so their run goes on whoever was asked for, or it would stand in the way for good.
+            if kind != expected_kind or (member_id not in (None, target_id) and guild.get_member(member_id)):
+                await private_followup(interaction, interrupted_view(kind, member_id))
                 return True
-            label = RUN_KIND_LABEL.get(kind, "past messages")
+            label = run_label(kind, member_id)
             sent = await self._send(
                 interaction,
                 create_v2_view(
@@ -1032,15 +1044,20 @@ class AnalyzeChat(commands.Cog):
                     color=WARNING_COLOR,
                 ),
             )
-            message = interaction.channel.get_partial_message(sent.id)
-            # Saved before the run starts, so a resume after another restart edits this message and not the old one.
-            await self.bot.db.set_analysis_run_message(interaction.guild.id, message.channel.id, message.id)
-            resumed = True
-            await self._run_crawl(interaction.guild, StatusMessage(message, interaction))
+            # The sent message itself can only be edited while the interaction lasts, 15 minutes, and one looked up in its channel for as long as it exists.
+            channel = interaction.channel or sent.channel
+            message = channel.get_partial_message(sent.id) if hasattr(channel, "get_partial_message") else None
+            if message is not None:
+                try:
+                    # Saved before the run starts, so a resume after another restart edits this message and not the old one.
+                    await self.bot.db.set_analysis_run_message(guild.id, message.channel.id, message.id)
+                except Exception as error:
+                    # Only that restart would miss it. The run itself says on this message when the database can't be used.
+                    log.warning("Could not save the status message of the analysis in guild %s: %r", guild.id, error)
+            await self._run_crawl(guild, StatusMessage(message, interaction))
             return True
         finally:
-            if not resumed:
-                self._finished(interaction.guild.id)
+            self._finished(guild.id)
 
     async def _pending_members(self, guild: discord.Guild) -> tuple[list[discord.Member], int]:
         """Returns the members still to analyze and how many humans were skipped as already analyzed. Bots and banned members are never counted."""
@@ -1660,7 +1677,7 @@ class AnalyzeChat(commands.Cog):
             off = await self._off_reason(guild.id, record["kind"])
             if off:
                 raise AnalysisPaused(
-                    f"{off} Everything counted up to the last checkpoint is saved. Once it is on again, run `{RUN_COMMAND.get(record['kind'], '/analyze_chat')}` to go on."
+                    f"{off} Everything counted up to the last checkpoint is saved. Once it is on again, run `{RUN_COMMAND[record['kind']]}` to go on."
                 )
             if record["kind"] == "swears":
                 scope, keywords = await self._load_jar_scope(guild), []
@@ -2053,7 +2070,7 @@ class AnalyzeChat(commands.Cog):
         if reason:
             await private_followup(interaction, error_view(reason))
             return
-        if await self._resume_interrupted(interaction, "member"):
+        if await self._resume_interrupted(interaction, "member", target.id):
             return
 
         keywords = await self.bot.db.get_keywords(interaction.guild.id)

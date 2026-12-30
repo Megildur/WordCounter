@@ -170,7 +170,7 @@ async def test_analyze_chat_fixes() -> None:
     assert await cog._crawl_targets(guild, MagicMock(), Progress()) == []
 
     # Mismatched interrupted run refuses cleanly and does not clear/start.
-    bot.db.get_analysis_run = AsyncMock(return_value={"kind": "server"})
+    bot.db.get_analysis_run = AsyncMock(return_value={"kind": "server", "members": {1}})
     inter = MagicMock(spec=discord.Interaction)
     inter.guild = guild
     inter.user = MagicMock(id=1)

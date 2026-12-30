@@ -241,6 +241,22 @@ class World:
             await view._confirm(interaction)
         return interaction
 
+    async def command(self, name, *args, **changes):
+        """Runs one of the slash commands, with `changes` made to its interaction."""
+        interaction = self.interaction()
+        interaction.user = SimpleNamespace(
+            id=ANN, guild_permissions=discord.Permissions.all(), is_timed_out=lambda: False, timed_out_until=None
+        )
+        vars(interaction).update(changes)
+        with self.discord():
+            await getattr(type(self.cog), name).callback(self.cog, interaction, *args)
+        return interaction
+
+
+def said(interaction):
+    """Everything the bot showed for a command."""
+    return "\n".join(text for card in (*interaction.sent, interaction.card) for text in card.shown)
+
 
 SCENARIOS = []
 
@@ -604,6 +620,116 @@ async def an_analysis_reads_its_coverage_after_a_reset():
     await analysis
     check(answer is None, f"the reset goes ahead ({answer})")
     check(world.words == {ANN: 2}, f"the analysis counts what the reset cleared ({world.words})")
+
+
+# WC-C06-06
+
+
+@scenario
+async def another_members_run_isnt_resumed():
+    """`single_user` for one member says whose interrupted run is in the way, and goes on with it only for that member."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    await world.save_run("member", [ANN])
+    asked = await world.command("single_user", world.guild.get_member(BOB))
+    check(not world.analyzed and world.runs, f"asking for BOB doesn't go on with ANN's run ({world.analyzed})")
+    check(f"<@{ANN}>" in said(asked), f"and the answer names ANN ({said(asked)!r})")
+    check(not world.cog.running_guilds, "the server is free again")
+    asked = await world.command("single_user", world.guild.get_member(ANN))
+    check(world.analyzed == {ANN} and world.words == {ANN: 2}, f"asking for ANN goes on with it ({world.words})")
+    check(f"<@{ANN}>" in asked.sent[0].shown[0], f"and says whose run it is ({asked.sent[0].shown[0]!r})")
+
+
+@scenario
+async def a_run_of_someone_who_left_can_still_end():
+    """Nobody who left can be picked in the command, so their run goes on whoever is asked for."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, 99, "one two", days=2)
+    await world.save_run("member", [99])
+    asked = await world.command("single_user", world.guild.get_member(BOB))
+    check(world.analyzed == {99} and not world.runs, f"the run is finished ({world.analyzed}, {world.runs})")
+    check("<@99>" in said(asked), "and the card names them")
+
+
+@scenario
+async def a_run_with_nobody_left_is_dropped():
+    """A run whose members were all deleted or banned stands in nobody's way."""
+    for kind, command in (("member", "whole_server"), ("member", "single_user"), ("server", "whole_server")):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+        await world.save_run(kind, [CAT])
+        world.bot.blacklisted.add(CAT)
+        asked = await world.command(command, *([world.guild.get_member(BOB)] if command == "single_user" else []))
+        check(not world.runs and not world.read, f"{kind}, {command}: the run is gone, with nothing read")
+        check("Count past messages" in said(asked), f"{kind}, {command}: and the command asks its question")
+        check(not world.cog.running_guilds, f"{kind}, {command}: the server is free")
+
+
+@scenario
+async def a_resume_leaves_the_server_free():
+    """The cog being unloaded, or the database failing, while the resumed run's message is saved."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    await world.save_run()
+
+    async def unloaded(*_args):
+        world.cog._closed = True
+
+    with mock.patch.object(world.db, "set_analysis_run_message", unloaded):
+        with contextlib.suppress(asyncio.CancelledError):
+            await world.command("whole_server")
+    check(not world.cog.running_guilds, "a cog unloaded meanwhile doesn't keep the server")
+
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    await world.save_run()
+
+    async def down(*_args):
+        raise OSError("the database is down")
+
+    with mock.patch.object(world.db, "set_analysis_run_message", down), mock.patch.object(A.log, "warning"):
+        asked = await world.command("whole_server")
+    check(world.words == {ANN: 2}, f"a message that couldn't be saved doesn't stop the run ({world.words})")
+    check(asked.card.shown and "2" in asked.card.last, f"and its card doesn't stay on Resuming ({asked.card.last!r})")
+
+
+@scenario
+async def a_resume_without_a_channel():
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    await world.save_run()
+    await world.command("whole_server", channel=None)
+    check(world.words == {ANN: 2}, f"a run goes on when Discord didn't say which channel it is ({world.words})")
+
+
+@scenario
+async def a_server_replaced_while_its_members_load():
+    """A reconnect gives the server a new object, and only that one is kept up to date and read."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    world.say(GENERAL, ANN, "one two", days=2)
+    _, _, new = server(
+        [channel_payload("text", GENERAL, name="new")], members=[member_payload(ANN), member_payload(CAT)]
+    )
+    new._member_count = len(new.members)
+    crawled = []
+    real = world.cog._crawl
+
+    async def crawl(guild, *args):
+        crawled.append(guild)
+        await real(guild, *args)
+
+    async def chunk(_guild, **_options):
+        world.guilds[GUILD] = new
+
+    world.guild._member_count = 99
+    with mock.patch.object(world.cog, "_crawl", crawl), mock.patch.object(discord.Guild, "chunk", chunk):
+        await world.start()
+    check(crawled == [new] and world.analyzed == {ANN, CAT}, f"the new object is read ({world.analyzed})")
 
 
 async def main():
