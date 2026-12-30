@@ -760,8 +760,47 @@ async def events_in_turn():
         check(not counter.turns, "and nothing is kept for a message that is done")
 
 
+async def keyword_months():
+    """A message that counts only for a keyword is in its month and channel on the member's pages, the same whether it was counted live or by an analysis."""
+    found = {}
+    for way in ("live", "analyzed"):
+        async with counting() as (_, db, conn):
+            if way == "live":
+                await db.queue_activity(GUILD, 7, 5, 2026, 11, keywords={"k": 3})
+                await db.queue_activity(GUILD, 7, 5, 2026, 12, words=4, messages=1)
+                await db.queue_activity(GUILD, 7, 6, 2026, 12, keywords={"k": 2})
+                await db.flush_activity()
+            else:
+                await db.save_retroactive_results(
+                    GUILD,
+                    {
+                        7: (
+                            {(5, 2026, 11): [0, 0, 0, 0], (5, 2026, 12): [4, 1, 0, 0], (6, 2026, 12): [0, 0, 0, 0]},
+                            {(5, "k", 2026, 11): 3, (6, "k", 2026, 12): 2},
+                        )
+                    },
+                    [7],
+                )
+            months = await db.get_user_monthly_breakdown(GUILD, 7)
+            found[way] = [
+                (
+                    entry["month"],
+                    entry["words"],
+                    entry["keywords"],
+                    {channel: (data["words"], data["keywords"]) for channel, data in entry["channels"].items()},
+                )
+                for entry in months
+            ]
+            rows = conn.execute("SELECT COUNT(*) FROM monthly_user_stats").fetchone()[0]
+            check(rows == 1, f"a month with only keywords writes no row of zeros ({way}, {rows} rows)")
+    want = [(12, 4, {"k": 2}, {5: (4, {}), 6: (0, {"k": 2})}), (11, 0, {"k": 3}, {5: (0, {"k": 3})})]
+    for way, months in found.items():
+        check(months == want, f"a keyword counted where nothing else is has its month and channel ({way}: {months})")
+
+
 async def main():
     for part in (
+        keyword_months,
         events_in_turn,
         alert_channels,
         alert_races,

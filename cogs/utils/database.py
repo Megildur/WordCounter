@@ -1719,7 +1719,9 @@ class WordCounterDatabase(
             # The per-channel and per-user totals are summed from the monthly counts, so every table agrees with them.
             channel_totals: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
             for (channel_id, year, month), counts in monthly.items():
-                monthly_rows.append((guild_id, user_id, channel_id, year, month, *counts))
+                # Messages that counted only for a keyword have their own rows below, as they do when they are counted live.
+                if any(counts):
+                    monthly_rows.append((guild_id, user_id, channel_id, year, month, *counts))
                 totals = channel_totals[channel_id]
                 for index, value in enumerate(counts):
                     totals[index] += value
@@ -2699,7 +2701,7 @@ class WordCounterDatabase(
             return {row[0] for row in await cursor.fetchall()}
 
     async def get_user_monthly_breakdown(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
-        """Returns one dict per month that has stats, newest first. Each has year, month, words, messages, attachments, emojis, `keywords` ({keyword: count}) and `channels` ({channel_id: the same counts and keywords}). Keyword rows for a month with no stats row are dropped."""
+        """Returns one dict per month something was counted in, newest first. Each has year, month, words, messages, attachments, emojis, `keywords` ({keyword: count}) and `channels` ({channel_id: the same counts and keywords}). A month or a channel where only keywords counted is there too, with zeros for the rest."""
         await self.ensure_connected()
         await self.flush_activity()
         async with self.db_session:
@@ -2711,39 +2713,30 @@ class WordCounterDatabase(
         stat_rows: Sequence[tuple[Any, ...]], keyword_rows: Sequence[tuple[Any, ...]]
     ) -> list[dict[str, Any]]:
         months: dict[tuple[int, int], dict[str, Any]] = {}
-        for year, month, channel_id, words, messages, attachments, emojis in stat_rows:
+        metrics = ("words", "messages", "attachments", "emojis")
+
+        def places(year: int, month: int, channel_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
             entry = months.setdefault(
                 (year, month),
                 {
                     "year": year,
                     "month": month,
-                    "words": 0,
-                    "messages": 0,
-                    "attachments": 0,
-                    "emojis": 0,
+                    **dict.fromkeys(metrics, 0),
                     "keywords": defaultdict(int),
                     "channels": {},
                 },
             )
-            entry["words"] += words
-            entry["messages"] += messages
-            entry["attachments"] += attachments
-            entry["emojis"] += emojis
-            entry["channels"][channel_id] = {
-                "words": words,
-                "messages": messages,
-                "attachments": attachments,
-                "emojis": emojis,
-                "keywords": {},
-            }
+            return entry, entry["channels"].setdefault(channel_id, {**dict.fromkeys(metrics, 0), "keywords": {}})
+
+        for year, month, channel_id, *counts in stat_rows:
+            for place in places(year, month, channel_id):
+                for metric, count in zip(metrics, counts):
+                    place[metric] += count
 
         for year, month, channel_id, keyword, count in keyword_rows:
-            entry = months.get((year, month))
-            if entry is None:
-                continue
+            entry, channel = places(year, month, channel_id)
             entry["keywords"][keyword] += count
-            if channel_id in entry["channels"]:
-                entry["channels"][channel_id]["keywords"][keyword] = count
+            channel["keywords"][keyword] = count
 
         ordered = sorted(months.values(), key=lambda item: (item["year"], item["month"]), reverse=True)
         for entry in ordered:
