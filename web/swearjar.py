@@ -179,7 +179,7 @@ async def swearjar(request: web.Request) -> web.Response:
         rules = await db.jar_channel_rules(guild.id)
         goal = await db.jar_goal(guild.id)
     words = word_lists(settings, overrides, word_tab(request.query.get("lang")))
-    running, _ = await analysis_state(bot, guild.id)
+    analysis = await analysis_state(bot, guild.id)
     me = guild.me
     return render(
         request,
@@ -202,7 +202,7 @@ async def swearjar(request: web.Request) -> web.Response:
         goal_channels=goal_channels(guild, member, goal),
         can_delete=bool(me and me.guild_permissions.manage_messages),
         can_manage_roles=bool(me and me.guild_permissions.manage_roles),
-        running=running,
+        analysis=analysis,
         spam_note=SPAM_NOTE,
         **guild_context(guild, can_manage, "swearjar"),
     )

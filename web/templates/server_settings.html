@@ -15,12 +15,7 @@
     </form>
   </section>
 {% endif %}
-{% if busy %}
-  <div class="alert alert--error" role="status">
-    <span class="alert__label">Busy</span>
-    <p>An analysis is running in this server. Resets come back once it finishes.</p>
-  </div>
-{% endif %}
+{% if analysis.refuses_counts %}{{ ui.analysis_notice(analysis) }}{% endif %}
 
 <section class="panel" aria-labelledby="mode-title">
   <h2 id="mode-title">Tracking mode</h2>
@@ -115,7 +110,7 @@
     <input type="hidden" name="action" value="reset_channel">
     {{ ui.dropdown("Channel", reset_menu, field="channel") }}
     {{ ui.confirm("reset-channel-confirm", "I understand this deletes everyone's counts in that channel.") }}
-    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if busy %}disabled{% endif %}>Reset channel</button></div>
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Reset channel</button></div>
   </form>
 </section>
 
@@ -126,7 +121,7 @@
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reanalyze_all">
     {{ ui.confirm("reanalyze-all-confirm", "I understand every member's counts are cleared until the analysis runs.") }}
-    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if busy %}disabled{% endif %}>Clear and allow re-analysis</button></div>
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Clear and allow re-analysis</button></div>
   </form>
 </section>
 
@@ -138,7 +133,7 @@
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="tracking_off">
       {{ ui.confirm("off-confirm", "Turn off tracking in this server.") }}
-      <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Turn off tracking</button></div>
+      <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Turn off tracking</button></div>
     </form>
   </section>
 {% endif %}
@@ -154,9 +149,9 @@
     <input type="hidden" name="action" value="reset_server">
     {{ ui.confirm("wipe-confirm", "I understand the one I pick deletes that data for this server for good.") }}
     <div class="form-actions">
-      <button type="submit" name="what" value="stats" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Reset stats and settings</button>
-      <button type="submit" name="what" value="jar" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Reset swear jar</button>
-      <button type="submit" name="what" value="both" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Reset both</button>
+      <button type="submit" name="what" value="stats" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset stats and settings</button>
+      <button type="submit" name="what" value="jar" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset swear jar</button>
+      <button type="submit" name="what" value="both" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset both</button>
     </div>
   </form>
 </section>

@@ -36,7 +36,7 @@ from cogs.utils.config import (
     invite_url,
 )
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
-from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, WIPES
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, WIPES
 from cogs.utils.voice_time import duration
 from web import auth, link_preview
 from web.pictures import cdn_picture
@@ -156,6 +156,7 @@ MESSAGES = {
     **{f"reset_{what}": ("success", result) for what, (_, _, result) in WIPES.items()},
     "bad_reset": ("error", "Pick what to reset."),
     "busy": ("error", ANALYSIS_BUSY_MESSAGE),
+    "analysis_saved": ("error", ANALYSIS_SAVED_MESSAGE),
     "confirm_needed": ("error", "Tick the confirmation box to do that."),
     "expired_form": ("error", "That form expired. Please try again."),
     "nothing_selected": ("error", "Pick at least one channel first."),

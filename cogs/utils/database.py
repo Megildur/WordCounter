@@ -1935,11 +1935,13 @@ class WordCounterDatabase(
         keys = ("kind", "cutoff", "status_channel_id", "status_message_id", "started_at", "messages_read", "totals")
         return {**dict(zip(keys, row)), "members": members, "channels": channels}
 
-    async def has_analysis_run(self, guild_id: int) -> bool:
+    async def saved_analysis(self, guild_id: int) -> str | None:
+        """Returns the kind of the server's saved analysis ("member", "server" or "swears"), or None. A running one is saved too."""
         await self.ensure_connected()
         async with self.db_session:
-            cursor = await self.db.execute("SELECT 1 FROM analysis_runs WHERE guild_id = ?", (guild_id,))
-            return await cursor.fetchone() is not None
+            cursor = await self.db.execute("SELECT kind FROM analysis_runs WHERE guild_id = ?", (guild_id,))
+            row = await cursor.fetchone()
+            return row[0] if row else None
 
     async def list_analysis_runs(self) -> list[int]:
         await self.ensure_connected()

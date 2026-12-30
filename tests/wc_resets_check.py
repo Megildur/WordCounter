@@ -1,4 +1,4 @@
-"""The resets of counts and the swear jar (resets.py), run on the real database methods over SQLite: what each deletes, that a clock set back never moves a marker back, that a channel's reset stays a handful of statements however many members it has, which analyses refuse a reset, and what the cogs forget around it.
+"""The resets of counts and the swear jar (resets.py), run on the real database methods over SQLite: what each deletes, that a clock set back never moves a marker back, that a channel's reset stays a handful of statements however many members it has, which analyses refuse a reset, which resets the dashboard's pages show as open meanwhile, and what the cogs forget around it.
 
 Run: .venv\\Scripts\\python.exe tests\\wc_resets_check.py
 """
@@ -7,18 +7,24 @@ import ast
 import asyncio
 import os
 import pathlib
+import re
 import sys
 import types
 from unittest import mock
 
+from aiohttp.test_utils import TestClient, TestServer
+
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import live_site  # noqa: E402
 import wc_sqlite_db  # noqa: E402
+import web as wc_web  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import mysql as M  # noqa: E402
 from cogs.utils import resets  # noqa: E402
-from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE  # noqa: E402
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, analysis_state  # noqa: E402
+from web import core  # noqa: E402
 
 FAILS = []
 GUILD, OTHER_GUILD = 1, 2
@@ -255,6 +261,86 @@ def one_member():
     return db, conn
 
 
+def reset_buttons(page: str) -> dict[str, bool]:
+    """Which reset forms of a page are open (True) or have their button switched off, by the form's action."""
+    found = {}
+    for form in re.findall(r"<form method=\"post\".*?</form>", page, re.S):
+        action = re.search(r'name="action" value="(\w+)"', form)
+        if action is None:
+            continue
+        action = action[1]
+        for button in re.findall(r"<button[^>]*btn--danger-solid[^>]*>", form):
+            what = re.search(r'name="what" value="(\w+)"', button)
+            found[f"{action} {what[1]}" if what else action] = "disabled" not in button
+    return found
+
+
+async def website():
+    """The dashboard's pages switch off the resets an analysis would refuse and no others, say whether it is running or saved, and a form sent anyway gets the same answer."""
+    counts_resets = {"reset_member", "reanalyze_member", "reset_channel", "reanalyze_all"}
+    jar_resets = {"reset_jar", "jar_reset"}
+    others = {"tracking_off", "reset_server stats", "reset_server jar", "reset_server both"}
+    for running, kind in ((False, None), *((False, kind) for kind in KINDS), (True, "server")):
+        bot = live_site.live_bot(
+            live_site.guild_payload(
+                GUILD,
+                [live_site.member_payload(42, 10), live_site.member_payload(8)],
+                [live_site.role_payload(10, live_site.MANAGE_SERVER)],
+            )
+        )
+        cog = types.SimpleNamespace(running_guilds={GUILD} if running else set())
+        bot.get_cog = lambda name, cog=cog: cog if name == "AnalyzeChat" else None
+        bot.conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (1, 101)")
+        bot.conn.execute("INSERT INTO jar_settings (guild_id, enabled) VALUES (1, 1)")
+        bot.conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (1, 8, 10)")
+        bot.conn.commit()
+        if kind:
+            await bot.db.start_analysis_run(GUILD, kind, 0, None, None, [])
+        closed = set()
+        if running or kind:
+            closed |= counts_resets
+        if running or kind == "swears":
+            closed |= jar_resets
+        if running:
+            closed |= others
+        label = "while an analysis runs" if running else f"with {kind or 'no'} run saved"
+        async with TestClient(TestServer(wc_web.create_app(bot))) as client:
+            headers, csrf = live_site.sign_in(bot, 42)
+            seen = {}
+            for path in ("settings", "members/8", "swearjar"):
+                page = await (await client.get(f"/dashboard/{GUILD}/{path}", headers=headers)).text()
+                buttons = {k: v for k, v in reset_buttons(page).items() if k in counts_resets | jar_resets | others}
+                seen |= buttons
+                here = page.split("</header>", 1)[-1]
+                says = ("An analysis is running" in here, "An interrupted analysis is saved" in here)
+                notice = any(action in closed for action in buttons)
+                check(
+                    says == (notice and running, notice and not running),
+                    f"/{path} {label}: the notice says running, saved = {says}",
+                )
+            check(
+                {action for action, is_open in seen.items() if not is_open} == closed
+                and set(seen) == counts_resets | jar_resets | others,
+                f"the dashboard {label}: closed are {sorted(a for a, is_open in seen.items() if not is_open)}",
+            )
+            for path, action, channel in (("members/8", "reset_member", ""), ("members/8", "reset_jar", "")):
+                answer = await client.post(
+                    f"/dashboard/{GUILD}/{path}",
+                    headers=headers,
+                    data={"csrf": csrf, "action": action, "channel": channel, "confirm": "yes"},
+                    allow_redirects=False,
+                )
+                code = re.search(r"msg=(\w+)", answer.headers.get("Location", "")) or [None, None]
+                done = "jar_reset" if action == "reset_jar" else "counts_reset"
+                expected = done if action not in closed else "busy" if running else "analysis_saved"
+                check(code[1] == expected, f"{action} {label} answers {code[1]} (expected {expected})")
+    check(
+        core.MESSAGES["analysis_saved"] == ("error", ANALYSIS_SAVED_MESSAGE)
+        and core.MESSAGES["busy"] == ("error", ANALYSIS_BUSY_MESSAGE),
+        "each answer has its own sentence on the website, the same as in Discord",
+    )
+
+
 async def refusals():
     """No reset runs while an analysis would write back what it deletes, and one that is refused leaves the cogs' own counts alone."""
     for name, (reset, refused_by, _, _) in RESETS.items():
@@ -274,8 +360,8 @@ async def refusals():
             said = await reset(bot)
             if kind in refused_by:
                 check(
-                    said == ANALYSIS_BUSY_MESSAGE and len(held(conn)) == 2 and not bot.asked,
-                    f"{name}: refused while a {kind} run is saved ({said!r}, {bot.asked})",
+                    said == ANALYSIS_SAVED_MESSAGE and len(held(conn)) == 2 and not bot.asked,
+                    f"{name}: refused while a {kind} run is saved, which isn't called a running one ({said!r}, {bot.asked})",
                 )
             else:
                 check(said is None and len(held(conn)) < 2, f"{name}: a saved {kind} run doesn't refuse it ({said!r})")
@@ -292,6 +378,24 @@ async def refusals():
             said == ANALYSIS_BUSY_MESSAGE and len(held(conn)) == 2 and not bot.asked,
             f"{name}: refused when an analysis starts while it waits its turn ({said!r}, {bot.asked})",
         )
+    # A page shows which resets are open from analysis_state, so it has to agree with what refuses them.
+    for kind in (None, *KINDS):
+        db, conn = one_member()
+        if kind:
+            await db.start_analysis_run(GUILD, kind, 0, None, None, [])
+        state = await analysis_state(Cogs(db, conn), GUILD)
+        counts = kind in RESETS["reset_counts, one member"][1]
+        jar = kind in RESETS["reset_jar_all"][1]
+        check(
+            (state.running, state.saved, state.refuses_counts, state.refuses_jar) == (False, kind, counts, jar),
+            f"the state of a server with {kind or 'no'} run saved: {state}, {state.refuses_counts}, {state.refuses_jar}",
+        )
+        state = await analysis_state(Cogs(db, conn, running=[GUILD]), GUILD)
+        check(
+            state.running and state.refuses_counts and state.refuses_jar,
+            f"with {kind or 'no'} run saved and one running, every reset is closed",
+        )
+
     db, conn = one_member()
     await db.start_analysis_run(GUILD, "server", 0, None, None, [])
     await resets.wipe_server(Cogs(db, conn), GUILD, counts=True, jar=False)
@@ -368,6 +472,7 @@ def one_way_in():
 async def main():
     await markers_never_go_back()
     await channel_reset()
+    await website()
     await refusals()
     await forgets()
     one_way_in()

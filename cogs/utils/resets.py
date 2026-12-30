@@ -10,7 +10,7 @@ from typing import Any
 from collections.abc import Awaitable, Callable
 
 from cogs.utils.database import AnalysisBusy
-from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, analysis_running
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, analysis_running
 from cogs.utils.voice_time import forget_voice
 
 
@@ -37,7 +37,8 @@ async def _reset(
     try:
         await delete(before)
     except AnalysisBusy:
-        return ANALYSIS_BUSY_MESSAGE
+        # A running analysis has its run saved too, so what is going on in this process decides which one it is.
+        return ANALYSIS_BUSY_MESSAGE if analysis_running(bot, guild_id) else ANALYSIS_SAVED_MESSAGE
     finally:
         if began:
             forget()

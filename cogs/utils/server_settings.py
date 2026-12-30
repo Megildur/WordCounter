@@ -1,9 +1,13 @@
 """Constants and small helpers shared by the /settings screens, the swear jar settings and the website dashboard."""
 
 from __future__ import annotations
+from typing import NamedTuple
+
 import discord
 
 ANALYSIS_BUSY_MESSAGE = "An analysis is running in this server. Try again once it finishes."
+# An interrupted one never finishes by waiting: it goes on when WordCounter starts again, or when the same command is run again.
+ANALYSIS_SAVED_MESSAGE = "An interrupted analysis is saved in this server. Run the same /analyze_chat command again to finish it, then try again."
 
 # The choices of "Reset everything" in Discord and on the dashboard: what to reset (the stats and settings, the swear jar) and what to tell the person afterwards.
 WIPES = {
@@ -57,10 +61,25 @@ def analysis_running(bot, guild_id: int) -> bool:
     return cog is not None and guild_id in cog.running_guilds
 
 
-async def analysis_state(bot, guild_id: int) -> tuple[bool, bool]:
-    """Returns (running, busy) for a server's analysis, for a page that shows which resets are open right now; the resets themselves ask again (resets.py).
+class AnalysisState(NamedTuple):
+    """Whether an analysis of a server is going on in this process and, when none is, the kind of interrupted run that is saved for it ("member", "server" or "swears")."""
 
-    `running` is true while an analysis is going in this process. `busy` is also true when an interrupted run is saved and waits to resume.
-    """
-    running = analysis_running(bot, guild_id)
-    return running, running or await bot.db.has_analysis_run(guild_id)
+    running: bool
+    saved: str | None = None
+
+    @property
+    def refuses_counts(self) -> bool:
+        """Whether resets of counts and re-analyses are refused."""
+        return self.running or self.saved is not None
+
+    @property
+    def refuses_jar(self) -> bool:
+        """Whether swear jar resets are refused: a saved run writes to the jar only when it counts swears."""
+        return self.running or self.saved == "swears"
+
+
+async def analysis_state(bot, guild_id: int) -> AnalysisState:
+    """For a page that shows which resets are open right now; the resets themselves ask again (resets.py)."""
+    if analysis_running(bot, guild_id):
+        return AnalysisState(running=True)
+    return AnalysisState(running=False, saved=await bot.db.saved_analysis(guild_id))

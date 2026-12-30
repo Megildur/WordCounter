@@ -20,6 +20,7 @@ from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day,
 from cogs.utils.rules import KEYWORDS_PER_SERVER, folded
 from cogs.utils.voice_time import with_voice_months
 from cogs.utils.server_settings import (
+    ANALYSIS_SAVED_MESSAGE,
     LEADERBOARDS,
     TRACKABLE_CHANNEL_TYPES,
     WIPES,
@@ -482,10 +483,13 @@ def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> dict[str,
 
 
 async def run_reset(form, reset: Callable[[], Awaitable[str | None]], result: str) -> str:
-    """Runs one of the resets in resets.py, when the confirmation box was ticked, and returns the `?msg=` code to show: `result` once it is done, "confirm_needed" for an empty box, or "busy" when an analysis refuses it."""
+    """Runs one of the resets in resets.py, when the confirmation box was ticked, and returns the `?msg=` code to show: `result` once it is done, "confirm_needed" for an empty box, or, when an analysis refuses it, "busy" for a running one and "analysis_saved" for an interrupted one that is saved."""
     if form.get("confirm") != "yes":
         return "confirm_needed"
-    return "busy" if await reset() else result
+    refused = await reset()
+    if refused is None:
+        return result
+    return "analysis_saved" if refused == ANALYSIS_SAVED_MESSAGE else "busy"
 
 
 def sent_token(request: web.Request, form) -> str | None:
@@ -791,7 +795,7 @@ async def member_page(request: web.Request) -> web.Response:
         return manager_only(request)
     bot = request.app["bot"]
     member_id = _member_id(request)
-    running, busy = await analysis_state(bot, guild.id)
+    analysis = await analysis_state(bot, guild.id)
     stats, analyzed, jar, member = await _member_record(bot, guild, viewer, member_id)
     return render(
         request,
@@ -801,8 +805,7 @@ async def member_page(request: web.Request) -> web.Response:
         stats=stats,
         analyzed=analyzed,
         jar=jar,
-        running=running,
-        busy=busy,
+        analysis=analysis,
         reset_menu=channel_menu(
             channel_groups(guild, viewer, include_categories=False),
             valid_channel(guild, viewer, request.query.get("channel"), include_categories=False),
@@ -875,7 +878,7 @@ async def settings(request: web.Request) -> web.Response:
     mode = "off" if not watched else ("whole" if 1 in watched else "specific")
     # The list shown is the ignore list in whole server mode, and the watch list otherwise.
     listed = tuple(sorted(ignored) if mode == "whole" else sorted(cid for cid in watched if cid != 1))
-    running, busy = await analysis_state(bot, guild.id)
+    analysis = await analysis_state(bot, guild.id)
     return render(
         request,
         "server_settings.html",
@@ -892,8 +895,7 @@ async def settings(request: web.Request) -> web.Response:
         channel_gone=channel_gone(guild, viewer, request.query.get("reset_channel"), include_categories=False),
         keywords=await bot.db.get_keywords(guild.id),
         keywords_per_server=KEYWORDS_PER_SERVER,
-        running=running,
-        busy=busy,
+        analysis=analysis,
         update_notice=(await bot.db.get_rules(guild.id)).settings.update_notice,
         **guild_context(guild, can_manage, "settings"),
     )

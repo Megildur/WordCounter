@@ -2,7 +2,7 @@ r"""Checks for WordCounter Swear Jar dashboard hardening (WC 4.2.1, 4.2.2, 4.2.4
 - Unassignable roles displayed and preserved on save (not silently wiped)
 - Goal announcement edits (`goal_update`) preserve progress, check channel-level mention_everyone, and reject unpostable channels
 - Replacing an active goal with progress (`goal_set`) requires confirmation
-- Analysis-busy parity on `/swearjar` and `/members/{id}` (`running` vs `busy`)
+- Analysis-busy parity on `/swearjar` and `/members/{id}` (running or saved)
 - Unknown `action` redirects with `msg=bad_action` and skips `refresh_jar()`
 - `?lang=` tab preservation across non-word forms
 
@@ -28,6 +28,7 @@ os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
 from cogs.utils.database import AnalysisBusy  # noqa: E402
+from cogs.utils.server_settings import AnalysisState  # noqa: E402
 from web import auth, dashboard, swearjar  # noqa: E402
 
 FAILS = []
@@ -165,8 +166,7 @@ async def main() -> None:
     )
 
     state = {
-        "running": False,
-        "busy": False,
+        "analysis": AnalysisState(running=False),
         "settings": {
             "enabled": 1,
             "delete_mode": 0,
@@ -204,7 +204,7 @@ async def main() -> None:
         before()
 
     async def fake_counts_reset(*_args, before):
-        if state["busy"]:
+        if state["analysis"].refuses_counts:
             raise AnalysisBusy("a run is saved")
         before()
 
@@ -239,7 +239,6 @@ async def main() -> None:
         get_user_stats_with_monthly=mock.AsyncMock(return_value=((10, 2, 0, 0, []), [], (0, {}))),
         is_user_analyzed=mock.AsyncMock(return_value=True),
         reset_counts=reset_counts,
-        has_interrupted_analysis=mock.AsyncMock(side_effect=lambda gid: state["busy"] and not state["running"]),
     )
 
     jar_cog = types.SimpleNamespace(
@@ -261,7 +260,7 @@ async def main() -> None:
     app = wc_web.create_app(bot)
 
     async def fake_analysis_state(_bot, _gid):
-        return state["running"], state["busy"]
+        return state["analysis"]
 
     with (
         mock.patch.object(swearjar, "analysis_state", side_effect=fake_analysis_state),
@@ -299,7 +298,7 @@ async def main() -> None:
                 'id="jar-goal-replace-confirm"' in html,
                 "Renders progress-wipe confirmation checkbox for active goal with progress",
             )
-            check("An analysis is running" not in html, "No Busy alert when running=False")
+            check("An analysis is running" not in html, "No Busy notice when no analysis is running")
 
             # Check every POST form on swearjar has a hidden tab input (preserving ?lang=pl except words_add -> yours)
             forms = re.findall(r'<form method="post"[^>]*>.*?</form>', html, flags=re.S)
@@ -450,33 +449,30 @@ async def main() -> None:
                 "goal_set succeeds with confirm=yes",
             )
 
-            # 9. Running vs interrupted analysis busy parity
-            state["running"] = True
-            state["busy"] = True
+            # 9. A running analysis, and an interrupted one that is saved
+            state["analysis"] = AnalysisState(running=True)
             resp = await client.get("/dashboard/1/swearjar", cookies=cookies)
             html_running = await resp.text()
             check(
                 "An analysis is running in this server" in html_running,
-                "GET /swearjar shows Busy banner when running=True",
+                "GET /swearjar shows the Busy notice while an analysis runs",
             )
             check(
                 'class="btn btn--danger-solid" disabled>Reset the whole jar</button>' in html_running,
-                "GET /swearjar disables jar reset when running=True",
+                "GET /swearjar disables the jar reset while an analysis runs",
             )
 
-            # Interrupted analysis only (running=False, busy=True)
-            state["running"] = False
-            state["busy"] = True
+            state["analysis"] = AnalysisState(running=False, saved="server")
             resp = await client.get("/dashboard/1/members/42", cookies=cookies)
             html_member = await resp.text()
             check(
                 'class="btn btn--danger-solid" disabled>Reset counts</button>' in html_member,
-                "GET /members disables count reset when busy=True",
+                "GET /members disables the counts reset while an analysis is saved",
             )
             check(
                 'class="btn btn--danger-solid" >Reset their swear jar</button>' in html_member
                 or 'class="btn btn--danger-solid">Reset their swear jar</button>' in html_member,
-                "GET /members keeps swear jar reset enabled when running=False even if busy=True",
+                "GET /members keeps the swear jar reset open while the saved analysis is one of the whole server",
             )
 
             jar_cog.forget_member.reset_mock()
@@ -489,7 +485,7 @@ async def main() -> None:
             )
             check(
                 "msg=jar_reset" in resp.headers.get("Location", ""),
-                "POST /members reset_jar allowed during interrupted analysis (running=False, busy=True)",
+                "POST /members reset_jar goes through while an analysis of the whole server is saved",
             )
             check(
                 jar_cog.forget_member.call_count == 2 and jar_reset_members.await_count == 1,
@@ -504,12 +500,12 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=busy" in resp.headers.get("Location", ""),
-                "POST /members reset_member still blocked during interrupted analysis",
+                "msg=analysis_saved" in resp.headers.get("Location", ""),
+                "POST /members reset_member is refused while an analysis is saved",
             )
 
             # A channel picked for a member's reset that can't be used is refused: passed on as None it would reset the member in the whole server.
-            state["busy"] = False
+            state["analysis"] = AnalysisState(running=False)
             guild._channels[104] = types.SimpleNamespace(id=104, name="Rooms", type=discord.ChannelType.category)
             for label, picked in (
                 ("deleted", "987654321"),

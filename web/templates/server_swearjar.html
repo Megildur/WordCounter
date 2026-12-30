@@ -2,12 +2,7 @@
 {% import "_macros.html" as ui with context %}
 
 {% block server_content %}
-{% if running %}
-  <div class="alert alert--error" role="status">
-    <span class="alert__label">Busy</span>
-    <p>An analysis is running in this server. Swear jar resets come back once it finishes.</p>
-  </div>
-{% endif %}
+{% if analysis.refuses_jar %}{{ ui.analysis_notice(analysis) }}{% endif %}
 <section class="panel" aria-labelledby="jar-status-title">
   <h2 id="jar-status-title">Swear jar</h2>
   {% if jar.enabled %}
@@ -352,7 +347,7 @@
     <input type="hidden" name="action" value="jar_reset">
     <input type="hidden" name="tab" value="{{ words.tab }}">
     {{ ui.confirm("jar-reset-confirm", "I understand this resets the swear jar for everyone.") }}
-    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if running %}disabled{% endif %}>Reset the whole jar</button></div>
+    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_jar %}disabled{% endif %}>Reset the whole jar</button></div>
   </form>
 </section>
 {% endblock %}

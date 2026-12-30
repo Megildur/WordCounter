@@ -16,6 +16,7 @@ from cogs.utils.sql_batch import Outcome
 import web as wc_web
 from web import auth, dashboard
 from cogs.utils.banner_store import BannerRow
+from cogs.utils.server_settings import AnalysisState
 
 FAILS = []
 
@@ -156,7 +157,7 @@ async def main() -> int:
     )
     app = wc_web.create_app(bot)
 
-    with mock.patch.object(dashboard, "analysis_state", return_value=(False, False)):
+    with mock.patch.object(dashboard, "analysis_state", return_value=AnalysisState(running=False)):
         async with TestClient(TestServer(app)) as client:
             base_user = {"id": "1", "username": "u1", "name": "User01", "avatar_url": "https://cdn.example/1.png"}
             sid = auth.new_session_id()

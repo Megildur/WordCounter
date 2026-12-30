@@ -33,6 +33,18 @@
 </div>
 {% endmacro %}
 
+{% macro analysis_notice(analysis) %}
+<div class="alert alert--error" role="status">
+{% if analysis.running %}
+  <span class="alert__label">Busy</span>
+  <p>An analysis is running in this server. Resets come back once it finishes.</p>
+{% else %}
+  <span class="alert__label">Paused</span>
+  <p>An interrupted analysis is saved in this server. The resets switched off here come back once it is finished: run the same <code>/analyze_chat</code> command again in Discord.</p>
+{% endif %}
+</div>
+{% endmacro %}
+
 {% macro dropdown(label, menu, field=None) %}
 <div class="form-row">
   <span class="form-label">{{ label }}</span>
