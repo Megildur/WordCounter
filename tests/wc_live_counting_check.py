@@ -561,7 +561,8 @@ class Alerted:
     """Messages that say keywords with an alert at every `step`, counted and heard as the counter does, and what was posted."""
 
     def __init__(self, db, step=100, **rule):
-        self.db, self.posted = db, []
+        # `said` counts the messages, so each has an ID of its own, as Discord's do.
+        self.db, self.posted, self.said = db, [], 0
         self.alerts = AL.KeywordAlerts(SimpleNamespace(db=db))
         self.rule = {"alert_mode": "milestone", "alert_step": step, **rule}
         self.channel = mock.MagicMock(spec=discord.TextChannel, id=5)
@@ -577,7 +578,8 @@ class Alerted:
 
     async def say(self, times=1, keyword="k"):
         said = message(keyword)
-        said.id += len(self.alerts.tasks) + random.randrange(1 << 20)
+        self.said += 1
+        said.id += self.said
         said.guild, said.channel, said.add_reaction = self.guild, self.channel, self.react
         await self.db.queue_activity(GUILD, 7, 5, 2026, 12, messages=1, keywords={keyword: times})
         rules = SimpleNamespace(keywords=(R.KeywordRule(keyword, **self.rule),))
