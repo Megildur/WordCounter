@@ -101,6 +101,8 @@ class Guild:
     def get_channel(self, cid):
         return next((c for c in self.channels if c.id == cid), None)
 
+    get_channel_or_thread = get_channel
+
     def get_role(self, rid):
         return next((r for r in self.roles if r.id == rid), None)
 

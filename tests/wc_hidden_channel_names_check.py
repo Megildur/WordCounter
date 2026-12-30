@@ -1,4 +1,4 @@
-"""Checks that no menu, answer or log passes off the name Discord makes up for a channel WordCounter can't see as the channel's own, and that the settings menus name a channel or category only to someone who can see it. The servers are built by discord.py's own ConnectionState.
+"""Checks that no menu, answer or log passes off the name Discord makes up for a channel WordCounter can't see as the channel's own, that the settings menus name a channel or category only to someone who can see it, and that /count and /leaderboard read and name only the channels their readers can see. The servers are built by discord.py's own ConnectionState.
 
 Run from the WordCounter repo root:
     python tests/wc_hidden_channel_names_check.py
@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import types
+from unittest import mock
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, os.getcwd())
@@ -27,6 +28,7 @@ from hidden_channels import (  # noqa: E402
 )
 
 import Errors  # noqa: E402
+from cogs.count import Count  # noqa: E402
 from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator, SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView, SwearJar  # noqa: E402
 from cogs.utils import components, discord_shims, lookup  # noqa: E402
@@ -259,6 +261,180 @@ async def places():
         check(words in text and MADE_UP not in text, f"the leaderboard says {words!r} ({text.splitlines()[:2]})")
 
 
+def mixed_world():
+    """A server with a category that holds a channel everyone sees and one only administrators see, a category only administrators see, and a hidden channel. Member 2 is an administrator and member 3 has no role."""
+    private = (overwrite(GUILD, deny=VIEW),)
+    return server(
+        [
+            channel_payload("category", SEEN_CATEGORY, name="Chat"),
+            channel_payload("text", SEEN, name="lobby", parent_id=str(SEEN_CATEGORY)),
+            channel_payload("text", INSIDE, name="mods", parent_id=str(SEEN_CATEGORY), overwrites=private),
+            channel_payload("category", STAFF, name="Staff", overwrites=private),
+            channel_payload("text", LOUNGE, name="lounge", parent_id=str(STAFF), overwrites=private),
+            channel_payload("text", HIDDEN, hidden=True),
+        ],
+        everyone=VIEW,
+        members=[member_payload(1), member_payload(2, ADMIN_ROLE), member_payload(3)],
+    )
+
+
+class Asked:
+    """The database and the bot behind one command, and what was looked up and answered."""
+
+    def __init__(self, client, guild, rows=()):
+        self.client, self.guild, self.rows = client, guild, list(rows)
+        self.queries, self.answers = [], []
+        self.db = types.SimpleNamespace(
+            get_rules=AsyncMock(return_value=ServerRules()),
+            has_tracking_enabled=AsyncMock(return_value=True),
+            get_channel_monthly_breakdown=AsyncMock(return_value=[]),
+        )
+        client.db = self.db
+
+    async def run(self, db, query):
+        self.queries.append(query)
+        rows = list(self.rows) if query.view == "channels" else []
+        return lookup.Result(query, lookup.window("all", 0), total=sum(n for _, n in rows), rows=rows)
+
+    def by(self, member_id, where=SEEN):
+        async def answer(*args, view=None, **kwargs):
+            self.answers.append((view, kwargs.get("ephemeral", False)))
+            return types.SimpleNamespace(id=1)
+
+        channel = self.guild.get_channel(where)
+        return types.SimpleNamespace(
+            client=self.client,
+            guild=self.guild,
+            guild_id=self.guild.id,
+            channel=channel,
+            channel_id=channel.id,
+            user=self.guild.get_member(member_id),
+            app_permissions=discord.Permissions.all(),
+            is_expired=lambda: False,
+            edit_original_response=answer,
+            original_response=AsyncMock(return_value=types.SimpleNamespace(id=1)),
+            response=types.SimpleNamespace(is_done=lambda: False, send_message=answer, defer=AsyncMock()),
+            followup=types.SimpleNamespace(send=answer),
+        )
+
+    async def count(self, member_id, channel_id=None, *, where=SEEN, **options):
+        """Runs /count as it was typed, and returns the words of the answer and its card."""
+        self.queries.clear(), self.answers.clear()
+        channel = self.guild.get_channel_or_thread(channel_id) if channel_id else None
+        with mock.patch.object(lookup, "run", self.run):
+            await Count.count.callback(
+                types.SimpleNamespace(bot=self.client), self.by(member_id, where), "words", channel=channel, **options
+            )
+        view, _ = self.answers[-1]
+        return shown(view), view
+
+    async def leaderboard(self, member_id, channel_id, **options):
+        self.queries.clear(), self.answers.clear()
+        boards = []
+
+        async def start(board, interaction):
+            boards.append(board)
+
+        with (
+            mock.patch.object(lookup, "run", self.run),
+            mock.patch.object(LeaderboardPaginator, "start", start),
+        ):
+            await Counter_Cmds.leaderboard.callback(
+                types.SimpleNamespace(bot=self.client),
+                self.by(member_id),
+                channel=self.guild.get_channel(channel_id),
+                **options,
+            )
+        if not boards:
+            return shown(self.answers[-1][0])
+        return shown(await boards[0].format_page([]))
+
+
+async def what_readers_see():
+    """/count and /leaderboard read and name only the channels the people who get the answer can see."""
+    client, _, guild = mixed_world()
+    guild._add_thread(thread_in(guild, SEEN))
+    everyone, admin, member = guild.default_role, guild.get_member(2), guild.get_member(3)
+    for viewer, who, ids in (
+        (everyone, "everyone", (SEEN,)),
+        (member, "a member", (SEEN,)),
+        (admin, "an administrator", (SEEN, INSIDE)),
+    ):
+        found = lookup.expand_channels(guild, SEEN_CATEGORY, viewer=viewer)[0]
+        check(set(found) == set(ids), f"a category reads the channels {who} can see ({found})")
+    found = lookup.expand_channels(guild, STAFF, viewer=everyone)[0]
+    check(found == (STAFF,), f"one with none of them reads nothing, never the whole server ({found})")
+    found = lookup.expand_channels(guild, SEEN + 1000)
+    check(found == ((SEEN,), f"<#{SEEN}>"), f"a thread's ID reads its channel, where its counts are ({found})")
+
+    rows = [(LOUNGE, 40), (SEEN, 30), (INSIDE, 20), (GONE, 5), (HIDDEN, 1)]
+    asked = Asked(client, guild, rows)
+    text, _ = await asked.count(3, show="channels")
+    check(f"<#{SEEN}>: **30" in text, f"a public list of channels names the one everyone sees ({text})")
+    check(not any(f"<#{cid}>" in text for cid in (LOUNGE, INSIDE, GONE, HIDDEN)), f"and none of the others ({text})")
+    check("Other channels: **66" in text and "not everyone in this server" in text, f"it adds those up ({text})")
+    text, _ = await asked.count(2, show="channels", private=True)
+    check(
+        all(f"<#{cid}>" in text for cid in (LOUNGE, SEEN, INSIDE)) and "Other channels: **6" in text,
+        f"an administrator's private list names the staff channels too ({text})",
+    )
+    check("ones you can't see" in text, f"and says what the others are to them ({text})")
+    text, _ = await asked.count(2, where=LOUNGE, show="channels")
+    check(
+        f"<#{LOUNGE}>: **40" in text and f"<#{INSIDE}>" not in text,
+        f"a public list names the channel it is posted in, whose readers can see it ({text})",
+    )
+    many = [(SEEN, 900), *((SEEN, 800 - n) for n in range(24)), (LOUNGE, 7)]
+    asked.rows = many
+    text, card = await asked.count(3, show="channels")
+    check("Other channels" not in text, "on a list of several pages the others aren't on the first page")
+    card.page = 2
+    card.build()
+    check("Other channels: **7" in shown(card), f"but on the last one ({shown(card)})")
+    asked.rows = [(LOUNGE, 7)]
+    text, _ = await asked.count(3, show="channels")
+    check("Other channels: **7" in text and "Nobody yet" not in text, f"a list with only others shows them ({text})")
+
+    asked.rows = rows
+    text, card = await asked.count(2, SEEN_CATEGORY)
+    check(asked.queries[-1].channel_ids == (SEEN,), "a public answer for a category counts what everyone can see")
+    check("aren't counted here" in text and "`private`" in text, f"and says what it leaves out ({text})")
+    with mock.patch.object(lookup, "run", asked.run):
+        await card._to_server(asked.by(2))
+    check("aren't counted here" not in shown(card), "a note about the category goes when the button leaves it")
+    text, _ = await asked.count(2, SEEN_CATEGORY, private=True)
+    check(set(asked.queries[-1].channel_ids) == {SEEN, INSIDE}, "a private one counts what the person can see")
+    check("aren't counted here" not in text, f"with nothing left out to mention ({text})")
+    text, _ = await asked.count(3, SEEN + 1000)
+    check(
+        asked.queries[-1].channel_ids == (SEEN,) and "Threads count under their channel" in text,
+        f"a thread counts its whole channel and says so ({text})",
+    )
+    for channel_id, what in (
+        (LOUNGE, "a channel"),
+        (STAFF, "a category"),
+        (HIDDEN, "a channel WordCounter can't see"),
+    ):
+        text, _ = await asked.count(3, channel_id)
+        check(
+            not asked.queries and text.count("can't see that channel") and asked.answers[-1][1],
+            f"/count for {what} the person can't see is turned down, privately ({text})",
+        )
+        text = await asked.leaderboard(3, channel_id)
+        check(not asked.queries and "can't see that channel" in text, f"and so is /leaderboard ({text})")
+    await asked.count(2, LOUNGE)
+    check(asked.queries[-1].channel_ids == (LOUNGE,), "somebody who can see it may ask")
+
+    text = await asked.leaderboard(2, SEEN_CATEGORY)
+    check(asked.queries[-1].channel_ids == (SEEN,), "a public leaderboard of a category ranks what everyone can see")
+    check("aren't counted here" in text and "`private`" in text, f"and says what it leaves out ({text})")
+    text = await asked.leaderboard(2, SEEN_CATEGORY, private=True)
+    check(
+        set(asked.queries[-1].channel_ids) == {SEEN, INSIDE} and "aren't counted" not in text,
+        f"a private one ranks what the person can see ({text})",
+    )
+
+
 async def error_log():
     client, _, guild = world()
     client.is_owner = lambda _: asyncio.sleep(0, False)
@@ -306,6 +482,7 @@ async def main():
     await panels()
     on_the_website()
     await places()
+    await what_readers_see()
     await error_log()
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 

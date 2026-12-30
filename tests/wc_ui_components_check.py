@@ -499,7 +499,7 @@ async def escaped_names(state):
     category.name = "**evil** [click](https://evil.test) @everyone"
     category.permissions_for.return_value = discord.Permissions.all()
     guild = make_guild()
-    guild.get_channel = {50: category}.get
+    guild.get_channel = guild.get_channel_or_thread = {50: category}.get
     category.guild = guild
     guild.default_role = SimpleNamespace(id=GUILD_ID, guild=guild)
     shown = format_channel_or_category(guild, 50)

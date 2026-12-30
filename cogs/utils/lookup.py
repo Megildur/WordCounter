@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta, UTC
 from typing import Any
 from collections.abc import Callable, Sequence
 
+import discord
 from cogs.utils import resilience
 from cogs.utils.components import member_can_see, safe_name
 from cogs.utils.discord_shims import is_obfuscated_channel
@@ -47,6 +48,13 @@ METRIC_LABELS = {
 # The overall ranking adds one point per message and one per whole minute in voice, so chatting and talking count alike.
 OVERALL = "overall"
 OVERALL_LABEL = "Overall"
+# Under a line that adds up the channels a list doesn't name: for an answer everybody can read, and for one only the person who asked sees.
+OTHERS_PUBLIC = "Deleted channels and ones not everyone in this server can see."
+OTHERS_PRIVATE = "Deleted channels and ones you can't see."
+# On the answer for a category that `expand_channels` left channels out of.
+LEFT_OUT_PUBLIC = "Channels in this category that not everyone in this server can see aren't counted here. Set `private` to count the ones you can see."
+LEFT_OUT_PRIVATE = "Channels in this category that you or WordCounter can't see aren't counted here."
+CANT_ASK = "You or WordCounter can't see that channel, so nothing was looked up. Pick another one."
 # A metric is a key of METRICS, or this prefix and a keyword.
 KEYWORD_PREFIX = "kw:"
 VIEWS = {"total": "Total", "members": "Top members", "channels": "Top channels"}
@@ -478,15 +486,32 @@ async def keyword_leaders(
 def expand_channels(
     guild: Any, channel_id: int | None, *, escape: Callable[[str], str] = safe_name, viewer: Any = None
 ) -> tuple[tuple[int, ...], str]:
-    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it, or only the ones `viewer` can see when one is given; threads count under their channel), or ((), 'the whole server') for none. The label is for a Discord message, with a category's name escaped by `escape`; the website passes `str`, since its templates do their own escaping. The label of a category WordCounter can't see says so, since its name here is one Discord made up."""
+    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it, or only the ones `viewer` can see when one is given: a member, or the @everyone role for an answer everybody reads), or ((), 'the whole server') for none. A thread's counts are kept under its channel, so it stands for that channel. The label is for a Discord message, with a category's name escaped by `escape`; the website passes `str`, since its templates do their own escaping. The label of a category WordCounter can't see says so, since its name here is one Discord made up."""
     if channel_id is None:
         return (), "the whole server"
-    channel = guild.get_channel(channel_id)
+    channel = guild.get_channel_or_thread(channel_id)
+    if isinstance(channel, discord.Thread):
+        channel_id = channel.parent_id
+        channel = guild.get_channel(channel_id)
     children = getattr(channel, "channels", None)
     if children is not None:
         hidden = is_obfuscated_channel(channel)
         label = "a category WordCounter can't see" if hidden else f"the {escape(channel.name)} category"
         if viewer is not None:
             children = [child for child in children if member_can_see(viewer, child)]
+        # With no channel left the category's own ID stands in: nothing is counted under it, while no ID at all would read the whole server.
         return tuple(child.id for child in children) or (channel_id,), label
     return (channel_id,), f"<#{channel_id}>"
+
+
+def leaves_out(channel: Any, viewer: Any) -> bool:
+    """Whether `channel` is a category with channels `viewer` can't see, which `expand_channels` leaves out for them."""
+    return any(not member_can_see(viewer, child) for child in getattr(channel, "channels", ()))
+
+
+def can_ask_about(member: Any, channel: Any) -> bool:
+    """Whether `member` may look up `channel`: one they can see, or a category they can see a channel of. A thread is asked about as its channel, whose counts it shares. Discord offers people only what they can see, but its commands take the ID of any channel."""
+    channel = getattr(channel, "parent", None) or channel
+    return member_can_see(member, channel) or any(
+        member_can_see(member, child) for child in getattr(channel, "channels", ())
+    )

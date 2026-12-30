@@ -684,14 +684,22 @@ class LeaderboardPaginator(TabbedPaginator):
         timeframe: str = "all",
         utc_offset: int = 0,
         include_left: bool = True,
+        viewer: discord.Member | None = None,
     ) -> None:
+        """`viewer` is the member who alone sees the board, or None when everybody can. A category ranks the channels the readers can see."""
         super().__init__(author_id=author_id)
         self.denied_message = "Only the person who ran /leaderboard can use these buttons."
         self.bot = bot
         self.guild = guild
         self.channel = channel
         self.is_category = isinstance(channel, discord.CategoryChannel)
-        self.channel_ids, self.place_label = lookup.expand_channels(guild, channel.id if channel else None)
+        readers = (viewer or guild.default_role) if self.is_category else None
+        self.channel_ids, self.place_label = lookup.expand_channels(
+            guild, channel.id if channel else None, viewer=readers
+        )
+        self.left_out = ""
+        if self.is_category and lookup.leaves_out(channel, readers):
+            self.left_out = lookup.LEFT_OUT_PRIVATE if viewer else lookup.LEFT_OUT_PUBLIC
         self.window = lookup.window(timeframe, utc_offset)
         self.timeframe = timeframe
         self.utc_offset = utc_offset
@@ -774,7 +782,7 @@ class LeaderboardPaginator(TabbedPaginator):
         return {
             "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
             "entry_count": len(entries),
-            "note": note,
+            "note": " ".join(part for part in (note, self.left_out) if part),
             "podium": await self._draw_podium(category, entries[:3]) if category != "keywords" and entries else None,
         }
 
@@ -945,12 +953,12 @@ class Counter_Cmds(commands.Cog):
         name="leaderboard",
         description="Leaderboards for words, messages, attachments, emojis, voice time, overall, keywords and swears",
         extras={
-            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank every channel in it. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch; swears are always all time. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone. It works once tracking is on in /settings.",
+            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank the channels in it that whoever reads the answer can see. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch; swears are always all time. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the podium"),
         },
     )
     @app_commands.describe(
-        channel="Only count activity in this channel, or in every channel of this category",
+        channel="Only count activity in this channel, or in the channels of this category",
         metric="The leaderboard to open on",
         timeframe="Only count this stretch of time (all time if left out, or the server's default)",
         private="Only you see the leaderboard",
@@ -975,6 +983,9 @@ class Counter_Cmds(commands.Cog):
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
+        if channel is not None and not lookup.can_ask_about(interaction.user, channel):
+            await interaction.response.send_message(view=error_view(lookup.CANT_ASK), ephemeral=True)
+            return
         # can_attach answers the interaction itself when it fails, so it comes before the defer.
         if not await can_attach(interaction, "Can't show the leaderboard here"):
             return
@@ -993,6 +1004,7 @@ class Counter_Cmds(commands.Cog):
             timeframe=timeframe or settings.default_timeframe,
             utc_offset=settings.utc_offset,
             include_left=settings.include_left,
+            viewer=interaction.user if hidden else None,
         )
         await paginator.load(metric or "words")
         await paginator.start(interaction)

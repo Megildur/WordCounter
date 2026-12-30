@@ -754,7 +754,6 @@ async def count_get(request: web.Request) -> web.Response:
         else:
             member_id = people[0]
     channel_ids, place = lookup.expand_channels(guild, form["channel"], escape=str, viewer=viewer)
-    inside = getattr(guild.get_channel(form["channel"] or 0), "channels", ())
     if notice is None:
         try:
             start, end = lookup.parse_day(form["start"] or None), lookup.parse_day(form["end"] or None)
@@ -812,7 +811,7 @@ async def count_get(request: web.Request) -> web.Response:
         place="every server"
         if form["scope"] == "global"
         else (channel_label(guild, form["channel"], viewer) if place.startswith("<#") else place),
-        left_out=form["scope"] != "global" and any(not member_can_see(viewer, channel) for channel in inside),
+        left_out=form["scope"] != "global" and lookup.leaves_out(guild.get_channel(form["channel"] or 0), viewer),
         metric_label=lookup.metric_label(form["what"]),
         unit=lookup.unit,
         number=lookup.number,

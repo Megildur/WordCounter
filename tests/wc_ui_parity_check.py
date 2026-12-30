@@ -93,7 +93,9 @@ async def run_checks() -> None:
     inter1.original_response.assert_not_called()
 
     # 3. SectionMenu._on_close_menu edits directly (no delete_original_response) and on_timeout disables selects
-    guild = SimpleNamespace(id=1, name="G", icon=None, get_channel=lambda cid: None)
+    guild = SimpleNamespace(
+        id=1, name="G", icon=None, get_channel=lambda cid: None, get_channel_or_thread=lambda cid: None
+    )
     menu = _SampleMenu(SimpleNamespace(), guild, author_id=1, denied_message="No")
     menu.build_ui()
     menu.message = SimpleNamespace(edit=AsyncMock())

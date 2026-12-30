@@ -36,7 +36,7 @@ from cogs.utils.components import (
     safe_name,
 )
 from cogs.analyze_chat import LiveCoverage
-from cogs.utils import background, blacklist, cards, resilience
+from cogs.utils import background, blacklist, cards, lookup, resilience
 from cogs.utils.analytics_store import ANALYTICS_KEEP_DAYS, ANALYTICS_TABLES
 from cogs.utils.alerts import KeywordAlerts
 from cogs.utils.counting import NOTHING, MessageStats
@@ -60,8 +60,6 @@ PRUNE_AFTER_SECONDS = 300
 NO_BOT_STATS = "Bots don't have stats."
 # What a month or a channel holds, in the order `activity_line` takes it.
 COUNTED = ("words", "messages", "attachments", "emojis")
-OTHERS_PUBLIC = "Deleted channels and ones not everyone in this server can see."
-OTHERS_PRIVATE = "Deleted channels and ones you can't see."
 # The characters a month's channel lines may take, so they leave room for the totals above them and the footer.
 CHANNELS_ROOM = 2000
 # Words, messages, attachments, emojis, then (keyword, count) pairs: the shape `get_user_full_stats` returns.
@@ -180,7 +178,7 @@ class UserStatsPaginator(ButtonPaginator):
             if others:
                 added_up = [sum(data.get(name, 0) for data in others) for name in COUNTED]
                 shown_channels.append(f"Other channels: {activity_line(*added_up, bold=False)}")
-                shown_channels.append(f"-# {OTHERS_PRIVATE if self.viewer else OTHERS_PUBLIC}")
+                shown_channels.append(f"-# {lookup.OTHERS_PRIVATE if self.viewer else lookup.OTHERS_PUBLIC}")
             if shown_channels:
                 fields.append((f"Channels in {label}", "\n".join(shown_channels)))
             footer = f"Month {self.current_page + 1} of {len(self.months)}, newest first · {safe_name(self.guild.name)}"

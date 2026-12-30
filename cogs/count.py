@@ -29,6 +29,7 @@ from cogs.utils.components import (
     error_view,
     make_button,
     manager_check_error,
+    member_can_see,
     pagination_row,
     place_of,
     private_followup,
@@ -100,12 +101,19 @@ class CountView(AuthorOnlyView):
         show_global: bool,
         member_label: str = "",
         extra_note: str = "",
+        place_note: str = "",
         include_left: bool = True,
+        viewer: discord.Member | None = None,
     ) -> None:
+        """`place_note` is about the channel or category that was picked, and goes once a button moves the lookup somewhere else. `viewer` is the member who alone sees the answer, or None when everybody can. A list of channels names those the readers can see and adds the others up."""
         super().__init__(
             author_id=author_id,
             denied_message="Only the person who asked can change this lookup. Run /count for your own.",
         )
+        self.viewer = viewer
+        self.place_note = place_note
+        # What was counted in the channels the readers can't see, for a list of channels.
+        self.others = 0
         self.bot, self.guild, self.query = bot, guild, query
         self.place_label, self.here_id, self.show_global = place_label, here_id, show_global
         self.member_label, self.extra_note, self.include_left = member_label, extra_note, include_left
@@ -118,6 +126,18 @@ class CountView(AuthorOnlyView):
             self.result.rows = [
                 (uid, amount) for uid, amount in self.result.rows if self.guild.get_member(uid) is not None
             ]
+        self.others = 0
+        if self.query.view == "channels":
+            readers = self.viewer or self.guild.default_role
+            # The channel the answer is in is seen by everybody who reads it, and one that was picked on its own is already named above the list.
+            named = {self.here_id, *(self.query.channel_ids if len(self.query.channel_ids) == 1 else ())}
+            seen = []
+            for channel_id, amount in self.result.rows:
+                if channel_id in named or member_can_see(readers, self.guild.get_channel(channel_id)):
+                    seen.append((channel_id, amount))
+                else:
+                    self.others += amount
+            self.result.rows = seen
         self.page = 0
         self.build()
 
@@ -131,7 +151,10 @@ class CountView(AuthorOnlyView):
             else:
                 who = f"<#{key}>"
             lines.append(f"{rank_prefix(rank)} {who}: **{lookup.number(self.query.metric, amount)}**")
-        return "\n".join(lines) or "Nobody yet."
+        if self.others and (self.page + 1) * PER_PAGE >= len(self.result.rows):
+            lines.append(f"Other channels: **{lookup.number(self.query.metric, self.others)}**")
+            lines.append(f"-# {lookup.OTHERS_PRIVATE if self.viewer else lookup.OTHERS_PUBLIC}")
+        return "\n".join(lines) or ("Nobody yet." if self.query.view == "members" else "Nothing yet.")
 
     def build(self) -> None:
         self.clear_items()
@@ -156,7 +179,8 @@ class CountView(AuthorOnlyView):
             container.add_item(discord.ui.Separator())
             heading = "Top members" if query.view == "members" else "Top channels"
             container.add_item(discord.ui.TextDisplay(clip_text(f"**{heading}**\n{self._rows_text()}", 1800)))
-        notes = " ".join(note for note in (result.note, self.extra_note) if note)
+        place_note = self.place_note if query.scope == "server" else ""
+        notes = " ".join(note for note in (result.note, self.extra_note, place_note) if note)
         footer = f"{notes} · " if notes else ""
         pages = max(1, -(-len(result.rows) // PER_PAGE)) if query.view != "total" else 1
         container.add_item(discord.ui.Separator())
@@ -236,11 +260,11 @@ class CountView(AuthorOnlyView):
         self.interaction = interaction
 
     async def _to_server(self, interaction: discord.Interaction) -> None:
-        self.place_label = "the whole server"
+        self.place_label, self.place_note = "the whole server", ""
         await self._redraw(interaction, replace(self.query, scope="server", channel_ids=()))
 
     async def _to_here(self, interaction: discord.Interaction) -> None:
-        self.place_label = f"<#{self.here_id}>"
+        self.place_label, self.place_note = f"<#{self.here_id}>", ""
         await self._redraw(interaction, replace(self.query, scope="server", channel_ids=(self.here_id,)))
 
     async def _to_global(self, interaction: discord.Interaction) -> None:
@@ -593,12 +617,12 @@ class Count(commands.Cog):
         name="count",
         description="Count a word, keyword or stat for a channel, a member or the whole server",
         extras={
-            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months.",
+            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months.",
         },
     )
     @app_commands.describe(
         what="Words, messages, attachments, emojis, voice time or a keyword (suggested as you type)",
-        channel="Only this channel, or every channel in this category",
+        channel="Only this channel, or the channels in this category",
         member="Only this member",
         timeframe="When (all time if left out, or the server's default)",
         start="Your own start date, as YYYY-MM-DD",
@@ -649,21 +673,23 @@ class Count(commands.Cog):
         except ValueError as error:
             await interaction.response.send_message(view=error_view(str(error)), ephemeral=True)
             return
+        if channel is not None and not lookup.can_ask_about(interaction.user, channel):
+            await interaction.response.send_message(view=error_view(lookup.CANT_ASK), ephemeral=True)
+            return
         hidden, why = await reply_privately(self.bot, interaction, private)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
         if scope != "global" and not await self.bot.db.has_tracking_enabled(guild.id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
 
-        channel_id = (
-            effective_channel(guild, channel)
-            if not isinstance(channel, discord.CategoryChannel)
-            else (channel.id if channel else None)
-        )
-        channel_ids, place_label = lookup.expand_channels(guild, channel_id)
-        notes = [why] if why else []
-        if isinstance(channel, discord.Thread):
-            notes.append("Threads count under their channel, so this is the whole channel.")
+        viewer = interaction.user if hidden else None
+        readers = viewer or guild.default_role
+        channel_ids, place_label = lookup.expand_channels(guild, channel.id if channel else None, viewer=readers)
+        place_note = ""
+        if lookup.leaves_out(channel, readers):
+            place_note = lookup.LEFT_OUT_PRIVATE if viewer else lookup.LEFT_OUT_PUBLIC
+        elif isinstance(channel, discord.Thread):
+            place_note = "Threads count under their channel, so this is the whole channel."
         query = lookup.Query(
             guild.id,
             metric,
@@ -685,8 +711,10 @@ class Count(commands.Cog):
             here_id=effective_channel(guild, interaction.channel),
             show_global=rules.settings.show_global,
             member_label=member.mention if member else "",
-            extra_note=" ".join(notes),
+            extra_note=why or "",
+            place_note=place_note,
             include_left=rules.settings.include_left,
+            viewer=viewer,
         )
         try:
             await view.load()
