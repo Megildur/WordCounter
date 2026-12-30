@@ -117,9 +117,43 @@ def metrics():
         check(expect(stats), f"{name} off changes only its own metric ({stats})")
     nothing = R.GuildRules(**{s.name: False for s in R.SETTINGS if s.name.startswith("track_")})
     check(
-        not nothing.counts_anything() and R.ServerRules(nothing).measure(text, 2, 1, TRACKED, HUMAN).words == 0,
-        "everything off counts nothing but the empty shape",
+        not nothing.counts_anything() and R.ServerRules(nothing).measure(text, 2, 1, TRACKED, HUMAN) is None,
+        "everything off counts nothing",
     )
+
+
+def says_what_it_does():
+    """A message that adds nothing measures as None, there is a reason exactly when it does, and a quick setup's text is what it changes."""
+    tracker = R.PRESETS["keywords_only"][2]
+    only_files = dict.fromkeys(tracker, False) | {"track_files": True}
+    reach = (R.KeywordRule("bruh", channel_mode="everywhere"), R.KeywordRule("here", channel_mode="tracked"))
+    wrong = []
+    for name, settings, keywords, place, content, files, counts in (
+        ("the Keyword tracker, no keyword in it", tracker, reach, TRACKED, "hello", 1, False),
+        ("the Keyword tracker, a keyword in it", tracker, reach, TRACKED, "bruh", 0, True),
+        ("the Keyword tracker without keywords", tracker, (), TRACKED, "bruh", 0, False),
+        ("a channel that isn't counted, a keyword that reaches it", {}, reach, UNTRACKED, "bruh", 0, True),
+        ("a channel that isn't counted, one that doesn't", {}, reach, UNTRACKED, "here", 0, False),
+        ("only files, one in it", only_files, reach, TRACKED, "", 1, True),
+        ("only files, none in it", only_files, reach, TRACKED, "bruh", 0, False),
+        ("a message without text", {}, reach, TRACKED, "", 0, True),
+        ("everything off", dict.fromkeys(tracker, False), reach, TRACKED, "bruh", 1, False),
+    ):
+        rules = R.ServerRules(R.GuildRules(**settings), keywords)
+        measured = rules.measure(content, files, 0, place, HUMAN)
+        reason = R.not_counted_reason(rules, HUMAN, content, place, files, 0)
+        if (measured is not None, reason == "") != (counts, counts):
+            wrong.append((name, measured, reason))
+    check(not wrong, f"Message Stats gives a reason exactly when a message adds nothing ({wrong})")
+    quiet = R.ServerRules(R.GuildRules(**(dict.fromkeys(tracker, False) | {"track_voice": True})))
+    said = R.not_counted_reason(quiet, HUMAN, "hi", TRACKED)
+    check("for messages" in said, f"with only voice time on, the reason is about messages ({said!r})")
+    silent, changes = R.PRESETS["silent"][1:3]
+    check(
+        changes == {"private_replies": True} and "Counts everything" not in silent and "stays as it is" in silent,
+        f"Silent tracking says that it leaves what is counted alone ({silent!r})",
+    )
+    check("while tracking is on" in R.PRESETS["keywords_only"][1], "the Keyword tracker says that it needs tracking on")
 
 
 def words():
@@ -1284,6 +1318,7 @@ async def settings_lists_checked():
 async def main():
     parity()
     metrics()
+    says_what_it_does()
     words()
     who_and_where()
     keyword_rules()

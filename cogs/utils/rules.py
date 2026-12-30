@@ -14,7 +14,7 @@ from functools import cached_property, lru_cache
 from typing import Any, NamedTuple
 from collections.abc import Collection, Iterable, Mapping
 
-from cogs.utils.counting import MessageStats
+from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN, count_emojis, is_emoji, qualify_emoji
 
 log = logging.getLogger(__name__)
@@ -454,7 +454,7 @@ class GuildRules:
         )
 
     def counts_anything(self) -> bool:
-        """Whether any metric or keyword can still be counted at all."""
+        """Whether any metric or keyword in messages can still be counted at all. Voice time (`track_voice`) isn't in messages, so it doesn't matter here."""
         return any(
             (
                 self.track_words,
@@ -923,13 +923,14 @@ class ServerRules:
                 emojis = count_emojis(content, settings.track_custom_emojis, settings.track_unicode_emojis)
             if settings.track_links:
                 links = sum(map(links_in, content.split())) if "://" in content else 0
-        return MessageStats(
+        stats = MessageStats(
             words=count_words(content, settings) if settings.track_words else 0,
             attachments=(files if settings.track_files else 0) + (stickers if settings.track_stickers else 0) + links,
             emojis=emojis,
             keywords=keywords,
             messages=1 if settings.track_messages else 0,
         )
+        return None if stats == NOTHING else stats
 
 
 def links_in(word: str) -> int:
@@ -1030,7 +1031,7 @@ def counting_changed(old: GuildRules, new: GuildRules) -> bool:
 PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
     "keywords_only": (
         "Keyword tracker",
-        "Counts only your keywords, in every channel, and nothing else. Words, messages, attachments, emojis and voice time stop being counted. Keywords you add later count in every channel too.",
+        "Counts only your keywords, in every channel while tracking is on, and nothing else. Words, messages, attachments, emojis and voice time stop being counted. Keywords you add later count in every channel too.",
         {
             "track_words": False,
             "track_messages": False,
@@ -1065,7 +1066,7 @@ PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
     ),
     "silent": (
         "Silent tracking",
-        "Counts everything quietly and answers lookups privately, so the bot never fills a channel. Pick command channels next if replies should stay in one place.",
+        "Answers lookups privately, so the bot never fills a channel. What is counted stays as it is. Pick command channels next if replies should stay in one place.",
         {"private_replies": True},
         None,
     ),
@@ -1255,8 +1256,12 @@ def ignored_reason(settings: GuildRules, author: Author) -> str:
     return ""
 
 
-def not_counted_reason(rules: ServerRules, author: Author, content: str, place: Place) -> str:
-    """Says in plain words why a message adds nothing to the server's stats, or returns "" when it does count."""
+def not_counted_reason(
+    rules: ServerRules, author: Author, content: str, place: Place, files: int = 0, stickers: int = 0
+) -> str:
+    """Says in plain words why a message adds nothing to the server's stats, or returns "" when `ServerRules.measure` finds something in it to count, if only a keyword that reaches a channel the server doesn't count."""
+    if rules.measure(content, files, stickers, place, author) is not None:
+        return ""
     settings = rules.settings
     if not place.server_on:
         return "Tracking is off in this server."
@@ -1275,7 +1280,7 @@ def not_counted_reason(rules: ServerRules, author: Author, content: str, place: 
     if settings.prefixes() and (content or "").lstrip().startswith(settings.prefixes()):
         return "It starts with a command prefix this server skips."
     if not settings.counts_anything():
-        return "Every kind of count is turned off in this server."
+        return "Every kind of count for messages is turned off in this server."
     if not place.tracked:
         return "This channel isn't counted (only keywords set to reach it are)."
-    return ""
+    return "Nothing in it is of a kind this server counts."

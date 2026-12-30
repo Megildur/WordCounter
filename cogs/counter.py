@@ -32,6 +32,7 @@ from cogs.utils.components import (
     keyword_summary,
     member_can_see,
     place_of,
+    posted_by_discord,
     private_followup,
     reply_privately,
     safe_name,
@@ -380,9 +381,9 @@ class Counter(commands.Cog):
     async def _context(self, message: discord.Message) -> tuple[ServerRules, Place] | None:
         """Returns the server's rules and where the message was sent, or None when nothing in the server can be counted (no server, a system message, WordCounter's own message, tracking off).
 
-        Direct messages and system messages (joins, pins, boosts, thread renames) are never counted, the same messages `/analyze_chat` leaves out. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel, and one in a thread that can't be looked up isn't counted (`find_channel`). Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
+        Direct messages and what Discord posts itself (joins, pins, boosts, thread renames, a poll's results: `posted_by_discord`) are never counted, the same messages `/analyze_chat` leaves out. A forwarded message is one message without words or attachments: what it carries (`message_snapshots`) is somebody else's and may have been counted for them. WordCounter's own messages are never counted either, and other bots and webhooks only when the server counts them (`/analyze_chat` counts members only, so their past messages aren't added). For a message in a thread the counts go under the thread's parent channel, and one in a thread that can't be looked up isn't counted (`find_channel`). Messages from banned users never get here, because `blacklist.screen`, called from the bot's `dispatch` in main.py, drops their events before this cog sees them. Only cogs with `acts_on_blacklisted`, like the swear jar, still get them.
         """
-        if message.guild is None or message.is_system():
+        if message.guild is None or posted_by_discord(message):
             return None
         if self.bot.user is not None and message.author.id == self.bot.user.id:
             return None

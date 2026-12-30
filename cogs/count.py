@@ -33,6 +33,7 @@ from cogs.utils.components import (
     member_can_see,
     pagination_row,
     place_of,
+    posted_by_discord,
     private_followup,
     rank_prefix,
     reply_privately,
@@ -499,7 +500,7 @@ class Menus:
             name="Message Stats",
             callback=self.message_stats_callback,
             extras={
-                "details": "Right-click a message, then Apps > Message Stats, to see how many words it has, what it holds by the server's rules (words as the server counts them, attachments, emojis and the tracked keywords in it), and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or every kind of count turned off)."
+                "details": "Right-click a message, then Apps > Message Stats, to see how many words it has, what it holds by the server's rules (words as the server counts them, attachments, emojis and the tracked keywords in it), and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or nothing in it that the server counts). A forwarded message counts as one message; the words and files in it aren't counted again for whoever forwards it."
             },
         )
         self.track_word = app_commands.ContextMenu(
@@ -547,19 +548,25 @@ class Menus:
             or NOTHING
         )
         written = len((message.content or "").split())
-        is_system = getattr(message, "is_system", None)
         bot_user = getattr(bot, "user", None)
-        if callable(is_system) and is_system():
+        if posted_by_discord(message):
             reason = "System messages aren't counted."
         elif bot_user is not None and message.author.id == bot_user.id:
             reason = "WordCounter never counts its own messages."
         else:
-            reason = not_counted_reason(rules, author, message.content, place)
+            reason = not_counted_reason(
+                rules, author, message.content, place, len(message.attachments), len(message.stickers)
+            )
         keywords = (
             "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items()))
             or "None"
         )
-        status = f"Not added to this server's stats: {reason}" if reason else "Added to this server's stats."
+        if reason:
+            status = f"Not added to this server's stats: {reason}"
+        elif not place.tracked:
+            status = "Only the keywords set to reach this channel are added to this server's stats, because the channel itself isn't counted."
+        else:
+            status = "Added to this server's stats."
         fields = [
             (
                 "By this server's rules",

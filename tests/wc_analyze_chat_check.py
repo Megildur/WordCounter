@@ -147,6 +147,28 @@ async def only_the_hits_of_a_search_count():
     check(sorted(found) == [3, 5], f"a group in which nothing is marked is taken whole ({sorted(found)})")
 
 
+# WC-C08-10
+
+
+@scenario
+async def what_discord_posts_for_a_member():
+    """Discord posts a poll's results, and the message a thread was started from, under a member's name. Neither is a message they sent."""
+    TOTALS = "SELECT metric, SUM(count) FROM daily_counts GROUP BY metric"
+    for path in ("search", "history"):
+        world = World()
+        await world.db.enable_whole_server(GUILD)
+        sent = {world.say(GENERAL, ANN, "one two", days=5): discord.MessageType.default}
+        for days, kind in ((3, discord.MessageType.poll_result), (2, discord.MessageType.thread_starter_message)):
+            message_id = world.say(GENERAL, ANN, "", days=days)
+            sent[message_id] = world.kinds[message_id] = kind
+        if path == "search":
+            texts = {message_id: text for message_id, _, text in world.history[GENERAL]}
+            searchable(world, [[hit(one, GENERAL, texts[one], hit=True, type=sent[one].value)] for one in sent])
+        await analyze(world, world.guild.get_member(ANN))
+        found = {metric: count for metric, count in world.rows(TOTALS) if count}
+        check(found == {"words": 2, "messages": 1}, f"{path}: only what the member sent is counted ({found})")
+
+
 # WC-C07-02
 
 

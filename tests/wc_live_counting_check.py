@@ -1388,6 +1388,29 @@ async def unknown_threads():
             )
 
 
+async def what_discord_posts_for_a_member():
+    """A poll's results and the message a thread was started from are posted by Discord under a member's name, so they aren't counted as messages of theirs. A forwarded message is one they sent, without words of their own."""
+    async with counting() as (counter, db, conn):
+        for kind in ("poll_result", "thread_starter_message"):
+            posted = message("")
+            posted.type = discord.MessageType[kind]
+            await counter.on_message(posted)
+            await db.flush_activity()
+            found = conn.execute("SELECT COUNT(*) FROM daily_counts").fetchone()[0]
+            check(found == 0, f"a message of the type {kind} isn't counted ({found})")
+        conn.execute("DELETE FROM daily_counts")
+        forwarded = message("")
+        forwarded.type = discord.MessageType.default
+        forwarded.message_snapshots = [SimpleNamespace(content="someone else's words", attachments=[1], stickers=[])]
+        await counter.on_message(forwarded)
+        await db.flush_activity()
+        found = [tuple(row) for row in conn.execute("SELECT metric, count FROM daily_counts WHERE count > 0")]
+        check(
+            found == [("messages", 1)],
+            f"a forwarded message is one message, without the words and files in it ({found})",
+        )
+
+
 def said(call):
     """All the text of the view a call sent."""
     return "\n".join(item.content for item in call.kwargs["view"].walk_children() if hasattr(item, "content"))
@@ -1847,6 +1870,7 @@ async def main():
         private_channels,
         stats_in_time,
         unknown_threads,
+        what_discord_posts_for_a_member,
         channel_changes,
         never_counted,
         edits_before_an_analysis,

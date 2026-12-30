@@ -229,8 +229,11 @@ class RulesPages:
             "Turn each kind of count on or off. Off stops counting it from now on; what was already counted stays.",
         )
         if not self.rules.settings.counts_anything():
+            voice = " Voice time is still counted." if self.rules.settings.track_voice else ""
             container.add_item(
-                discord.ui.TextDisplay("-# Everything is off, so nothing is counted even though tracking is on.")
+                discord.ui.TextDisplay(
+                    f"-# Everything here is off, so nothing in messages is counted even though tracking is on.{voice}"
+                )
             )
 
     def _populate_voice_tab(self, container: discord.ui.Container) -> None:
@@ -743,11 +746,12 @@ class RulesPages:
         """One line each for the overview: what's counted, keywords' special rules, replies."""
         settings = self.rules.settings
         off = [SETTING_BY_NAME[name].label for name in PAGE_SETTINGS["counted"] if not getattr(settings, name)]
-        counted = (
-            "Everything"
-            if not off
-            else ("Nothing" if not settings.counts_anything() else f"Everything but {', '.join(off)}")
-        )
+        if not off:
+            counted = "Everything"
+        elif settings.counts_anything():
+            counted = f"Everything but {', '.join(off)}"
+        else:
+            counted = "Only voice time" if settings.track_voice else "Nothing"
         special = sum(1 for rule in self.rules.keywords if _badges(rule))
         places = ", ".join(f"<#{cid}>" for cid in sorted(settings.command_channels)[:3]) or "anywhere"
         replies = f"{'Private' if settings.private_replies else 'Public'}, in {places}"

@@ -86,6 +86,8 @@ class World:
         # {channel id: [(message id, author id, text)]}, and what a channel's history raises instead.
         self.history = {}
         self.refuses = {}
+        # {message id: its type}, for the ones that aren't ordinary messages.
+        self.kinds = {}
         # {channel id: how many of its messages are given before it closes}
         self.closes_after = {}
         # The channels whose history was asked for, and how many messages were given.
@@ -202,6 +204,7 @@ class World:
                     webhook_id=None,
                     created_at=discord.utils.snowflake_time(message_id),
                     is_system=lambda: False,
+                    type=world.kinds.get(message_id, discord.MessageType.default),
                 )
 
         async def no_threads(*_args, **_options):
@@ -1259,7 +1262,7 @@ async def nothing_is_analyzed_while_nothing_is_counted():
             else:
                 shown = said(await world.command(how, *([world.guild.get_member(BOB)] if how == "single_user" else [])))
             check(
-                ("Every kind of count is off" in shown) == refuses and not (refuses and world.analyzed),
+                ("Every kind of count for messages is off" in shown) == refuses and not (refuses and world.analyzed),
                 f"{name}, {how}: {'refused' if refuses else 'goes on'} ({shown[:80]!r})",
             )
             if how == "resume" and refuses:

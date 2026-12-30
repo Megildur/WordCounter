@@ -52,6 +52,7 @@ from cogs.utils.components import (
     keyword_summary,
     manager_check_error,
     place_of,
+    posted_by_discord,
     private_followup,
 )
 from cogs.utils.counting import NOTHING, MessageStats
@@ -69,7 +70,7 @@ log = logging.getLogger(__name__)
 # One member's messages, words, attachments, emojis and keywords in a run (Tally.share).
 type Share = tuple[int, int, int, int, dict[str, int]]
 
-NOTHING_COUNTED_MESSAGE = "Every kind of count is off in this server, so there is nothing to analyze. An admin can turn one on in `/settings`."
+NOTHING_COUNTED_MESSAGE = "Every kind of count for messages is off in this server, so there is nothing to analyze. An admin can turn one on in `/settings`."
 # The most members Discord sends by their IDs in one request. For more, the whole list is asked for.
 MEMBERS_PER_QUERY = 100
 # Results asked for per search request. A page with fewer hits than this may have been cut short.
@@ -114,7 +115,7 @@ LIST_LIMIT = 15
 HISTORY_CHANNEL_TYPES = (discord.TextChannel, discord.VoiceChannel, discord.StageChannel)
 # Forum channels have no messages of their own, only posts (threads), so they are searched for threads and never read directly.
 TRACKABLE_TYPES = (*HISTORY_CHANNEL_TYPES, discord.ForumChannel)
-# Message types that count, as the raw numbers a search result carries. Joins, pins, boosts and other system messages don't. The history crawl gets the same effect from `message.is_system()`.
+# Message types that count, as the raw numbers a search result carries. Joins, pins, boosts, poll results and whatever else Discord posts itself don't. The history crawl gets the same effect from `posted_by_discord`.
 COUNTED_MESSAGE_TYPES = frozenset(
     kind.value
     for kind in (
@@ -122,8 +123,6 @@ COUNTED_MESSAGE_TYPES = frozenset(
         discord.MessageType.reply,
         discord.MessageType.chat_input_command,
         discord.MessageType.context_menu_command,
-        discord.MessageType.thread_starter_message,
-        discord.MessageType.poll_result,
     )
 )
 
@@ -1926,7 +1925,7 @@ class AnalyzeChat(commands.Cog):
         # Only the members this run is analyzing are counted. Anyone analyzed earlier isn't in `authors`, so they aren't counted twice.
         if (
             author_id not in run.authors
-            or message.is_system()
+            or posted_by_discord(message)
             or not run.coverage.counts(author_id, effective_id, message.id, sent_in=channel.id)
         ):
             return

@@ -74,6 +74,7 @@ async def message_stats(db):
             stickers=[],
             channel=None,
             webhook_id=None,
+            is_system=lambda: False,
             author=SimpleNamespace(
                 id=author_id, roles=[SimpleNamespace(id=r) for r in roles], bot=False, mention=f"<@{author_id}>"
             ),
@@ -107,8 +108,21 @@ async def message_stats(db):
         "has **10** words" in page and "**10** words ·" in page,
         "Message Stats shows the words under the Keyword tracker too",
     )
+    check("Not added to this server's stats" in page, "and says they aren't added when no keyword is in it")
+    await db.add_keywords(GUILD_ID, ["three"])
+    await db.save_keyword_rule(GUILD_ID, R.KeywordRule("three", channel_mode="everywhere"))
+    check("Added to this server's stats" in await shown(), "and that it is added when one is")
+    tracked, place = place, R.Place(5, frozenset({5}), "text", False, True)
+    page = await shown()
+    check(
+        "Not added" not in page and "Only the keywords set to reach this channel" in page,
+        f"in a channel that isn't counted it says that only its keywords were added ({page!r})",
+    )
+    place = tracked
     await db.save_settings(GUILD_ID, {"track_keywords": False})
-    check("Every kind of count is turned off" in await shown(), "and says so when nothing at all is counted")
+    check(
+        "Every kind of count for messages is turned off" in await shown(), "and says so when nothing at all is counted"
+    )
     # Message Stats reports WordCounter's own messages (even with count_bots on) and system messages as not counted, matching Counter._context.
     await db.save_settings(GUILD_ID, {"track_words": True, "count_bots": True})
     menus.cog = SimpleNamespace(bot=SimpleNamespace(db=db, user=SimpleNamespace(id=999)))
@@ -150,6 +164,17 @@ async def message_stats(db):
     check(
         "System messages aren't counted" in text_of(inter.followup.send.call_args.kwargs["view"].children[0]),
         "Message Stats reports system messages as not counted",
+    )
+    sys_msg.is_system, sys_msg.type = lambda: False, discord.MessageType.poll_result
+    inter = interaction()
+    with (
+        patch.object(C, "place_of", lambda *a, **k: place),
+        patch.object(C, "reply_privately", AsyncMock(return_value=(False, ""))),
+    ):
+        await menus.message_stats_callback(inter, sys_msg)
+    check(
+        "System messages aren't counted" in text_of(inter.followup.send.call_args.kwargs["view"].children[0]),
+        "a poll's results among them",
     )
     # KeywordCountsView disables its controls and drops its message reference on timeout.
     kw_view = C.KeywordCountsView(

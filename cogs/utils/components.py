@@ -1026,6 +1026,15 @@ async def find_channel(message: discord.Message) -> bool:
     return True
 
 
+# What Discord posts under a member's name though they didn't send it: a poll's results, and the message a thread was started from. discord.py doesn't call these system messages.
+POSTED_FOR_MEMBERS = frozenset({discord.MessageType.poll_result, discord.MessageType.thread_starter_message})
+
+
+def posted_by_discord(message: discord.Message) -> bool:
+    """Whether Discord posted the message itself (a join, a pin, a boost, a poll's results), so it is nobody's to count."""
+    return message.is_system() or getattr(message, "type", None) in POSTED_FOR_MEMBERS
+
+
 def author_of(user: discord.Member | discord.User | discord.abc.User, webhook: bool = False) -> Author:
     """Who sent a message, for the counting rules: their id, role ids (none outside the member cache) and whether they are a bot or a webhook."""
     roles = getattr(user, "roles", None) or ()

@@ -123,6 +123,19 @@ async def budgets(db):
         check(count <= 40 and chars <= TEXT_BUDGET, f"section {key}: {count} components, {chars} characters")
         if key != "overview":
             check(f"Settings › {label}" in text, f"section {key} shows its breadcrumb")
+    messages = {name: False for name in P.PAGE_SETTINGS["counted"]}
+    for voice in (True, False):
+        await db.save_settings(GUILD_ID, messages | {"track_voice": voice})
+        _, _, text = await render(menu, "counted")
+        summary = menu.rules_summary().split("\n")[0]
+        check(
+            "nothing in messages is counted" in text and ("Voice time is still counted" in text) == voice,
+            f"with every kind of count off and voice time {'on' if voice else 'off'}, the page says what is counted",
+        )
+        check(
+            summary.endswith("Only voice time" if voice else "Nothing"), f"and so does the overview's line ({summary})"
+        )
+    await db.save_settings(GUILD_ID, dict.fromkeys(messages, True) | {"track_voice": False})
     menu.keyword_name = "bruh"
     rule = R.KeywordRule(
         "bruh",
