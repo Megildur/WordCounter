@@ -16,6 +16,7 @@ from cogs.utils.sql_batch import Outcome
 import web as wc_web
 from web import auth, dashboard
 from cogs.utils.banner_store import BannerRow
+from cogs.utils.rules import KeywordRule, rule_fields
 from cogs.utils.server_settings import AnalysisState
 
 FAILS = []
@@ -114,7 +115,9 @@ async def main() -> int:
         if "FROM keyword_user" in sql:
             return Outcome(1, [("python", 5)], 0)
         if "FROM keyword " in sql:
-            return Outcome(1, [("python",)], 0)
+            # Every column the rules are read with, as the table holds them for a keyword nobody changed.
+            plain = [getattr(KeywordRule("python"), name) for name in rule_fields()] if "match_mode" in sql else []
+            return Outcome(1, [("python", *plain)], 0)
         if "FROM monthly_user_stats" in sql:
             return Outcome(1, [(2026, 11, 501, 250, 12, 3, 3)], 0)
         if "FROM monthly_user_keywords" in sql:
