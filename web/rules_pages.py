@@ -822,7 +822,6 @@ async def count_get(request: web.Request) -> web.Response:
         left_out=form["scope"] != "global" and lookup.leaves_out(guild.get_channel(form["channel"] or 0), viewer),
         metric_label=lookup.metric_label(form["what"]),
         unit=lookup.unit,
-        number=lookup.number,
         **guild_context(guild, True, "count"),
     )
 

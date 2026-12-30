@@ -25,6 +25,7 @@ os.environ.setdefault("API_TOKEN", "test-bot-token")
 os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
 import web as wc_web  # noqa: E402
+from cogs.utils import lookup  # noqa: E402
 from cogs.utils.rules import SETTINGS  # noqa: E402
 from web import auth, core, dashboard  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
@@ -753,6 +754,16 @@ async def main() -> None:
         check(
             "Fewer than 5 servers that share their numbers count this keyword" in page,
             "a global keyword lookup keeps its five-server privacy floor",
+        )
+        for other in range(301, 308):
+            conn.execute(
+                "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, 'bruh', 180)", (other,)
+            )
+        lookup.forget_global()
+        page = await (await client.get("/dashboard/1/count?what=kw:bruh&scope=global", headers=boss_h)).text()
+        check(
+            '<span class="display">about 1,000</span> times' in page and "Rounded, because" in page,
+            "and with a few more it is shown rounded",
         )
         page = await (await client.get("/dashboard/1/count?member=ghost", headers=boss_h)).text()
         check("find that member" in page, "an unknown member is explained")

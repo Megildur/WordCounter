@@ -489,10 +489,11 @@ async def keyword_adds():
             "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, ?, 2)", (guild_id, spelling)
         )
     L._global_kept.clear()
-    total = await L.run(db, L.Query(3, "kw:BRUH", scope="global"))
+    query = L.Query(3, "kw:BRUH", scope="global")
+    total = await L.run(db, query)
     check(
-        not total.refused and total.total == 10 and total.servers == 5,
-        f"a global keyword count adds up every server's spelling ({total.total} from {total.servers})",
+        not total.refused and await L._global_numbers(db, query) == (5, 10),
+        f"a global keyword count adds up every server's spelling ({await L._global_numbers(db, query)})",
     )
 
 

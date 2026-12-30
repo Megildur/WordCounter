@@ -171,9 +171,7 @@ class CountView(AuthorOnlyView):
         if result.refused:
             body = result.refused
         else:
-            body = (
-                f"# {lookup.number(query.metric, result.total)}\n{lookup.unit(query.metric, result.total)} {where}{who}"
-            )
+            body = f"# {result.figure()}\n{lookup.unit(query.metric, result.total)} {where}{who}"
         container.add_item(discord.ui.TextDisplay(clip_text(f"{title}\n{body}", 1500)))
         if query.view != "total" and query.scope != "global":
             container.add_item(discord.ui.Separator())

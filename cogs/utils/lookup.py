@@ -1,6 +1,6 @@
 """Count lookups: one metric or keyword, in any channels or the whole server (or across servers), for one member or everyone, over any time frame, as a total, a ranking of members or a ranking of channels.
 
-Shared by `/count`, the context menus and the website, so a lookup gives the same number everywhere. The time frame decides the table: all time reads the running totals, a window inside the last DAILY_KEEP_DAYS reads the daily tables, and longer windows read the monthly tables (whole months). Global lookups add up every server that shares its numbers (the `contribute_global` setting) and answer for a keyword only once at least GLOBAL_MIN_SERVERS count it, so a word one server tracks never shows that server's numbers.
+Shared by `/count`, the context menus and the website, so a lookup gives the same number everywhere. The time frame decides the table: all time reads the running totals, a window inside the last DAILY_KEEP_DAYS reads the daily tables, and longer windows read the monthly tables (whole months). Global lookups add up every server that shares its numbers (the `contribute_global` setting) and answer for a keyword only once at least GLOBAL_MIN_SERVERS count it, so a word one server tracks never shows that server's numbers, and only roughly until GLOBAL_EXACT_SERVERS do.
 """
 
 from __future__ import annotations
@@ -62,6 +62,10 @@ SCOPES = {"server": "This server", "global": "Every server"}
 # How many days of daily counts a lookup may read (database.DAILY_KEEP_DAYS keeps a day more for servers behind UTC).
 DAILY_DAYS = 120
 GLOBAL_MIN_SERVERS = 5
+# A keyword's global count is rounded until this many servers count it. Somebody with a few servers of their own can fill up the least number and take their own counts off the total, and an exact one would leave them the count of a single server.
+GLOBAL_EXACT_SERVERS = 20
+# A rounded count under this is only said to be under it.
+ROUNDED_FROM = 100
 GLOBAL_SECONDS = 600.0
 # The most global metric/keyword results kept in memory at once, oldest evicted first so arbitrary keyword lookups can't grow the cache without bound.
 MAX_GLOBAL_KEPT = 1000
@@ -113,6 +117,14 @@ class Result:
     servers: int = 0
     note: str = ""
     refused: str = ""
+    # Whether `total` is only roughly the count (see `rounded`).
+    about: bool = False
+
+    def figure(self) -> str:
+        """The total as people read it: "1,204", or "about 1,000" and "under 100" for a rounded one."""
+        if not self.about:
+            return number(self.query.metric, self.total)
+        return f"about {self.total:,}" if self.total else f"under {ROUNDED_FROM}"
 
 
 def metric_label(metric: str) -> str:
@@ -302,15 +314,23 @@ def statements(query: Query, win: Window) -> list[tuple[str, tuple[Any, ...]]]:
 
 
 def global_statement(metric: str) -> tuple[str, tuple[Any, ...]]:
-    """The SQL of a global lookup: how many sharing servers have the count, and its sum. A server shares unless it turned `contribute_global` off. A keyword is matched in any case, since each server keeps its own spelling."""
+    """The SQL of a global lookup: how many sharing servers have the count, and its sum. A server shares unless it turned `contribute_global` off, and one that counted nothing isn't one of them. A keyword is matched in any case, since each server keeps its own spelling."""
     sharing = SHARING_SERVERS
     if metric.startswith(KEYWORD_PREFIX):
         return (
-            f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM(count), 0) FROM keyword_user WHERE LOWER(keyword) = LOWER(?) AND {sharing}",
+            f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM(count), 0) FROM keyword_user WHERE LOWER(keyword) = LOWER(?) AND count > 0 AND {sharing}",
             (metric[len(KEYWORD_PREFIX) :],),
         )
     _, _, user_table, user_column, _ = METRICS[metric]
-    return f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM({user_column}), 0) FROM `{user_table}` WHERE {sharing}", ()
+    return (
+        f"SELECT COUNT(DISTINCT guild_id), COALESCE(SUM({user_column}), 0) FROM `{user_table}` WHERE {user_column} > 0 AND {sharing}",
+        (),
+    )
+
+
+def rounded(count: int) -> int:
+    """A count to its first digit (1,234 is 1,000), and 0 for one under ROUNDED_FROM."""
+    return round(count, 1 - len(str(count))) if count >= ROUNDED_FROM else 0
 
 
 def forget_global() -> None:
@@ -326,7 +346,7 @@ def _value(outcome: Any) -> int:
 
 async def run(db: Any, query: Query) -> Result:
     """Runs a lookup against the database (`bot.db`). The waiting counts are written first, as every read of the counter tables does."""
-    if query.metric not in METRICS and query.metric not in ALL_TIME_ONLY and query.keyword is None:
+    if query.metric not in METRICS and query.metric not in ALL_TIME_ONLY and not query.keyword:
         raise ValueError(f"{query.metric} isn't something WordCounter counts.")
     win = window(query.timeframe, query.utc_offset, start=query.start, end=query.end)
     if query.scope == "global":
@@ -426,6 +446,9 @@ async def _global_numbers(db: Any, query: Query) -> tuple[int, int]:
 
 async def _run_global(db: Any, query: Query, win: Window) -> Result:
     result = Result(replace(query, view="total", channel_ids=(), user_id=None), Window("all"))
+    if query.metric in ALL_TIME_ONLY:
+        result.refused = f"{metric_label(query.metric).capitalize()} are only counted within each server, so there is no number across all of them."
+        return result
     notes = []
     if win.kind != "all" or query.channel_ids or query.user_id is not None or query.view != "total":
         notes.append(
@@ -435,6 +458,9 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
     result.servers = servers
     if query.keyword is not None and servers < GLOBAL_MIN_SERVERS:
         result.refused = f"Fewer than {GLOBAL_MIN_SERVERS} servers that share their numbers count this keyword, so its global count stays private."
+    elif query.keyword is not None and servers < GLOBAL_EXACT_SERVERS:
+        result.total, result.about = rounded(total), True
+        notes.append(f"Rounded, because fewer than {GLOBAL_EXACT_SERVERS} servers count this keyword.")
     else:
         result.total = total
     result.note = " ".join(notes)

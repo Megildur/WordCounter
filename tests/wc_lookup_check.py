@@ -1,4 +1,4 @@
-"""Lookups: the time frames, which table each lookup reads, the sums on real rows, global numbers (sharing servers only, and a keyword only once five servers count it), the reply rules (private setting, command channels), and the r/discordbots case end to end: count one word in every channel and nothing else, keep the bot's answers in one channel, and get one channel's count with no global number unless asked.
+"""Lookups: the time frames, which table each lookup reads, the sums on real rows, global numbers (sharing servers only, and a keyword only once five servers count it, rounded until 20 do), the reply rules (private setting, command channels), and the r/discordbots case end to end: count one word in every channel and nothing else, keep the bot's answers in one channel, and get one channel's count with no global number unless asked.
 
 Counts go in through the real measure (`rules.ServerRules.measure`) and `apply_activity`, and come out through `lookup.run`, on SQLite. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_lookup_check.py
@@ -309,10 +309,58 @@ async def end_to_end():
     for other in (2, 3, 4, 5):
         conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, 'bruh', 10)", (other,))
     L._global_kept.clear()
-    check((await L.run(db, query(scope="global"))).total == 44, "five sharing servers: the global count shows")
-    # Global keyword lookups share one case-insensitive cache entry and the cache stays bounded.
+    globally = await L.run(db, query(scope="global"))
     check(
-        (await L.run(db, L.Query(1, "kw:BRUH", scope="global"))).total == 44 and len(L._global_kept) == 1,
+        (globally.servers, globally.refused, globally.total, globally.figure()) == (5, "", 0, "under 100"),
+        f"five sharing servers: the global count shows, but not so exactly that one server's could be worked out ({globally})",
+    )
+    conn.execute("UPDATE keyword_user SET count = 1200 WHERE guild_id = 3")
+    L._global_kept.clear()
+    globally = await L.run(db, query(scope="global"))
+    check(
+        globally.figure() == "about 1,000" and globally.total == 1000 and "Rounded" in globally.note,
+        f"a bigger one is rounded to its first digit, and says so ({globally.figure()}, {globally.note})",
+    )
+    conn.execute("UPDATE keyword_user SET count = 0 WHERE guild_id IN (3, 4)")
+    L._global_kept.clear()
+    globally = await L.run(db, query(scope="global"))
+    check(
+        globally.refused and globally.servers == 3,
+        f"a server whose count is zero isn't one of the five ({globally.servers})",
+    )
+    conn.execute("UPDATE keyword_user SET count = 10 WHERE guild_id IN (3, 4)")
+    for other in range(6, 21):
+        conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, 'bruh', 1)", (other,))
+    L._global_kept.clear()
+    globally = await L.run(db, query(scope="global"))
+    check(
+        globally.figure() == "59" and globally.servers == 20 and not globally.note,
+        f"with twenty servers it is exact ({globally.figure()}, {globally.servers}, {globally.note})",
+    )
+    conn.execute("DELETE FROM keyword_user WHERE guild_id > 5")
+    check(
+        [L.rounded(n) for n in (0, 99, 100, 149, 1500, 9700)] == [0, 0, 100, 100, 2000, 10000],
+        f"counts round to their first digit ({[L.rounded(n) for n in (0, 99, 100, 149, 1500, 9700)]})",
+    )
+    conn.execute("INSERT INTO attachments_users (guild_id, user_id, count) VALUES (1, 1, 3), (2, 1, 0)")
+    globally = await L.run(db, L.Query(1, "attachments", scope="global"))
+    check((globally.servers, globally.figure()) == (1, "3"), f"nor for any other number ({globally.servers})")
+    swears = await L.run(db, L.Query(1, "swears", scope="global"))
+    check(
+        swears.refused.startswith("Swears are only counted within each server"),
+        f"swears have no number across servers, and that is said ({swears.refused})",
+    )
+    for scope in ("server", "global"):
+        try:
+            await L.run(db, L.Query(1, "kw:", scope=scope))
+            check(False, f"a lookup of no keyword at all is refused ({scope})")
+        except ValueError:
+            check(True, f"a lookup of no keyword at all is refused ({scope})")
+    # Global keyword lookups share one case-insensitive cache entry and the cache stays bounded.
+    L._global_kept.clear()
+    await L.run(db, query(scope="global"))
+    check(
+        (await L.run(db, L.Query(1, "kw:BRUH", scope="global"))).servers == 5 and len(L._global_kept) == 1,
         "case variants of a global keyword lookup share one cache entry",
     )
     # The database's LOWER() keeps ß as it is, so "straße" and "STRASSE" are two keywords there and must not share a cached count.
@@ -479,7 +527,7 @@ async def global_numbers_forgotten():
             conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (?, 7, 100)", (gid,))
             conn.execute("INSERT INTO message_user (guild_id, user_id, messages) VALUES (?, 7, 10)", (gid,))
             conn.execute(
-                "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 7, 'bruh', 10)", (gid,)
+                "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 7, 'bruh', 100)", (gid,)
             )
         conn.commit()
         db.forget_kept()
@@ -491,7 +539,7 @@ async def global_numbers_forgotten():
         found = await L.run(db, L.Query(1, "kw:bruh", scope="global"))
         return (*await db.get_global_totals(), found.servers, found.total)
 
-    before, less = (50, 500, 5, 50), (40, 400, 4, 0)
+    before, less = (50, 500, 5, 500), (40, 400, 4, 0)
     real_exit = type(db.db_session).__aexit__
 
     async def answer_lost(block, *exc):
