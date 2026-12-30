@@ -250,9 +250,18 @@ async def main() -> int:
                 r7.status == 200
                 and html7.index("User02") < html7.index("User03")
                 and '<td class="num">70</td>' in html7
-                and "Overall in the whole server" in html7,
+                and "Overall in the whole server" in html7
+                and "are ranked" not in html7,
                 f"/leaderboard?metric=overall ranks by overall points (status={r7.status})",
             )
+
+            async def full(db_, query):
+                rows = [(uid, 5000 - uid) for uid in range(1, dashboard.lookup.RANK_LIMIT + 1)]
+                return dashboard.lookup.Result(query, dashboard.lookup.Window("all"), rows=rows)
+
+            with mock.patch.object(dashboard.lookup, "overall", full):
+                html7 = await (await client.get("/dashboard/77/leaderboard?metric=overall", cookies=cookies)).text()
+            check("Only the first 1,000 members are ranked." in html7, "and says so when it ends at 1,000 members")
 
             # 7. the server banner page, its save and its preview picture
             guild.features = []

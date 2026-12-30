@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from unittest import mock
 
 sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from wc_sqlite_db import make_db  # noqa: E402
 from cogs import voice as V  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import lookup as L  # noqa: E402
@@ -441,15 +443,15 @@ async def clear_checks():
 
 
 async def overall_checks():
-    async def fake_run(db, query):
-        rows = {"messages": [(1, 10), (2, 50)], "voice": [(1, 3600), (3, 119)]}[query.metric]
-        return L.Result(query, L.Window("all"), total=sum(c for _, c in rows), rows=rows)
-
-    with mock.patch.object(L, "run", fake_run):
-        result = await L.overall(None, L.Query(7))
+    db, conn = make_db()
+    conn.executemany("INSERT INTO message_user (guild_id, user_id, messages) VALUES (7, ?, ?)", [(1, 10), (2, 50)])
+    conn.executemany(
+        "INSERT INTO voice_users (guild_id, user_id, seconds) VALUES (7, ?, ?)", [(1, 3600), (3, 119), (4, 59)]
+    )
+    result = await L.overall(db, L.Query(7))
     check(
-        result.rows == [(1, 70), (2, 50), (3, 1)] and result.total == L.overall_points(60, 3719) == 121,
-        "overall points are messages plus whole minutes in voice, ranked",
+        result.rows == [(1, 70), (2, 50), (3, 1)] and result.total == 121,
+        f"overall points are messages plus each member's whole minutes in voice, ranked ({result.rows}, {result.total})",
     )
     check(
         [L.number("voice", 3700), L.amount("voice", 59), L.amount(L.OVERALL, 1), L.number("words", 1204)]

@@ -64,6 +64,7 @@
       {% if page < pages %}<a class="btn btn--sm btn--ghost" href="{{ leaderboard_url(guild.id, metric, channel_id, page + 1) }}">Next</a>{% endif %}
     </span>
   </div>
+  {% if rank_limit %}<p class="form-hint">Only the first {{ rank_limit|num }} members are ranked.</p>{% endif %}
 {% else %}
   <div class="empty">
     <p class="empty__title">Nothing recorded yet.</p>

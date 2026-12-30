@@ -7,7 +7,7 @@ import logging
 import pathlib
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import discord
 from discord import app_commands
 
@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 import Errors  # noqa: E402
 import OwnerCommands  # noqa: E402
 from paginator import ButtonPaginator  # noqa: E402
+from cogs.utils import lookup  # noqa: E402
 from cogs.utils.menus import SectionMenu  # noqa: E402
 from cogs.counter import Counter, UserStatsPaginator  # noqa: E402
 from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator  # noqa: E402
@@ -131,13 +132,12 @@ async def run_checks() -> None:
     # 5. Channel monthly history capped at 24 and UserStatsPaginator channels capped at 20
     rows_30 = [(2026 - (i // 12), 12 - (i % 12), 100, 10, 1, 2) for i in range(30)]
     fake_bot = SimpleNamespace(
-        db=SimpleNamespace(
-            get_channel_monthly_breakdown=AsyncMock(return_value=rows_30),
-            get_leaderboard=AsyncMock(return_value=[]),
-        )
+        db=SimpleNamespace(get_channel_monthly_breakdown=AsyncMock(return_value=rows_30)),
     )
     lb = LeaderboardPaginator(fake_bot, guild, 1, SimpleNamespace(id=55, mention="<#55>"))
-    await lb.load("words")
+    nobody = lookup.Result(lookup.Query(1), lookup.Window("all"), rows=[])
+    with patch.object(lookup, "run", AsyncMock(return_value=nobody)):
+        await lb.load("words")
     assert len(lb.history) == 1
     assert "…and 6 more month(s)" in lb.history[0][1]
 

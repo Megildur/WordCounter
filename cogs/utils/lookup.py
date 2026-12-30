@@ -1,6 +1,6 @@
 """Count lookups: one metric or keyword, in any channels or the whole server (or across servers), for one member or everyone, over any time frame, as a total, a ranking of members or a ranking of channels.
 
-Shared by `/count`, the context menus and the website, so a lookup gives the same number everywhere. The time frame decides the table: all time reads the running totals, a window inside the last DAILY_KEEP_DAYS reads the daily tables, and longer windows read the monthly tables (whole months). Global lookups add up every server that shares its numbers (the `contribute_global` setting) and answer for a keyword only once at least GLOBAL_MIN_SERVERS count it, so a word one server tracks never shows that server's numbers, and only roughly until GLOBAL_EXACT_SERVERS do.
+Shared by `/count`, the context menus and the website, so a lookup gives the same number everywhere. The time frame decides the table: all time reads the running totals, a window inside the last DAILY_KEEP_DAYS reads the daily tables, and longer windows read the monthly tables (whole months, by UTC). Global lookups add up every server that shares its numbers (the `contribute_global` setting) and answer for a keyword only once at least GLOBAL_MIN_SERVERS count it, so a word one server tracks never shows that server's numbers, and only roughly until GLOBAL_EXACT_SERVERS do.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, UTC
-from typing import Any
+from typing import Any, NamedTuple
 from collections.abc import Callable, Iterable, Sequence
 
 import discord
@@ -61,6 +61,8 @@ VIEWS = {"total": "Total", "members": "Top members", "channels": "Top channels"}
 SCOPES = {"server": "This server", "global": "Every server"}
 # How many days of daily counts a lookup may read (database.DAILY_KEEP_DAYS keeps a day more for servers behind UTC).
 DAILY_DAYS = 120
+# The year Discord started: no message is older.
+FIRST_DAY = date(2015, 1, 1)
 GLOBAL_MIN_SERVERS = 5
 # A keyword's global count is rounded until this many servers count it. Somebody with a few servers of their own can fill up the least number and take their own counts off the total, and an exact one would leave them the count of a single server.
 GLOBAL_EXACT_SERVERS = 20
@@ -69,8 +71,9 @@ ROUNDED_FROM = 100
 GLOBAL_SECONDS = 600.0
 # The most global metric/keyword results kept in memory at once, oldest evicted first so arbitrary keyword lookups can't grow the cache without bound.
 MAX_GLOBAL_KEPT = 1000
-# The most members or channels a ranking holds.
+# The most members or channels a ranking holds, and the most members it holds for each keyword when it ranks them all. The menus show the first few, so there are plenty left once members who left the server are taken out.
 RANK_LIMIT = 1000
+KEYWORD_RANK_LIMIT = 200
 _global_kept: OrderedDict[str, tuple[float, int, int]] = OrderedDict()
 # How many times they were forgotten, so a read that began before one doesn't bring its number back.
 _global_epoch = 0
@@ -81,7 +84,7 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 
 @dataclass(frozen=True)
 class Window:
-    """Which rows a time frame reads: `kind` is all, days (low and high are YYYYMMDD) or months (YYYYMM), with a label for people and a note when the window had to be changed (rounded to whole months)."""
+    """Which rows a time frame reads: `kind` is all, days (low and high are YYYYMMDD) or months (YYYYMM), with a label for people and a note when it isn't quite what was asked for (rounded to whole months, or a month of UTC's that isn't the server's)."""
 
     kind: str
     low: int = 0
@@ -186,48 +189,57 @@ def window(
     start: date | None = None,
     end: date | None = None,
 ) -> Window:
-    """The rows a time frame reads, as of `now` in the server's time zone. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. Raises ValueError for a start in the future or an end before its start."""
-    local = (now or datetime.now(UTC)) + timedelta(minutes=utc_offset)
-    today = local.date()
+    """The rows a time frame reads, as of `now`. Days are the server's own (`utc_offset` minutes from UTC), as the daily tables keep them. Months are UTC's, as the monthly tables keep them, so for the hours around the end of one the month it is there can be another than in the server, which is then said. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. One with no start and an end that isn't in the past is all time. Raises ValueError for a start in the future, an end before its start, or one before Discord."""
+    now = now or datetime.now(UTC)
+    utc, today = now.date(), (now + timedelta(minutes=utc_offset)).date()
 
     def day(value: date) -> int:
         return value.year * 10000 + value.month * 100 + value.day
 
+    if end is not None and end < FIRST_DAY:
+        raise ValueError(
+            f"The end date is before {FIRST_DAY.year}, when Discord started, so there is nothing to count."
+        )
+    if start is None and end is not None and end >= today:
+        return Window("all")
     if start or end:
         if start is not None and start > today:
             raise ValueError(f"The start date, {start:%b %d, %Y}, is in the future.")
-        start, end = start or date(2015, 1, 1), min(end or today, today)
-        if end < start:
+        first, end = max(start or FIRST_DAY, FIRST_DAY), min(end or today, today)
+        if end < first:
             raise ValueError("The end date is before the start date.")
-        label = f"{start:%b %d, %Y} – {end:%b %d, %Y}"
-        if start >= today - timedelta(days=DAILY_DAYS - 1):
-            return Window("days", day(start), day(end), label)
-        widened = f"{calendar.month_abbr[start.month]} {start.year} – {calendar.month_abbr[end.month]} {end.year}"
+        if first >= today - timedelta(days=DAILY_DAYS - 1):
+            return Window("days", day(first), day(end), f"{first:%b %d, %Y} – {end:%b %d, %Y}")
+        if end == today:
+            end = max(end, utc)
+        last = f"{calendar.month_abbr[end.month]} {end.year}"
+        widened = f"{calendar.month_abbr[first.month]} {first.year} – {last}" if start else f"Up to {last}"
         return Window(
             "months",
-            start.year * 100 + start.month,
+            first.year * 100 + first.month,
             end.year * 100 + end.month,
             widened,
-            f"Counts older than {DAILY_DAYS} days are kept per month, so this covers whole months: {widened}.",
+            f"Counts older than {DAILY_DAYS} days are kept per month, so this covers whole months{f': {widened}' if start else f', up to the end of {last}'}.",
         )
     if timeframe == "today":
         return Window("days", day(today), day(today), "Today")
     if timeframe in ("7d", "30d"):
         days = 7 if timeframe == "7d" else 30
         return Window("days", day(today - timedelta(days=days - 1)), day(today), TIMEFRAMES[timeframe])
-    if timeframe == "month":
-        return Window(
-            "months",
-            today.year * 100 + today.month,
-            today.year * 100 + today.month,
-            f"{calendar.month_name[today.month]} {today.year}",
-        )
-    if timeframe == "last_month":
-        year, month = _months_back(today.year, today.month, 1)
-        return Window("months", year * 100 + month, year * 100 + month, f"{calendar.month_name[month]} {year}")
+    if timeframe in ("month", "last_month"):
+        year, month = _months_back(utc.year, utc.month, 1 if timeframe == "last_month" else 0)
+        bucket = year * 100 + month
+        note = _utc_note(f"{utc:%B %Y}", f"{today:%B %Y}")
+        return Window("months", bucket, bucket, f"{calendar.month_name[month]} {year}", note)
     if timeframe == "year":
-        return Window("months", today.year * 100 + 1, today.year * 100 + 12, str(today.year))
+        note = _utc_note(str(utc.year), str(today.year))
+        return Window("months", utc.year * 100 + 1, utc.year * 100 + 12, str(utc.year), note)
     return Window("all")
+
+
+def _utc_note(there: str, here: str) -> str:
+    """What to say when the month or year it is in UTC isn't the server's."""
+    return "" if there == here else f"Months are counted by UTC, where it is {there} now."
 
 
 def months_clause(win: Window) -> tuple[str, list[Any]]:
@@ -353,49 +365,68 @@ async def run(db: Any, query: Query) -> Result:
         return await _run_global(db, query, win)
     await db.ensure_connected()
     await db.flush_activity()
-    sql = statements(query, win)
-    earliest_sql = None
-    if win.kind == "days":
-        earliest_table = "daily_keywords" if query.keyword is not None else "daily_counts"
-        earliest_sql = (f"SELECT MIN(day) FROM {earliest_table} WHERE guild_id = ?", (query.guild_id,))
+    sql = statements(query, win) + _earliest_statement(query, win)
     async with db.db_session:
-        outcomes = await db.db.run_many(sql + ([earliest_sql] if earliest_sql else []))
-    result = Result(query, win, total=_value(outcomes[0]), note=win.note)
+        outcomes = await db.db.run_many(sql)
+    result = Result(query, win, total=_value(outcomes[0]), note=_window_note(win, outcomes[-1]))
     if query.view in ("members", "channels"):
         result.rows = [(int(key), int(amount)) for key, amount in outcomes[1].rows]
-    if earliest_sql:
-        earliest = _value(outcomes[-1])
-        if earliest and earliest > win.low:
-            first = date(earliest // 10000, earliest // 100 % 100, earliest % 100)
-            result.note = (
-                result.note + " " if result.note else ""
-            ) + f"Day-by-day counts here start on {first:%B %d, %Y}, so earlier days aren't included."
-        elif not earliest:
-            result.note = (
-                result.note + " " if result.note else ""
-            ) + "Day-by-day counts haven't started here yet; all-time and monthly counts have every message."
     return result
 
 
-def overall_points(messages: int, voice_seconds: int) -> int:
-    return messages + voice_seconds // 60
+def _earliest_statement(query: Query, win: Window) -> list[tuple[str, tuple[Any, ...]]]:
+    """The read of the server's first day in the daily tables, for a lookup that reads them; it goes last."""
+    if win.kind != "days":
+        return []
+    table = "daily_keywords" if query.keyword is not None else "daily_counts"
+    return [(f"SELECT MIN(day) FROM {table} WHERE guild_id = ?", (query.guild_id,))]
+
+
+def _window_note(win: Window, earliest_out: Any) -> str:
+    """The window's own note and, for days, that the server's daily counts began later than it does (from the answer to `_earliest_statement`)."""
+    if win.kind != "days":
+        return win.note
+    earliest = _value(earliest_out)
+    if not earliest:
+        late = "Day-by-day counts haven't started here yet; all-time and monthly counts have every message."
+    elif earliest > win.low:
+        first = date(earliest // 10000, earliest // 100 % 100, earliest % 100)
+        late = f"Day-by-day counts here start on {first:%B %d, %Y}, so earlier days aren't included."
+    else:
+        late = ""
+    return " ".join(part for part in (win.note, late) if part)
+
+
+def overall_statement(query: Query, win: Window) -> tuple[str, tuple[Any, ...]]:
+    """The SQL of the overall ranking: (user_id, points, the points of everyone together), from the same rows a messages and a voice lookup read. The seconds past a member's last whole minute are taken off before they are divided, so no database rounds them."""
+    halves, params = [], []
+    for metric, columns in (("messages", "{0} AS messages, 0 AS seconds"), ("voice", "0 AS messages, {0} AS seconds")):
+        table, column, where, values, _ = plan(replace(query, metric=metric, view="members"), win)
+        halves.append(f"SELECT user_id, {columns.format(column)} FROM `{table}` WHERE {' AND '.join(where)}")
+        params += values
+    each = f"SELECT user_id, SUM(messages) + (SUM(seconds) - SUM(seconds) % 60) / 60 AS points FROM ({' UNION ALL '.join(halves)}) AS counted GROUP BY user_id"
+    return (
+        f"SELECT user_id, points, SUM(points) OVER () FROM ({each}) AS members WHERE points > 0 ORDER BY points DESC, user_id DESC LIMIT {RANK_LIMIT}",
+        tuple(params),
+    )
 
 
 async def overall(db: Any, query: Query) -> Result:
-    """The overall ranking of members for a lookup's channels and time frame: messages plus whole minutes in voice (`overall_points`). It reads the messages and voice rankings the same way /count does and adds them up, so each member's points agree with their two numbers; each ranking holds RANK_LIMIT members at most, so a member beyond that in both isn't ranked."""
-    messages = await run(db, replace(query, metric="messages", view="members"))
-    voice = await run(db, replace(query, metric="voice", view="members"))
-    points: dict[int, int] = {}
-    for user_id, count in messages.rows:
-        points[user_id] = points.get(user_id, 0) + count
-    for user_id, seconds in voice.rows:
-        points[user_id] = points.get(user_id, 0) + seconds // 60
-    result = Result(replace(query, metric=OVERALL, view="members"), messages.window, note=messages.note or voice.note)
-    result.rows = sorted(
-        ((user, total) for user, total in points.items() if total > 0), key=lambda row: (row[1], row[0]), reverse=True
-    )[:RANK_LIMIT]
-    result.total = overall_points(messages.total, voice.total)
-    return result
+    """The overall ranking of members for a lookup's channels and time frame: messages plus whole minutes in voice. The database adds the two up for everyone before it ranks them, so each member's points agree with their two numbers, and `total` with everyone's points."""
+    query = replace(query, metric="messages", view="members")
+    win = window(query.timeframe, query.utc_offset, start=query.start, end=query.end)
+    await db.ensure_connected()
+    await db.flush_activity()
+    async with db.db_session:
+        outcomes = await db.db.run_many([overall_statement(query, win), *_earliest_statement(query, win)])
+    rows = outcomes[0].rows
+    return Result(
+        replace(query, metric=OVERALL),
+        win,
+        total=int(rows[0][2]) if rows else 0,
+        rows=[(int(user_id), int(points)) for user_id, points, _ in rows],
+        note=_window_note(win, outcomes[-1]),
+    )
 
 
 async def _read_global(db: Any, metric: str, cache_key: str, epoch: int) -> tuple[int, int]:
@@ -472,10 +503,18 @@ def all_folded(keywords: Iterable[str]) -> set[str]:
     return {folded(keyword) for keyword in keywords}
 
 
+class KeywordRanking(NamedTuple):
+    """One keyword's ranking: its first KEYWORD_RANK_LIMIT members as (user_id, count), biggest first, and how many members it has in all."""
+
+    keyword: str
+    rows: list[tuple[int, int]]
+    members: int
+
+
 async def keyword_leaders(
     db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: int | None = None
-) -> list[tuple[str, list[tuple[int, int]]]]:
-    """Every counted keyword's members, also of keywords taken off the server's list since, biggest first, for the leaderboard's keyword tab over any channels and time frame (or for one member, for the Keyword Counts menu): [(keyword, [(user_id, count)])] sorted by keyword."""
+) -> list[KeywordRanking]:
+    """Every counted keyword's ranking, also of keywords taken off the server's list since, sorted by keyword, for the leaderboards' keyword tab over any channels and time frame (or with only one member, for the Keyword Counts menu)."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
         win.kind, "keyword_channel" if channel_ids else "keyword_user"
     )
@@ -493,25 +532,23 @@ async def keyword_leaders(
     if user_id is not None:
         where.append("user_id = ?")
         params.append(user_id)
+    each = f"SELECT keyword, user_id, SUM(count) AS amount FROM `{table}` WHERE {' AND '.join(where)} GROUP BY keyword, user_id"
+    placed = f"SELECT keyword, user_id, amount, ROW_NUMBER() OVER (PARTITION BY keyword ORDER BY amount DESC, user_id DESC) AS place, COUNT(*) OVER (PARTITION BY keyword) AS members FROM ({each}) AS counted WHERE amount > 0"
     await db.ensure_connected()
     await db.flush_activity()
     async with db.db_session:
         (outcome,) = await db.db.run_many(
             [
                 (
-                    f"SELECT keyword, user_id, SUM(count) FROM `{table}` WHERE {' AND '.join(where)} GROUP BY keyword, user_id",
+                    f"SELECT keyword, user_id, amount, members FROM ({placed}) AS placed WHERE place <= {KEYWORD_RANK_LIMIT} ORDER BY keyword, place",
                     tuple(params),
                 )
             ]
         )
-    per_keyword: dict[str, dict[int, int]] = {}
-    for keyword, user_id, amount in outcome.rows:
-        if amount and int(amount) > 0:
-            per_keyword.setdefault(keyword, {})[int(user_id)] = int(amount)
-    return [
-        (keyword, sorted(users.items(), key=lambda item: (item[1], item[0]), reverse=True))
-        for keyword, users in sorted(per_keyword.items())
-    ]
+    rankings: dict[str, KeywordRanking] = {}
+    for keyword, user_id, amount, members in outcome.rows:
+        rankings.setdefault(keyword, KeywordRanking(keyword, [], int(members))).rows.append((int(user_id), int(amount)))
+    return list(rankings.values())
 
 
 def expand_channels(

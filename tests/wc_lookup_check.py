@@ -64,6 +64,38 @@ def windows():
         check(False, "an end before the start is refused")
     except ValueError:
         check(True, "an end before the start is refused")
+    # Months are kept by UTC, so the month a server is in already (or still) isn't the one its counts go to.
+    ahead, behind = datetime(2026, 12, 31, 23, 30, tzinfo=UTC), datetime(2027, 1, 1, 3, 0, tzinfo=UTC)
+    for moment, offset, month, last, year in (
+        (ahead, 60, 202612, 202611, (202601, 202612)),
+        (behind, -480, 202701, 202612, (202701, 202712)),
+    ):
+        now, before, whole = (L.window(name, offset, moment) for name in ("month", "last_month", "year"))
+        check(
+            (now.low, before.low, (whole.low, whole.high)) == (month, last, year)
+            and all("UTC" in win.note and str(moment.year) in win.note for win in (now, before, whole)),
+            f"at {moment:%H:%M} UTC, {offset} minutes off, months are the ones counts go to, and it says so ({now})",
+        )
+        check(
+            not any(L.window(name, 0, moment).note for name in ("month", "last_month", "year"))
+            and L.window("today", offset, moment).low == (20270101 if offset > 0 else 20261231),
+            "days are still the server's own, and a server on UTC gets no note",
+        )
+    since = L.window("all", -480, behind, date(2026, 3, 1))
+    check(since.high == 202701, f"a range up to now ends with the month counts go to ({since})")
+    try:
+        L.window("all", 0, NOW, None, date(2014, 12, 31))
+        check(False, "an end from before Discord is refused")
+    except ValueError as error:
+        check(
+            "2015" in str(error) and "start date" not in str(error), f"an end from before Discord is refused ({error})"
+        )
+    check(L.window("all", 0, NOW, None, date(2026, 12, 8)) == L.Window("all"), "everything up to today is all time")
+    until = L.window("all", 0, NOW, None, date(2026, 5, 2))
+    check(
+        until.high == 202605 and until.label == "Up to May 2026" and "up to the end of May 2026." in until.note,
+        f"with only an end, no start is made up ({until})",
+    )
     check(L.parse_day("2026/12/08") == date(2026, 12, 8), "dates with slashes")
     try:
         L.parse_day("yesterday")
@@ -147,8 +179,8 @@ async def months():
         for low, high in ((202612, 202612), (202601, 202612), (202603, 202605), (202511, 202602)):
             leaders = await L.keyword_leaders(db, 1, (), L.Window("months", low, high))
             want = sum(value for stamp, value in values.items() if low <= stamp <= high)
-            check(leaders == [("bruh", [(7, want)])], f"the keyword leaderboard reads {low} to {high} ({leaders})")
-    asked = [sql for sql in asked if "monthly_user_keywords" in sql]
+            check(leaders == [("bruh", [(7, want)], 1)], f"the keyword leaderboard reads {low} to {high} ({leaders})")
+    asked = [sql.replace("COUNT(*)", "") for sql in asked if "monthly_user_keywords" in sql]
     check(
         len(asked) == 4 and not any("*" in sql or "+" in sql for sql in asked),
         f"nor does the keyword leaderboard do arithmetic on them ({asked[:1]})",
@@ -476,6 +508,105 @@ async def end_to_end():
     )
 
 
+async def rankings():
+    """The rankings people compare: overall adds up what the messages and voice rankings show, every one of them puts members who are level in the same order, and none grows with the server."""
+    db, conn = make_db()
+    # 1,100 members: 1 is first in messages and last in voice, and 60 more have under a minute in voice each.
+    conn.executemany(
+        "INSERT INTO message_user (guild_id, user_id, messages) VALUES (1, ?, ?)",
+        [(1, 100_000), *((uid, 1) for uid in range(2, 1101))],
+    )
+    conn.executemany(
+        "INSERT INTO voice_users (guild_id, user_id, seconds) VALUES (1, ?, ?)",
+        [(1, 600), *((uid, 6000) for uid in range(2, 1101)), *((uid, 59) for uid in range(2000, 2060))],
+    )
+    trips, flushes, real_many, real_flush = [], [], SqliteSession.run_many, db.flush_activity
+
+    async def run_many(session, statements):
+        trips.append(len(statements))
+        return await real_many(session, statements)
+
+    async def flush():
+        flushes.append(1)
+        await real_flush()
+
+    with mock.patch.object(SqliteSession, "run_many", run_many), mock.patch.object(db, "flush_activity", flush):
+        found = await L.overall(db, L.Query(1))
+        check((trips, len(flushes)) == ([1], 1), f"overall is one flush and one read ({trips}, {len(flushes)})")
+        trips.clear()
+        flushes.clear()
+        await L.overall(db, L.Query(1, timeframe="7d"))
+        check((trips, len(flushes)) == ([2], 1), f"with days, the first day is read with it ({trips}, {len(flushes)})")
+    check(
+        found.rows[0] == (1, 100_010),
+        f"a member far down one of the two rankings keeps the points from it ({found.rows[0]})",
+    )
+    check(found.total == 100_010 + 1099 * 101, f"the total is everyone's points, also past the ranking ({found.total})")
+    check(len(found.rows) == L.RANK_LIMIT and found.rows[1] == (1100, 101), f"level members: {found.rows[1]} first")
+
+    conn.executemany(
+        "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (1, ?, 'gg', 5)",
+        [(uid,) for uid in range(1, 301)],
+    )
+    conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (1, 1, 'none', 0)")
+    conn.commit()
+    (keyword, rows, members), *others = await L.keyword_leaders(db, 1, (), L.Window("all"))
+    check(
+        (keyword, len(rows), members, others) == ("gg", L.KEYWORD_RANK_LIMIT, 300, [])
+        and rows[:2] == [(300, 5), (299, 5)],
+        f"a keyword's ranking is its first members and how many there are ({len(rows)} of {members}, {rows[:2]})",
+    )
+    (only,) = await L.keyword_leaders(db, 1, (), L.Window("all"), 7)
+    check(only == ("gg", [(7, 5)], 1), f"and one member's is their count ({only})")
+
+
+async def rankings_agree():
+    """/leaderboard, /count and the website's pages order members the same way, many members' totals are asked for in pieces, and a total is never below 0."""
+    db, conn = make_db()
+    conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (1, 3, 7), (1, 9, 7), (1, 4, 7), (1, 2, 8)")
+    conn.executemany(
+        "INSERT INTO message_user (guild_id, user_id, messages) VALUES (1, ?, 1)", [(uid,) for uid in range(1, 1101)]
+    )
+    conn.commit()
+    level = [(2, 8), (9, 7), (4, 7), (3, 7)]
+    looked = (await L.run(db, L.Query(1, "words", view="members"))).rows
+    page, _ = await db.get_leaderboard_page("words", 1, None, 10, 0)
+    whole = await db.get_leaderboard("words", 1)
+    check(looked == level == page == whole, f"every ranking has members who are level in one order ({whole})")
+
+    trips, asked, real = [], [], SqliteSession.run_many
+
+    async def run_many(session, statements):
+        trips.append(len(statements))
+        asked.extend(len(params) - 1 for _, params in statements)
+        return await real(session, statements)
+
+    with mock.patch.object(SqliteSession, "run_many", run_many):
+        words, messages = await db.get_member_totals_for_ids(1, [*range(1, 1202), 1])
+    check(
+        (trips, max(asked)) == ([6], 500) and words == {3: 7, 9: 7, 4: 7, 2: 8} and len(messages) == 1100,
+        f"the totals of many members are asked for 500 at a time, together ({trips}, {asked}, {len(messages)})",
+    )
+
+    # A deletion that arrives while the total is read, for more than is saved.
+    db._activity.add(("keyword_user", (1, 7, "gone")), -5)
+    with mock.patch.object(db, "_flush_held", mock.AsyncMock()):
+        total = await db.get_keyword_total(1, "gone")
+    check(total == 0, f"a keyword's total is never below 0 ({total})")
+    db._activity.take()
+
+    # The board in Discord: the same rows, and it says where they end.
+    where = guild([5])
+    where.get_member = lambda uid: types.SimpleNamespace(id=uid)
+    board = LeaderboardPaginator(types.SimpleNamespace(db=db), where, 7)
+    with mock.patch.object(board, "_draw_podium", mock.AsyncMock(return_value=None)):
+        shown = {name: await board.read(name) for name in ("words", "messages")}
+    check(
+        shown["words"]["pages"][0] == level and not shown["words"]["note"] and "1,000" in shown["messages"]["note"],
+        f"/leaderboard shows them, and says when it stops at 1,000 ({shown['messages']['note']})",
+    )
+
+
 async def removed_keywords():
     """A keyword taken off the list keeps its counts, but neither the leaderboard's keywords tab nor the Keyword Counts menu names it until it is added again (wc_live_counting_check has /stats user)."""
     db, conn = make_db()
@@ -639,6 +770,8 @@ async def main():
     await months()
     await global_reads_shared()
     await end_to_end()
+    await rankings()
+    await rankings_agree()
     await removed_keywords()
     await global_numbers_forgotten()
     print()

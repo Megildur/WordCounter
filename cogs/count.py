@@ -332,9 +332,9 @@ class KeywordCountsView(AuthorOnlyView):
     async def load(self) -> None:
         win = lookup.window(self.timeframe, self.utc_offset)
         channel_ids = (self.here_id,) if self.here and self.here_id is not None else ()
-        rows = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
+        rankings = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
         listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
-        self.rows = [(keyword, users) for keyword, users in rows if folded(keyword) in listed]
+        self.rows = [(ranking.keyword, ranking.rows) for ranking in rankings if folded(ranking.keyword) in listed]
         self.build(win)
 
     def build(self, win: lookup.Window) -> None:
@@ -349,6 +349,8 @@ class KeywordCountsView(AuthorOnlyView):
         )
         if len(counts) > 40:
             lines += f"\n…and {len(counts) - 40} more"
+        if win.note:
+            lines += f"\n-# {win.note}"
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         container.add_item(
             discord.ui.TextDisplay(
@@ -620,7 +622,7 @@ class Count(commands.Cog):
         name="count",
         description="Count a word, keyword or stat for a channel, a member or the whole server",
         extras={
-            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months.",
+            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
         },
     )
     @app_commands.describe(

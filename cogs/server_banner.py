@@ -105,7 +105,7 @@ class ServerBanner(commands.Cog):
         return face
 
     async def collect(self, guild: discord.Guild, settings: BannerSettings) -> tuple[BannerData, Faces]:
-        """What the banner shows now, from the same lookups as /count, over the banner's time frame in the server's time zone. Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time only where the server counts it. The Members total counts people, bots left out."""
+        """What the banner shows now, from the same lookups as /count, over the banner's time frame (its days in the server's time zone, its month in UTC). Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time only where the server counts it. The Members total counts people, bots left out."""
         rules = (await self.bot.db.get_rules(guild.id)).settings
         voice_on = rules.track_voice
 

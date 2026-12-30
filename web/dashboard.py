@@ -598,24 +598,28 @@ async def leaderboard(request: web.Request) -> web.Response:
         listed = lookup.all_folded(await bot.db.get_keywords(guild.id))
         context["keyword_leaders"] = [
             {
-                "keyword": keyword,
+                "keyword": ranking.keyword,
                 "rows": [
                     {"rank": rank, "count": count, **person(guild, uid, bot)}
-                    for rank, (uid, count) in enumerate(users[:KEYWORD_TOP], start=1)
+                    for rank, (uid, count) in enumerate(ranking.rows[:KEYWORD_TOP], start=1)
                 ],
-                "total": len(users),
+                "total": ranking.members,
             }
-            for keyword, users in await bot.db.get_keyword_leaders(guild.id, channel_id)
-            if folded(keyword) in listed
+            for ranking in await lookup.keyword_leaders(
+                bot.db, guild.id, (channel_id,) if channel_id else (), lookup.window("all")
+            )
+            if folded(ranking.keyword) in listed
         ]
     else:
         if metric == lookup.OVERALL:
-            # Overall is worked out from the messages and voice rankings (lookup.overall), so it pages through the whole list.
+            # Overall has no page query of its own: lookup.overall ranks the first RANK_LIMIT members, and this pages through them.
             result = await lookup.overall(
                 bot.db, lookup.Query(guild.id, "messages", (channel_id,) if channel_id else (), view="members")
             )
             shown, page, pages = paginate(result.rows, request.query.get("page"))
             total = len(result.rows)
+            if total >= lookup.RANK_LIMIT:
+                context["rank_limit"] = lookup.RANK_LIMIT
         elif hasattr(bot.db, "get_leaderboard_page"):
             page = max(1, whole_number(request.query.get("page")) or 1)
             shown, total = await bot.db.get_leaderboard_page(

@@ -22,7 +22,7 @@ import discord  # noqa: E402
 from live_message import Message, controls, http_error, words  # noqa: E402
 
 from cogs import counter_cmds, swear_jar  # noqa: E402
-from cogs.utils import cards  # noqa: E402
+from cogs.utils import cards, lookup  # noqa: E402
 from paginator import ButtonPaginator, TabbedPaginator  # noqa: E402
 
 FAILS = []
@@ -313,13 +313,15 @@ class Board:
 
     broken = False
 
-    async def get_leaderboard(self, category, guild_id, channel_id):
+    async def run(self, db, query):
+        """In place of lookup.run."""
         if self.broken:
             raise RuntimeError("the database is away")
-        return [(uid, 100 - uid) for uid in range(1, 13)]
+        return lookup.Result(query, lookup.Window("all"), rows=[(uid, 100 - uid) for uid in range(1, 13)])
 
-    async def get_keyword_leaders(self, guild_id, channel_id):
-        return [("cat", [(1, 5)])]
+    async def keyword_leaders(self, *_):
+        """In place of lookup.keyword_leaders."""
+        return [lookup.KeywordRanking("cat", [(1, 5)], 1)]
 
     async def get_keywords(self, guild_id):
         return ["cat"]
@@ -350,6 +352,7 @@ async def real_ones():
     with (
         mock.patch.object(cards, "avatar", mock.AsyncMock(return_value=None)),
         mock.patch.object(cards, "podium", podium),
+        mock.patch.multiple(lookup, run=db.run, keyword_leaders=db.keyword_leaders),
     ):
         board = counter_cmds.LeaderboardPaginator(bot, guild, 42)
         await board.load("words")

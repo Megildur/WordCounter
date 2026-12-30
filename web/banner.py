@@ -53,7 +53,7 @@ def banner_fields(settings: BannerSettings) -> list[dict[str, Any]]:
         (
             "timeframe",
             "Time frame",
-            "The stretch the leaderboards and totals cover, in the server's time zone.",
+            "The stretch the leaderboards and totals cover. Days are in the server's time zone, months in UTC.",
             BANNER_TIMEFRAMES,
         ),
         ("text_metric", "Text leaderboard", "What the text leaderboard and its total count.", TEXT_METRICS),

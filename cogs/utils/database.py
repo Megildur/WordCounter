@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import itertools
 import re
 import time
 import weakref
@@ -174,6 +175,8 @@ MONTHLY_PRUNE = f"""
 # The most rows one page of a leaderboard query gives, and the furthest it starts.
 MAX_PAGE_ROWS = 1000
 MAX_PAGE_OFFSET = 10_000_000
+# The most member IDs asked about in one statement.
+CHUNK = 500
 
 # Run on every start. CREATE TABLE IF NOT EXISTS leaves existing tables alone, so a column added later also needs an entry in ADDED_COLUMNS.
 SCHEMA = tuple(
@@ -2110,25 +2113,28 @@ class WordCounterDatabase(
     async def get_member_totals_for_ids(
         self, guild_id: int, user_ids: Sequence[int]
     ) -> tuple[dict[int, int], dict[int, int]]:
-        """Returns ({user_id: words}, {user_id: messages}) for only the requested user IDs in one round trip."""
+        """Returns ({user_id: words}, {user_id: messages}) for only the requested user IDs, each asked about once and CHUNK at a time, so no statement grows with the server, all in one round trip."""
         ids = list(dict.fromkeys(user_ids))
         if not ids:
             return {}, {}
-        marks = ", ".join(["?"] * len(ids))
-        params = (guild_id, *ids)
+        reads = [
+            (
+                f"SELECT user_id, {column} FROM {table} WHERE guild_id = ? AND user_id IN ({', '.join('?' * len(chunk))})",
+                (guild_id, *chunk),
+            )
+            for table, column in (("server", "count"), ("message_user", "messages"))
+            for chunk in itertools.batched(ids, CHUNK, strict=False)
+        ]
         await self.ensure_connected()
         await self.flush_activity()
         async with self.db_session:
-            words_out, msg_out = await self.db.run_many(
-                [
-                    (f"SELECT user_id, count FROM server WHERE guild_id = ? AND user_id IN ({marks})", params),
-                    (f"SELECT user_id, messages FROM message_user WHERE guild_id = ? AND user_id IN ({marks})", params),
-                ]
-            )
-        return (
-            {int(uid): int(count) for uid, count in words_out.rows},
-            {int(uid): int(msgs) for uid, msgs in msg_out.rows},
+            answers = await self.db.run_many(reads)
+        half = len(reads) // 2
+        words, messages = (
+            {int(uid): int(count) for answer in part for uid, count in answer.rows}
+            for part in (answers[:half], answers[half:])
         )
+        return words, messages
 
     async def get_member_totals(self, guild_id: int) -> tuple[dict[int, int], dict[int, int]]:
         """Returns ({user_id: words}, {user_id: messages}) for everyone with a count above 0 in the server, in one round trip: the dashboard's former members list needs both for everyone."""
@@ -2147,7 +2153,7 @@ class WordCounterDatabase(
         )
 
     async def get_leaderboard(self, metric: str, guild_id: int, channel_id: int | None = None) -> list[tuple[int, int]]:
-        """Returns [(user_id, count)] with the biggest first, for the whole server or for one channel. Members with a count of 0 are left out. `metric` must be a key of LEADERBOARD_TABLES."""
+        """Returns [(user_id, count)] with the biggest first and members who are level in the order every other ranking has them, for the whole server or for one channel. Members with a count of 0 are left out. `metric` must be a key of LEADERBOARD_TABLES."""
         channel_table, user_table = LEADERBOARD_TABLES[metric]
         await self.ensure_connected()
         await self.flush_activity()
@@ -2156,42 +2162,16 @@ class WordCounterDatabase(
             if channel_id is None:
                 column = COUNT_TABLES[user_table][1]
                 cursor = await self.db.execute(
-                    f"SELECT user_id, {column} FROM {user_table} WHERE guild_id = ? AND {column} > 0 ORDER BY {column} DESC",
+                    f"SELECT user_id, {column} FROM {user_table} WHERE guild_id = ? AND {column} > 0 ORDER BY {column} DESC, user_id DESC",
                     (guild_id,),
                 )
             else:
                 column = COUNT_TABLES[channel_table][1]
                 cursor = await self.db.execute(
-                    f"SELECT user_id, {column} FROM {channel_table} WHERE guild_id = ? AND channel_id = ? AND {column} > 0 ORDER BY {column} DESC",
+                    f"SELECT user_id, {column} FROM {channel_table} WHERE guild_id = ? AND channel_id = ? AND {column} > 0 ORDER BY {column} DESC, user_id DESC",
                     (guild_id, channel_id),
                 )
             return await cursor.fetchall()
-
-    async def get_keyword_leaders(
-        self, guild_id: int, channel_id: int | None = None
-    ) -> list[tuple[str, list[tuple[int, int]]]]:
-        """Returns [(keyword, [(user_id, count), ...])] sorted by keyword, with each member list biggest first. Covers the whole server or one channel."""
-        await self.ensure_connected()
-        await self.flush_activity()
-        async with self.db_session:
-            if channel_id is None:
-                cursor = await self.db.execute(
-                    "SELECT keyword, user_id, count FROM keyword_user WHERE guild_id = ? AND count > 0",
-                    (guild_id,),
-                )
-            else:
-                cursor = await self.db.execute(
-                    "SELECT keyword, user_id, count FROM keyword_channel WHERE guild_id = ? AND channel_id = ? AND count > 0",
-                    (guild_id, channel_id),
-                )
-            rows = await cursor.fetchall()
-        per_keyword: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        for keyword, user_id, count in rows:
-            per_keyword[keyword][user_id] += count
-        return [
-            (keyword, sorted(users.items(), key=lambda item: item[1], reverse=True))
-            for keyword, users in sorted(per_keyword.items())
-        ]
 
     async def get_global_totals(self) -> tuple[int, int]:
         """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one, otherwise the error is raised, and the same goes for whoever asks within TOTALS_RETRY_SECONDS of it, without another try: they get the very same error object, so a caller can tell that it has logged it."""
@@ -2594,7 +2574,8 @@ class WordCounterDatabase(
                     )
                     or 0
                 )
-            return total + self._activity.waiting("keyword_user", {"guild_id": guild_id, "keyword": keyword})
+            # More can be waiting to be taken off than is saved: a flush leaves such a count at 0.
+            return max(0, total + self._activity.waiting("keyword_user", {"guild_id": guild_id, "keyword": keyword}))
 
     async def prune_daily(self, before_day: int, batch: int = 5000, tables: Sequence[str] = DAILY_TABLES) -> int:
         """Deletes the rows of `tables` (the daily counts, or analytics_store.ANALYTICS_TABLES) older than `before_day` (YYYYMMDD), a batch at a time so no statement holds the tables long, and returns how many rows went. It holds the flush lock for each batch, as every write to the counter tables does."""
