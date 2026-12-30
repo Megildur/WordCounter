@@ -43,7 +43,9 @@ from cogs.utils.rules import (
     rules_from_rows,
     stored_text,
     validate_keyword_rule,
+    with_lists,
     with_settings,
+    without_unused_lists,
 )
 from cogs.utils.activity_buffer import ActivityBuffer, Clearings, Taken
 from cogs.utils.analytics_store import (
@@ -2362,13 +2364,20 @@ class WordCounterDatabase(
         )
 
     @staticmethod
-    def _rules_statements(guild_id: int) -> list[tuple[str, tuple[int]]]:
-        """The reads that `rules_from_rows` builds a server's rules from, in the order it takes them."""
+    def _settings_statements(guild_id: int) -> list[tuple[str, tuple[Any, ...]]]:
+        """The reads that `GuildRules.from_row` builds a server's settings from, in the order it takes them."""
         return [
             ("SELECT name, value FROM guild_settings WHERE guild_id = ?", (guild_id,)),
             ("SELECT role_id FROM count_ignored_roles WHERE guild_id = ?", (guild_id,)),
             ("SELECT user_id FROM count_ignored_users WHERE guild_id = ?", (guild_id,)),
             ("SELECT channel_id FROM command_channels WHERE guild_id = ?", (guild_id,)),
+        ]
+
+    @classmethod
+    def _rules_statements(cls, guild_id: int) -> list[tuple[str, tuple[Any, ...]]]:
+        """The reads that `rules_from_rows` builds a server's rules from, in the order it takes them."""
+        return [
+            *cls._settings_statements(guild_id),
             (
                 f"SELECT keyword, {', '.join(rule_fields())} FROM keyword WHERE guild_id = ? ORDER BY keyword ASC",
                 (guild_id,),
@@ -2397,35 +2406,79 @@ class WordCounterDatabase(
         command_channels: Iterable[int] | None = None,
         base: GuildRules | None = None,
     ) -> GuildRules:
-        """Saves setting changes ({setting name: value}) and, when given, the ignored roles, ignored members and command channels: with `base`, the settings as the caller showed them, what was added to and taken off a list is done to the list as it is saved now (`merged`), and without it the list is replaced. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved. The settings are read fresh and written back under the server's `_guild_lock`, so two saves at once both land."""
-        async with self._guild_lock(guild_id):
-            lists = {
-                name: frozenset(values)
-                for name, values in (
-                    ("ignored_roles", ignored_roles),
-                    ("ignored_users", ignored_users),
-                    ("command_channels", command_channels),
-                )
-                if values is not None
-            }
-            return await self._save_settings_held(guild_id, changes, lists, base)
+        """Saves setting changes ({setting name: value}) and, when given, the ignored roles, ignored members and command channels: with `base`, the settings as the caller showed them, what was added to and taken off a list is done to the list as it is saved now (`merged`), and without it the list is replaced. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, or for a list `with_lists` refuses, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved."""
+        lists = {
+            name: frozenset(values)
+            for name, values in (
+                ("ignored_roles", ignored_roles),
+                ("ignored_users", ignored_users),
+                ("command_channels", command_channels),
+            )
+            if values is not None
+        }
+        return await self._change_settings(guild_id, changes, lists, base)
 
-    async def _save_settings_held(
-        self, guild_id: int, changes: Mapping[str, Any], lists: dict[str, frozenset[int]], base: GuildRules | None
+    async def _change_settings(
+        self,
+        guild_id: int,
+        changes: Mapping[str, Any],
+        lists: dict[str, frozenset[int]],
+        base: GuildRules | None = None,
+        keyword_mode: str | None = None,
     ) -> GuildRules:
-        """save_settings' work, with the server's lock held; `lists` holds only the lists being saved."""
-        current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).settings
-        if base is not None:
-            lists = {
-                name: merged(getattr(current, name), getattr(base, name), picked) for name, picked in lists.items()
-            }
-        updated = replace(with_settings(current, changes), **lists)
-        if counting_changed(current, updated):
-            # Never earlier than the last change, even when the clock was set back in between.
-            updated = replace(updated, rules_at=max(current.rules_at, now_snowflake()))
-        statements: list[tuple[str, Sequence[Sequence[Any]]]] = [
-            ("DELETE FROM guild_settings WHERE guild_id = ?", [(guild_id,)])
-        ]
+        """The work of save_settings and apply_preset; `lists` holds only the lists being saved, and `keyword_mode` is a channel mode for every keyword, one that goes by no list. The settings are read fresh and written back in one transaction under the server's `_guild_lock`, so two saves at once both land and one that fails changes nothing. Nothing is written when nothing changes."""
+        await self.ensure_connected()
+        current = updated = None
+        try:
+            async with self._guild_lock(guild_id), self.db_session:
+                self.db.kept_scope = guild_id
+                answers = await self.db.run_many(self._settings_statements(guild_id))
+                current = GuildRules.from_row(
+                    dict(answers[0].rows) or None, *([int(value) for (value,) in found.rows] for found in answers[1:])
+                )
+                if base is not None:
+                    lists = {
+                        name: merged(getattr(current, name), getattr(base, name), picked)
+                        for name, picked in lists.items()
+                    }
+                updated = with_lists(with_settings(current, changes), lists)
+                if counting_changed(current, updated):
+                    # Never earlier than the last change, even when the clock was set back in between.
+                    updated = replace(updated, rules_at=max(current.rules_at, now_snowflake()))
+                planned = _Planned()
+                for sql, rows in self._settings_writes(guild_id, current, updated):
+                    await planned.executemany(sql, rows)
+                if keyword_mode is not None:
+                    # Dated under the lock, or messages counted by the old rules while it waited would be taken for newer than the change.
+                    await planned.execute(
+                        "UPDATE keyword SET channel_mode = ?, rules_at = GREATEST(rules_at, ?) WHERE guild_id = ? AND channel_mode <> ?",
+                        (keyword_mode, now_snowflake(), guild_id, keyword_mode),
+                    )
+                    await planned.execute("DELETE FROM keyword_scope WHERE guild_id = ?", (guild_id,))
+                if planned.statements:
+                    await self.db.run_many(planned.statements)
+                    await self.db.commit()
+        finally:
+            # Also when it failed: a commit whose answer was lost may have saved it.
+            if updated is not None and updated.contribute_global != current.contribute_global:
+                self.forget_global_totals()
+        return updated
+
+    @staticmethod
+    def _settings_writes(
+        guild_id: int, current: GuildRules, updated: GuildRules
+    ) -> list[tuple[str, Sequence[Sequence[Any]]]]:
+        """The statements that turn a server's saved settings into `updated`: none when they are the same. Rows with a name this version doesn't know stay as they are, so a newer version's settings outlive a step back to this one."""
+        statements: list[tuple[str, Sequence[Sequence[Any]]]] = []
+        if updated == current:
+            return statements
+        names = [*(setting.name for setting in SETTINGS), "rules_at", UPDATE_NOTICE]
+        statements.append(
+            (
+                f"DELETE FROM guild_settings WHERE guild_id = ? AND name IN ({', '.join('?' * len(names))})",
+                [(guild_id, *names)],
+            )
+        )
         rows = [
             (guild_id, setting.name, stored_text(getattr(updated, setting.name)))
             for setting in SETTINGS
@@ -2442,36 +2495,46 @@ class WordCounterDatabase(
             ("count_ignored_users", "user_id", "ignored_users"),
             ("command_channels", "channel_id", "command_channels"),
         ):
-            if name in lists:
+            picked = getattr(updated, name)
+            if picked != getattr(current, name):
                 statements.append((f"DELETE FROM {table} WHERE guild_id = ?", [(guild_id,)]))
-                if lists[name]:
+                if picked:
                     statements.append(
                         (
                             f"INSERT INTO {table} (guild_id, {column}) VALUES (?, ?)",
-                            [(guild_id, value) for value in sorted(lists[name])],
+                            [(guild_id, value) for value in sorted(picked)],
                         )
                     )
-        try:
-            await self._write(statements, kept_guild=guild_id, lock_held=True)
-        finally:
-            # Also when it failed: a commit whose answer was lost may have saved it.
-            if updated.contribute_global != current.contribute_global:
-                self.forget_global_totals()
-        return updated
+        return statements
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule, base: KeywordRule | None = None) -> str | None:
         """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu or website page), only what was changed from it is written, onto the rule as it is saved now (`merge_keyword_rule`), so a change saved meanwhile elsewhere isn't undone; a list picked under a mode that was changed meanwhile is refused. Without it the whole rule is written."""
         problems = validate_keyword_rule(rule)
         if problems:
             return " ".join(problems)
-        # Read fresh and written under the server's lock, like save_settings, so two saves never interleave.
-        async with self._guild_lock(guild_id):
+        await self.ensure_connected()
+        # Read fresh and written in one transaction under the server's lock, like save_settings, so two saves never interleave.
+        async with self._guild_lock(guild_id), self.db_session:
+            self.db.kept_scope = guild_id
             return await self._save_keyword_rule_held(guild_id, rule, base)
 
-    async def _save_keyword_rule_held(
-        self, guild_id: int, rule: KeywordRule, base: KeywordRule | None = None
-    ) -> str | None:
-        current = (await self._read_rules(guild_id, self._epoch_for(guild_id))).keyword(rule.keyword)
+    async def _save_keyword_rule_held(self, guild_id: int, rule: KeywordRule, base: KeywordRule | None) -> str | None:
+        """save_keyword_rule's work, inside its block and with the server's lock held."""
+        key = (guild_id, rule.keyword)
+        answers = await self.db.run_many(
+            [
+                (f"SELECT keyword, {', '.join(rule_fields())} FROM keyword WHERE guild_id = ? AND keyword = ?", key),
+                *(
+                    (f"SELECT keyword, {column} FROM {table} WHERE guild_id = ? AND keyword = ?", key)
+                    for table, column in (
+                        ("keyword_scope", "channel_id"),
+                        ("keyword_roles", "role_id"),
+                        ("keyword_users", "user_id"),
+                    )
+                ),
+            ]
+        )
+        current = rules_from_rows((), (), (), (), *(answer.rows for answer in answers)).keyword(rule.keyword)
         if current is None:
             return f"{rule.keyword} isn't tracked any more."
         if base is not None:
@@ -2483,12 +2546,9 @@ class WordCounterDatabase(
             if problems:
                 return " ".join(problems)
         # A caller's copy may be older than a matching change saved since; writing its `rules_at` back would date the rule too early, and edits and deletes of messages from between would be counted against it.
-        rule = replace(rule, rules_at=current.rules_at)
-        # Leaving a people filter for "everyone" drops its member and role lists so excluded IDs never linger in keyword_users or resurface if the mode later changes to "only".
-        if rule.people_mode == "everyone":
-            rule = replace(rule, roles=frozenset(), users=frozenset())
+        rule = without_unused_lists(replace(rule, rules_at=current.rules_at))
         # A member kept on a keyword's "leave out" list (stored_data.KEPT_ROWS) must never be carried straight into an "only these members" list when switching modes.
-        elif current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
+        if current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
             return "Someone this keyword leaves out can't be moved straight onto its list of members it only counts. Pick other members, or set it to count everyone, save, and then pick them."
         if matching_changed(current, rule):
             rule = replace(rule, rules_at=max(current.rules_at, now_snowflake()))
@@ -2496,47 +2556,30 @@ class WordCounterDatabase(
         values = tuple(
             int(value) if isinstance(value, bool) else value for value in (getattr(rule, name) for name in columns)
         )
-        key = [(guild_id, rule.keyword)]
-        statements: list[tuple[str, Sequence[Sequence[Any]]]] = [
-            (
-                f"UPDATE keyword SET {', '.join(f'{name} = ?' for name in columns)} WHERE guild_id = ? AND keyword = ?",
-                [(*values, guild_id, rule.keyword)],
-            ),
-        ]
+        planned = _Planned()
+        await planned.execute(
+            f"UPDATE keyword SET {', '.join(f'{name} = ?' for name in columns)} WHERE guild_id = ? AND keyword = ?",
+            (*values, *key),
+        )
         for table, column, picked in (
             ("keyword_scope", "channel_id", rule.channels),
             ("keyword_roles", "role_id", rule.roles),
             ("keyword_users", "user_id", rule.users),
         ):
-            statements.append((f"DELETE FROM {table} WHERE guild_id = ? AND keyword = ?", key))
+            await planned.execute(f"DELETE FROM {table} WHERE guild_id = ? AND keyword = ?", key)
             if picked:
-                statements.append(
-                    (
-                        f"INSERT INTO {table} (guild_id, keyword, {column}) VALUES (?, ?, ?)",
-                        [(guild_id, rule.keyword, value) for value in sorted(picked)],
-                    )
+                await planned.executemany(
+                    f"INSERT INTO {table} (guild_id, keyword, {column}) VALUES (?, ?, ?)",
+                    [(*key, value) for value in sorted(picked)],
                 )
-        await self._write(statements, kept_guild=guild_id, lock_held=True)
+        await self.db.run_many(planned.statements)
+        await self.db.commit()
         return None
 
     async def apply_preset(self, guild_id: int, preset: str) -> GuildRules:
-        """Applies one of rules.PRESETS: its settings, and its keyword channel mode to every keyword (moving their `rules_at` when it changes). Raises KeyError for an unknown preset."""
+        """Applies one of rules.PRESETS, all of it or nothing: its settings, and its keyword channel mode to every keyword (moving their `rules_at` when it changes). Raises KeyError for an unknown preset."""
         _, _, changes, channel_mode = PRESETS[preset]
-        updated = await self.save_settings(guild_id, changes)
-        if channel_mode is not None:
-            # Dated under the lock, or messages counted by the old rules while it waited would be taken for newer than the change.
-            async with self._guild_lock(guild_id):
-                await self._write(
-                    [
-                        (
-                            "UPDATE keyword SET channel_mode = ?, rules_at = GREATEST(rules_at, ?) WHERE guild_id = ? AND channel_mode <> ?",
-                            [(channel_mode, now_snowflake(), guild_id, channel_mode)],
-                        )
-                    ],
-                    kept_guild=guild_id,
-                    lock_held=True,
-                )
-        return updated
+        return await self._change_settings(guild_id, changes, {}, keyword_mode=channel_mode)
 
     async def get_keyword_total(self, guild_id: int, keyword: str) -> int:
         """The server's all-time count of one keyword, with every message counted until it returns. Messages go on being counted while it reads, so it holds `_flush_lock`, under which nothing they add can be written, and adds what is waiting once it has read."""

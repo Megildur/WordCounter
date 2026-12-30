@@ -273,6 +273,8 @@ CHANNEL_MODES: dict[str, str] = {
     "exclude": "Wherever the server counts, except the channels picked",
     "everywhere": "Every channel, even ones the server doesn't count",
 }
+# The ones that go by the channels picked for the keyword.
+LISTED_CHANNEL_MODES = ("only", "exclude")
 # Whose messages a keyword counts.
 PEOPLE_MODES: dict[str, str] = {
     "everyone": "Everyone",
@@ -503,8 +505,8 @@ def validate_keyword_rule(rule: KeywordRule) -> list[str]:
             problems.append("A pattern needs at least one letter that isn't `*` or `?`.")
     if rule.channel_mode not in CHANNEL_MODES:
         problems.append("Pick where the keyword is counted.")
-    elif rule.channel_mode == "only" and not rule.channels:
-        problems.append("Pick at least one channel or category for 'Only in the channels picked'.")
+    elif rule.channel_mode in LISTED_CHANNEL_MODES and not rule.channels:
+        problems.append(f"Pick at least one channel or category for “{CHANNEL_MODES[rule.channel_mode]}”.")
     if rule.people_mode not in PEOPLE_MODES:
         problems.append("Pick whose messages count.")
     elif rule.people_mode != "everyone" and not (rule.roles or rule.users):
@@ -521,7 +523,43 @@ def validate_keyword_rule(rule: KeywordRule) -> list[str]:
         problems.append("The reaction must be one emoji.")
     if max(len(rule.channels), len(rule.roles), len(rule.users)) > MAX_RULE_TARGETS:
         problems.append(f"Pick at most {MAX_RULE_TARGETS} channels, roles and members each.")
+    if not are_ids((*rule.channels, *rule.roles, *rule.users)) or not (
+        rule.alert_channel_id == 0 or are_ids((rule.alert_channel_id,))
+    ):
+        problems.append("One of the channels, roles or members picked doesn't exist. Pick again.")
     return problems
+
+
+def are_ids(values: Iterable[Any]) -> bool:
+    """Whether every value can be a Discord ID, and fits the tables' BIGINT columns."""
+    return all(type(value) is int and 0 < value < 2**63 for value in values)
+
+
+def without_unused_lists(rule: KeywordRule) -> KeywordRule:
+    """The rule without the channels, roles and members its modes don't go by. Kept, they would come back unasked when the mode is changed again, to be left out where they had been the only ones counted."""
+    if rule.channel_mode not in LISTED_CHANNEL_MODES and rule.channels:
+        rule = replace(rule, channels=frozenset())
+    if rule.people_mode == "everyone" and (rule.roles or rule.users):
+        rule = replace(rule, roles=frozenset(), users=frozenset())
+    return rule
+
+
+# The settings that are lists of IDs, and what each holds.
+SETTING_LISTS: dict[str, str] = {
+    "ignored_roles": "roles to ignore",
+    "ignored_users": "members to ignore",
+    "command_channels": "command channels",
+}
+
+
+def with_lists(now: GuildRules, lists: Mapping[str, frozenset[int]]) -> GuildRules:
+    """A copy of the settings with the given SETTING_LISTS. Raises ValueError, with a sentence for the person, for a value that can't be an ID, and for more than MAX_RULE_TARGETS, the most the menus in Discord can show. A list that is longer already may stay so and get shorter."""
+    for name, picked in lists.items():
+        if not are_ids(picked):
+            raise ValueError(f"One of the {SETTING_LISTS[name]} doesn't exist. Pick again.")
+        if len(picked) > max(MAX_RULE_TARGETS, len(getattr(now, name))):
+            raise ValueError(f"Pick at most {MAX_RULE_TARGETS} {SETTING_LISTS[name]}, counting the ones already saved.")
+    return replace(now, **lists)
 
 
 def merged[T](now: Collection[T], was: Collection[T], picked: Collection[T]) -> frozenset[T]:
@@ -840,8 +878,12 @@ def rules_from_rows(
             )
         lists = picked.get(row[0], {})
         keyword_rules.append(
-            KeywordRule(
-                row[0], **values, **{kind: frozenset(lists.get(kind, ())) for kind in ("channels", "roles", "users")}
+            without_unused_lists(
+                KeywordRule(
+                    row[0],
+                    **values,
+                    **{kind: frozenset(lists.get(kind, ())) for kind in ("channels", "roles", "users")},
+                )
             )
         )
     row_values = {name: value for name, value in settings}

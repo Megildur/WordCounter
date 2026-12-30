@@ -9,6 +9,7 @@ import os
 import random
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime, UTC
 from unittest import mock
 
@@ -601,21 +602,8 @@ async def keyword_writes_are_short():
     """Adding keywords reads what it needs in one round trip, and writes nothing when there is nothing new."""
     db, conn = make_db()
     await db.add_keywords(1, ["bruh"])
-    trips, commits = [], []
-    real_many, real_commit = SqliteSession.run_many, SqliteSession.commit
-
-    async def run_many(session, statements):
-        trips.append([sql for sql, _ in statements])
-        return await real_many(session, statements)
-
-    async def commit(session):
-        commits.append(1)
-        await real_commit(session)
-
-    with (
-        mock.patch.object(SqliteSession, "run_many", run_many),
-        mock.patch.object(SqliteSession, "commit", commit),
-    ):
+    trips, commits, counting = counted_trips()
+    with counting:
         await db.add_keywords(1, ["BRUH", " "])
         check(len(trips) == 1 and not commits, f"nothing new: one read and no commit ({len(trips)}, {len(commits)})")
         trips.clear()
@@ -637,6 +625,140 @@ async def keyword_writes_are_short():
     )
 
 
+def counted_trips():
+    """(round trips, commits) as they are made, and a patch that counts them."""
+    trips, commits = [], []
+    real_many, real_commit = SqliteSession.run_many, SqliteSession.commit
+
+    async def run_many(session, statements):
+        trips.append([sql for sql, _ in statements])
+        return await real_many(session, statements)
+
+    async def commit(session):
+        commits.append(1)
+        await real_commit(session)
+
+    return trips, commits, mock.patch.multiple(SqliteSession, run_many=run_many, commit=commit)
+
+
+async def presets_all_or_nothing():
+    """A quick setup saves its settings and its keywords together, so one that fails leaves the server as it was."""
+    db, conn = make_db()
+    await db.add_keywords(1, ["bruh", "gg"])
+    await db.save_keyword_rule(1, R.KeywordRule("bruh", channel_mode="only", channels=frozenset({555})))
+    before = await db.get_rules(1)
+    conn.execute("CREATE TRIGGER refuse BEFORE UPDATE ON keyword BEGIN SELECT RAISE(ABORT, 'no'); END")
+    try:
+        await db.apply_preset(1, "keywords_only")
+        check(False, "a quick setup whose keywords can't be saved is an error")
+    except Exception:
+        db.forget_kept()
+        check(await db.get_rules(1) == before, "a quick setup that fails halfway changes nothing")
+    conn.execute("DROP TRIGGER refuse")
+    trips, commits, counting = counted_trips()
+    with counting:
+        saved = await db.apply_preset(1, "keywords_only")
+    check(len(trips) == 2 and len(commits) == 1, f"it is one read and one write ({len(trips)}, {len(commits)})")
+    rules = await db.get_rules(1)
+    check(
+        saved == rules.settings
+        and not saved.track_words
+        and {(r.channel_mode, r.channels) for r in rules.keywords} == {("everywhere", frozenset())}
+        and conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0,
+        "a keyword counted everywhere by a quick setup doesn't keep the channels it had",
+    )
+
+
+async def keyword_channels_checked():
+    """A keyword's channels belong to the modes that go by them: those need some, and the others keep none."""
+    db, conn = make_db()
+    await db.add_keywords(1, ["bruh"])
+    refused = await db.save_keyword_rule(1, R.KeywordRule("bruh", channel_mode="exclude"))
+    check(refused and "except the channels picked" in refused, f"leaving out no channel at all is refused ({refused})")
+    await db.save_keyword_rule(1, R.KeywordRule("bruh", channel_mode="only", channels=frozenset({555})))
+    only = (await db.get_rules(1)).keyword("bruh")
+    problem = await db.save_keyword_rule(1, replace(only, channel_mode="everywhere"), base=only)
+    everywhere = (await db.get_rules(1)).keyword("bruh")
+    check(
+        problem is None
+        and everywhere.channels == frozenset()
+        and conn.execute("SELECT COUNT(*) FROM keyword_scope").fetchone()[0] == 0,
+        f"a keyword set to count everywhere forgets its channels ({problem}, {everywhere.channels})",
+    )
+    # Left by a version that kept them.
+    conn.execute("INSERT OR IGNORE INTO keyword_scope (guild_id, keyword, channel_id) VALUES (1, 'bruh', 555)")
+    conn.commit()
+    db.forget_kept()
+    read = (await db.get_rules(1)).keyword("bruh")
+    check(read.channels == frozenset(), "channels its mode doesn't go by aren't read either")
+    await db.save_keyword_rule(1, replace(read, alert_mode="every"), base=read)
+    saved = (await db.get_rules(1)).keyword("bruh")
+    check(
+        saved.alert_mode == "every" and saved.rules_at == read.rules_at, "and dropping them isn't a change to the rule"
+    )
+    for name, rule in (
+        ("a channel", R.KeywordRule("bruh", channel_mode="only", channels=frozenset({2**63}))),
+        ("a role", R.KeywordRule("bruh", people_mode="only", roles=frozenset({0}))),
+        ("a member", R.KeywordRule("bruh", people_mode="ignore", users=frozenset({-5}))),
+        ("an alert channel", R.KeywordRule("bruh", alert_channel_id=2**63)),
+    ):
+        problem = await db.save_keyword_rule(1, rule)
+        check(problem and "doesn't exist" in problem, f"{name} that can't exist is refused ({problem})")
+    trips, commits, counting = counted_trips()
+    with counting:
+        await db.save_keyword_rule(1, replace(saved, once_per_message=True), base=saved)
+    read_first = " ".join(trips[0])
+    check(
+        len(trips) == 2 and len(commits) == 1 and "guild_settings" not in read_first and "command_ch" not in read_first,
+        f"one keyword's rule is one read of that keyword and one write ({len(trips)}, {read_first[:80]})",
+    )
+
+
+async def settings_lists_checked():
+    """What the settings save keeps: rows it doesn't know, and lists of IDs no longer than the menus can show."""
+    db, conn = make_db()
+    conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (1, 'from_later', 'kept')")
+    conn.commit()
+    await db.save_settings(1, {"track_words": False}, ignored_roles=[70])
+    await db.save_settings(1, {"track_words": True})
+    rows = dict(conn.execute("SELECT name, value FROM guild_settings WHERE guild_id = 1").fetchall())
+    check(
+        rows.pop("from_later", None) == "kept" and set(rows) == {"rules_at"},
+        f"a setting this version doesn't know is left alone ({sorted(rows)})",
+    )
+    trips, commits, counting = counted_trips()
+    with counting:
+        await db.save_settings(1, {"track_words": True}, ignored_roles=[70])
+        same = len(trips), len(commits)
+        await db.save_settings(1, {"track_words": False})
+    check(same == (1, 0), f"saving what is saved already writes nothing {same}")
+    check(
+        len(trips) == 3 and len(commits) == 1 and "keyword" not in " ".join(trips[1]),
+        f"a save is one read, without the keywords, and one write ({len(trips) - 1}, {len(commits)})",
+    )
+    for bad in (0, -1, 2**63, "7"):
+        try:
+            await db.save_settings(1, {}, ignored_users=[bad])
+            check(False, f"an ID that can't be one is refused ({bad!r})")
+        except ValueError as error:
+            check("members to ignore" in str(error), f"an ID that can't be one is refused ({bad!r}: {error})")
+    await db.save_settings(1, {}, command_channels=range(1, 26))
+    opened = await db.get_rules(1)
+    await db.save_settings(1, {}, command_channels=[*range(1, 25), 99], base=opened.settings)
+    try:
+        await db.save_settings(1, {}, command_channels=[*range(1, 26), 100], base=opened.settings)
+        check(False, "a list past the most is refused")
+    except ValueError as error:
+        check("at most 25 command channels" in str(error), f"a list past the most is refused, merged and all ({error})")
+    conn.executemany(
+        "INSERT INTO count_ignored_users (guild_id, user_id) VALUES (1, ?)", [(uid,) for uid in range(1, 31)]
+    )
+    conn.commit()
+    db.forget_kept()
+    saved = await db.save_settings(1, {}, ignored_users=range(1, 30))
+    check(len(saved.ignored_users) == 29, "but a longer one from before can still get shorter")
+
+
 async def main():
     parity()
     metrics()
@@ -651,6 +773,9 @@ async def main():
     await keyword_spellings()
     await keywords_there_is_room_for()
     await keyword_writes_are_short()
+    await presets_all_or_nothing()
+    await keyword_channels_checked()
+    await settings_lists_checked()
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} checks")

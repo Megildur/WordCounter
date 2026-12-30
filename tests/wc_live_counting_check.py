@@ -1186,31 +1186,18 @@ async def dated_under_the_lock():
     async with counting() as (counter, db, conn):
         await db.add_keywords(GUILD, ["bruh"])
         name = next(name for name, preset in R.PRESETS.items() if preset[3] not in (None, "follow"))
-        real, waiting, go_on = db.save_settings, asyncio.Event(), asyncio.Event()
-
-        async def then_held(*args):
-            updated = await real(*args)
-
-            async def hold():
-                async with db._guild_lock(GUILD):
-                    waiting.set()
-                    await go_on.wait()
-
-            tasks.append(asyncio.create_task(hold()))
-            await waiting.wait()
-            return updated
-
-        tasks = []
-        with mock.patch.object(db, "save_settings", then_held):
+        async with db._guild_lock(GUILD):
             applied = asyncio.create_task(db.apply_preset(GUILD, name))
-            await waiting.wait()
             await asyncio.sleep(0.005)
             sent = message("bruh")
             await asyncio.sleep(0.005)
-            go_on.set()
-            await asyncio.gather(applied, *tasks)
-        dated = (await db.get_rules(GUILD)).keyword("bruh").rules_at
-        check(dated > sent.id, "a preset's keyword change is dated when it is written, not when it began to wait")
+            waited = not applied.done()
+        await applied
+        rules = await db.get_rules(GUILD)
+        check(
+            waited and rules.keyword("bruh").rules_at > sent.id and rules.settings.rules_at > sent.id,
+            "a preset's changes are dated when they are written, not when it began to wait",
+        )
 
 
 async def unknown_threads():
