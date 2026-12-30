@@ -254,6 +254,7 @@ async def commit_outcome():
             for name, call in (
                 ("checkpoint", lambda: db.checkpoint_analysis_run(1, {}, {}, 0, lambda: "{}")),
                 ("final write", lambda: db.finish_analysis_run(1, {}, [])),
+                ("member's search write", lambda: db.save_retroactive_results(1, {}, [])),
             ):
                 try:
                     await call()

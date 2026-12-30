@@ -513,7 +513,7 @@ class AnalysisBusy(Exception):
 
 
 class CommitOutcomeUnknown(Exception):
-    """An /analyze_chat write whose COMMIT failed after it may have reached the server, so whether it was saved can't be known. It isn't an outage error (resilience.is_transient_error), so the crawl doesn't write the same counts again: it stops and resumes from whatever the database holds."""
+    """An /analyze_chat write whose COMMIT failed after it may have reached the server, so whether it was saved can't be known. It isn't an outage error (resilience.is_transient_error), so nothing writes the same counts again: a crawl stops and resumes from whatever the database holds, and a search stops and says that it can't tell."""
 
 
 def _keep_bounded(store: dict[int, Any], key: int, value: Any) -> int:
@@ -737,6 +737,8 @@ class WordCounterDatabase(
         # How many times counts were deleted (a reset, a re-analysis, a server wipe, a data deletion), for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0), so what keeps a running total (keyword alerts) knows to read it again (`counts_version`).
         self._counts_cleared_all = 0
         self._counts_cleared: OrderedDict[int, int] = OrderedDict()
+        # How many times /analyze_chat added keyword counts, per server (`counts_added`; MAX_KEPT_GUILDS servers at most, one not listed counts as 0).
+        self._counts_added: OrderedDict[int, int] = OrderedDict()
         # Reads of those in flight, per (what, server) with the epoch they began in: everyone who asks meanwhile waits for the same read (`_read_once`).
         self._kept_reads: dict[tuple[str, int], tuple[tuple[int, int], asyncio.Future[Any]]] = {}
         # The totals every status line and home page view asks for, which sum whole tables, how many times they were forgotten (`forget_global_totals`), the last read that failed, and the lock that makes callers share one read.
@@ -792,6 +794,15 @@ class WordCounterDatabase(
     def counts_version(self, guild_id: int) -> tuple[int, int]:
         """Changes whenever the server's counts are deleted, and now and then when another server's are; a total kept beside an older version is read again."""
         return (self._counts_cleared_all, self._counts_cleared.get(guild_id, 0))
+
+    def _note_counts_added(self, guild_id: int, results: Mapping[int, UserActivity]) -> None:
+        """Records that analysis results with keyword counts were written, or may have been when their COMMIT failed."""
+        if any(activity[1] for activity in results.values()):
+            _keep_bounded(self._counts_added, guild_id, self._counts_added.get(guild_id, 0) + 1)
+
+    def counts_added(self, guild_id: int) -> int:
+        """Changes whenever /analyze_chat adds keyword counts of old messages; a total kept beside an older number is read again. It isn't part of `counts_version`, because nothing that was counted is gone."""
+        return self._counts_added.get(guild_id, 0)
 
     @contextlib.contextmanager
     def clearing(self, guild_id: int = 0, user_id: int | None = None, channel_id: int | None = None) -> Iterator[int]:
@@ -1896,19 +1907,29 @@ class WordCounterDatabase(
         analyzed_user_ids: Iterable[int],
         should_skip: Callable[[], bool] | None = None,
     ) -> bool:
-        """Saves a finished search for one member, and marks them analyzed, in one transaction. Returns False without writing if `should_skip` reports True once the server's lock and the flush lock are held (a reset or a deletion holds them too)."""
+        """Saves a finished search for one member, and marks them analyzed, in one transaction. Returns False without writing if `should_skip` reports True once the server's lock and the flush lock are held (a reset or a deletion holds them too). Raises CommitOutcomeUnknown when the COMMIT fails."""
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self._flush_lock:
-            await self._flush_held()
-            async with self.db_session:
-                if should_skip is not None and should_skip():
-                    return False
-                planned = _Planned()
-                await self._write_results(planned, guild_id, results)
-                await self._mark_analyzed(planned, guild_id, analyzed_user_ids)
-                await self.db.run_many(planned.statements)
-                await self.db.commit()
-                return True
+        committing = False
+        try:
+            async with self._guild_lock(guild_id), self._flush_lock:
+                await self._flush_held()
+                async with self.db_session:
+                    if should_skip is not None and should_skip():
+                        return False
+                    planned = _Planned()
+                    await self._write_results(planned, guild_id, results)
+                    await self._mark_analyzed(planned, guild_id, analyzed_user_ids)
+                    await self.db.run_many(planned.statements)
+                    committing = True
+                    try:
+                        await self.db.commit()
+                    finally:
+                        self._note_counts_added(guild_id, results)
+                    return True
+        except Exception as error:
+            if committing:
+                raise CommitOutcomeUnknown("a member's /analyze_chat write") from error
+            raise
 
     async def start_analysis_run(
         self,
@@ -2039,7 +2060,10 @@ class WordCounterDatabase(
                     )
                     await self.db.run_many(planned.statements)
                     committing = True
-                    await self.db.commit()
+                    try:
+                        await self.db.commit()
+                    finally:
+                        self._note_counts_added(guild_id, results)
                     return True
         except Exception as error:
             if committing:
@@ -2096,9 +2120,13 @@ class WordCounterDatabase(
                         await planned.execute(f"DELETE FROM `{table}` WHERE guild_id = ?", (guild_id,))
                     await self.db.run_many(planned.statements)
                     committing = True
-                    await self.db.commit()
-                    if hides_notice:
-                        self.forget_update_notice_seen(guild_id)
+                    try:
+                        await self.db.commit()
+                    finally:
+                        # Also when the COMMIT failed, because it may have reached the database all the same.
+                        self._note_counts_added(guild_id, results)
+                        if hides_notice:
+                            self.forget_update_notice_seen(guild_id)
                     return True
         except Exception as error:
             if committing:

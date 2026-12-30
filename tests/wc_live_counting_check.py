@@ -643,7 +643,7 @@ async def alert_races():
                     await go_on.wait()
                 return await read(guild_id, keyword)
 
-            room.alerts.totals[(GUILD, "k")] = (0.0, 98, db.counts_version(GUILD))
+            room.alerts.totals[(GUILD, "k")] = (0.0, 98, db.counts_version(GUILD), 0)
             with mock.patch.object(db, "get_keyword_total", slow):
                 await room.say()
                 await reading.wait()
@@ -656,6 +656,36 @@ async def alert_races():
         check(
             len(room.posted) == 1 and "**100**" in room.posted[0],
             f"a milestone passed while the total was dropped from memory is posted once ({len(room.posted)} posted)",
+        )
+
+    past = {8: ({(5, 2026, 11): [95, 95, 0, 0]}, {(5, "k", 2026, 11): 95})}
+    async with counting() as (_, db, conn):
+        room = Alerted(db)
+        await room.say(3)
+        await room.settled()
+        await db.save_retroactive_results(GUILD, past, [8])
+        await room.say()
+        await room.settled()
+        early = len(room.posted)
+        await room.say()
+        await room.settled()
+        check(
+            not early and len(room.posted) == 1 and "**100**" in room.posted[0],
+            f"what /analyze_chat adds counts toward the milestone at once ({early}, {room.posted})",
+        )
+    async with counting() as (_, db, conn):
+        room, read = Alerted(db), db.get_keyword_total
+
+        async def analyzed_first(guild_id, keyword):
+            await db.save_retroactive_results(GUILD, past, [8])
+            return await read(guild_id, keyword)
+
+        with mock.patch.object(db, "get_keyword_total", analyzed_first):
+            await room.say(5)
+            await room.settled()
+        check(
+            len(room.posted) == 1 and "**100**" in room.posted[0],
+            f"a message heard just before keeps its alert ({room.posted})",
         )
 
     async with counting() as (_, db, conn):

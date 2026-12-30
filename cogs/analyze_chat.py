@@ -739,7 +739,7 @@ class CrawlRun:
 
     def live_swears(self) -> tuple[int, int]:
         pending = {user_id: sum(channels.values()) for user_id, channels in self.swears.items()}
-        return self.swear_total + sum(pending.values()), len(self.swear_members | set(pending))
+        return self.swear_total + sum(pending.values()), len((self.swear_members | set(pending)) - self.forgotten)
 
     def tally(self, user_id: int) -> Tally:
         tally = self.tallies.get(user_id)
@@ -777,7 +777,9 @@ class CrawlRun:
         return self.authors - self.forgotten
 
     def credited_count(self) -> int:
-        return len(self.credited | {user_id for user_id, tally in self.tallies.items() if tally.has_counts})
+        """How many members had something counted, without those whose data was deleted while the run was going."""
+        counted = {user_id for user_id, tally in self.tallies.items() if tally.has_counts}
+        return len((self.credited | counted) - self.forgotten)
 
     def state(self) -> str:
         """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, so a change to these names or this format must change it too."""
@@ -1961,11 +1963,11 @@ class AnalyzeChat(commands.Cog):
                     )
                 )
                 return
-            swears = (run.swear_total, len(run.swear_members)) if run.counts_swears else None
-            credited = len(run.credited - run.forgotten)
+            # Everything is saved by now, so these are the final numbers.
+            swears = run.live_swears() if run.counts_swears else None
             await status.show(
                 self._summary_view(
-                    guild, run.kind, run.kept_authors(), run.totals, credited, keywords, progress, swears
+                    guild, run.kind, run.kept_authors(), run.totals, run.credited_count(), keywords, progress, swears
                 )
             )
         except AnalysisCancelled:

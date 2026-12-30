@@ -1330,6 +1330,61 @@ async def the_question_has_one_answer():
     check(not world.cog.running_guilds, "and keeps no server busy")
 
 
+# WC-C06-11
+
+
+@scenario
+async def a_final_write_whose_commit_was_lost():
+    """The write may have reached the database, so what was kept from before it is read again."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    reset_at = ago(days=1)
+    noted = int(discord.utils.snowflake_time(reset_at).timestamp() * 1000)
+    world.conn.execute("DELETE FROM guild_settings WHERE name = 'update_notice'")
+    world.conn.execute(
+        "INSERT INTO guild_settings (guild_id, name, value) VALUES (?, 'update_notice', ?)", (GUILD, str(noted))
+    )
+    world.conn.commit()
+    await world.db.mark_update_notice_seen(GUILD, ANN)
+    await world.save_run()
+    committed = world.conn.commit
+
+    async def lost(session):
+        committed()
+        raise OSError("the connection was lost")
+
+    async with world.db.db_session:
+        session_type = type(world.db.db)
+    results = {ANN: ({(GENERAL, 2026, 1): [1, 1, 0, 0]}, {(GENERAL, "gg", 2026, 1): 1})}
+    with mock.patch.object(session_type, "commit", lost):
+        try:
+            await world.db.finish_analysis_run(
+                GUILD, results, [ANN], reanalysis_since=discord.utils.utcnow().timestamp()
+            )
+            raised = None
+        except Exception as error:
+            raised = error
+    check(isinstance(raised, database.CommitOutcomeUnknown), f"nobody can say whether it was saved ({raised!r})")
+    check(world.words == {ANN: 1}, "and it was")
+    check(not await world.db.update_notice_seen(GUILD, ANN), "who has seen the update note is read again")
+    check(world.db.counts_added(GUILD) == 1, "and so are the keyword totals kept")
+
+
+@scenario
+async def deleted_members_are_not_in_the_numbers():
+    """Someone whose data was deleted during the run isn't among the members its cards speak of."""
+    world = World()
+    await world.save_run("swears")
+    record = await world.db.get_analysis_run(GUILD)
+    record["totals"] = '{"credited": [11, 12], "swears": 4, "swear_members": [11, 12]}'
+    run = A.CrawlRun(GUILD, record, A.LiveCoverage([], {}, record["cutoff"]), {ANN})
+    before = run.credited_count(), run.live_swears()
+    run.tally(CAT).monthly[(GENERAL, 2026, 1)] = [1, 1, 0, 0]
+    run.swears[ANN][GENERAL] = 1
+    check(before == (1, (4, 1)), f"the saved ones are left out ({before})")
+    check(run.live_swears()[1] == 1, f"and the ones since ({run.live_swears()})")
+
+
 async def main():
     for method in SCENARIOS:
         try:

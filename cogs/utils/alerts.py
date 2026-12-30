@@ -1,6 +1,6 @@
 """What WordCounter does when a tracked keyword is said: reacts, posts when the server's total reaches a milestone, or replies each time with a cooldown, as each keyword's rule says (rules.KeywordRule).
 
-The counter calls `KeywordAlerts.heard` after counting a new message, and the work runs in a task of its own so counting never waits for Discord. A milestone needs the keyword's server total: it is read from the database the first time a keyword is heard and then kept in memory and added to (messages heard while it is read each add their own hits once, in turn), and read again TOTAL_SECONDS after it was last read, or as soon as the server's counts are deleted (a reset, a re-analysis, a wipe or a data deletion: `database.counts_version`). An edit or a deleted message changes it only at that next read, so deleting a message and sending it again doesn't post the same milestone each time. Nobody is pinged: replies use no mentions.
+The counter calls `KeywordAlerts.heard` after counting a new message, and the work runs in a task of its own so counting never waits for Discord. A milestone needs the keyword's server total: it is read from the database the first time a keyword is heard and then kept in memory and added to (messages heard while it is read each add their own hits once, in turn), and read again TOTAL_SECONDS after it was last read, or as soon as the server's counts are deleted (a reset, a re-analysis, a wipe or a data deletion: `database.counts_version`) or /analyze_chat adds old ones (`database.counts_added`). An edit or a deleted message changes it only at that next read, so deleting a message and sending it again doesn't post the same milestone each time. Nobody is pinged: replies use no mentions.
 """
 
 from __future__ import annotations
@@ -37,8 +37,8 @@ FIRST_WAIT, MAX_WAIT = 300.0, 3600.0
 class KeywordAlerts:
     def __init__(self, bot: discord.Client) -> None:
         self.bot = bot
-        # (server, keyword) to (time read, total, the server's counts_version when it was read).
-        self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int]]] = OrderedDict()
+        # (server, keyword) to (time read, total, the server's counts_version when it was read, its counts_added just before).
+        self.totals: OrderedDict[tuple[int, str], tuple[float, int, tuple[int, int], int]] = OrderedDict()
         self.last_reply: OrderedDict[tuple[int, str], float] = OrderedDict()
         # The channels Discord refused a post in (AutoMod, a permission lost), each left alone for a while. The waits are by channel ID here.
         self.refused = GuildBackoff(FIRST_WAIT, MAX_WAIT)
@@ -67,7 +67,7 @@ class KeywordAlerts:
         if busy and len(self.queued.get(guild_id, ())) >= MAX_QUEUED:
             for rule, count in wanted:
                 if (kept := self.totals.get((guild_id, rule.keyword))) is not None:
-                    self.totals[(guild_id, rule.keyword)] = (kept[0], kept[1] + count, kept[2])
+                    self.totals[(guild_id, rule.keyword)] = (kept[0], kept[1] + count, *kept[2:])
             return
         version = self.bot.db.counts_version(guild_id)
         for rule, count in wanted:
@@ -140,8 +140,10 @@ class KeywordAlerts:
         async with lock:
             version = self.bot.db.counts_version(guild_id)
             heard_at = self._turn_taken(key, message_id) or version
+            # Taken before the read, so counts added while it runs have the total read once more.
+            added = self.bot.db.counts_added(guild_id)
             kept = self.totals.get(key)
-            if kept is None or time.monotonic() - kept[0] > TOTAL_SECONDS or kept[2] != version:
+            if kept is None or time.monotonic() - kept[0] > TOTAL_SECONDS or kept[2:] != (version, added):
                 total = await self.bot.db.get_keyword_total(guild_id, rule.keyword)
                 # The total holds every message counted until now. The ones still waiting for their turn come after this one and add their own hits then, so they are left out here: a burst that arrives before or during the read passes a milestone once and isn't counted twice. One heard before counts were deleted adds nothing on its turn, so it isn't left out.
                 read_at = time.monotonic()
@@ -152,7 +154,7 @@ class KeywordAlerts:
             else:
                 read_at, before = kept[0], kept[1]
                 after = before + hits if heard_at == version else before
-            self.totals[key] = (read_at, after, version)
+            self.totals[key] = (read_at, after, version, added)
             self.totals.move_to_end(key)
             while len(self.totals) > MAX_KEPT:
                 self.totals.popitem(last=False)
