@@ -118,7 +118,7 @@ async def runtime_checks():
     bot = types.SimpleNamespace(db=None, tree=types.SimpleNamespace(add_command=lambda c: None))
     jar = SJ.SwearJar(bot)
     jar.day_counts.update({(10, 20, 500): 5, (11, 20, 500): 2, (10, 21, 500): 3})
-    await jar.forget_target(20)
+    await jar.forget_target(20, "user")
     check(
         dict(jar.day_counts) == {(10, 21, 500): 3} and jar._is_forgotten(12, 20),
         f"the owner's data deletion drops a member's unsaved counts in every server and refuses late ones ({dict(jar.day_counts)})",

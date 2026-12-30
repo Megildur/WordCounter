@@ -6,6 +6,7 @@ Run from the WordCounter repo root:
 
 import asyncio
 import itertools
+import json
 import logging
 import os
 import sys
@@ -23,7 +24,7 @@ from hidden_channels import GUILD, member_payload, role_payload  # noqa: E402
 from wc_analysis_state_check import ANN, BOB, CAT, GENERAL, MEMES, World, ago, jar_on, refused, said  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
-from cogs.utils import resilience  # noqa: E402
+from cogs.utils import resilience, stored_data  # noqa: E402
 from cogs.utils.database import CommitOutcomeUnknown  # noqa: E402
 from cogs.utils.mysql import LostCommit  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
@@ -397,7 +398,7 @@ async def a_deletion_ends_the_waits_of_a_search():
 
         async def no_wait(seconds, world=world, asked=asked):
             if seconds >= 5 and asked:
-                await world.cog.forget_target(ANN)
+                await world.cog.forget_target(ANN, "user")
             await sleep(0)
 
         world.bot.http.request = request
@@ -923,6 +924,131 @@ async def a_commit_without_an_answer_is_looked_up():
         name = "saved" if saves else "not saved"
         check(world.words == {ANN: 2}, f"{name}: everything is counted once ({world.words})")
         check("Past messages added" in world.status.last, f"{name}: the card tells the result ({world.status.last!r})")
+
+
+def noted(world):
+    """The members each saved run leaves out because their data was deleted."""
+    return [json.loads(totals).get("left_out") for (totals,) in world.rows("SELECT totals FROM analysis_runs")]
+
+
+async def cut_off_swears_run(deleting):
+    """A past swears run stopped by a restart after it read GENERAL and before it read MEMES, with ANN's and BOB's swears in both. `deleting(world)` runs while MEMES is waited for, and the saved run has been written again since."""
+    world = World()
+    await world.db.enable_whole_server(GUILD)
+    await jar_on(world, "drat")
+    for user_id in (ANN, BOB):
+        world.say(GENERAL, user_id, "oh drat it", days=3)
+        world.say(MEMES, user_id, "oh drat it", days=2)
+    waiting = asyncio.Event()
+
+    async def hold(channel):
+        if channel.id == MEMES:
+            waiting.set()
+            await asyncio.Event().wait()
+
+    world.on_read = hold
+    world.bot.cogs = {"AnalyzeChat": world.cog}
+    with mock.patch.object(A, "CHECKPOINT_INTERVAL", 0.01):
+        running = asyncio.create_task(world.start("swears"))
+        await waiting.wait()
+        await until(world, lambda: world.rows("SELECT 1 FROM analysis_run_channels WHERE status = 'done'"))
+        await deleting(world)
+        # A few checkpoints, so what the running run saves by itself is what the restart finds.
+        await asyncio.sleep(0.1)
+        await world.cog.cog_unload()
+        await asyncio.wait({running})
+    world.on_read = None
+    world.new_cog()
+    world.bot.cogs = {"AnalyzeChat": world.cog}
+    return world
+
+
+async def go_on(world):
+    with world.discord():
+        await world.cog._start_up_once()
+        await asyncio.gather(*world.cog._tasks)
+
+
+async def nothing(_world):
+    pass
+
+
+@scenario
+async def a_deleted_member_stays_left_out_of_past_swears():
+    """Someone whose data is deleted during a past swears run isn't counted again when a restart cuts it off, and the note that remembers them goes with the run."""
+
+    async def delete(world, target_id=ANN, kind="user"):
+        return await stored_data.delete(world.bot, target_id, kind)
+
+    for when in ("while it runs", "while it is cut off", "both"):
+        world = await cut_off_swears_run(nothing if when == "while it is cut off" else delete)
+        if when != "while it runs":
+            deleted = await delete(world)
+            check(
+                deleted.kept == {"analysis_runs": 1} and not deleted.unfinished,
+                f"{when}: the deletion says that the run keeps the ID until it ends ({deleted})",
+            )
+        check(noted(world) == [[ANN]], f"{when}: the saved run notes whom it leaves out ({noted(world)})")
+        found = await world.db.find_by_id(ANN, "user")
+        check(
+            not found.left_to_delete and found.kept() == {"analysis_runs": 1},
+            f"{when}: nothing else is stored, and nothing is left to delete ({found})",
+        )
+        await go_on(world)
+        check(world.swears == {BOB: 2}, f"{when}: the run goes on without them ({world.swears})")
+        check(
+            not world.runs and (await world.db.find_by_id(ANN, "user")).empty,
+            f"{when}: the ID is gone when the run is ({world.runs})",
+        )
+
+
+@scenario
+async def a_run_that_ends_early_takes_its_note_along():
+    async def reset(world):
+        await world.db.reset_entire_server(GUILD, counts=False)
+
+    async def jar_off(world):
+        await world.db.jar_set_enabled(GUILD, False, 20260101, 202601)
+        await world.command("whole_server")
+
+    async def deleted_server(world):
+        await stored_data.delete(world.bot, GUILD, "server")
+
+    for name, end in (("a jar reset", reset), ("a jar turned off", jar_off), ("a deleted server", deleted_server)):
+        world = await cut_off_swears_run(nothing)
+        await stored_data.delete(world.bot, ANN, "user")
+        check(noted(world) == [[ANN]], f"{name}: the note is there ({noted(world)})")
+        await end(world)
+        rows = world.rows("SELECT totals FROM analysis_runs WHERE totals LIKE ?", f"%{ANN}%")
+        check(not rows, f"{name}: and goes with the run ({rows})")
+
+
+@scenario
+async def only_past_swears_runs_note_a_member():
+    """A run of counts has its members in a table, which a deletion empties, and another server's ID is no member's."""
+
+    async def delete_server(world):
+        await stored_data.delete(world.bot, GUILD + 1, "server")
+
+    world = await cut_off_swears_run(delete_server)
+    check(noted(world) == [[]], f"a deleted server's ID isn't noted in another server's run ({noted(world)})")
+    await go_on(world)
+    check(world.swears == {ANN: 2, BOB: 2}, f"and everyone is counted ({world.swears})")
+
+    world = await interrupted_world()
+    world.bot.cogs = {"AnalyzeChat": world.cog}
+    deleted = await stored_data.delete(world.bot, ANN, "user")
+    check(not deleted.kept and noted(world) == [None], f"a run of counts keeps no note ({deleted.kept})")
+
+
+@scenario
+async def a_note_replaces_totals_nobody_can_read():
+    world = await cut_off_swears_run(nothing)
+    await world.db.checkpoint_analysis_run(GUILD, {}, {}, 5, lambda: "{broken")
+    await stored_data.delete(world.bot, ANN, "user")
+    check(noted(world) == [[ANN]], f"the note is saved all the same ({noted(world)})")
+    await go_on(world)
+    check(world.swears == {BOB: 2}, f"and the run goes on without them ({world.swears})")
 
 
 async def main():

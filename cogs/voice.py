@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 from cogs.utils import background, config, resilience
 from cogs.utils.components import place_of
+from cogs.utils.stored_data import Kind
 from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, pieces
 
 log = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ class VoiceTime(commands.Cog):
         await background.cancel_loop(self.checkpoint)
         await background.hand_over(self._save(self.ledger.close_all(time.time())), "voice time")
 
-    async def forget_target(self, target_id: int) -> None:
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
         """Drops the open stretches of a user or a server without saving them, for a data deletion (`stored_data.delete`, which calls it before the delete and again after it). A member still in a call starts a new stretch at the next settle, unless they are now banned or no longer counted."""
         self.ledger.forget(target_id)
 

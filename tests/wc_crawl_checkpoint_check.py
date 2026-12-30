@@ -917,14 +917,14 @@ async def deleted_before_the_fallback():
 
         async def search(*_args, when=when):
             if when == "searching":
-                await cog.forget_target(1)
+                await cog.forget_target(1, "user")
             raise A.SearchUnavailable("search kept failing")
 
         async def start(guild_id, *_args, should_skip, when=when, saved=saved, started=started):
             saved.append(guild_id)
             started.append(guild_id)
             if when == "saving":
-                await cog.forget_target(1)
+                await cog.forget_target(1, "user")
             return True
 
         async def finish(guild_id, results, user_ids, saved=saved):
@@ -980,7 +980,7 @@ async def deleted_while_reading():
 
         async def get_analysis_run(_guild_id):
             if when == "starting":
-                await cog.forget_target(1)
+                await cog.forget_target(1, "user")
             return {
                 "totals": None,
                 "kind": kind,
@@ -993,7 +993,7 @@ async def deleted_while_reading():
 
         async def finish(_guild_id, results, user_ids, *_args, **_options):
             if when == "writing":
-                await cog.forget_target(1)
+                await cog.forget_target(1, "user")
             marked.append((sorted(results), sorted(user_ids)))
             return True
 
@@ -1002,7 +1002,7 @@ async def deleted_while_reading():
             for user_id in members:
                 run.tally(user_id).add(10, NOV, stats(3))
             if when == "reading":
-                await cog.forget_target(1)
+                await cog.forget_target(1, "user")
 
         async def show(view):
             cards.append(card_text(view))
@@ -1059,7 +1059,7 @@ async def deleted_during_the_search_write():
 
         async def save(_guild_id, results, user_ids, should_skip=None, read_at=None, when=when, marked=marked):
             if when == "writing":
-                await cog.forget_target(1)
+                await cog.forget_target(1, "user")
             marked.append((sorted(results), sorted(user_ids)))
             return True
 

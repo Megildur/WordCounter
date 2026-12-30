@@ -60,7 +60,7 @@ from cogs.utils.list_history import ListHistory, Lists, Span
 from cogs.utils.mysql import LostCommit, now_snowflake
 from cogs.utils.rules import Author, Place, ServerRules, day_number, ignored_reason
 from cogs.utils.jar import JAR_OFF_MESSAGE, jar_checks
-from cogs.utils.stored_data import json_object
+from cogs.utils.stored_data import Kind, json_object
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE, SwearMatcher, languages_for, matcher_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 
@@ -783,7 +783,7 @@ class WithoutForgotten(Mapping):
 class CrawlRun:
     """The in-memory state of one crawl, rebuilt from the saved run record when it resumes.
 
-    `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`, and `restore` undoes that when the write failed before it could be saved. `cursors` maps channel_id to the oldest message read so far in channels still being read or given up partway, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted while an analysis runs, which the crawl stops counting and never saves.
+    `authors` are the member IDs being counted. `tallies` hold counts not saved yet: `flush` hands them over and folds them into `totals`, and `restore` undoes that when the write failed before it could be saved. `cursors` maps channel_id to the oldest message read so far in channels still being read or given up partway, and `finished` maps channel_id to its final status (done, unreadable or failed). `forgotten` is the cog's set of IDs whose stored data the owner deleted since the run began, which the crawl stops counting and never saves counts for. A swears run saves the IDs themselves, so it still leaves them out when it resumes after a restart; the other kinds have their members in a table, which a deletion takes them out of.
     """
 
     def __init__(self, guild_id: int, record: dict[str, Any], coverage: LiveCoverage, forgotten: set[int]) -> None:
@@ -791,6 +791,8 @@ class CrawlRun:
         state = json_object(record["totals"]) or {}
         self.guild_id = guild_id
         self.forgotten = forgotten
+        # Filled into the cog's own set, which whoever reads the messages and writes the counts asks.
+        self.forgotten.update(state.get("left_out", []))
         self.kind: str = record["kind"]
         self.authors: set[int] = record["members"]
         self.cutoff: int = record["cutoff"]
@@ -951,15 +953,16 @@ class CrawlRun:
         return len((self.credited | counted) - self.forgotten)
 
     def state(self) -> str:
-        """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, so a change to these names or this format must change it too."""
-        return json.dumps(
-            {
-                **self.kept_totals().totals(),
-                "credited": sorted(self.credited - self.forgotten),
-                "swears": self.kept_swears(),
-                "swear_members": sorted(self.swear_members - self.forgotten),
-            }
-        )
+        """The running totals as the JSON saved in analysis_runs.totals, which `__init__` reads back on a resume. `credited` and `swear_members` list user IDs, which `stored_data.ID_LISTS` finds and removes for the owner's data commands, and `left_out` lists those a deletion notes in a swears run, so a change to these names or this format must change it too."""
+        state: dict[str, Any] = {
+            **self.kept_totals().totals(),
+            "credited": sorted(self.credited - self.forgotten),
+            "swears": self.kept_swears(),
+            "swear_members": sorted(self.swear_members - self.forgotten),
+        }
+        if self.counts_swears:
+            state["left_out"] = sorted(self.forgotten)
+        return json.dumps(state)
 
 
 class AnalyzeConfirmView(ConfirmPanel):
@@ -1282,10 +1285,12 @@ class AnalyzeChat(commands.Cog):
         forgotten = self._forgotten(guild_id)
         return (user_id for user_id in user_ids if user_id not in forgotten and user_id not in blacklist.ids(self.bot))
 
-    async def forget_target(self, target_id: int) -> None:
-        """Makes every running analysis drop a user or server id: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
-        for forgotten in self.running_guilds.values():
-            forgotten.add(target_id)
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
+        """Makes every running analysis drop a user, or a server's own analysis stop: the counts it holds in memory for that id aren't saved, and it stops counting that user's messages. A data deletion (`stored_data.delete`) calls it before the delete. A write that already took its counts and is waiting for the database's flush lock (which the deletion holds too) checks again when it gets the lock (`WithoutForgotten`, and the checkpoint's totals). An interrupted run isn't running, so it has nothing in memory to drop and this does nothing: the data deletion takes the ID out of its saved row and notes it there for a swears run (`stored_data.ID_LISTS`), and calls this again after it, in case the run was resumed in between from the row as it was before."""
+        for guild_id, forgotten in self.running_guilds.items():
+            # A swears run saves this set, so a server's ID goes only into its own run's, which is over.
+            if kind == "user" or guild_id == target_id:
+                forgotten.add(target_id)
 
     def _finished(self, guild_id: int) -> None:
         """Marks a server's analysis as over, with the IDs it left out."""

@@ -36,7 +36,10 @@ class FakeSession:
                     rows.append((t, col, dtype))
             return types.SimpleNamespace(fetchall=lambda r=rows: _ret(r), rowcount=0)
         if "FROM `analysis_runs`" in sql and "LIKE" in sql:
-            rows = [(10, json.dumps({"credited": [params[0]], "swear_members": []}))] if params[0] == "%42%" else []
+            # A deletion also asks whether the row is a past swears run, which this one isn't.
+            asks = (0,) if "(kind = 'swears')" in sql else ()
+            saved = json.dumps({"credited": [params[0]], "swear_members": []})
+            rows = [(10, *asks, saved)] if params[0] == "%42%" else []
             return types.SimpleNamespace(fetchall=lambda r=rows: _ret(r), rowcount=0)
         if sql.startswith("UPDATE `analysis_runs`"):
             return types.SimpleNamespace(rowcount=1)

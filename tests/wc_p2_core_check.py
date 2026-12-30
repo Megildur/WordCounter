@@ -188,7 +188,7 @@ async def test_analyze_chat_fixes() -> None:
 
     # _search_window stops immediately when target is forgotten.
     cog._reserve(guild.id)
-    await cog.forget_target(42)
+    await cog.forget_target(42, "user")
     cog._search = AsyncMock()
     try:
         await cog._search_window(

@@ -1,6 +1,6 @@
 """Finds, exports and deletes everything WordCounter stores about a Discord user or server, and holds the blacklist queries.
 
-/owner delete_data, export_data, kept_data and blacklist use it, and /kept_data reads what a deletion keeps. It reads information_schema and searches every table with the column that holds that kind of ID (ID_COLUMNS: a user's is always `user_id`, a server's always `guild_id`), so a new table that uses those names is covered without changes here, and an ID of another kind (a channel's, a role's, or a user's given as a server's) never finds or deletes anything. `find_by_id` counts what it finds and reads the rows only for the export. The one other place a user's id is stored is the JSON lists named in ID_LISTS (the members a saved `/analyze_chat` run has counted), which are searched as well. Text that people typed isn't searched. The id search and the deletion skip the blacklist table (only the export shows the ban on the ID itself), a user's deletion keeps the servers' choices not to count them (KEPT_ROWS), and KEPT_POLICY is the text that says why.
+/owner delete_data, export_data, kept_data and blacklist use it, and /kept_data reads what a deletion keeps. It reads information_schema and searches every table with the column that holds that kind of ID (ID_COLUMNS: a user's is always `user_id`, a server's always `guild_id`), so a new table that uses those names is covered without changes here, and an ID of another kind (a channel's, a role's, or a user's given as a server's) never finds or deletes anything. `find_by_id` counts what it finds and reads the rows only for the export. The one other place a user's id is stored is the JSON lists named in ID_LISTS (the members a saved `/analyze_chat` run has counted, and those a saved past swears run leaves out), which are searched as well. Text that people typed isn't searched. The id search and the deletion skip the blacklist table (only the export shows the ban on the ID itself), a user's deletion keeps the servers' choices not to count them (KEPT_ROWS) and notes them in a past swears run that hasn't ended (ID_LISTS), and KEPT_POLICY is the text that says why.
 """
 
 from __future__ import annotations
@@ -65,10 +65,11 @@ COG_FORGET_SECONDS = 10.0
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9_]+")
 # What a deletion keeps, as paragraphs. The privacy page shows them under "What we keep after a deletion request", and /owner kept_data and /kept_data quote them, so the wording is changed here and nowhere else. Drafted without a lawyer, like the rest of the policy.
 KEPT_POLICY = (
-    "When you ask us to delete your data, we delete everything WordCounter stores under your Discord ID, with two exceptions: a ban from using WordCounter, and a server's choice not to count your messages. They will not be deleted on request.",
+    "When you ask us to delete your data, we delete everything WordCounter stores under your Discord ID, with two exceptions: a ban from using WordCounter, and a server's choice not to count your messages. They will not be deleted on request. A count of past swears under way also notes your ID until it ends.",
     "A ban: if we've banned your account or your server, we keep its ID, whether it's a user or a server, the reason we noted, who added the ban and when. We keep it for safety and security, so a deletion request can't undo the ban or be used to get around it. It stays until we lift the ban, when it's deleted.",
     "A server's choice not to count you: if a server's managers put you on its \"don't count this member\" list, or on the list of members a keyword leaves out, we keep that entry: your user ID, the server's ID and, for a keyword, the keyword. None of your counts stay with it. We keep it so that deleting your data doesn't start counting you again in a server that chose not to count you, which would mean collecting new data about you there. It stays until the server's managers take you off the list (in /settings or on the website), or until the server's data is deleted. A keyword that counts only the members picked isn't a choice not to count you: your place on its list is deleted with the rest of your data. You can check privately which of these entries name you with /kept_data in Discord, which names the keywords only for the server you use it in and only counts the entries in other servers.",
-    "Under the GDPR (and the UK GDPR, which uses the same article numbers), we keep both because of our legitimate interest (Article 6(1)(f)): for a ban, in keeping WordCounter and the servers that use it safe (Recital 49 recognises keeping a service secure against unlawful or malicious actions as a legitimate interest); for a server's choice not to count you, in respecting that choice and in not collecting data about you again after you asked us to delete it. The right to erasure doesn't reach them: they are still needed for the purpose they were kept for (Article 17(1)(a)), and keeping a ban, or a choice not to count someone, in force is an overriding legitimate ground for keeping it (Articles 17(1)(c) and 21(1)). You can still ask for a copy of them (Article 15) and complain to your data protection authority (Article 77).",
+    "A count of past swears that hasn't ended: if your data is deleted while a server's past swears are being counted (/analyze_chat swears), we note your user ID, and nothing else, in every such count, because we can't tell where it would still find messages of yours. The note keeps a restart from counting your swears again. It's deleted when the count finishes, or with the server's swear jar or data. A paused count keeps it until then.",
+    "Under the GDPR (and the UK GDPR, which uses the same article numbers), we keep these because of our legitimate interest (Article 6(1)(f)): for a ban, in keeping WordCounter and the servers that use it safe (Recital 49 recognises keeping a service secure against unlawful or malicious actions as a legitimate interest); for a server's choice not to count you, in respecting that choice and in not collecting data about you again after you asked us to delete it; for the note in a count of past swears, in the latter. The right to erasure doesn't reach them: they are still needed for the purpose they were kept for (Article 17(1)(a)), and keeping a ban, a choice not to count someone, or that note in force is an overriding legitimate ground for keeping it (Articles 17(1)(c) and 21(1)). You can still ask for a copy of them (Article 15) and complain to your data protection authority (Article 77).",
 )
 
 KEPT_IN_POLICY = 'the Privacy Policy\'s "What we keep after a deletion request"'
@@ -156,17 +157,37 @@ class IdList:
     column: str
     # The columns that make a row unique, so one row can be updated alone.
     keys: tuple[str, ...]
-    # The names in that object whose value is a JSON list of user ids.
+    # The names in that object whose value is a JSON list of user ids, which a deletion takes the id out of.
     lists: tuple[str, ...]
+    # The name of one more list, which a deletion adds the id to and so keeps it in.
+    noted: str
+    # SQL that is true for the rows that have that list.
+    notes: str
+    # What one or several rows that note the id are called, for `kept_text`.
+    one: str
+    several: str
 
 
-# User ids kept inside JSON text, which the integer search can't see. The row belongs to a server, so deleting a user takes only their id out of these lists and keeps the row. `CrawlRun.state()` in cogs/analyze_chat.py writes this format and reads it back when a run resumes, so a change there must change it here too.
-ID_LISTS: tuple[IdList, ...] = (IdList("analysis_runs", "totals", ("guild_id",), ("credited", "swear_members")),)
+# User ids kept inside JSON text, which the integer search can't see. The row belongs to a server, so deleting a user takes only their id out of these lists and keeps the row. A saved past swears run has no list of the members it counts, so the deletion also notes the id in it: without that, a restart in the middle of the run would count the swears of someone whose data was just deleted. The note is part of the row, which is deleted when the run ends. `CrawlRun.state()` in cogs/analyze_chat.py writes this format and reads it back when a run resumes, so a change there must change it here too.
+ID_LISTS: tuple[IdList, ...] = (
+    IdList(
+        "analysis_runs",
+        "totals",
+        ("guild_id",),
+        ("credited", "swear_members"),
+        noted="left_out",
+        notes="kind = 'swears'",
+        one="unfinished past swears analysis that leaves this member out until it ends",
+        several="unfinished past swears analyses that leave this member out until they end",
+    ),
+)
+# What `kept_text` calls one or several kept rows of each table.
+KEPT_NAMES = {kept.table: (kept.one, kept.several) for kept in (*KEPT_ROWS.values(), *ID_LISTS)}
 
 
 @dataclass
 class Table:
-    """The rows of one table that mention an id. `count` is how many there are and `matched` names where in them the id is: the column for its kind, or the ID_LISTS lists that have it. `kept` is how many of them a deletion keeps (KEPT_ROWS). `listed` holds the ID_LISTS lists among them, written `column.list`: such a row belongs to a server and only lists the id. `columns` and `rows` stay empty unless `find_by_id` was asked for the rows."""
+    """The rows of one table that mention an id. `count` is how many there are and `matched` names where in them the id is: the column for its kind, or the ID_LISTS lists that have it. `kept` is how many of them a deletion leaves as they are (KEPT_ROWS, and the rows that only note the id for ID_LISTS). `listed` holds the ID_LISTS lists among them, written `column.list`: such a row belongs to a server and only lists the id. `columns` and `rows` stay empty unless `find_by_id` was asked for the rows."""
 
     name: str
     count: int
@@ -195,17 +216,17 @@ class Found:
 
     @property
     def left_to_delete(self) -> bool:
-        """Whether a deletion would still remove or change anything: every row found but those it keeps (KEPT_ROWS)."""
+        """Whether a deletion would still remove or change anything: every row found but those it keeps as they are."""
         return any(table.count > table.kept for table in self.tables)
 
     def kept(self) -> dict[str, int]:
-        """{table: rows} of what a deletion keeps (KEPT_ROWS)."""
+        """{table: rows} of what a deletion keeps (KEPT_ROWS, and the rows that only note the id for ID_LISTS)."""
         return {table.name: table.kept for table in self.tables if table.kept}
 
 
 @dataclass
 class Deleted:
-    """What a deletion did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that name the id and stay whole (KEPT_ROWS), and `changing` are rows that still list the id, because something else changed them each time it was taken out. `unstopped` names the cogs that couldn't drop what they hold in memory for the id, so they may save some of it again. `broke_off` is whether an error stopped it before the end: what it names is gone for good, and the rest may still be there."""
+    """What a deletion did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that go on naming the id (KEPT_ROWS, and the ID_LISTS rows that note it), and `changing` are rows that still list the id, because something else changed them each time it was taken out. `unstopped` names the cogs that couldn't drop what they hold in memory for the id, so they may save some of it again. `broke_off` is whether an error stopped it before the end: what it names is gone for good, and the rest may still be there."""
 
     removed: dict[str, int] = field(default_factory=dict)
     cleared: dict[str, int] = field(default_factory=dict)
@@ -221,7 +242,7 @@ class Deleted:
 
 
 async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
-    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, what Discord said about who is in a server, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id)` that drops it. Returns the names of the cogs whose `forget_target` failed or didn't end within COG_FORGET_SECONDS (logged)."""
+    """Drops what the bot holds in memory for a user or a server, which deleting rows can't reach: the counts waiting for the next write, what is kept of rows that were read (`forget_copies`), the name looked up for the leaderboards, what Discord said about who is in a server, and whatever a cog keeps. A cog that keeps something about people or servers has an async `forget_target(target_id, kind)` that drops it. Returns the names of the cogs whose `forget_target` failed or didn't end within COG_FORGET_SECONDS (logged)."""
     unstopped = []
     bot.db.forget_activity(target_id, kind)
     bot.db.forget_copies(target_id, kind)
@@ -236,7 +257,7 @@ async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
             continue
         try:
             async with asyncio.timeout(COG_FORGET_SECONDS):
-                await forget_target(target_id)
+                await forget_target(target_id, kind)
         except Exception:
             log.exception("%s couldn't drop what it holds in memory for a deletion", name)
             unstopped.append(name)
@@ -262,15 +283,14 @@ def kept_text(kept: dict[str, int]) -> str:
     """Names what a deletion kept, as "2 \"don't count this member\" entries and 1 keyword that leaves this member out", or "" for nothing."""
     parts = []
     for table, count in kept.items():
-        names = KEPT_ROWS.get(table)
-        one, several = (names.one, names.several) if names else (f"row of {table}", f"rows of {table}")
+        one, several = KEPT_NAMES.get(table, (f"row of {table}", f"rows of {table}"))
         parts.append(f"{count:,} {one if count == 1 else several}")
     return ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + (parts[-1] if parts else "")
 
 
 @dataclass(frozen=True)
 class KeptEntry:
-    """One kept exclusion that names a user: the server, the table (a KEPT_ROWS key) and, for a keyword's list, the keyword."""
+    """One kept entry that names a user: the server, the table (a KEPT_ROWS key, or an ID_LISTS table for a saved run that leaves them out) and, for a keyword's list, the keyword."""
 
     guild_id: int
     table: str
@@ -323,10 +343,10 @@ def _lines(found: Found, heading: str) -> Iterator[str]:
         yield f"Found in: {', '.join(table.matched)}."
         if table.name == BLACKLIST_TABLE:
             yield f"This is a ban from using WordCounter, so a deletion request keeps it, and it stays until we lift it ({KEPT_IN_POLICY}). Where added_by is about another person, who stays private, it is hidden."
+        elif table.listed:
+            yield f"Each row belongs to a server and only lists this ID in an analysis of its past messages that hasn't ended, so this export shows only those lists, with just this ID in each. Deleting takes the ID out of the lists of members it has counted and keeps the row. \"left_out\" names the members whose data was deleted while the server's past swears were counted: it stays after a deletion request, so they aren't counted again, and is deleted when that analysis ends ({KEPT_IN_POLICY})."
         elif table.kept:
             yield f"{_plural(table.kept, 'row')} of these stay after a deletion request: a server's choice not to count this member, kept so they aren't counted again ({KEPT_IN_POLICY})."
-        if table.listed:
-            yield "The row belongs to a server and only lists this ID among the members a saved analysis has counted: deleting takes the ID out of the list and keeps the row, and this export shows only those lists, with just this ID in each."
         for number, row in enumerate(table.rows, 1):
             yield f"  Row {number}"
             yield from (f"    {name}: {_show(value)}" for name, value in zip(table.columns, row))
@@ -369,12 +389,12 @@ def json_object(raw: Any) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _holding(raw: Any, entry: IdList, target_id: int) -> list[str]:
-    """The names of the entry's lists that have the id as one whole item, so 12 never matches 123."""
+def _holding(raw: Any, names: Iterable[str], target_id: int) -> list[str]:
+    """Which of these lists in an ID_LISTS column have the id as one whole item, so 12 never matches 123."""
     data = json_object(raw) or {}
     return [
         name
-        for name in entry.lists
+        for name in names
         if isinstance(data.get(name), list) and any(str(item) == str(target_id) for item in data[name])
     ]
 
@@ -436,13 +456,14 @@ class StoredDataQueries:
         return id_cols
 
     async def _listing_rows(self, entry: IdList, user_id: int) -> list[tuple[Any, ...]]:
-        """The rows of an ID_LISTS table that list the user, as the key columns followed by the JSON column. The LIKE only narrows the search, because it also finds an id that merely contains these digits, so every row is checked with `_holding`. The caller must have a block open."""
+        """The rows of an ID_LISTS table that list or note the user, as the key columns followed by the JSON column. The LIKE only narrows the search, because it also finds an id that merely contains these digits, so every row is checked with `_holding`. The caller must have a block open."""
         picks = ", ".join(f"`{column}`" for column in (*entry.keys, entry.column))
         # The percent signs are in the argument, because the session doubles any in the SQL text.
         cursor = await self.db.execute(
             f"SELECT {picks} FROM `{entry.table}` WHERE `{entry.column}` LIKE ?", (f"%{user_id}%",)
         )
-        return [tuple(row) for row in await cursor.fetchall() if _holding(row[-1], entry, user_id)]
+        names = (*entry.lists, entry.noted)
+        return [tuple(row) for row in await cursor.fetchall() if _holding(row[-1], names, user_id)]
 
     async def find_by_id(self, target_id: int, kind: Kind, *, rows: bool = False) -> Found:
         """Returns every table that holds a user's or a server's id in the column for its kind (ID_COLUMNS) or, for a user, in a list of ID_LISTS, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory. A ban on the id is about them as well, so it is among the rows, with whoever added it hidden, but it is never counted without them, because a deletion doesn't touch it. With `rows=True` it raises TooBig when they are more than an export holds: by their number before any is read, and by their length after each round trip."""
@@ -498,12 +519,15 @@ class StoredDataQueries:
                 hits = await self._listing_rows(entry, target_id)
                 if not hits:
                     continue
+                names = (*entry.lists, entry.noted)
                 matched = [
                     f"{entry.column}.{name}"
-                    for name in entry.lists
-                    if any(name in _holding(row[-1], entry, target_id) for row in hits)
+                    for name in names
+                    if any(_holding(row[-1], (name,), target_id) for row in hits)
                 ]
-                table = Table(entry.table, len(hits), matched, listed=matched)
+                # A row that only notes the id is what a deletion made of it, so there is nothing left to delete in it.
+                noted = sum(1 for row in hits if not _holding(row[-1], entry.lists, target_id))
+                table = Table(entry.table, len(hits), matched, kept=noted, listed=matched)
                 if rows:
                     # Only the lists, each with just this id: the other members are other people's data, and the counts in the same JSON belong to the server.
                     table.columns = [*entry.keys, entry.column]
@@ -511,10 +535,7 @@ class StoredDataQueries:
                         (
                             *row[:-1],
                             json.dumps(
-                                {
-                                    name: [target_id] if name in _holding(row[-1], entry, target_id) else []
-                                    for name in entry.lists
-                                }
+                                {name: [target_id] if _holding(row[-1], (name,), target_id) else [] for name in names}
                             ),
                         )
                         for row in hits
@@ -526,18 +547,28 @@ class StoredDataQueries:
                 )
         return Found(target_id, tables, has_rows=rows)
 
-    async def _take_out(self, entry: IdList, target_id: int) -> tuple[int, int]:
-        """Takes a user's id out of every list of an ID_LISTS table that holds it and keeps the rows, which belong to a server. Everything else in the JSON stays as it was. Returns (how many rows changed, how many still list the id). The write names the JSON as it was read, so a row another connection changed in between isn't overwritten: it is read again, up to TAKE_OUT_TRIES times. Commits what the block has written so far. The caller must have a block open."""
-        changed = left = 0
+    async def _take_out(self, entry: IdList, target_id: int) -> tuple[int, int, int]:
+        """Takes a user's id out of every list of an ID_LISTS table that holds it, notes it in every row that has a `noted` list, and keeps the rows, which belong to a server. Everything else in the JSON stays as it was, unless it can't be read: then the note takes its place. Returns (how many rows lost the id from a list, how many note it, how many couldn't be changed). The write names the JSON as it was read, so a row another connection changed in between isn't overwritten: it is read again, up to TAKE_OUT_TRIES times. Commits what the block has written so far. The caller must have a block open."""
+        changed = kept = left = 0
+        picks = f"({entry.notes}), `{entry.column}`"
         where = " AND ".join(f"`{key}` = ?" for key in entry.keys)
-        for *keys, raw in await self._listing_rows(entry, target_id):
+        cursor = await self.db.execute(
+            f"SELECT {', '.join(f'`{key}`' for key in entry.keys)}, {picks} FROM `{entry.table}` WHERE `{entry.column}` LIKE ? OR {entry.notes}",
+            (f"%{target_id}%",),
+        )
+        for *keys, notes, raw in await cursor.fetchall():
             for _ in range(TAKE_OUT_TRIES):
-                holding = _holding(raw, entry, target_id)
-                if not holding:
+                holding = _holding(raw, entry.lists, target_id)
+                to_note = notes and not _holding(raw, (entry.noted,), target_id)
+                if not holding and not to_note:
+                    kept += bool(notes)
                     break
-                data = json_object(raw)
+                data = json_object(raw) or {}
                 for name in holding:
                     data[name] = [item for item in data[name] if str(item) != str(target_id)]
+                if to_note:
+                    noted = data.get(entry.noted)
+                    data[entry.noted] = [*(noted if isinstance(noted, list) else ()), target_id]
                 cursor = await self.db.execute(
                     f"UPDATE `{entry.table}` SET `{entry.column}` = ? WHERE {where} AND `{entry.column}` = ?",
                     (json.dumps(data), *keys, raw),
@@ -545,16 +576,16 @@ class StoredDataQueries:
                 # Inside the transaction the next read would show the row as it was at the first one, so it ends here.
                 await self.db.commit()
                 if cursor.rowcount and cursor.rowcount > 0:
-                    changed += 1
+                    changed += bool(holding)
+                    kept += bool(notes)
                     break
-                cursor = await self.db.execute(
-                    f"SELECT `{entry.column}` FROM `{entry.table}` WHERE {where}", tuple(keys)
-                )
-                row = await cursor.fetchone()
-                raw = row[0] if row else None
+                cursor = await self.db.execute(f"SELECT {picks} FROM `{entry.table}` WHERE {where}", tuple(keys))
+                notes, raw = await cursor.fetchone() or (False, None)
             else:
-                left += bool(_holding(raw, entry, target_id))
-        return changed, left
+                left += bool(
+                    _holding(raw, entry.lists, target_id) or (notes and not _holding(raw, (entry.noted,), target_id))
+                )
+        return changed, kept, left
 
     async def _rows_to_delete(self, names: list[str], target_id: int, kind: Kind, deleted: Deleted) -> list[str]:
         """Which of the tables `names` hold rows a deletion removes, counted in one round trip, with the rows it keeps noted in `deleted.kept`."""
@@ -592,7 +623,7 @@ class StoredDataQueries:
                 return
 
     async def delete_by_id(self, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
-        """The database's part of `delete`, noted in `deleted` when one is given and returned. Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, and the KEPT_ROWS, which stay whole (counted in `kept`). The blacklist table is not touched.
+        """The database's part of `delete`, noted in `deleted` when one is given and returned. Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, or note it so it isn't counted again, and the KEPT_ROWS, which stay whole (both kinds that go on naming the id are counted in `kept`). The blacklist table is not touched.
 
         It holds the id's own lock throughout (a server's is the one its read-then-write blocks take) and `_flush_lock` only for one batch of one table at a time, so messages go on being counted while a big server's rows are counted and deleted. A batch is saved before it is noted in `deleted`, so when an error stops the rest, `deleted` says what is gone for good. The id's waiting counts are dropped under the flush lock before the first look, and so is what messages sent before it still add, so none of them land after it.
         """
@@ -619,10 +650,12 @@ class StoredDataQueries:
                 for entry in ID_LISTS if kind == "user" else ():
                     if entry.table in id_columns:
                         async with self._flush_lock, self.db_session:
-                            changed, left = await self._take_out(entry, target_id)
+                            changed, kept, left = await self._take_out(entry, target_id)
                         deleted.changing.pop(entry.table, None)
                         if changed:
                             deleted.cleared[entry.table] = changed
+                        if kept:
+                            deleted.kept[entry.table] = kept
                         if left:
                             deleted.changing[entry.table] = left
         finally:
@@ -643,9 +676,17 @@ class StoredDataQueries:
         self.forget_update_notice_seen(target_id)
 
     async def kept_entries(self, user_id: int) -> list[KeptEntry]:
-        """Every kept exclusion that names the user (KEPT_ROWS), whether or not they asked for a deletion, sorted by server, for /kept_data."""
+        """Every kept entry that names the user, sorted by server, for /kept_data: the exclusions (KEPT_ROWS), whether or not they asked for a deletion, and the saved runs that leave them out since one (ID_LISTS)."""
         await self.ensure_connected()
         kinds = list(KEPT_ROWS.values())
+        # The LIKE only narrows the search, as in `_listing_rows`.
+        noting = [
+            (
+                f"SELECT guild_id, `{entry.column}` FROM `{entry.table}` WHERE {entry.notes} AND `{entry.column}` LIKE ?",
+                (f"%{user_id}%",),
+            )
+            for entry in ID_LISTS
+        ]
         async with self.db_session:
             outcomes = await self.db.run_many(
                 [
@@ -655,11 +696,18 @@ class StoredDataQueries:
                     )
                     for kept in kinds
                 ]
+                + noting
             )
         entries = [
             KeptEntry(int(row[0]), kept.table, _text(row[1]) if kept.detail else None)
             for kept, outcome in zip(kinds, outcomes)
             for row in outcome.rows
+        ]
+        entries += [
+            KeptEntry(int(row[0]), entry.table)
+            for entry, outcome in zip(ID_LISTS, outcomes[len(kinds) :])
+            for row in outcome.rows
+            if _holding(row[1], (entry.noted,), user_id)
         ]
         return sorted(entries, key=lambda entry: (entry.guild_id, entry.table, entry.keyword or ""))
 

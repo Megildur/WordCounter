@@ -208,7 +208,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "/kept_data",
-                "See, privately, what WordCounter keeps about you even after a deletion request: a server's choice not to count you, which its managers can undo in `/settings`.",
+                "See, privately, what WordCounter keeps about you even after a deletion request: a server's choice not to count you, which its managers can undo in `/settings`, and a count of past swears that leaves you out until it ends.",
             ),
             (
                 "From the same lab",

@@ -44,6 +44,7 @@ from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.database import DAILY_KEEP_DAYS, DAILY_TABLES
 from cogs.utils.mysql import now_snowflake
 from cogs.utils.rules import Place, ServerRules, day_number, folded, hour_number
+from cogs.utils.stored_data import Kind
 from cogs.utils.voice_time import duration, with_voice_months
 from paginator import ButtonPaginator
 
@@ -473,7 +474,7 @@ class Counter(commands.Cog):
         if len(self.counted_as) > MAX_COUNTED_AS:
             self.counted_as.popitem(last=False)
 
-    async def forget_target(self, target_id: int) -> None:
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
         """For a data deletion (`stored_data.delete`): the messages of a user or a server that can still be edited or deleted have no counts left to change, and a server's keyword totals go."""
         self.alerts.forget(target_id)
         for message in self.bot.cached_messages:

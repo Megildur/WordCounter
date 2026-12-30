@@ -609,8 +609,8 @@ async def a_deletion_stays_in_its_own_run():
     await world.db.enable_whole_server(GUILD)
     world.say(GENERAL, ANN, "one two", days=2)
     world.cog._reserve(elsewhere)
-    await world.cog.forget_target(ANN)
-    await world.cog.forget_target(GUILD)
+    await world.cog.forget_target(ANN, "user")
+    await world.cog.forget_target(GUILD, "server")
     check(not world.cog._guild_blocked(GUILD), "a server deleted before its run started can run one")
     interaction = await world.start()
     check(world.words == {ANN: 2}, f"a member whose data was deleted before the run is counted ({world.words})")
@@ -619,7 +619,7 @@ async def a_deletion_stays_in_its_own_run():
 
     world = World()
     world.cog._reserve(GUILD)
-    await world.cog.forget_target(ANN)
+    await world.cog.forget_target(ANN, "user")
     world.cog._finished(GUILD)
     world.cog._reserve(GUILD)
     check(not world.cog.running_guilds[GUILD], "the next run of the same server starts with nobody left out")
@@ -1515,7 +1515,7 @@ async def a_search_in_a_server_that_is_wiped():
         await world.db.enable_whole_server(GUILD)
 
         async def wiped(*_args, when=when, world=world, **_options):
-            await world.cog.forget_target(GUILD)
+            await world.cog.forget_target(GUILD, "server")
             if when == "search refused":
                 raise A.SearchUnavailable("search is off")
 

@@ -50,6 +50,7 @@ from cogs.utils.server_banner import (
     render,
     status_text,
 )
+from cogs.utils.stored_data import Kind
 from cogs.utils.voice_time import duration
 
 log = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ class ServerBanner(commands.Cog):
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
 
-    async def forget_target(self, target_id: int) -> None:
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
         """For a data deletion (`stored_data.delete`): drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
         for key in [key for key in self._faces if key[0] == target_id]:
             del self._faces[key]

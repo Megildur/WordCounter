@@ -90,6 +90,7 @@ from cogs.utils.swear_filter import (
 from cogs.utils.swear_store import DAY_HISTORY_DAYS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.stored_data import Kind
 from paginator import ButtonPaginator, TabbedPaginator
 
 log = logging.getLogger(__name__)
@@ -1048,7 +1049,7 @@ class SwearJar(commands.Cog):
         # For the next FORGET_SECONDS this ID's day counts are refused by any flush that takes its counts in that time, and by a failed flush putting its counts back.
         self._forgotten[target_id] = time.monotonic() + FORGET_SECONDS
 
-    async def forget_target(self, target_id: int) -> None:
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
         """`forget`, for a data deletion (`stored_data.delete`)."""
         self.forget(target_id)
 

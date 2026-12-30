@@ -264,7 +264,7 @@ async def update_checks():
     check(cog._due(row, 1001.0), "a settings change makes it due at once")
     cog._faces[(5, "k")] = b"x"
     cog._tried[77] = 1000.0
-    await cog.forget_target(5)
+    await cog.forget_target(5, "user")
     check(
         (5, "k") not in cog._faces and cog._due(row, 1001.0),
         "forgetting a user drops their avatars and has every banner looked at again",

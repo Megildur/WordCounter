@@ -97,18 +97,19 @@ class Target:
         return f"{self.what} {self.name} ({self.id})" if self.name else f"{self.what} {self.id}"
 
 
-KEPT_WHY = "a server's choice not to count them, kept so they aren't counted again"
+# True of everything a deletion keeps but a ban: the servers' choices (KEPT_ROWS) and the note in a past swears run (ID_LISTS).
+KEPT_WHY = "kept so they aren't counted again"
 KEPT_SECTION = f"{stored_data.KEPT_IN_POLICY} (`KEPT_POLICY`)"
 
 
 def found_lines(found: stored_data.Found, room: int) -> str:
     """The tables with something stored, a line each, in at most `room` characters and LISTED_TABLES lines. The rest are left out by whole lines and counted."""
-    # A row that only lists the id (in a saved analysis) stays, and the id is taken out of its list. A kept exclusion (KEPT_ROWS) stays whole.
+    # A row that only lists the id (in a saved analysis) stays, and the id is taken out of the members it has counted. What a deletion keeps (`Table.kept`) stays as it is.
     lines = []
     for table in found.tables:
         line = f"- `{table.name}`: {table.count:,}"
-        if table.listed:
-            line += " (the row stays, only their ID is taken out of its lists)"
+        if table.listed and table.kept < table.count:
+            line += " (the row stays, only their ID is taken out of the members it has counted)"
         if table.kept:
             line += f" ({'all' if table.kept == table.count else f'{table.kept:,}'} kept: {KEPT_WHY})"
         lines.append(line)
@@ -134,7 +135,7 @@ def deleted_text(deleted: stored_data.Deleted) -> str:
     if deleted.broke_off:
         text += "\n**Not finished:** An error stopped it partway, so some of their data may still be stored. Run `/owner delete_data` to delete the rest."
     if deleted.kept:
-        text += f"\nKept under {KEPT_SECTION}: {stored_data.kept_text(deleted.kept)}, so the servers that chose not to count them still don't. Their counts and stats in those servers were deleted with the rest."
+        text += f"\nKept under {KEPT_SECTION}: {stored_data.kept_text(deleted.kept)}, {KEPT_WHY}. Their counts and stats in those servers were deleted with the rest."
     if left := sum(deleted.changing.values()):
         text += f"\n**Not finished:** {plural(left, 'row')} kept changing and still {'lists' if left == 1 else 'list'} the ID. Run `/owner delete_data` again to clear {'it' if left == 1 else 'them'}."
     if deleted.unstopped:
@@ -148,7 +149,7 @@ def unstopped_text(cogs: list[str]) -> str:
 
 
 def kept_view(target: Target, kept: dict[str, int], banned: stored_data.BlacklistEntry | None) -> discord.ui.LayoutView:
-    """Builds the notice about what remains after a deletion: nothing, or the kept records (a ban, and the servers' choices not to count a user: KEPT_ROWS) together with the Privacy Policy's text (`stored_data.KEPT_POLICY`)."""
+    """Builds the notice about what remains after a deletion: nothing, or the kept records (a ban, the servers' choices not to count a user, and the past swears runs that leave them out until they end) together with the Privacy Policy's text (`stored_data.KEPT_POLICY`)."""
     view = discord.ui.LayoutView()
     lines = [f"- {stored_data.kept_text({table: count})}, {KEPT_WHY}" for table, count in kept.items()]
     if banned is not None:

@@ -464,6 +464,37 @@ async def lists_that_change_meanwhile():
         not deleted.cleared and "Not finished" in said and "/owner delete_data" in said,
         f"one that never stops changing is left and named after {len(tries)} tries ({said})",
     )
+    # A past swears run that is written again while it notes the ID keeps both changes, and one that ended meanwhile is no longer there to note it.
+    for ended in (False, True):
+        tries.clear()
+        conn.execute("DELETE FROM analysis_runs")
+        conn.execute(
+            "INSERT INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, 'swears', 1, 0, '{}')",
+            (G,),
+        )
+        conn.commit()
+
+        async def meanwhile(self, sql, args=(), ended=ended):
+            if sql.startswith("UPDATE `analysis_runs`"):
+                tries.append(1)
+                if len(tries) == 1:
+                    conn.execute(
+                        "DELETE FROM analysis_runs"
+                        if ended
+                        else """UPDATE analysis_runs SET totals = '{"swears": 3}'"""
+                    )
+                    conn.commit()
+            return await real(self, sql, args)
+
+        with patch.object(SqliteSession, "execute", meanwhile):
+            deleted = await db.delete_by_id(ALICE, "user")
+        saved = [json.loads(totals) for (totals,) in conn.execute("SELECT totals FROM analysis_runs")]
+        check(
+            saved == ([] if ended else [{"swears": 3, "left_out": [ALICE]}])
+            and deleted.kept == ({} if ended else {"analysis_runs": 1})
+            and not deleted.unfinished,
+            f"a past swears run that {'ended' if ended else 'changed'} meanwhile ({saved}, {deleted})",
+        )
 
 
 async def every_cog_forgets():
@@ -476,7 +507,7 @@ async def every_cog_forgets():
         def __init__(self, name, error=None):
             self.name, self.error = name, error
 
-        async def forget_target(self, target_id):
+        async def forget_target(self, target_id, kind):
             order.append((self.name, target_id))
             if self.error is not None:
                 raise self.error
@@ -518,7 +549,7 @@ async def every_cog_forgets():
     panel = StatsPanel(SimpleNamespace())
     panel.updates.cancel()
     panel._backoff.fail(G)
-    await panel.forget_target(G)
+    await panel.forget_target(G, "server")
     check(
         G in panel._mutated and panel._backoff.due(G),
         "the stats panel's pass under way reads the server again before it posts there",
@@ -635,7 +666,7 @@ async def memory_goes_without_rows():
     db, conn = make_db()
     told = []
 
-    async def forget_target(target_id):
+    async def forget_target(target_id, kind):
         told.append(target_id)
 
     cogs = {"Holds": SimpleNamespace(forget_target=forget_target)}
@@ -649,7 +680,7 @@ async def memory_goes_without_rows():
     asked, pressed = await delete(bot, "User", ALICE)
     check(pressed is None and told == [ALICE], f"so does only having what is kept ({told}, {asked.text})")
 
-    async def broken(target_id):
+    async def broken(target_id, kind):
         raise RuntimeError("no")
 
     cogs["Holds"] = SimpleNamespace(forget_target=broken)
@@ -664,10 +695,10 @@ async def a_cog_that_never_answers():
     told = []
     let_go = asyncio.Event()
 
-    async def stuck(target_id):
+    async def stuck(target_id, kind):
         await let_go.wait()
 
-    async def forget_target(target_id):
+    async def forget_target(target_id, kind):
         told.append(target_id)
 
     cogs = {"Stuck": SimpleNamespace(forget_target=stuck), "Holds": SimpleNamespace(forget_target=forget_target)}

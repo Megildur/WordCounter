@@ -6,6 +6,7 @@ Runs the real code on SQLite. Run from the WordCounter repo root:
 
 import ast
 import asyncio
+import json
 import os
 import re
 import sys
@@ -217,7 +218,7 @@ async def deletion():
     said = O.deleted_text(deleted)
     check(
         "Deleted " in said
-        and 'Kept under the Privacy Policy\'s "What we keep after a deletion request" (`KEPT_POLICY`): 2 "don\'t count this member" entries and 2 keywords that leave this member out, so the servers that chose not to count them still don\'t.'
+        and 'Kept under the Privacy Policy\'s "What we keep after a deletion request" (`KEPT_POLICY`): 2 "don\'t count this member" entries and 2 keywords that leave this member out, kept so they aren\'t counted again.'
         in said,
         "the result says what was kept, under KEPT_POLICY, and why",
     )
@@ -262,7 +263,7 @@ async def owner_commands(db):
     shown = text_of(kwargs["view"])
     check(
         "Records WordCounter keeps" in shown
-        and "2 \"don't count this member\" entries, a server's choice" in shown
+        and "2 \"don't count this member\" entries, kept so they aren't counted again" in shown
         and "2 keywords that leave this member out" in shown,
         "/owner kept_data lists the kept exclusions",
     )
@@ -379,13 +380,18 @@ async def kept_data_command(db):
         "keeps nothing about you" in shown and "nothing here names you" in shown and K.HOW_TO_CHANGE not in shown,
         "with nothing kept it says so",
     )
-    many = (
-        [S.KeptEntry(G, "count_ignored_users")]
-        + [S.KeptEntry(G, "keyword_users", f"{n:03d}" + "x" * 252) for n in range(25)]
-        + [S.KeptEntry(9_000 + n, "keyword_users", "y") for n in range(300)]
-    )
-    size = len(text_of(K.kept_data_view(many, G)))
-    check(size <= 4000, f"the longest reply fits Discord's 4,000 characters ({size})")
+    for what, names in (
+        ("the longest keywords", [f"{n:03d}" + "x" * 252 for n in range(25)]),
+        ("a list as long as its line", [f"{n:03d}" + "x" * 8 for n in range(100)]),
+    ):
+        many = (
+            [S.KeptEntry(G, table) for table in ("count_ignored_users", "analysis_runs")]
+            + [S.KeptEntry(G, "keyword_users", name) for name in names]
+            + [S.KeptEntry(9_000 + n, "keyword_users", "y") for n in range(300)]
+            + [S.KeptEntry(9_000 + n, table) for table in ("count_ignored_users", "analysis_runs") for n in range(300)]
+        )
+        size = len(text_of(K.kept_data_view(many, G)))
+        check(size <= 4000, f"the longest reply fits Discord's 4,000 characters, with {what} ({size})")
 
     # Sixty keywords don't fit on their line, which is cut between two of them: half a code span would turn the lines under it into code.
     words = [f"longkeyword{n}" for n in range(60)]
@@ -495,6 +501,100 @@ async def server_deletion(db, conn):
     check([e.guild_id for e in await db.kept_entries(GONE)] == [G2, G3], "and the member's entries there with them")
 
 
+async def past_swears_notes():
+    """A saved past swears run goes on naming a deleted member until it ends, and everything that shows what is kept says so."""
+    db, conn = make_db()
+
+    def save(guild_id, kind, **totals):
+        conn.execute(
+            "INSERT INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, ?, 1, 0, ?)",
+            (guild_id, kind, json.dumps(totals)),
+        )
+
+    save(G, "swears", credited=[], swears=7, swear_members=[GONE, OTHER], left_out=[])
+    save(G2, "swears")
+    save(G3, "server", credited=[GONE, OTHER], words=9)
+    conn.commit()
+
+    found = await db.find_by_id(GONE, "user")
+    check(found.left_to_delete and not found.kept(), "a run that counted the member has something to delete")
+    panel = text_of(O.DataConfirmView(None, 1, O.Target(GONE, "user", None), found))
+    check("only their ID is taken out of the members it has counted" in panel, f"the panel says what goes ({panel!r})")
+    deleted = await db.delete_by_id(GONE, "user")
+    saved = {
+        guild_id: json.loads(totals) for guild_id, totals in rows(conn, "SELECT guild_id, totals FROM analysis_runs")
+    }
+    check(
+        saved
+        == {
+            G: {"credited": [], "swears": 7, "swear_members": [OTHER], "left_out": [GONE]},
+            G2: {"left_out": [GONE]},
+            G3: {"credited": [OTHER], "words": 9},
+        },
+        f"every past swears run notes them, and a run of counts only loses them ({saved})",
+    )
+    check(
+        deleted.cleared == {"analysis_runs": 2} and deleted.kept == {"analysis_runs": 2} and not deleted.unfinished,
+        f"the deletion says both ({deleted})",
+    )
+    said = O.deleted_text(deleted)
+    check(
+        "2 unfinished past swears analyses that leave this member out until they end, kept so they aren't counted again."
+        in said,
+        f"and so does its result ({said!r})",
+    )
+    second = await db.delete_by_id(GONE, "user")
+    check(
+        not second.cleared and second.kept == {"analysis_runs": 2} and saved[G]["left_out"] == [GONE],
+        f"a second deletion changes nothing ({second})",
+    )
+
+    report = "\n".join(S.report_lines(await db.find_by_id(GONE, "user", rows=True), "Everything"))
+    check(
+        '"left_out": [%d]' % GONE in report and "is deleted when that analysis ends" in report,
+        "the export shows the note and says how long it stays",
+    )
+    check(str(OTHER) not in report and '"swears"' not in report, "without the other members and the server's numbers")
+
+    cog = object.__new__(O.OwnerCog)
+    cog.bot = SimpleNamespace(db=db, cogs={})
+    cog._target = AsyncMock(return_value=(O.Target(GONE, "user", None), ""))
+    inter = interaction(G)
+    await O.OwnerCog.delete_data.callback(cog, inter, "User", str(GONE))
+    shown = text_of(inter.followup.send.call_args.kwargs["view"])
+    check("Nothing left to delete" in shown and "until they end" in shown, "/owner delete_data has nothing left to do")
+    shown = text_of(O.kept_view(O.Target(GONE, "user", None), {"analysis_runs": 1}, None))
+    check(
+        "1 unfinished past swears analysis that leaves this member out until it ends, kept so" in shown,
+        "/owner kept_data names the run",
+    )
+
+    entries = await db.kept_entries(GONE)
+    check(
+        [(e.guild_id, e.table) for e in entries] == [(G, "analysis_runs"), (G2, "analysis_runs")]
+        and await db.kept_entries(OTHER) == [],
+        f"/kept_data finds the notes, and not a member who was only counted ({entries})",
+    )
+    shown = text_of(K.kept_data_view(entries, G))
+    check(
+        "- **This server's count of past swears** leaves you out" in shown
+        and "- **1 other server:** 1 unfinished count of past swears that leaves you out." in shown
+        and K.HOW_TO_CHANGE not in shown,
+        f"and says it to the member, with nothing about lists they aren't on ({shown[:600]!r})",
+    )
+    everything = [S.KeptEntry(G2, "count_ignored_users"), S.KeptEntry(G3, "keyword_users", "skip"), *entries]
+    shown = text_of(K.kept_data_view(everything, None))
+    check(
+        '**3 servers:** 1 "don\'t count this member" list, 1 keyword that leaves you out and 2 unfinished counts of past swears that leave you out.'
+        in shown
+        and K.HOW_TO_CHANGE in shown,
+        "beside the lists they are on",
+    )
+
+    await db.delete_by_id(G, "server")
+    check([e.guild_id for e in await db.kept_entries(GONE)] == [G2], "a deleted server takes its note along")
+
+
 def documents():
     privacy = Path("web/templates/privacy.html").read_text(encoding="utf-8")
     terms = Path("web/templates/terms.html").read_text(encoding="utf-8")
@@ -510,8 +610,14 @@ def documents():
     )
     check(
         "with two exceptions: a ban from using WordCounter, and a server's choice not to count your messages"
-        in S.KEPT_POLICY[0],
-        "KEPT_POLICY names both exceptions",
+        in S.KEPT_POLICY[0]
+        and "A count of past swears under way also notes your ID until it ends." in S.KEPT_POLICY[0]
+        and any(paragraph.startswith("A count of past swears that hasn't ended:") for paragraph in S.KEPT_POLICY),
+        "KEPT_POLICY names both exceptions, and the note a past swears run keeps until it ends",
+    )
+    check(
+        privacy.count("notes your ID until it ends") == 2 and "only until that count ends" in privacy,
+        "the Privacy Policy's summary, its list of what is stored and section 09 say so too",
     )
     # The help pages are read as parsed code, not text, so the formatter's line breaks don't hide an entry.
     help_entries = {
@@ -559,6 +665,7 @@ async def main():
     heavy_confirm_cards()
     await mode_switches(db, conn)
     await server_deletion(db, conn)
+    await past_swears_notes()
     documents()
     print(f"wc_kept_data_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)

@@ -16,6 +16,7 @@ from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, creat
 from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.mysql import DatabaseError, LostCommit
 from cogs.utils.resilience import DISCORD_REST_ERRORS
+from cogs.utils.stored_data import Kind
 from web.pages import command_reference
 
 log = logging.getLogger(__name__)
@@ -141,7 +142,7 @@ class StatsPanel(commands.Cog):
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
 
-    async def forget_target(self, target_id: int) -> None:
+    async def forget_target(self, target_id: int, kind: Kind) -> None:
         """For a data deletion (`stored_data.delete`): a server's panel goes with its rows, so its wait ends and a pass under way looks the panel up again before it edits or reposts it. A user's ID is no server's, and changes nothing."""
         self._backoff.clear(target_id)
         self._mutated.add(target_id)

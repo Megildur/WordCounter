@@ -253,12 +253,12 @@ async def cog_checks():
         await cog.on_guild_available(guild)
         db.queued.clear()
         clock[0] += 60
-        await cog.forget_target(100)
+        await cog.forget_target(100, "user")
         check(
             set(cog.ledger.open_in(1)) == {101} and not db.queued,
             "deleting a person's data drops their open stretch without saving it, and leaves the others",
         )
-        await cog.forget_target(1)
+        await cog.forget_target(1, "server")
         check(len(cog.ledger) == 0 and not db.queued, "deleting a server's data drops every stretch open in it")
         await cog.on_guild_available(guild)
         guild.unavailable = True

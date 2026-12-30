@@ -1,6 +1,6 @@
 """The /kept_data command: what WordCounter keeps about the person who asks, which stays even after a deletion request.
 
-Anyone can use it, anywhere, and it always answers privately. It reads the kept exclusions that name them (`stored_data.KEPT_ROWS`: a server's "don't count this member" list and the keywords that leave them out) through `bot.db.kept_entries`. For the server it is used in, it says which lists they are on, by keyword; every other server is only counted, so no server's name or keywords show outside it. Then it quotes the Privacy Policy's "What we keep after a deletion request" (`stored_data.KEPT_POLICY`) word for word.
+Anyone can use it, anywhere, and it always answers privately. It reads the kept exclusions that name them (`stored_data.KEPT_ROWS`: a server's "don't count this member" list and the keywords that leave them out), and the past swears runs that leave them out until they end (`stored_data.ID_LISTS`), through `bot.db.kept_entries`. For the server it is used in, it says which lists they are on, by keyword; every other server is only counted, so no server's name or keywords show outside it. Then it quotes the Privacy Policy's "What we keep after a deletion request" (`stored_data.KEPT_POLICY`) word for word.
 """
 
 from __future__ import annotations
@@ -12,10 +12,12 @@ from cogs.utils.components import BRAND_COLOR, code_list
 from cogs.utils.config import PRIVACY_URL
 
 # The list of keywords named for the server the command is used in takes at most this many characters, so the reply and the whole quoted policy always fit in one message.
-KEYWORDS_TEXT = 500
+KEYWORDS_TEXT = 250
 # How long each person waits between uses: anyone can use the command anywhere, and each use reads the database.
 COOLDOWN_SECONDS = 10.0
-HOW_TO_CHANGE = "These are the server's settings, not yours: a manager of the server can take you off a list in `/settings` (Who & where, or a keyword's People page) or on the website. Until then they stay, even if you ask us to delete your data, so a server that chose not to count you still doesn't. None of your counts stay with them."
+# The table of the entries that are a saved past swears run, which ends by itself, and not a server's choice.
+RUNS = "analysis_runs"
+HOW_TO_CHANGE = "The lists are the server's settings: its managers can take you off a list in `/settings` (Who & where, or a keyword's People page) or on the website."
 
 
 def _servers(count: int, other: bool) -> str:
@@ -36,6 +38,8 @@ def kept_data_view(entries: list[stored_data.KeptEntry], guild_id: int | None) -
             keywords = [entry.keyword for entry in here if entry.table == "keyword_users" and entry.keyword]
             if keywords:
                 lines.append(f"- **This server's keywords that leave you out:** {code_list(keywords, KEYWORDS_TEXT)}")
+            if any(entry.table == RUNS for entry in here):
+                lines.append("- **This server's count of past swears** leaves you out until it ends.")
         else:
             lines.append("- **This server:** nothing here names you.")
     if elsewhere:
@@ -47,13 +51,18 @@ def kept_data_view(entries: list[stored_data.KeptEntry], guild_id: int | None) -
             parts.append(f'{ignored:,} "don\'t count this member" list{"" if ignored == 1 else "s"}')
         if keywords:
             parts.append(f"{keywords:,} keyword{' that leaves' if keywords == 1 else 's that leave'} you out")
+        if runs := sum(1 for entry in elsewhere if entry.table == RUNS):
+            parts.append(
+                f"{runs:,} unfinished count{' of past swears that leaves' if runs == 1 else 's of past swears that leave'} you out"
+            )
+        listed = ", ".join(parts[:-1]) + (" and " if len(parts) > 1 else "") + parts[-1]
         lines.append(
-            f"- **{_servers(servers, guild_id is not None)}:** {' and '.join(parts)}. Their names and keywords show only there: use `/kept_data` in a server to see its own."
+            f"- **{_servers(servers, guild_id is not None)}:** {listed}. Use `/kept_data` in a server to see its own."
         )
     if entries:
-        intro = "WordCounter keeps these entries about you. They are servers' choices not to count you, kept even after a deletion request:"
+        intro = "These entries stay even after a deletion request, so WordCounter doesn't count you:"
     else:
-        intro = "WordCounter keeps nothing about you that would stay after a deletion request: no server has put you on a list of members it doesn't count."
+        intro = "WordCounter keeps nothing about you that would stay after a deletion request: no server has put you on a list of members it doesn't count, and no count of past swears has to leave you out."
     view = discord.ui.LayoutView()
     container = discord.ui.Container(
         discord.ui.TextDisplay(
@@ -61,7 +70,7 @@ def kept_data_view(entries: list[stored_data.KeptEntry], guild_id: int | None) -
         ),
         accent_colour=BRAND_COLOR,
     )
-    if entries:
+    if any(entry.table != RUNS for entry in entries):
         container.add_item(discord.ui.TextDisplay(f"-# {HOW_TO_CHANGE}"))
     container.add_item(discord.ui.Separator())
     container.add_item(
@@ -84,7 +93,7 @@ class KeptData(commands.Cog):
         name="kept_data",
         description="See what WordCounter keeps about you, even after a deletion request",
         extras={
-            "details": "Shows you, privately, what WordCounter keeps about you that stays even if you ask for your data to be deleted: a server's choice not to count you (its \"don't count this member\" list, or a keyword that leaves you out). In a server it names that server's lists; other servers are only counted, never named. It quotes the Privacy Policy's \"What we keep after a deletion request\", and a server's managers can take you off its lists in /settings or on the website. Works anywhere, in DMs too.",
+            "details": "Shows you, privately, what WordCounter keeps about you that stays even if you ask for your data to be deleted: a server's choice not to count you (its \"don't count this member\" list, or a keyword that leaves you out), and a count of past swears that leaves you out until it ends. In a server it names that server's lists; other servers are only counted, never named. It quotes the Privacy Policy's \"What we keep after a deletion request\", and a server's managers can take you off its lists in /settings or on the website. Works anywhere, in DMs too.",
         },
     )
     @app_commands.allowed_installs(guilds=True, users=True)
