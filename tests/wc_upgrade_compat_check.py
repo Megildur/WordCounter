@@ -20,6 +20,7 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import plain_counts  # noqa: E402
 from fake_mysql import translate  # noqa: E402
 from wc_sqlite_db import Block, sqlite_table  # noqa: E402
 from cogs import analyze_chat as A  # noqa: E402
@@ -199,7 +200,7 @@ async def old_data(db, conn, added):
     differ = 0
     for _ in range(2000):
         text = " ".join(rng.choice(pieces) for _ in range(rng.randint(0, 12)))
-        old = MessageStats.measure(text, 1, old_words)
+        old = plain_counts.measure(text, 1, old_words)
         new = rules.measure(text, 1, 0, place, R.Author(10))
         if (old.words, old.messages, old.attachments, old.emojis, old.keywords) != (
             new.words,

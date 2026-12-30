@@ -15,8 +15,8 @@ sys.path.insert(0, str(ROOT))
 
 from aiohttp.test_utils import make_mocked_request  # noqa: E402
 from OwnerCommands import CORE_EXTENSIONS, OwnerCog  # noqa: E402
-from cogs.utils import cards, components, counting  # noqa: E402
-from cogs.utils.rules import GuildRules, ServerRules  # noqa: E402
+from cogs.utils import cards, components  # noqa: E402
+from cogs.utils.rules import Author, GuildRules, KeywordRule, Place, ServerRules  # noqa: E402
 from web import dashboard  # noqa: E402
 
 
@@ -64,10 +64,14 @@ def test_owner_extensions_and_sync_clear() -> None:
 
 
 def test_counting_and_cards() -> None:
-    assert counting.count_links("HTTPS://example.com Http://a.b/c http://x.y") == 3
-    hits = counting.count_keywords("I love c++ and :3 and #1!", ["c++", ":3", "#1", "love", "c++a"])
-    assert hits == {"c++": 1, ":3": 1, "#1": 1, "love": 1}
-    assert counting.count_keywords("eggs c++a foo:3", ["gg", "c++", ":3"]) == {}
+    rules = ServerRules(GuildRules(), tuple(map(KeywordRule, ("c++", ":3", "#1", "love", "c++a"))))
+
+    def measured(text):
+        return rules.measure(text, 0, 0, Place(5, frozenset({5}), "text", True, True), Author(7))
+
+    assert measured("HTTPS://example.com Http://a.b/c http://x.y").attachments == 3
+    assert measured("I love c++ and :3 and #1!").keywords == {"c++": 1, ":3": 1, "#1": 1, "love": 1}
+    assert measured("gloves c++b foo:3").keywords == {}
 
     async def _run() -> None:
         user = SimpleNamespace(display_avatar="https://cdn.discordapp.com/avatars/7/abc.png?size=1024")

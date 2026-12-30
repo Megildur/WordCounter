@@ -1,6 +1,6 @@
-"""The counting rules: a server with no settings counts exactly as WordCounter always did, each setting and keyword rule changes only what it says, and the settings and keyword rules round-trip through the real database methods.
+"""The counting rules: a server with no settings counts ordinary messages the plainest way, each setting and keyword rule changes only what it says, and the settings and keyword rules round-trip through the real database methods.
 
-Parity is checked on thousands of generated messages against the old measure (`MessageStats.measure` with whole-word keywords). The database part runs `save_settings`, `save_keyword_rule`, `add_keywords`, `replace_keywords`, `remove_keywords`, `apply_preset` and `get_rules` on SQLite (the fake MySQL translation). Run from the WordCounter repo root:
+That is checked on thousands of generated messages against `helpers/plain_counts.py`. The database part runs `save_settings`, `save_keyword_rule`, `add_keywords`, `replace_keywords`, `remove_keywords`, `apply_preset` and `get_rules` on SQLite (the fake MySQL translation). Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_rules_engine_check.py
 """
 
@@ -9,6 +9,7 @@ import logging
 import os
 import random
 import re
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -17,12 +18,12 @@ from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import plain_counts  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 from cogs import count as C  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import mysql as M  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
-from cogs.utils.counting import MessageStats  # noqa: E402
 
 FAILS = []
 
@@ -76,7 +77,7 @@ def parity():
     for _ in range(4000):
         text = " ".join(rng.choice(PIECES) for _ in range(rng.randint(0, 14)))
         files, stickers = rng.randint(0, 3), rng.randint(0, 2)
-        old = MessageStats.measure(text, files + stickers, KEYWORDS)
+        old = plain_counts.measure(text, files + stickers, KEYWORDS)
         new = defaults.measure(text, files, stickers, TRACKED, HUMAN)
         if (old.words, old.attachments, old.emojis, old.keywords, old.messages) != (
             new.words,
@@ -86,14 +87,21 @@ def parity():
             new.messages,
         ):
             mismatches += 1
-    check(mismatches == 0, f"default rules count 4000 random messages exactly as before ({mismatches} differ)")
+    check(mismatches == 0, f"default rules count 4000 random messages the plainest way ({mismatches} differ)")
     # The proof fails when a default changes (a mutation): links as words off by default would change the word count.
     mutated = rules_with(words_skip_links=True)
     differs = any(
-        mutated.measure(t, 0, 0, TRACKED, HUMAN).words != MessageStats.measure(t, 0, KEYWORDS).words
+        mutated.measure(t, 0, 0, TRACKED, HUMAN).words != plain_counts.measure(t, 0, KEYWORDS).words
         for t in ("see https://x.y now",)
     )
     check(differs, "mutation: changing a default breaks parity")
+
+
+def needs_no_discord():
+    """The rules are plain Python, so anything can read and apply them without loading discord.py first."""
+    code = "import sys, cogs.utils.rules; print('discord' in sys.modules)"
+    ran = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    check(ran.stdout.strip() == "False", f"the rules load without discord.py ({ran.stdout.strip() or ran.stderr})")
 
 
 def metrics():
@@ -1387,6 +1395,7 @@ async def settings_lists_checked():
 
 async def main():
     parity()
+    needs_no_discord()
     metrics()
     says_what_it_does()
     words()
