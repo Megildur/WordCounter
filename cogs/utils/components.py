@@ -938,13 +938,14 @@ def check_channel_with_config(
     Nothing is tracked while the watch list is empty. The ignore list beats the watch list. Channel id 1 in the watch list stands for the whole server.
     """
     effective_id, related = channel_family(guild, channel_or_id, thread_parent_map)
-    if not watched_ids:
-        return False, effective_id
-    if related & ignored_ids:
-        return False, effective_id
-    if 1 in watched_ids or related & watched_ids:
-        return True, effective_id
-    return False, effective_id
+    return family_tracked(related, watched_ids, ignored_ids), effective_id
+
+
+def family_tracked(related: set[int], watched_ids: set[int], ignored_ids: set[int]) -> bool:
+    """Whether the watch and ignore lists count a channel, by the related ids `channel_family` gives for it (the rules are `check_channel_with_config`'s)."""
+    if not watched_ids or related & ignored_ids:
+        return False
+    return 1 in watched_ids or bool(related & watched_ids)
 
 
 def place_of(
@@ -955,8 +956,8 @@ def place_of(
     thread_parent_map: dict[int, int] | None = None,
 ) -> Place:
     """Where a message was sent, for the counting rules (`rules.Place`): the channel its counts go under, the ids a rule can name (channel, parent, category), the kind of channel, whether the server's channel rules count there, and whether tracking is on at all."""
-    tracked, effective_id = check_channel_with_config(guild, channel_or_id, watched_ids, ignored_ids, thread_parent_map)
-    _, related = channel_family(guild, channel_or_id, thread_parent_map)
+    effective_id, related = channel_family(guild, channel_or_id, thread_parent_map)
+    tracked = family_tracked(related, watched_ids, ignored_ids)
     channel = guild.get_channel_or_thread(channel_or_id) if isinstance(channel_or_id, int) else channel_or_id
     raw_id = channel_or_id if isinstance(channel_or_id, int) else channel_or_id.id
     if isinstance(channel, discord.Thread):

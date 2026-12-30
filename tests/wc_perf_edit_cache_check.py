@@ -43,9 +43,9 @@ async def test_on_message_edit_early_return() -> None:
             calls["tracked"] += 1
             return {20}, set()
 
-        async def get_member_coverage(self, guild_id, user_id):
+        async def get_kept_history(self, guild_id):
             calls["coverage"] += 1
-            return [(0, None)], {}, False, None
+            return [(0, None)], {}
 
         def counting_since(self):
             return 0

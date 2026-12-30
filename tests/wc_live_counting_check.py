@@ -285,7 +285,7 @@ async def deleted_counts_stay_deleted():
     async with counting() as (counter, db, conn):
         first = message("one two three")
         await counter.on_message(first)
-        with held(db, "get_member_coverage", after=True) as (reached, go_on):
+        with held(db, "get_kept_history", after=True) as (reached, go_on):
             delete = asyncio.create_task(counter.on_message_delete(first))
             await reached.wait()
             await asyncio.sleep(0.005)
@@ -723,7 +723,7 @@ async def alert_channels():
 async def events_in_turn():
     """What happens to one message is counted in the order it happened, however long each step's reads take, and other messages don't wait for it."""
     longer = "one two three four five"
-    for name, held_step in (("follow_edits", "get_member_coverage"), (None, "get_guild_tracking_config")):
+    for name, held_step in (("follow_edits", "get_kept_history"), (None, "get_guild_tracking_config")):
         async with counting(**({} if name else {"follow_edits": False})) as (counter, db, conn):
             # Following edits, the member has no other words: a change that comes too late then stays on top of zero.
             others = 0 if name else 10
@@ -1141,8 +1141,82 @@ async def full_pages():
     check(found == [2, 1, 3, 4], f"without words the channels go by what was counted there ({found})")
 
 
+@contextlib.contextmanager
+def blocks(db):
+    """Notes every block the database is asked for, each one a borrowed connection with its round trips."""
+    asked, real = [], type(db.db_session).__aenter__
+
+    async def noted(block):
+        asked.append(1)
+        return await real(block)
+
+    with mock.patch.object(type(db.db_session), "__aenter__", noted):
+        yield asked
+
+
+async def cheap_events():
+    """An edit, a delete or a message costs no more than it has to: what a server's changes decide is read once and kept until it changes, and nothing is worked out twice or for nothing."""
+    async with counting() as (counter, db, conn):
+        await counter.on_message(message("one", author=8))
+        await counter.on_message(message("one", author=8))
+        with blocks(db) as asked:
+            for number in range(5):
+                sent = message("one two", author=10 + number)
+                await counter.on_message(sent)
+                await counter.on_message_edit(sent, edited(sent, "one two three"))
+                await counter.on_message_delete(edited(sent, "one two three"))
+        check(
+            len(asked) <= 1, f"five messages, edited and deleted, read the server's history once ({len(asked)} reads)"
+        )
+
+        # What is kept is dropped with each change that decides whether a message was counted.
+        old = message("one two three")
+        await counter.on_message(old)
+        await asyncio.sleep(0.005)
+        await db.reset_counts(GUILD, 7)
+        await asyncio.sleep(0.005)
+        await counter.on_message(message("one two three four"))
+        await counter.on_message_delete(old)
+        await db.flush_activity()
+        check(words(conn) == 4, f"a reset is seen by the next delete ({words(conn)} of 4 words)")
+        await db.disable_server_tracking(GUILD)
+        await asyncio.sleep(0.005)
+        while_off = message("one two")
+        await counter.on_message(while_off)
+        await asyncio.sleep(0.005)
+        await db.enable_whole_server(GUILD)
+        await counter.on_message_delete(while_off)
+        await db.flush_activity()
+        check(words(conn) == 4, f"and so is tracking that was off for a while ({words(conn)} of 4 words)")
+
+        db.forget_kept()
+        with blocks(db) as asked:
+            await counter.on_message(message("one"))
+        check(len(asked) == 1, f"the tracking settings and the rules are read together ({len(asked)} reads)")
+
+    async with counting(follow_edits=False, follow_deletes=False) as (counter, db, _):
+        sent = message("one")
+        await counter.on_message(sent)
+        await counter.on_message_edit(sent, edited(sent, "one two"))
+        check(not counter.counted_as, "a server that follows neither edits nor deletes takes no room from the others")
+
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda _: None)
+    with mock.patch.object(components, "channel_family", wraps=components.channel_family) as family:
+        place = components.place_of(guild, SimpleNamespace(id=5, category_id=6), {6}, set())
+    check(place.tracked and family.call_count == 1, f"a channel's family is looked up once ({family.call_count})")
+
+    rules = R.ServerRules(keywords=(R.KeywordRule("word"),))
+    place, author = R.Place(5, frozenset({5})), R.Author(7)
+    with mock.patch.object(R.KeywordRule, "count", return_value=0) as looked:
+        stats = rules.measure("", 1, 0, place, author)
+        check(not looked.called and stats.attachments == 1, "a picture without text is searched for no keyword")
+        rules.measure("word", 0, 0, place, author)
+        check(looked.called, "and text still is")
+
+
 async def main():
     for part in (
+        cheap_events,
         full_pages,
         private_channels,
         stats_in_time,

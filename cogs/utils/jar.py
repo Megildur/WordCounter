@@ -9,7 +9,7 @@ import time
 from typing import Any
 from collections.abc import Iterable, Mapping, Sequence
 import discord
-from cogs.utils.components import channel_family, check_channel_with_config
+from cogs.utils.components import channel_family, family_tracked
 from cogs.utils.swear_filter import (
     DEFAULT_ENTRIES,
     DEFAULT_KEYS,
@@ -149,8 +149,8 @@ def jar_checks(
 
     The tracking settings (`watched` and `ignored`) decide first. The jar's own `rules` then add exceptions for the channel, its parent or its category. An "exclude" rule always wins, and so does an age-restricted channel when `skip_age_restricted` is set. An "include" rule listens even where tracking doesn't. `thread_parents` maps thread ids to their parent channel for ids that can't be looked up.
     """
-    tracked, effective_id = check_channel_with_config(guild, channel, watched, ignored, thread_parents)
-    _, related = channel_family(guild, channel, thread_parents)
+    effective_id, related = channel_family(guild, channel, thread_parents)
+    tracked = family_tracked(related, watched, ignored)
     rules_here = {rules.get(cid) for cid in related}
     if "exclude" in rules_here or (skip_age_restricted and is_age_restricted(guild, channel)):
         return False, effective_id

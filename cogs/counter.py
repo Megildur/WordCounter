@@ -351,7 +351,13 @@ class Counter(commands.Cog):
         )
 
     async def _was_counted(self, message: discord.Message, channel_id: int) -> bool:
-        """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages."""
+        """Returns whether the tables hold this message's counts, so a delete or an edit may change them. A message sent while tracking was on was counted as it arrived. One from before tracking, from a gap while it was off, or from before a reset was counted only if `/analyze_chat` counted that member after it was sent (after the reset, for a reset message), because taking its counts out of a total that never held them would lower the totals of other messages. Only such an older message is looked up in the database; the rest are told apart by the server's kept tracking periods and resets."""
+        periods, resets = await self.bot.db.get_kept_history(message.guild.id)
+        coverage = LiveCoverage(periods, resets, message.id)
+        if message.id >= coverage.reset_marker(message.author.id, channel_id) and not coverage.counts(
+            message.author.id, channel_id, message.id
+        ):
+            return True
         periods, resets, analyzed, analyzed_at = await self.bot.db.get_member_coverage(
             message.guild.id, message.author.id
         )
@@ -449,7 +455,7 @@ class Counter(commands.Cog):
             keywords={keyword: -count for keyword, count in stats.keywords.items()},
         )
 
-    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`), so a delete takes out that and not the new text's counts.
+    # Also only called for cached messages. An edit adds the difference between the old and new text. The message itself counts in both, so its message count changes only when the edit adds or removes a command prefix the server ignores (`ignore_prefixes`). A message whose counts were never saved (see `_was_counted`) is left alone, and so is everything when the server doesn't follow edits: what the message counted for is then kept (`counted_as`) if the server follows deletes, so a delete takes out that and not the new text's counts.
     @commands.Cog.listener()
     @in_turn
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
@@ -465,6 +471,8 @@ class Counter(commands.Cog):
         if context is None:
             return
         rules, place = context
+        if not rules.settings.follow_edits and not rules.settings.follow_deletes:
+            return
         counted = self.counted_as.get(before.id) or self._stats(rules, place, before)
         if not rules.settings.follow_edits:
             self.counted_as[before.id] = counted

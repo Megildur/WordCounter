@@ -41,10 +41,11 @@ class SlowDB:
         self.gate = asyncio.Event()
 
     async def execute(self, sql, args=()):
-        if "FROM channels" in sql or "FROM keyword" in sql:
+        keywords = sql.startswith("SELECT keyword FROM keyword ")
+        if "FROM channels" in sql or keywords:
             self.reads += 1
             await self.gate.wait()
-        return Rows(list(self.channels) if "FROM channels" in sql else [("hello",)] if "FROM keyword" in sql else [])
+        return Rows(list(self.channels) if "FROM channels" in sql else [("hello",)] if keywords else [])
 
     async def run_many(self, statements):
         """As Session.run_many: each statement's rows, in order (one pause for the batch, as one round trip)."""
@@ -57,6 +58,7 @@ class SlowDB:
 def database():
     db = D.WordCounterDatabase.__new__(D.WordCounterDatabase)
     db._config_kept, db._keywords_kept, db._kept_epoch, db._kept_reads = {}, {}, 0, {}
+    db._rules_kept = {}
     locks(db)
     db.db_session = StandIn(db, SlowDB())
 

@@ -960,7 +960,7 @@ async def unfollowed_edits():
             )
 
     with patch.object(CT, "MAX_COUNTED_AS", 3), patch.object(CT.Counter, "_stats", lambda *_: "stats"):
-        rules = SimpleNamespace(settings=SimpleNamespace(follow_edits=False))
+        rules = SimpleNamespace(settings=SimpleNamespace(follow_edits=False, follow_deletes=True))
         bot = SimpleNamespace(
             tree=SimpleNamespace(add_command=lambda _: None), db=SimpleNamespace(counting_since=lambda: 0)
         )

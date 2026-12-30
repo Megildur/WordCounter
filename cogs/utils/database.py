@@ -87,6 +87,8 @@ def _error_summary(error: BaseException) -> str:
 UserActivity = tuple[Mapping[Any, Any], ...]
 # What `_write` takes: pairs of an SQL statement and the rows to run it with.
 Statements = Sequence[tuple[str, Sequence[Sequence[Any]]]]
+# A server's tracking periods and reset markers, as `get_count_history` returns them.
+CountHistory = tuple[list[tuple[int, int | None]], dict[tuple[int, int], int]]
 
 # Every counter table with a single count column (monthly_user_stats has four and uses the MONTHLY_* statements): its key columns in the order the INSERT and `_key_values` use, and the column that holds the count. The statements for these tables are built from this, so a new counter table starts here.
 COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
@@ -684,6 +686,8 @@ class WordCounterDatabase(
         self._keywords_kept: OrderedDict[int, tuple[float, list[str]]] = OrderedDict()
         # The same for a server's counting rules (rules.ServerRules: its settings and keyword rules).
         self._rules_kept: OrderedDict[int, tuple[float, ServerRules]] = OrderedDict()
+        # The same for its tracking periods and reset markers, which every edit and delete asks for (`get_kept_history`).
+        self._history_kept: OrderedDict[int, tuple[float, CountHistory]] = OrderedDict()
         # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
         self._guild_epochs: OrderedDict[int, int] = OrderedDict()
@@ -873,12 +877,13 @@ class WordCounterDatabase(
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: int | None = None) -> None:
-        """Drops what is kept in memory of the tracking settings, keywords and counting rules, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
+        """Drops what is kept in memory of the tracking settings, keywords, counting rules, tracking periods and reset markers, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
             self._keywords_kept.clear()
             getattr(self, "_rules_kept", {}).clear()
+            getattr(self, "_history_kept", {}).clear()
             return
         guild_epochs = getattr(self, "_guild_epochs", None)
         if guild_epochs is None:
@@ -889,6 +894,7 @@ class WordCounterDatabase(
         self._config_kept.pop(guild_id, None)
         self._keywords_kept.pop(guild_id, None)
         getattr(self, "_rules_kept", {}).pop(guild_id, None)
+        getattr(self, "_history_kept", {}).pop(guild_id, None)
 
     async def _change_tables(self, creates: Sequence[str], additions: Sequence[tuple[str, str]]) -> None:
         """Runs the CREATE TABLE statements and then the additions, given as (table, its ADD COLUMN or ADD INDEX clause), in one round trip with one ALTER TABLE per table. A table or column the server refuses is raised, and so is a lost connection. An index only makes reads faster, so one it refuses (a full disk, no permission) is logged and left for the next start. Call it inside a block."""
@@ -1158,7 +1164,26 @@ class WordCounterDatabase(
                     )
                     await self.db.commit()
 
-    async def get_count_history(self, guild_id: int) -> tuple[list[tuple[int, int | None]], dict[tuple[int, int], int]]:
+    async def get_kept_history(self, guild_id: int) -> CountHistory:
+        """The same as `get_count_history`, for edits and deletes: kept for KEPT_SECONDS, dropped when a change to it is committed, and used past its time while the database can't be reached, like the tracking settings are. Don't change what it returns."""
+        kept = self._history_kept.get(guild_id)
+        if kept is not None and time.monotonic() - kept[0] < KEPT_SECONDS:
+            _touch(self._history_kept, guild_id)
+            return kept[1]
+
+        async def read(epoch: tuple[int, int]) -> CountHistory:
+            history = await self.get_count_history(guild_id)
+            if epoch == self._epoch_for(guild_id):
+                _keep_bounded(self._history_kept, guild_id, (time.monotonic(), history))
+            return history
+
+        return await resilience.kept_while_down(
+            lambda: self._read_once("history", guild_id, read),
+            kept[1] if kept is not None else None,
+            "a server's tracking periods",
+        )
+
+    async def get_count_history(self, guild_id: int) -> CountHistory:
         """Returns the server's tracking periods as (started, ended) and its reset markers as {(user_id, channel_id): reset_at}, with 0 meaning all users or all channels. The analysis skips messages inside a period unless a reset marker says their counts were wiped."""
         await self.ensure_connected()
         async with self.db_session:
@@ -1175,7 +1200,7 @@ class WordCounterDatabase(
     async def get_member_coverage(
         self, guild_id: int, user_id: int
     ) -> tuple[list[tuple[int, int | None]], dict[tuple[int, int], int], bool, int | None]:
-        """Returns what decides whether one member's old message was ever counted: the server's tracking periods and reset markers (as `get_count_history`), whether the member was analyzed, and when (None for a member analyzed before the time was kept). One round trip, so an edit or delete asks once."""
+        """Returns what decides whether one member's old message was ever counted: the server's tracking periods and reset markers (as `get_count_history`), whether the member was analyzed, and when (None for a member analyzed before the time was kept). One round trip, so an edit or a delete of such a message asks once."""
         await self.ensure_connected()
         async with self.db_session:
             period_rows, reset_rows, analyzed = await self.db.run_many(
@@ -1229,19 +1254,27 @@ class WordCounterDatabase(
         return set(watched_ids), set(ignored_ids)
 
     async def _read_tracking_config(self, guild_id: int, epoch: tuple[int, int]) -> tuple[set[int], set[int]]:
+        """Reads the server's tracking settings, and its counting rules in the same round trip when those aren't kept either, because a message asks for both, one after the other."""
         await self.ensure_connected()
+        kept = self._rules_kept.get(guild_id)
+        with_rules = kept is None or time.monotonic() - kept[0] >= KEPT_SECONDS
         async with self.db_session:
-            watched, ignored = await self.db.run_many(
+            watched, ignored, *answers = await self.db.run_many(
                 [
                     ("SELECT channel_id FROM channels WHERE guild_id = ?", (guild_id,)),
                     ("SELECT channel_id FROM `ignore` WHERE guild_id = ?", (guild_id,)),
+                    *(self._rules_statements(guild_id) if with_rules else ()),
                 ]
             )
         watched_ids = {row[0] for row in watched.rows}
         ignored_ids = {row[0] for row in ignored.rows}
         # Only kept when nothing was committed to these tables since the read began.
         if epoch == self._epoch_for(guild_id):
-            _keep_bounded(self._config_kept, guild_id, (time.monotonic(), set(watched_ids), set(ignored_ids)))
+            read_at = time.monotonic()
+            _keep_bounded(self._config_kept, guild_id, (read_at, set(watched_ids), set(ignored_ids)))
+            if with_rules:
+                rules = rules_from_rows(*(answer.rows for answer in answers))
+                _keep_bounded(self._rules_kept, guild_id, (read_at, rules))
         return watched_ids, ignored_ids
 
     async def has_tracking_enabled(self, guild_id: int) -> bool:
@@ -2287,35 +2320,28 @@ class WordCounterDatabase(
             "a server's counting rules",
         )
 
+    @staticmethod
+    def _rules_statements(guild_id: int) -> list[tuple[str, tuple[int]]]:
+        """The reads that `rules_from_rows` builds a server's rules from, in the order it takes them."""
+        return [
+            ("SELECT name, value FROM guild_settings WHERE guild_id = ?", (guild_id,)),
+            ("SELECT role_id FROM count_ignored_roles WHERE guild_id = ?", (guild_id,)),
+            ("SELECT user_id FROM count_ignored_users WHERE guild_id = ?", (guild_id,)),
+            ("SELECT channel_id FROM command_channels WHERE guild_id = ?", (guild_id,)),
+            (
+                f"SELECT keyword, {', '.join(rule_fields())} FROM keyword WHERE guild_id = ? ORDER BY keyword ASC",
+                (guild_id,),
+            ),
+            ("SELECT keyword, channel_id FROM keyword_scope WHERE guild_id = ?", (guild_id,)),
+            ("SELECT keyword, role_id FROM keyword_roles WHERE guild_id = ?", (guild_id,)),
+            ("SELECT keyword, user_id FROM keyword_users WHERE guild_id = ?", (guild_id,)),
+        ]
+
     async def _read_rules(self, guild_id: int, epoch: tuple[int, int]) -> ServerRules:
         await self.ensure_connected()
-        columns = rule_fields()
         async with self.db_session:
-            settings, roles, users, command, keywords, scope, keyword_roles, keyword_users = await self.db.run_many(
-                [
-                    ("SELECT name, value FROM guild_settings WHERE guild_id = ?", (guild_id,)),
-                    ("SELECT role_id FROM count_ignored_roles WHERE guild_id = ?", (guild_id,)),
-                    ("SELECT user_id FROM count_ignored_users WHERE guild_id = ?", (guild_id,)),
-                    ("SELECT channel_id FROM command_channels WHERE guild_id = ?", (guild_id,)),
-                    (
-                        f"SELECT keyword, {', '.join(columns)} FROM keyword WHERE guild_id = ? ORDER BY keyword ASC",
-                        (guild_id,),
-                    ),
-                    ("SELECT keyword, channel_id FROM keyword_scope WHERE guild_id = ?", (guild_id,)),
-                    ("SELECT keyword, role_id FROM keyword_roles WHERE guild_id = ?", (guild_id,)),
-                    ("SELECT keyword, user_id FROM keyword_users WHERE guild_id = ?", (guild_id,)),
-                ]
-            )
-        rules = rules_from_rows(
-            settings.rows,
-            roles.rows,
-            users.rows,
-            command.rows,
-            keywords.rows,
-            scope.rows,
-            keyword_roles.rows,
-            keyword_users.rows,
-        )
+            answers = await self.db.run_many(self._rules_statements(guild_id))
+        rules = rules_from_rows(*(answer.rows for answer in answers))
         if epoch == self._epoch_for(guild_id):
             _keep_bounded(self._rules_kept, guild_id, (time.monotonic(), rules))
         return rules

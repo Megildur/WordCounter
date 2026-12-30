@@ -54,7 +54,7 @@ _CHANGES_TABLES = re.compile(r"^\s*(?:TRUNCATE|ALTER|DROP)\b", re.IGNORECASE)
 # A read that takes row locks, which only hold inside a transaction.
 _LOCKING_READ = re.compile(r"\bFOR\s+UPDATE\b|\bLOCK\s+IN\s+SHARE\s+MODE\b", re.IGNORECASE)
 _KEPT_TABLE = re.compile(
-    r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users)`?(?!\w)",
+    r"\b(?:INTO|UPDATE|FROM|JOIN|TABLE)\s+`?(?:channels|ignore|keyword|guild_settings|count_ignored_roles|count_ignored_users|command_channels|keyword_scope|keyword_roles|keyword_users|tracking_periods|count_resets)`?(?!\w)",
     re.IGNORECASE,
 )
 

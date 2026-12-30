@@ -329,6 +329,12 @@ def setting_value(setting: Setting, raw: Any) -> Any:
     return text
 
 
+@lru_cache(maxsize=1024)
+def _split_prefixes(text: str) -> tuple[str, ...]:
+    """The prefixes in an `ignore_prefixes` setting, kept because every message asks."""
+    return tuple(text.split())
+
+
 @dataclass(frozen=True)
 class GuildRules:
     """A server's settings, with each field named after its `Setting`, plus the lists kept in their own tables."""
@@ -408,7 +414,7 @@ class GuildRules:
         return {setting.name: getattr(self, setting.name) for setting in SETTINGS}
 
     def prefixes(self) -> tuple[str, ...]:
-        return tuple(part for part in self.ignore_prefixes.split() if part)
+        return _split_prefixes(self.ignore_prefixes)
 
     def counts_only_keywords(self) -> bool:
         """Whether the server counts its keywords and nothing else, as the Keyword tracker quick setup leaves it."""
@@ -612,7 +618,8 @@ class ServerRules:
             return None
         settings = self.settings
         keywords: dict[str, int] = {}
-        if settings.track_keywords and self.keywords:
+        # A post of only files or stickers has no text to search.
+        if content and settings.track_keywords and self.keywords:
             lowered = content.lower()
             for rule in self.keywords:
                 if rule.in_scope(place) and rule.counts_author(author):
@@ -621,13 +628,15 @@ class ServerRules:
                         keywords[rule.keyword] = hits
         if not place.tracked:
             return MessageStats(0, 0, 0, keywords, messages=0) if keywords else None
-        custom = len(CUSTOM_EMOJI_PATTERN.findall(content)) if settings.track_custom_emojis else 0
-        unicode = (
-            len(UNICODE_EMOJI_PATTERN.findall(CUSTOM_EMOJI_PATTERN.sub("", content)))
-            if settings.track_unicode_emojis
-            else 0
-        )
-        links = sum(1 for word in content.split() if _is_link(word)) if settings.track_links else 0
+        custom = unicode = links = 0
+        if content:
+            # One pass both counts the custom emojis and takes them out of what is searched for Unicode ones.
+            if settings.track_custom_emojis or settings.track_unicode_emojis:
+                plain, found = CUSTOM_EMOJI_PATTERN.subn("", content)
+                custom = found if settings.track_custom_emojis else 0
+                unicode = len(UNICODE_EMOJI_PATTERN.findall(plain)) if settings.track_unicode_emojis else 0
+            if settings.track_links:
+                links = sum(1 for word in content.split() if _is_link(word))
         return MessageStats(
             words=count_words(content, settings) if settings.track_words else 0,
             attachments=(files if settings.track_files else 0) + (stickers if settings.track_stickers else 0) + links,
