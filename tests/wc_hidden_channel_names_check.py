@@ -291,7 +291,6 @@ class Asked:
         self.db = types.SimpleNamespace(
             get_rules=AsyncMock(return_value=ServerRules()),
             has_tracking_enabled=AsyncMock(return_value=True),
-            get_channel_monthly_breakdown=AsyncMock(return_value=[]),
         )
         client.db = self.db
 

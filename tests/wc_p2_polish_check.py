@@ -109,9 +109,6 @@ async def test_dashboard_former_members() -> None:
     assert dashboard.person(guild, 777, bot)["name"] == "Former member"
 
     db = MagicMock()
-    db.get_leaderboard = AsyncMock(
-        side_effect=lambda metric, gid, cid: [(999111, 50)] if metric == "words" else [(999111, 10)]
-    )
     db.get_member_totals_for_ids = AsyncMock(return_value=({999111: 50}, {999111: 10}))
     db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}))
     db.get_rules = AsyncMock(return_value=ServerRules())
@@ -136,8 +133,8 @@ async def test_dashboard_former_members() -> None:
         assert captured["ctx"]["showing_former"] is True
         assert captured["ctx"]["rows"][0]["name"] == "CachedFormer"
         assert captured["ctx"]["chunked"] is False
-        # The former members list reads everyone's words and messages in one call, not two full leaderboards.
-        assert db.get_member_totals.await_count == 1 and db.get_leaderboard.await_count == 0
+        # The former members list reads everyone's words and messages in one call.
+        assert db.get_member_totals.await_count == 1
 
         req2 = make_mocked_request("GET", "/dashboard/5/members?q=999111", app=app)
         await dashboard.members(req2)

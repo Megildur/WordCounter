@@ -2201,8 +2201,9 @@ class WordCounterDatabase(
         channel_id: int | None,
         limit: int,
         offset: int,
-    ) -> tuple[list[tuple[int, int]], int]:
-        """Returns (page_rows, total_ranked) for one metric in one round trip using SQL LIMIT/OFFSET. An offset past the end gives the last page instead (one more round trip), and `limit` and `offset` are brought within MAX_PAGE_ROWS and MAX_PAGE_OFFSET, because MariaDB answers a negative number, or one that doesn't fit in 64 bits, with a syntax error. Each page is its own query, so equal counts are ordered by user ID too: without it MySQL may order ties differently each time, and a member could show on two pages or on none. For words and messages in one channel that order is the channel index read backwards (InnoDB ends it with the primary key's user_id); the other tables have no count index and sort, as they did before."""
+    ) -> tuple[list[tuple[int, int]], int, list[tuple[int, ...]]]:
+        """Returns (page_rows, total_ranked, the channel's months as `channel_months` gives them, or none for the whole server) for one metric in one round trip using SQL LIMIT/OFFSET. An offset past the end gives the last page instead (one more round trip), and `limit` and `offset` are brought within MAX_PAGE_ROWS and MAX_PAGE_OFFSET, because MariaDB answers a negative number, or one that doesn't fit in 64 bits, with a syntax error. Each page is its own query, so equal counts are ordered by user ID too: without it MySQL may order ties differently each time, and a member could show on two pages or on none. For words and messages in one channel that order is the channel index read backwards (InnoDB ends it with the primary key's user_id); the other tables have no count index and sort. Members with a count of 0 are left out."""
+        # The table and column names in these f-strings come from LEADERBOARD_TABLES and COUNT_TABLES, never from user input.
         channel_table, user_table = LEADERBOARD_TABLES[metric]
         limit = max(1, min(limit, MAX_PAGE_ROWS))
         offset = max(0, min(offset, MAX_PAGE_OFFSET))
@@ -2221,12 +2222,15 @@ class WordCounterDatabase(
                 )
                 page_sql = f"SELECT user_id, {column} FROM {channel_table} WHERE guild_id = ? AND channel_id = ? AND {column} > 0 ORDER BY {column} DESC, user_id DESC LIMIT ? OFFSET ?"
                 params = (guild_id, channel_id)
-            count_out, page_out = await self.db.run_many([(count_sql, params), (page_sql, (*params, limit, offset))])
+            months = [channel_months_statement(guild_id, channel_id)] if channel_id is not None else []
+            count_out, page_out, *months_out = await self.db.run_many(
+                [(count_sql, params), (page_sql, (*params, limit, offset)), *months]
+            )
             total = int(count_out.rows[0][0] or 0) if count_out.rows else 0
             if total and offset >= total:
                 last = (total - 1) // limit * limit
                 (page_out,) = await self.db.run_many([(page_sql, (*params, limit, last))])
-        return page_out.rows, total
+        return page_out.rows, total, channel_months(months_out[0].rows) if months_out else []
 
     async def get_member_totals_for_ids(
         self, guild_id: int, user_ids: Sequence[int]
@@ -2269,27 +2273,6 @@ class WordCounterDatabase(
             {int(uid): int(count) for uid, count in words_out.rows},
             {int(uid): int(msgs) for uid, msgs in msg_out.rows},
         )
-
-    async def get_leaderboard(self, metric: str, guild_id: int, channel_id: int | None = None) -> list[tuple[int, int]]:
-        """Returns [(user_id, count)] with the biggest first and members who are level in the order every other ranking has them, for the whole server or for one channel. Members with a count of 0 are left out. `metric` must be a key of LEADERBOARD_TABLES."""
-        channel_table, user_table = LEADERBOARD_TABLES[metric]
-        await self.ensure_connected()
-        await self.flush_activity()
-        async with self.db_session:
-            # The table and column names in these f-strings come from LEADERBOARD_TABLES and COUNT_TABLES, never from user input.
-            if channel_id is None:
-                column = COUNT_TABLES[user_table][1]
-                cursor = await self.db.execute(
-                    f"SELECT user_id, {column} FROM {user_table} WHERE guild_id = ? AND {column} > 0 ORDER BY {column} DESC, user_id DESC",
-                    (guild_id,),
-                )
-            else:
-                column = COUNT_TABLES[channel_table][1]
-                cursor = await self.db.execute(
-                    f"SELECT user_id, {column} FROM {channel_table} WHERE guild_id = ? AND channel_id = ? AND {column} > 0 ORDER BY {column} DESC, user_id DESC",
-                    (guild_id, channel_id),
-                )
-            return await cursor.fetchall()
 
     async def get_global_totals(self) -> tuple[int, int]:
         """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one, otherwise the error is raised, and the same goes for whoever asks within TOTALS_RETRY_SECONDS of it, without another try: they get the very same error object, so a caller can tell that it has logged it."""
@@ -3043,7 +3026,7 @@ class WordCounterDatabase(
         include_tracking: bool = False,
         include_analyzed: bool = False,
     ) -> dict[str, Any]:
-        """Reads all member stats, monthly breakdown, voice time, the server's current keywords, swear jar summary, and optional tracking/analyzed flags in one block and one round trip, after the waiting counts are written. `recorded` says whether anything read here is about this person in this server, also a jar that is switched off."""
+        """Reads all member stats, monthly breakdown, voice time, the server's current keywords and swear jar summary in one block and one round trip, after the waiting counts are written. `include_tracking` adds whether the server tracks anything, and `include_analyzed` whether the member was analyzed and the kind of the server's saved analysis (`analysis`, as `saved_analysis` gives it). `recorded` says whether anything read here is about this person in this server, also a jar that is switched off."""
         await self.ensure_connected()
         params = (guild_id, user_id)
         statements: list[tuple[str, Sequence[Any]]] = [
@@ -3054,9 +3037,10 @@ class WordCounterDatabase(
         if include_tracking:
             statements.append(("SELECT 1 FROM channels WHERE guild_id = ? LIMIT 1", (guild_id,)))
         if include_analyzed:
-            statements.append(
-                ("SELECT 1 FROM analyzed_users WHERE user_id = ? AND guild_id = ? LIMIT 1", (user_id, guild_id))
-            )
+            statements += [
+                ("SELECT 1 FROM analyzed_users WHERE user_id = ? AND guild_id = ? LIMIT 1", (user_id, guild_id)),
+                ("SELECT kind FROM analysis_runs WHERE guild_id = ?", (guild_id,)),
+            ]
         keywords_at = len(statements)
         statements.append(("SELECT keyword FROM keyword WHERE guild_id = ?", (guild_id,)))
         voice_at = len(statements)
@@ -3078,9 +3062,10 @@ class WordCounterDatabase(
         if include_tracking:
             tracking = bool(outcomes[idx].rows)
             idx += 1
-        analyzed = False
+        analyzed, analysis = False, None
         if include_analyzed:
             analyzed = bool(outcomes[idx].rows)
+            analysis = outcomes[idx + 1].rows[0][0] if outcomes[idx + 1].rows else None
         return {
             "full_stats": full_stats,
             "months": months,
@@ -3090,14 +3075,7 @@ class WordCounterDatabase(
             "jar_member": jar_member,
             "tracking": tracking,
             "analyzed": analyzed,
+            "analysis": analysis,
             # Every answer about the person themselves: the counts and months, the jar's rows (not the server's settings between them), and the voice time.
             "recorded": analyzed or any(out.rows for out in (*outcomes[:7], *outcomes[8:10], *outcomes[voice_at:])),
         }
-
-    async def get_channel_monthly_breakdown(self, guild_id: int, channel_id: int) -> list[tuple[int, ...]]:
-        """Returns (year, month, words, messages, attachments, emojis) per month, summed over every member, newest first. /leaderboard reads the same with its ranking (`lookup.Query.history_of`)."""
-        await self.ensure_connected()
-        await self.flush_activity()
-        async with self.db_session:
-            cursor = await self.db.execute(*channel_months_statement(guild_id, channel_id))
-            return channel_months(await cursor.fetchall())

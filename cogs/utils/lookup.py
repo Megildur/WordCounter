@@ -620,16 +620,22 @@ class KeywordRanking(NamedTuple):
 
 
 class KeywordBoard(NamedTuple):
-    """The rankings of a server's keywords, and what to say about the time frame they cover."""
+    """The rankings of a server's keywords, what to say about the time frame they cover, and the months of the channel that was asked about beside them (`history_of`)."""
 
     rankings: list[KeywordRanking]
     note: str
+    history: Sequence[tuple[int, ...]] = ()
 
 
 async def keyword_leaders(
-    db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: int | None = None
+    db: Any,
+    guild_id: int,
+    channel_ids: Sequence[int],
+    win: Window,
+    user_id: int | None = None,
+    history_of: int | None = None,
 ) -> KeywordBoard:
-    """The ranking of every keyword on the server's list that has a count, sorted by keyword, for the leaderboards' keyword tab over any channels and time frame (or with only one member, for the Keyword Counts menu). A keyword taken off the list keeps its counts but isn't ranked."""
+    """The ranking of every keyword on the server's list that has a count, sorted by keyword, for the leaderboards' keyword tab over any channels and time frame (or with only one member, for the Keyword Counts menu). A keyword taken off the list keeps its counts but isn't ranked. `history_of` is a channel whose months are read in the same round trip."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
         win.kind, "keyword_channel" if channel_ids else "keyword_user"
     )
@@ -649,6 +655,7 @@ async def keyword_leaders(
         params.append(user_id)
     each = f"SELECT keyword, user_id, SUM(count) AS amount FROM `{table}` WHERE {' AND '.join(where)} GROUP BY keyword, user_id"
     placed = f"SELECT keyword, user_id, amount, ROW_NUMBER() OVER (PARTITION BY keyword ORDER BY amount DESC, user_id DESC) AS place, COUNT(*) OVER (PARTITION BY keyword) AS members FROM ({each}) AS counted WHERE amount > 0"
+    beside = [channel_months_statement(guild_id, history_of)] if history_of is not None else []
     await db.ensure_connected()
     await db.flush_activity()
     async with db.db_session:
@@ -658,6 +665,7 @@ async def keyword_leaders(
                     f"SELECT keyword, user_id, amount, members FROM ({placed}) AS placed WHERE place <= {KEYWORD_RANK_LIMIT} ORDER BY keyword, place",
                     tuple(params),
                 ),
+                *beside,
                 *_earliest_statement(guild_id, win, True),
             ]
         )
@@ -667,7 +675,8 @@ async def keyword_leaders(
         if folded(keyword) in listed:
             ranking = rankings.setdefault(keyword, KeywordRanking(keyword, [], int(members)))
             ranking.rows.append((int(user_id), int(amount)))
-    return KeywordBoard(list(rankings.values()), _window_note(win, outcomes[-1]))
+    history = channel_months(outcomes[1].rows) if beside else ()
+    return KeywordBoard(list(rankings.values()), _window_note(win, outcomes[-1]), history)
 
 
 def picked_channel(channel: Any) -> tuple[int | None, str]:

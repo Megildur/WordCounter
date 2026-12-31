@@ -18,7 +18,6 @@ from web import auth, banner as web_banner, dashboard
 from cogs.utils.banner_store import BannerRow
 from cogs.utils.rules import KeywordRule, rule_fields
 from cogs.utils.server_banner import BannerSettings
-from cogs.utils.server_settings import AnalysisState
 
 FAILS = []
 
@@ -147,7 +146,6 @@ async def main() -> int:
     db, lock = make_db(handler)
     db.web_session_user = mock.AsyncMock(return_value=1)
     db.web_servers = lambda uid: []
-    db.get_leaderboard = mock.AsyncMock(side_effect=AssertionError("full get_leaderboard must not be called!"))
 
     guild = make_guild(30)
     bot = types.SimpleNamespace(
@@ -161,7 +159,9 @@ async def main() -> int:
     )
     app = wc_web.create_app(bot)
 
-    with mock.patch.object(dashboard, "analysis_state", return_value=AnalysisState(running=False)):
+    # The member page reads the saved analysis with everything else, so a read of its own is a mistake.
+    own_read = mock.AsyncMock(side_effect=AssertionError("the analysis must not be read by itself!"))
+    with mock.patch.object(dashboard, "analysis_state", own_read):
         async with TestClient(TestServer(app)) as client:
             base_user = {"id": "1", "username": "u1", "name": "User01", "avatar_url": "https://cdn.example/1.png"}
             sid = auth.new_session_id()
@@ -189,7 +189,7 @@ async def main() -> int:
             )
             check("User02" in html2 and "250" in html2, "member_page renders target member bundled stats")
 
-            # 3. /members -> queries only the 25 visible IDs, never get_leaderboard (the server's rules are kept in memory)
+            # 3. /members -> queries only the 25 visible IDs (the server's rules are kept in memory)
             await db.get_rules(77)
             lock.acquires = 0
             lock.sessions.clear()

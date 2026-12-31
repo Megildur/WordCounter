@@ -161,7 +161,7 @@ JAR_TABLES = (
     *JAR_PLAYER_TABLES,
 )
 
-# Same shape as COUNT_TABLES in database.py, which includes these so get_leaderboard can read the swear counts like the others.
+# Same shape as COUNT_TABLES in database.py, which includes these so get_leaderboard_page can read the swear counts like the others.
 SWEAR_COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
     "swears_channels": (("guild_id", "channel_id", "user_id"), "count"),
     "swears_users": (("guild_id", "user_id"), "count"),

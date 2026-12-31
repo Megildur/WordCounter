@@ -25,6 +25,7 @@ from cogs.utils.server_settings import (
     LEADERBOARDS,
     TRACKABLE_CHANNEL_TYPES,
     WIPES,
+    AnalysisState,
     analysis_running,
     analysis_state,
     parse_keywords,
@@ -597,10 +598,12 @@ async def leaderboard(request: web.Request) -> web.Response:
         "channel_label": channel_label(guild, channel_id, viewer) if channel_id else None,
     }
 
+    # Each ranking reads the picked channel's months in its own round trip.
     if metric == "keywords":
         board = await lookup.keyword_leaders(
-            bot.db, guild.id, (channel_id,) if channel_id else (), lookup.window("all")
+            bot.db, guild.id, (channel_id,) if channel_id else (), lookup.window("all"), history_of=channel_id
         )
+        context["history"] = board.history
         context["keyword_leaders"] = [
             {
                 "keyword": ranking.keyword,
@@ -615,25 +618,23 @@ async def leaderboard(request: web.Request) -> web.Response:
     else:
         if metric == lookup.OVERALL:
             # Overall has no page query of its own: lookup.overall ranks the first RANK_LIMIT members, and this pages through them.
+            channels = (channel_id,) if channel_id else ()
             result = await lookup.overall(
-                bot.db, lookup.Query(guild.id, "messages", (channel_id,) if channel_id else (), view="members")
+                bot.db, lookup.Query(guild.id, "messages", channels, view="members", history_of=channel_id)
             )
             shown, page, pages = paginate(result.rows, request.query.get("page"))
             total = len(result.rows)
+            context["history"] = result.history
             if total >= lookup.RANK_LIMIT:
                 context["rank_limit"] = lookup.RANK_LIMIT
-        elif hasattr(bot.db, "get_leaderboard_page"):
+        else:
             page = max(1, whole_number(request.query.get("page")) or 1)
-            shown, total = await bot.db.get_leaderboard_page(
+            shown, total, context["history"] = await bot.db.get_leaderboard_page(
                 metric, guild.id, channel_id, PAGE_SIZE, (page - 1) * PAGE_SIZE
             )
             # Past the end, the rows are the last page's.
             pages = max(1, math.ceil(total / PAGE_SIZE))
             page = min(page, pages)
-        else:
-            rows = await bot.db.get_leaderboard(metric, guild.id, channel_id)
-            shown, page, pages = paginate(rows, request.query.get("page"))
-            total = len(rows)
         start = (page - 1) * PAGE_SIZE
         context.update(
             rows=[
@@ -650,7 +651,6 @@ async def leaderboard(request: web.Request) -> web.Response:
             total=total,
         )
 
-    context["history"] = await bot.db.get_channel_monthly_breakdown(guild.id, channel_id) if channel_id else []
     context["channel_menu"] = channel_menu(
         channel_groups(guild, viewer, include_categories=False),
         channel_id,
@@ -672,16 +672,13 @@ async def members(request: web.Request) -> web.Response:
     query = request.query.get("q", "").strip()[:100]
     showing_former = request.query.get("former") == "1"
     needle = query.casefold()
-    active_ids = {m.id for m in guild.members}
 
     if showing_former:
-        if hasattr(db, "get_member_totals"):
-            words, messages = await db.get_member_totals(guild.id)
-        else:
-            words = dict(await db.get_leaderboard("words", guild.id, None))
-            messages = dict(await db.get_leaderboard("messages", guild.id, None))
+        words, messages = await db.get_member_totals(guild.id)
         former_ids = [
-            uid for uid in words.keys() | messages.keys() if uid not in active_ids and uid not in bot.blacklisted
+            uid
+            for uid in words.keys() | messages.keys()
+            if guild.get_member(uid) is None and uid not in bot.blacklisted
         ]
         entries = []
         for uid in former_ids:
@@ -702,7 +699,12 @@ async def members(request: web.Request) -> web.Response:
                 for m in guild.members
                 if (not m.bot or (count_bots and m.id != own_id))
                 and m.id not in bot.blacklisted
-                and (needle in m.display_name.casefold() or needle in m.name.casefold() or needle == str(m.id))
+                and (
+                    not needle
+                    or needle in m.display_name.casefold()
+                    or needle in m.name.casefold()
+                    or needle == str(m.id)
+                )
             ),
             key=lambda m: m.display_name.casefold(),
         )
@@ -711,14 +713,10 @@ async def members(request: web.Request) -> web.Response:
         # Numeric ID searches also surface former members who have recorded server stats.
         extra_former_id: int | None = None
         query_id = whole_number(query)
-        if not shown and query_id and query_id not in active_ids and query_id not in bot.blacklisted:
+        if not shown and query_id and guild.get_member(query_id) is None and query_id not in bot.blacklisted:
             shown_ids = [query_id]
             extra_former_id = query_id
-        if hasattr(db, "get_member_totals_for_ids"):
-            words, messages = await db.get_member_totals_for_ids(guild.id, shown_ids)
-        else:
-            words = dict(await db.get_leaderboard("words", guild.id, None))
-            messages = dict(await db.get_leaderboard("messages", guild.id, None))
+        words, messages = await db.get_member_totals_for_ids(guild.id, shown_ids)
         if extra_former_id is not None and (extra_former_id in words or extra_former_id in messages):
             rows = [
                 {
@@ -765,10 +763,11 @@ def _member_id(request: web.Request) -> int:
 
 
 class MemberRecord(NamedTuple):
-    """What a server holds on one person: their stats, whether they were analyzed, their jar as the page shows it (None while the jar is off), whether anything is in their jar, on or off, and their member."""
+    """What a server holds on one person: their stats, whether they were analyzed, whether an analysis of the server is running or saved, their jar as the page shows it (None while the jar is off), whether anything is in their jar, on or off, and their member."""
 
     stats: dict[str, Any]
     analyzed: bool
+    analysis: AnalysisState
     jar: dict[str, Any] | None
     in_jar: bool
     member: discord.Member | None
@@ -782,7 +781,8 @@ async def _member_record(bot: Any, guild: discord.Guild, viewer: discord.Member,
         raise web.HTTPNotFound()
     stats = _shape_member_stats(guild, viewer, bundle)
     jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
-    return MemberRecord(stats, bundle["analyzed"], jar, any(bundle["jar_member"].values()), member)
+    analysis = AnalysisState(analysis_running(bot, guild.id), bundle["analysis"])
+    return MemberRecord(stats, bundle["analyzed"], analysis, jar, any(bundle["jar_member"].values()), member)
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
@@ -792,8 +792,7 @@ async def member_page(request: web.Request) -> web.Response:
         return manager_only(request)
     bot = request.app["bot"]
     member_id = _member_id(request)
-    analysis = await analysis_state(bot, guild.id)
-    stats, analyzed, jar, in_jar, member = await _member_record(bot, guild, viewer, member_id)
+    stats, analyzed, analysis, jar, in_jar, member = await _member_record(bot, guild, viewer, member_id)
     return render(
         request,
         "server_member.html",
@@ -885,14 +884,16 @@ async def settings_page(
 ) -> web.Response:
     """The "Tracking & channels" page. One that comes back because the keywords had a problem holds what was typed (`typed` is the form)."""
     bot = request.app["bot"]
-    watched, ignored = await bot.db.get_guild_tracking_config(guild.id)
+    (watched, ignored), analysis = await asyncio.gather(
+        bot.db.get_guild_tracking_config(guild.id), analysis_state(bot, guild.id)
+    )
+    # Reading the tracking settings reads the rules too, when neither is kept.
+    rules = await bot.db.get_rules(guild.id)
     # The same rule as /settings: no channel rows means tracking is off, and channel id 1 means the whole server.
     mode = "off" if not watched else ("whole" if 1 in watched else "specific")
     # The list shown is the ignore list in whole server mode, and the watch list otherwise.
     listed = tuple(sorted(ignored) if mode == "whole" else sorted(cid for cid in watched if cid != 1))
-    analysis = await analysis_state(bot, guild.id)
-    keywords = await bot.db.get_keywords(guild.id)
-    saved = ", ".join(keywords)
+    saved = ", ".join(rule.keyword for rule in rules.keywords)
     return render(
         request,
         "server_settings.html",
@@ -913,11 +914,11 @@ async def settings_page(
         keywords=saved if typed is None else typed.get("keywords", ""),
         # What the form was first opened with stays, so somebody else's changes are still told apart from this person's.
         keywords_seen=saved if typed is None else typed.get("seen", saved),
-        has_keywords=bool(keywords),
+        has_keywords=bool(rules.keywords),
         keywords_length=KEYWORDS_LENGTH,
         keywords_per_server=KEYWORDS_PER_SERVER,
         analysis=analysis,
-        update_notice=(await bot.db.get_rules(guild.id)).settings.update_notice,
+        update_notice=rules.settings.update_notice,
         **guild_context(guild, True, "settings"),
     )
 

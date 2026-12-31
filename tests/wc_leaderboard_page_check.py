@@ -27,6 +27,9 @@ SQL.execute("CREATE TABLE server (guild_id INTEGER, user_id INTEGER, count INTEG
 SQL.execute(
     "CREATE TABLE counters (guild_id INTEGER, user_id INTEGER, channel_id INTEGER, count INTEGER, PRIMARY KEY (guild_id, user_id, channel_id))"
 )
+SQL.execute(
+    "CREATE TABLE monthly_user_stats (guild_id INTEGER, user_id INTEGER, channel_id INTEGER, year INTEGER, month INTEGER, words INTEGER, messages INTEGER, attachments INTEGER, emojis INTEGER)"
+)
 # 57 members: most on a handful of equal counts, inserted in a scrambled order.
 MEMBERS = [(7, (u * 37) % 101 + 1000, [5, 5, 5, 3, 3, 1, 1, 1, 1, 9][u % 10]) for u in range(57)]
 SQL.executemany("INSERT INTO server VALUES (?, ?, ?)", MEMBERS)
@@ -76,7 +79,7 @@ async def main() -> int:
         lock.session.sent.clear()
         seen, page, total = [], 0, None
         while True:
-            rows, total = await db.get_leaderboard_page("words", 7, channel, 10, page * 10)
+            rows, total, _ = await db.get_leaderboard_page("words", 7, channel, 10, page * 10)
             seen.extend(rows)
             page += 1
             if page * 10 >= total:
@@ -88,7 +91,7 @@ async def main() -> int:
             f"{label}: every member shows exactly once over {page} pages ({len(ids)} shown, {len(set(ids))} distinct, total {total})",
         )
         check(seen == whole, f"{label}: pages follow one total order, biggest count first and then user ID")
-        orders = [sql.split("ORDER BY", 1)[1] for sql in lock.session.sent if "ORDER BY" in sql]
+        orders = [sql.split("ORDER BY", 1)[1] for sql in lock.session.sent if "OFFSET" in sql]
         check(
             orders and all("user_id" in order for order in orders),
             f"{label}: the page query breaks ties by user_id ({orders[:1]})",
@@ -104,7 +107,7 @@ async def main() -> int:
             lock.session.numbers.clear()
             lock.session.sent.clear()
             try:
-                rows, total = await db.get_leaderboard_page("words", 7, channel, limit, offset)
+                rows, total, _ = await db.get_leaderboard_page("words", 7, channel, limit, offset)
             except OverflowError:
                 rows, total = None, None
             check(
@@ -115,7 +118,7 @@ async def main() -> int:
             )
             counts = [sql for sql in lock.session.sent if "COUNT(*)" in sql]
             check(len(counts) == 1, f"{label}: a page {what} counts the members once ({len(counts)})")
-    rows, total = await db.get_leaderboard_page("words", 8, None, 10, 990)
+    rows, total, _ = await db.get_leaderboard_page("words", 8, None, 10, 990)
     check(rows == [] and total == 0, f"a server with no counts has no page to go back to ({rows}, {total})")
     if FAILS:
         print(f"\nFAILED: {len(FAILS)} checks")

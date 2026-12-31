@@ -609,9 +609,8 @@ async def rankings_agree():
     conn.commit()
     level = [(2, 8), (9, 7), (4, 7), (3, 7)]
     looked = (await L.run(db, L.Query(1, "words", view="members"))).rows
-    page, _ = await db.get_leaderboard_page("words", 1, None, 10, 0)
-    whole = await db.get_leaderboard("words", 1)
-    check(looked == level == page == whole, f"every ranking has members who are level in one order ({whole})")
+    page, _, _ = await db.get_leaderboard_page("words", 1, None, 10, 0)
+    check(looked == level == page, f"every ranking has members who are level in one order ({page})")
 
     trips, asked, real = [], [], SqliteSession.run_many
 

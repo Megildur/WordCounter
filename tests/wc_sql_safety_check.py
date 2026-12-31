@@ -208,10 +208,9 @@ async def reads_for_mariadb():
         for frame in frames:
             for ids in channels:
                 await L.overall(db, L.Query(1, channel_ids=ids, timeframe=frame))
-                await L.keyword_leaders(db, 1, ids, L.window(frame), 7)
+                await L.keyword_leaders(db, 1, ids, L.window(frame), 7, history_of=5)
         for metric in D.LEADERBOARD_TABLES:
             for channel in (None, 5):
-                await db.get_leaderboard(metric, 1, channel)
                 for limit, offset in ((10, huge), (huge, 0), (-1, -1)):
                     await db.get_leaderboard_page(metric, 1, channel, limit, offset)
         L._global_kept.clear()
@@ -223,7 +222,6 @@ async def reads_for_mariadb():
         await db.get_keyword_total(1, "gg")
         await db.get_user_stats_with_monthly(1, 7)
         await db.get_user_monthly_breakdown(1, 7)
-        await db.get_channel_monthly_breakdown(1, 5)
         await db.get_rules(1)
         await db.get_kept_history(1)
         await db.get_member_coverage(1, 7)

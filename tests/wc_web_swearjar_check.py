@@ -254,6 +254,7 @@ async def main() -> None:
                 },
                 "tracking": True,
                 "analyzed": True,
+                "analysis": state["analysis"].saved,
                 "recorded": True,
             }
         ),

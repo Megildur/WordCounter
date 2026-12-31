@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import sys
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
@@ -19,7 +20,7 @@ sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
 from live_site import MANAGE_SERVER, guild_payload, live_bot, member_payload, role_payload, sign_in  # noqa: E402
-from wc_sqlite_db import SqliteSession  # noqa: E402
+from wc_sqlite_db import Block, SqliteSession  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs.utils import mysql  # noqa: E402
@@ -76,8 +77,8 @@ class Site:
 
 
 @contextlib.asynccontextmanager
-async def site():
-    bot = live_bot(server())
+async def site(payload: dict | None = None):
+    bot = live_bot(payload or server())
     with (
         mock.patch.object(dashboard, "REQUESTS", core.RateLimit(10_000, 30.0)),
         mock.patch.object(core, "USER_WRITE_LIMIT", core.RateLimit(10_000, 60.0)),
@@ -313,8 +314,88 @@ async def outages() -> None:
         )
 
 
+@contextlib.contextmanager
+def database_blocks():
+    """Counts the database blocks that are entered, each of which waits for a connection."""
+    entered, enter = [], Block.__aenter__
+
+    async def counted(self):
+        entered.append(1)
+        return await enter(self)
+
+    with mock.patch.object(Block, "__aenter__", counted):
+        yield entered
+
+
+async def round_trips() -> None:
+    async with site() as s:
+        now = discord.utils.utcnow()
+        s.bot.conn.executemany(
+            "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
+            [(GUILD, MANAGER, ONE, now.year, now.month, 1234, 56), (GUILD, 7, ONE, now.year, now.month, 1000, 4)],
+        )
+        s.bot.conn.commit()
+        await s.db.replace_keywords(GUILD, ["zebra", "Apple", "mango"], [])
+        pages = [f"/leaderboard?metric={metric}&channel={ONE}" for metric in ("words", "voice", "overall", "keywords")]
+        for path in ("", "/members", f"/members/{MANAGER}", "/settings", *pages):
+            # Every message asks for the lists the server is counted by, so they are in memory already.
+            await s.db.get_guild_tracking_config(GUILD)
+            await s.db.get_keywords(GUILD)
+            await s.db.get_rules(GUILD)
+            with database_blocks() as entered:
+                status, page = await s.get(path)
+            check(
+                status == 200 and len(entered) == 1,
+                f"{path or 'the first page'} asks the database once ({status}, {len(entered)})",
+            )
+            if path in pages:
+                check("2,234" in page and "60" in page, f"{path} has the channel's months, summed over its members")
+        s.db.forget_kept()
+        with database_blocks() as entered:
+            status, page = await s.get("/settings")
+        check(status == 200 and len(entered) == 2, f"/settings with nothing in memory asks twice ({len(entered)})")
+        check("Apple, mango, zebra" in page, "and lists the keywords in order")
+
+        s.bot.conn.execute(
+            "INSERT INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, 'server', 1, 1, '{}')",
+            (GUILD,),
+        )
+        s.bot.conn.commit()
+        for path in ("/settings", f"/members/{MANAGER}"):
+            _, page = await s.get(path)
+            check("An interrupted analysis is saved" in page, f"{path} says why its resets are off")
+
+
+async def member_list() -> None:
+    names = ["zoe", "Bob", "bob", "ALICE", "Émile", *(f"m{number:03}" for number in range(60))]
+    payload = server()
+    for user_id, name in enumerate(names, start=500):
+        entry = member_payload(user_id)
+        entry["nick"] = name
+        payload["members"].append(entry)
+    async with site(payload) as s:
+        members = [m for m in s.bot.get_guild(GUILD).members if not m.bot]
+        whole = [m.display_name for m in sorted(members, key=lambda m: m.display_name.casefold())]
+        for number in (1, 2, 3, 99):
+            _, page = await s.get(f"/members?page={number}")
+            shown = re.findall(rf'<a href="/dashboard/{GUILD}/members/\d+">([^<]+)</a>', page)
+            at = min(number, 3) - 1
+            check(
+                shown == whole[at * 25 : at * 25 + 25],
+                f"page {number} of the members is its part of the list by name ({len(shown)}, {shown[:3]})",
+            )
+
+
 async def main() -> None:
-    for part in (signed_out_forms, whole_lists, channel_answers, long_keywords, outages):
+    for part in (
+        signed_out_forms,
+        whole_lists,
+        channel_answers,
+        long_keywords,
+        outages,
+        round_trips,
+        member_list,
+    ):
         print(f"-- {part.__name__}")
         await part()
 
