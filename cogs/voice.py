@@ -18,6 +18,9 @@ from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, 
 
 log = logging.getLogger(__name__)
 
+# How many times one settle reads a server's rules when something is deleted or reset while it reads them.
+READ_TRIES = 3
+
 
 def listener(member: discord.Member) -> Listener:
     state = member.voice
@@ -42,6 +45,8 @@ class VoiceTime(commands.Cog):
         self.ledger = Ledger()
         # Each server's last known time zone, so a stretch is still saved under the right day while the rules can't be read.
         self._offsets: dict[int, int] = {}
+        # Moves on with every deletion and reset, so a settle that was reading a server's rules then knows they may be from before it.
+        self._changes = 0
 
     async def cog_load(self) -> None:
         self.checkpoint.start()
@@ -53,7 +58,15 @@ class VoiceTime(commands.Cog):
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
         """Drops the open stretches of a user or a server without saving them, for a data deletion (`stored_data.delete`, which calls it before the delete and again after it). A member still in a call starts a new stretch at the next settle, unless they are now banned or no longer counted."""
+        self._changes += 1
         self.ledger.forget(target_id)
+        if kind != "user":
+            self._offsets.pop(target_id, None)
+
+    def forget_where(self, guild_id: int, user_id: int | None = None, channel_id: int | None = None) -> None:
+        """Drops the open stretches a reset of counts clears (`Ledger.forget_where`) without saving them. `voice_time.forget_voice` calls it for the resets."""
+        self._changes += 1
+        self.ledger.forget_where(guild_id, user_id, channel_id)
 
     async def _rooms(self, guild: discord.Guild) -> dict[int, set[int]] | None:
         """{channel: who counts there now} for each voice and stage channel with someone in it, or None when the server's rules can't be read."""
@@ -82,17 +95,27 @@ class VoiceTime(commands.Cog):
 
     async def settle(self, guild: discord.Guild) -> None:
         """Brings one server's open stretches in line with who is in its voice channels now and saves the ones that closed."""
-        if guild.id in self.bot.blacklisted or guild.unavailable:
-            return
-        rooms = await self._rooms(guild)
-        current = self.bot.get_guild(guild.id)
-        if current is not guild or guild.unavailable:
-            # While the rules were read, WordCounter was removed from the server, an outage began or a new session replaced it. Its stretches were closed then, and this old view of who is in voice mustn't open them again.
-            if current is None:
-                self._offsets.pop(guild.id, None)
-            return
         if guild.id in self.bot.blacklisted:
-            # Banned while the rules were read: its stretches were dropped then, and no later pass would close one opened here.
+            self.ledger.forget_where(guild.id)
+            return
+        if guild.unavailable:
+            return
+        for _ in range(READ_TRIES):
+            changes = self._changes
+            rooms = await self._rooms(guild)
+            current = self.bot.get_guild(guild.id)
+            if current is not guild or guild.unavailable:
+                # While the rules were read, WordCounter was removed from the server, an outage began or a new session replaced it. Its stretches were closed then, and this old view of who is in voice mustn't open them again.
+                if current is None:
+                    self._offsets.pop(guild.id, None)
+                return
+            if guild.id in self.bot.blacklisted:
+                # Banned while the rules were read: its stretches were dropped then, and this must not open them again.
+                return
+            if changes == self._changes:
+                break
+        else:
+            # Something was deleted or reset during every try. The next event or checkpoint settles the server.
             return
         if rooms is None:
             # The rules can't be read, so nobody new starts; the open stretches carry on only for members still in the same channel, so an outage never keeps crediting people who left.
@@ -109,7 +132,9 @@ class VoiceTime(commands.Cog):
         await self._save(self.ledger.settle_guild(guild.id, rooms, time.time()))
 
     async def _save(self, credits: list[Credit]) -> None:
-        """Puts the time of these stretches with the database's waiting counts. With ACTIVITY_FLUSH_SECONDS at 0 nothing writes those soon, so it then writes them itself, every member in one go: a stop or a reload that cuts the write off leaves the time waiting, for the next write or, at shutdown, the database's last one."""
+        """Puts the time of these stretches with the database's waiting counts, leaving out banned servers and members. With ACTIVITY_FLUSH_SECONDS at 0 nothing writes those soon, so it then writes them itself, every member in one go: a stop or a reload that cuts the write off leaves the time waiting, for the next write or, at shutdown, the database's last one."""
+        banned = self.bot.blacklisted
+        credits = [credit for credit in credits if credit.guild_id not in banned and credit.user_id not in banned]
         if not credits:
             return
         totals: dict[tuple[int, int, int, int, int, int], int] = defaultdict(int)

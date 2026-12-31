@@ -411,8 +411,7 @@ async def what_was_under_way():
         check(fined == want, f"a swear being looked for while {who} is banned is fined {fined} times")
 
     bot.blacklisted.clear()
-    voice = V.VoiceTime.__new__(V.VoiceTime)
-    voice.bot, voice.ledger, voice._offsets = bot, V.Ledger(), {}
+    voice = V.VoiceTime(bot)
 
     async def rooms(_):
         bot.blacklisted.add(G)

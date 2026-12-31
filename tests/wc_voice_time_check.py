@@ -16,6 +16,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 from cogs import voice as V  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import lookup as L  # noqa: E402
+from cogs.utils import resets, stored_data  # noqa: E402
 from cogs.utils.rules import GuildRules  # noqa: E402
 from cogs.utils.voice_time import (  # noqa: E402
     MAX_CREDIT_SECONDS,
@@ -321,8 +322,37 @@ async def cog_checks():
         bot.blacklisted.add(1)
         guild.voice_channels[0].members = []
         await cog.on_voice_state_update(ann, None, None)
-        check(db.queued == [] and len(cog.ledger) == 2, "a banned server is not settled")
+        check(db.queued == [] and len(cog.ledger) == 0, "a banned server's stretches are dropped, not saved")
         bot.blacklisted.clear()
+        # However a ban finds a stretch open, nothing of it is saved: at a checkpoint, once the server is out of sight, as it removes WordCounter, at the unload, and for a banned member.
+        everyone = [ann, bob]
+        for banned, what, event in (
+            (1, "at a checkpoint", lambda: cog.checkpoint.coro(cog)),
+            (1, "when a new session no longer has the server", cog.on_ready),
+            (1, "as the server removes WordCounter", lambda: cog.on_guild_remove(guild)),
+            (1, "when an outage hides the server", lambda: cog.on_guild_unavailable(guild)),
+            (100, "at a checkpoint, for a member", lambda: cog.checkpoint.coro(cog)),
+        ):
+            guild.voice_channels[0].members = everyone
+            bot.guilds = [guild]
+            await cog.on_guild_available(guild)
+            db.queued.clear()
+            bot.blacklisted.add(banned)
+            if event == cog.on_ready:
+                bot.guilds = []
+            clock[0] += 60
+            await event()
+            clock[0] += 60
+            await cog.checkpoint.coro(cog)
+            check(
+                not [q for q in db.queued if banned in q[:2]] and 100 not in cog.ledger.open_in(1),
+                f"a ban saves no voice time {what} ({db.queued}, {cog.ledger.open_in(1)} open)",
+            )
+            bot.blacklisted.clear()
+        bot.guilds = [guild]
+        guild.voice_channels[0].members = everyone
+        await cog.on_guild_available(guild)
+        db.queued.clear()
         bot.get_cog = lambda name: cog if name == "VoiceTime" else None
         forget_voice(bot, 1, 100)
         check(set(cog.ledger.open_in(1)) == {101}, "forget_voice drops the reset member's open stretch")
@@ -479,6 +509,62 @@ async def cog_checks():
                     check(1 not in cog._offsets, "and its time zone isn't kept")
 
 
+async def wiped_checks():
+    """A server is reset or deleted, with the real reset and deletion over the real database methods, while a settle has already read the rules it had before."""
+
+    async def wipe(bot):
+        await resets.wipe_server(bot, 1, counts=True, jar=False)
+
+    async def delete(bot):
+        await stored_data.delete(bot, 1, "server")
+
+    for what, event in (("wiped", wipe), ("deleted", delete)):
+        db, conn = make_db()
+        await db.enable_whole_server(1)
+        conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (1, 'track_voice', '1')")
+        conn.commit()
+        guild = fake_guild({10: [fake_member(100), fake_member(101)]})
+        cogs = {}
+        bot = types.SimpleNamespace(
+            db=db, blacklisted=set(), guilds=[guild], cogs=cogs, get_guild=lambda _: guild, get_cog=cogs.get
+        )
+        cog = cogs["VoiceTime"] = V.VoiceTime(bot)
+        clock = [stamp(2026, 12, 10, 12, 0)]
+        place = types.SimpleNamespace(tracked=True, server_on=True)
+        with (
+            mock.patch.object(V.time, "time", lambda clock=clock: clock[0]),
+            mock.patch.object(V, "place_of", lambda *a, place=place: place),
+        ):
+            await cog.settle(guild)
+            check(set(cog.ledger.open_in(1)) == {100, 101}, "both members count before it")
+            db.forget_kept()
+            read, asked, go_on = db.get_rules, asyncio.Event(), asyncio.Event()
+
+            async def slow_rules(guild_id, read=read, asked=asked, go_on=go_on):
+                answer = await read(guild_id)
+                if not asked.is_set():
+                    asked.set()
+                    await go_on.wait()
+                return answer
+
+            db.get_rules = slow_rules
+            settling = asyncio.create_task(cog.settle(guild))
+            await asyncio.wait_for(asked.wait(), 5)
+            clock[0] += 60
+            await event(bot)
+            go_on.set()
+            await settling
+            opened = cog.ledger.open_in(1)
+            clock[0] += 300
+            await cog.checkpoint.coro(cog)
+            await db.flush_activity()
+            saved = conn.execute("SELECT user_id, seconds FROM voice_users").fetchall()
+            check(
+                opened == {} and saved == [],
+                f"a server {what} while a settle has its old rules starts no voice time again ({opened} open, {saved} saved)",
+            )
+
+
 def plan_checks():
     changes, _, monthly = D.WordCounterDatabase._plan_activity(
         1, 2, 3, 2026, 12, 0, 0, 0, 0, None, day=20261210, voice=90
@@ -561,6 +647,7 @@ async def main():
     await cog_checks()
     await outage_ghost_checks()
     await stage_checks()
+    await wiped_checks()
     plan_checks()
     await clear_checks()
     await overall_checks()

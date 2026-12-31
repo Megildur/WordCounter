@@ -180,7 +180,7 @@ class Cogs:
         self.db, self.conn, self.asked = db, conn, []
         self.cogs = {
             "AnalyzeChat": types.SimpleNamespace(running_guilds=set(running)),
-            "VoiceTime": types.SimpleNamespace(ledger=types.SimpleNamespace(forget_where=self.note("voice"))),
+            "VoiceTime": types.SimpleNamespace(forget_where=self.note("voice")),
             "SwearJar": types.SimpleNamespace(
                 forget=self.note("jar"), forget_member=self.note("jar member"), invalidate=self.note("jar refresh")
             ),
