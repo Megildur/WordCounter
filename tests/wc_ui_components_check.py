@@ -984,7 +984,7 @@ def count_cards(guild):
     card.build()
     member = SimpleNamespace(id=7, mention="<@7>")
     keywords = count.KeywordCountsView(bot, guild, OWNER_ID, member, 5, 0, "all")
-    keywords.build(lookup.window("all", 0))
+    keywords.build()
     return card, keywords
 
 
@@ -1209,8 +1209,8 @@ async def last_presses(state):
 
     with patch.object(lookup, "keyword_leaders", leaders):
         for view, change in (
-            (card, card._redraw),
-            (keywords, keywords._show_new_counts),
+            (card, card._next),
+            (keywords, keywords._channel),
         ):
             view.message, press = Handle(), Handle()
             await change(press)

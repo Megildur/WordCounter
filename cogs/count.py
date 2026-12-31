@@ -7,6 +7,7 @@ Also the lookup menus: Message Stats and Track a Word (staff) on a message, Keyw
 
 from __future__ import annotations
 from dataclasses import replace
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -42,6 +43,7 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.counting import NOTHING
+from cogs.utils.redraw import RedrawnView
 from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, folded, not_counted_reason
 
 PER_PAGE = 10
@@ -89,8 +91,10 @@ def effective_channel(guild: discord.Guild, channel: discord.abc.GuildChannel | 
     return effective_id
 
 
-class CountView(lookup.SeenAtEachPress, AuthorOnlyView):
+class CountView(lookup.SeenAtEachPress, RedrawnView):
     """The /count card. The person who asked can switch between the whole server, the channel it was asked in and (when the server offers it) every server, pick a time frame and a ranking, and page through rankings."""
+
+    SHOWN = ("query", "place_label", "place_note", "picked_id", "left_out", "result", "page")
 
     def __init__(
         self,
@@ -118,62 +122,65 @@ class CountView(lookup.SeenAtEachPress, AuthorOnlyView):
         self.place_note = place_note
         # The note about a picked category's channels that aren't counted.
         self.left_out = ""
-        # A list of channels as it was read, and what was counted in the ones the readers can't see.
-        self.channel_rows: list[tuple[int, int]] = []
-        self.others = 0
         self.bot, self.guild, self.query = bot, guild, query
         self.place_label, self.here_id, self.show_global = place_label, here_id, show_global
         self.member_label, self.extra_note, self.include_left = member_label, extra_note, include_left
         self.result: lookup.Result | None = None
         self.page = 0
 
-    async def load(self) -> None:
-        channel_ids, self.left_out = self.channels_now(self.query.channel_ids)
-        self.query = replace(self.query, channel_ids=channel_ids)
-        self.result = await lookup.run(self.bot.db, self.query)
-        if not self.include_left and self.query.view == "members":
-            self.result.rows = [
-                (uid, amount) for uid, amount in self.result.rows if self.guild.get_member(uid) is not None
-            ]
-        self.channel_rows = self.result.rows if self.query.view == "channels" else []
-        self.page = 0
-        self.build()
+    async def read(self, query: lookup.Query, **moved: Any) -> dict[str, Any]:
+        """What the card shows for `query`, read now. `moved` holds what else changes with it: another place's label, note and picked channel."""
+        left_out = ""
+        if moved.get("picked_id", self.picked_id) is not None:
+            channel_ids, left_out = self.channels_now(query.channel_ids)
+            query = replace(query, channel_ids=channel_ids)
+        result = await lookup.run(self.bot.db, query)
+        if not self.include_left and query.view == "members":
+            result.rows = [(uid, amount) for uid, amount in result.rows if self.guild.get_member(uid) is not None]
+        return {"query": query, "result": result, "left_out": left_out, "page": 0, **moved}
 
-    def _name_channels(self) -> None:
+    async def load(self) -> None:
+        self._set_shown(await self.read(self.query))
+        await self.draw()
+
+    async def draw(self) -> dict[str, Any]:
+        self.build()
+        return {}
+
+    def _seen_channels(self) -> tuple[list[tuple[int, int]], int]:
         """Splits a list of channels into the ones the readers can see now and what the others add up to."""
         readers = self.viewer or self.guild.default_role
         # The channel the answer is in is seen by everybody who reads it, and one that was picked on its own is already named above the list.
         named = {self.here_id, *(self.query.channel_ids if len(self.query.channel_ids) == 1 else ())}
-        self.others, seen = 0, []
-        for channel_id, amount in self.channel_rows:
+        others, seen = 0, []
+        for channel_id, amount in self.result.rows:
             if channel_id in named or member_can_see(readers, self.guild.get_channel(channel_id)):
                 seen.append((channel_id, amount))
             else:
-                self.others += amount
-        self.result.rows = seen
+                others += amount
+        return seen, others
 
-    def _rows_text(self) -> str:
-        rows = self.result.rows[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]
+    def _rows_text(self, rows: list[tuple[int, int]], others: int) -> str:
         lines = []
-        for rank, (key, amount) in enumerate(rows, start=self.page * PER_PAGE + 1):
+        on_page = rows[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]
+        for rank, (key, amount) in enumerate(on_page, start=self.page * PER_PAGE + 1):
             if self.query.view == "members":
                 member = self.guild.get_member(key)
                 who = member.mention if member is not None else f"<@{key}> (left)"
             else:
                 who = f"<#{key}>"
             lines.append(f"{rank_prefix(rank)} {who}: **{lookup.number(self.query.metric, amount)}**")
-        if self.others and (self.page + 1) * PER_PAGE >= len(self.result.rows):
-            lines.append(f"Other channels: **{lookup.number(self.query.metric, self.others)}**")
+        if others and (self.page + 1) * PER_PAGE >= len(rows):
+            lines.append(f"Other channels: **{lookup.number(self.query.metric, others)}**")
             lines.append(f"-# {lookup.OTHERS_PRIVATE if self.viewer else lookup.OTHERS_PUBLIC}")
         return "\n".join(lines) or ("Nobody yet." if self.query.view == "members" else "Nothing yet.")
 
     def build(self) -> None:
         self.clear_items()
         result, query = self.result, self.query
-        if query.view == "channels":
-            self._name_channels()
-        pages = max(1, -(-len(result.rows) // PER_PAGE)) if query.view != "total" else 1
-        self.page = min(self.page, pages - 1)
+        rows, others = self._seen_channels() if query.view == "channels" else (result.rows, 0)
+        pages = max(1, -(-len(rows) // PER_PAGE)) if query.view != "total" else 1
+        self.page = min(max(self.page, 0), pages - 1)
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         what = code_span(query.keyword) if query.keyword is not None else lookup.metric_label(query.metric)
         title = f"### {what} · {result.window.label}"
@@ -192,7 +199,8 @@ class CountView(lookup.SeenAtEachPress, AuthorOnlyView):
         if query.view != "total" and query.scope != "global":
             container.add_item(discord.ui.Separator())
             heading = "Top members" if query.view == "members" else "Top channels"
-            container.add_item(discord.ui.TextDisplay(clip_text(f"**{heading}**\n{self._rows_text()}", 1800)))
+            listed = self._rows_text(rows, others)
+            container.add_item(discord.ui.TextDisplay(clip_text(f"**{heading}**\n{listed}", 1800)))
         about_place = (self.place_note, self.left_out) if query.scope == "server" else ()
         notes = " ".join(note for note in (result.note, self.extra_note, *about_place) if note)
         footer = f"{notes} · " if notes else ""
@@ -258,50 +266,51 @@ class CountView(lookup.SeenAtEachPress, AuthorOnlyView):
             container.add_item(pagination_row(self.page, pages, self._previous, self._next))
         self.add_item(container)
 
-    async def _redraw(self, interaction: discord.Interaction, query: lookup.Query | None = None) -> None:
-        await acknowledge(interaction, "a press on a /count card")
-        if query is not None:
+    async def _look_up(self, interaction: discord.Interaction, changes: dict[str, Any], **moved: Any) -> None:
+        """Shows the lookup with `changes` to its query, and `moved` as `read` takes it."""
+
+        async def changed() -> dict[str, Any] | None:
+            query = replace(self.query, **changes)
             # A card with global numbers opens while tracking is off here, and its buttons lead to this server's counts.
             if query.scope == "server" and not await self.bot.db.has_tracking_enabled(self.guild.id):
                 await send_ephemeral(interaction, error_view(TRACKING_OFF_MESSAGE))
-                return
-            self.query = query
+                return None
             try:
-                await self.load()
+                return await self.read(query, **moved)
             except ValueError as error:
-                await interaction.followup.send(view=error_view(str(error)), ephemeral=True)
-                return
-        else:
-            self.build()
-        await interaction.edit_original_response(view=self)
-        self.interaction = interaction
+                await send_ephemeral(interaction, error_view(str(error)))
+                return None
+
+        await self.show_other(interaction, changed)
+
+    async def _turn(self, interaction: discord.Interaction, by: int) -> None:
+        async def turned() -> dict[str, Any]:
+            return {"page": self.page + by}
+
+        await self.show_other(interaction, turned)
 
     async def _to_server(self, interaction: discord.Interaction) -> None:
-        self.place_label, self.place_note, self.picked_id = "the whole server", "", None
-        await self._redraw(interaction, replace(self.query, scope="server", channel_ids=()))
+        moved = {"place_label": "the whole server", "place_note": "", "picked_id": None}
+        await self._look_up(interaction, {"scope": "server", "channel_ids": ()}, **moved)
 
     async def _to_here(self, interaction: discord.Interaction) -> None:
-        self.place_label, self.place_note, self.picked_id = f"<#{self.here_id}>", "", None
-        await self._redraw(interaction, replace(self.query, scope="server", channel_ids=(self.here_id,)))
+        moved = {"place_label": f"<#{self.here_id}>", "place_note": "", "picked_id": None}
+        await self._look_up(interaction, {"scope": "server", "channel_ids": (self.here_id,)}, **moved)
 
     async def _to_global(self, interaction: discord.Interaction) -> None:
-        await self._redraw(interaction, replace(self.query, scope="global"))
+        await self._look_up(interaction, {"scope": "global"})
 
     async def _on_timeframe(self, interaction: discord.Interaction) -> None:
-        await self._redraw(
-            interaction, replace(self.query, timeframe=interaction.data["values"][0], start=None, end=None)
-        )
+        await self._look_up(interaction, {"timeframe": interaction.data["values"][0], "start": None, "end": None})
 
     async def _on_view(self, interaction: discord.Interaction) -> None:
-        await self._redraw(interaction, replace(self.query, view=interaction.data["values"][0]))
+        await self._look_up(interaction, {"view": interaction.data["values"][0]})
 
     async def _previous(self, interaction: discord.Interaction) -> None:
-        self.page = max(0, self.page - 1)
-        await self._redraw(interaction)
+        await self._turn(interaction, -1)
 
     async def _next(self, interaction: discord.Interaction) -> None:
-        self.page += 1
-        await self._redraw(interaction)
+        await self._turn(interaction, 1)
 
 
 async def metric_choices(
@@ -330,8 +339,10 @@ async def metric_choices(
     return choices[:25]
 
 
-class KeywordCountsView(AuthorOnlyView):
+class KeywordCountsView(RedrawnView):
     """A member's count of every keyword, for the whole server or the channel it was opened in, over a time frame the person picks."""
+
+    SHOWN = ("here", "timeframe", "window", "rows")
 
     def __init__(
         self,
@@ -346,18 +357,29 @@ class KeywordCountsView(AuthorOnlyView):
         super().__init__(author_id=author_id, denied_message="Only the person who opened this can change it.")
         self.bot, self.guild, self.member, self.here_id = bot, guild, member, here_id
         self.utc_offset, self.timeframe, self.here = utc_offset, timeframe, False
+        self.window = lookup.window(timeframe, utc_offset)
         self.rows: list = []
 
-    async def load(self) -> None:
-        win = lookup.window(self.timeframe, self.utc_offset)
-        channel_ids = (self.here_id,) if self.here and self.here_id is not None else ()
+    async def read(self, *, here: bool, timeframe: str) -> dict[str, Any]:
+        """The counts for a place and a time frame, read now, as the attributes `SHOWN` names."""
+        win = lookup.window(timeframe, self.utc_offset)
+        channel_ids = (self.here_id,) if here and self.here_id is not None else ()
         rankings = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
         listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
-        self.rows = [(ranking.keyword, ranking.rows) for ranking in rankings if folded(ranking.keyword) in listed]
-        self.build(win)
+        rows = [(ranking.keyword, ranking.rows) for ranking in rankings if folded(ranking.keyword) in listed]
+        return {"here": here, "timeframe": timeframe, "window": win, "rows": rows}
 
-    def build(self, win: lookup.Window) -> None:
+    async def load(self) -> None:
+        self._set_shown(await self.read(here=self.here, timeframe=self.timeframe))
+        await self.draw()
+
+    async def draw(self) -> dict[str, Any]:
+        self.build()
+        return {}
+
+    def build(self) -> None:
         self.clear_items()
+        win = self.window
         where = f"<#{self.here_id}>" if self.here else "this server"
         counts = sorted(
             ((keyword, users[0][1]) for keyword, users in self.rows if users), key=lambda item: (-item[1], item[0])
@@ -406,23 +428,22 @@ class KeywordCountsView(AuthorOnlyView):
         container.add_item(discord.ui.ActionRow(timeframe))
         self.add_item(container)
 
-    async def _show_new_counts(self, interaction: discord.Interaction) -> None:
-        await acknowledge(interaction, "a press on Keyword Counts")
-        await self.load()
-        await interaction.edit_original_response(view=self)
-        self.interaction = interaction
+    async def _look_up(self, interaction: discord.Interaction, **changes: Any) -> None:
+        """Shows the counts for another place (`here`) or time frame (`timeframe`)."""
+
+        async def changed() -> dict[str, Any]:
+            return await self.read(**{"here": self.here, "timeframe": self.timeframe, **changes})
+
+        await self.show_other(interaction, changed)
 
     async def _server(self, interaction: discord.Interaction) -> None:
-        self.here = False
-        await self._show_new_counts(interaction)
+        await self._look_up(interaction, here=False)
 
     async def _channel(self, interaction: discord.Interaction) -> None:
-        self.here = True
-        await self._show_new_counts(interaction)
+        await self._look_up(interaction, here=True)
 
     async def _on_timeframe(self, interaction: discord.Interaction) -> None:
-        self.timeframe = interaction.data["values"][0]
-        await self._show_new_counts(interaction)
+        await self._look_up(interaction, timeframe=interaction.data["values"][0])
 
 
 def message_words(content: str) -> list[str]:

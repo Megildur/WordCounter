@@ -29,7 +29,7 @@ from hidden_channels import (  # noqa: E402
     server,
     thread_in,
 )
-from live_message import Message, words  # noqa: E402
+from live_message import Message, http_error, words  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import count as C  # noqa: E402
@@ -115,6 +115,10 @@ class World:
             options["channel"] = self.guild.get_channel_or_thread(options["channel"])
         return await self.ask(lambda asked: Counter_Cmds.leaderboard.callback(self.cog, asked, **options), who, where)
 
+    async def keyword_counts(self, who=ADA, where=LOBBY, about=ADA):
+        member, menus = self.guild.get_member(about), types.SimpleNamespace(cog=self.cog)
+        return await self.ask(lambda asked: C.Menus.keyword_counts_callback(menus, asked, member), who, where)
+
 
 class Asked:
     """One use of a command: what it was answered (`answers`: the words, and whether only the member sees them) and the message with buttons it left (`on`)."""
@@ -198,6 +202,11 @@ class Asked:
 def shown(asked):
     """The words on the message now."""
     return words(asked.on.on_screen)
+
+
+def labels(asked):
+    """The words on the message's buttons now."""
+    return [label for label, _, _ in asked.on.drawn]
 
 
 async def private_channels():
@@ -334,12 +343,88 @@ async def raw_text():
             check((reaction in text.replace(f"`{link}`", "")) == ok, f"{where} shows the reaction {reaction}: {ok}")
 
 
+async def in_step():
+    """WC-C11-05: whatever happens to a press on a /count or Keyword Counts answer, what it shows and what it goes by next stay the same thing."""
+    world = World()
+    await world.track("bruh")
+    await world.said(ADA, LOBBY, 630, keywords={"bruh": 3})
+    await world.said(ADA, GAMES, 750, keywords={"bruh": 47})
+    lobby, everywhere = ("630", f"<#{LOBBY}>"), ("1,380", "the whole server")
+    lobby_hits, all_hits = ("**3**", f"<#{LOBBY}>"), ("**50**", "this server")
+    asks = (
+        ("/count", world.count, "run", lobby, everywhere),
+        ("Keyword Counts", world.keyword_counts, "keyword_leaders", lobby_hits, all_hits),
+    )
+    for name, ask, reads, here, server_wide in asks:
+
+        def says(asked, wanted, other):
+            text = shown(asked)
+            return all(part in text for part in wanted) and not any(part in text for part in other)
+
+        asked = await ask()
+        started, real = asyncio.Event(), getattr(C.lookup, reads)
+
+        async def slow_first(*args, started=started, read=real, **kwargs):
+            first = not started.is_set()
+            started.set()
+            found = await read(*args, **kwargs)
+            await asyncio.sleep(0.05 if first else 0)
+            return found
+
+        await asked.press("This channel")
+        check(says(asked, here, server_wide), f"{name}: This channel shows it ({shown(asked)!r})")
+        server_id = asked.on.id_of("Whole server")
+        await asked.press("Whole server")
+        with mock.patch.object(C.lookup, reads, slow_first):
+            first = asked.on.press("This channel")
+            await started.wait()
+            asked.on.press(custom_id=server_id)
+            await first.done()
+        check(says(asked, server_wide, here), f"{name}: the later of two quick presses wins whole ({shown(asked)!r})")
+
+        async def away(*args, **kwargs):
+            raise ConnectionError("the database is away")
+
+        with mock.patch.object(C.lookup, reads, away):
+            await asked.press("This channel")
+        check(says(asked, server_wide, here), f"{name}: a lookup that fails changes nothing on the screen")
+        await asked.pick("Time frame", "30d")
+        check(
+            says(asked, server_wide, here) and "Last 30 days" in shown(asked),
+            f"{name}: and the next press goes on from what is shown ({shown(asked)!r})",
+        )
+
+        asked.on.fail = http_error(500, 0)
+        press = await asked.press("This channel")
+        check(any("Couldn't change" in told for told in press.told), f"{name}: a refused edit is told ({press.told})")
+        await asked.pick("Time frame", "all")
+        check(says(asked, server_wide, here), f"{name}: and isn't what the next press goes by ({shown(asked)!r})")
+
+        await asked.press("This channel", too_late=True)
+        check(says(asked, here, server_wide), f"{name}: a press Discord gave up on still changes the message")
+
+    for person in range(100, 125):
+        await world.said(person, LOBBY, person)
+    asked = await world.count(show="members")
+    await asked.press("Next")
+    asked.on.fail = http_error(500, 0)
+    await asked.press("Next")
+    await asked.press("Next")
+    await asked.press("Previous")
+    check("2/3" in labels(asked), f"a page that couldn't be shown isn't counted as turned ({labels(asked)})")
+    later = asked.on.id_of("Next")
+    asked.on.press(custom_id=later)
+    last = asked.on.press(custom_id=later)
+    await last.done()
+    check("3/3" in labels(asked) and "Nobody" not in shown(asked), f"Next stops at the last page ({labels(asked)})")
+
+
 async def main():
     discord_shims.install_channel_obfuscation_shim()
     with ExitStack() as pictures:
         pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
         pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
-        for part in (private_channels, bypasses, raw_text):
+        for part in (private_channels, bypasses, raw_text, in_step):
             try:
                 await asyncio.wait_for(part(), 30)
             except Exception:
