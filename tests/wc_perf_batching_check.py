@@ -386,10 +386,13 @@ async def test_database_batching() -> None:
     # 5c. the dashboard's former members: everyone's words and messages in 1 RT
     db, lock = make_db(lambda sql, p: Outcome(1, [(7, 30)] if "FROM server" in sql else [(7, 4), (8, 1)], 0))
     db.flush_activity = counted_flush
-    words_by, messages_by = await db.get_member_totals(1)
+    words_by, messages_by, counted = await db.get_member_totals(1)
     check(
-        lock.sessions[-1].round_trips == 1 and words_by == {7: 30} and messages_by == {7: 4, 8: 1},
-        f"get_member_totals reads words and messages for the whole server in 1 RT ({lock.sessions[-1].round_trips})",
+        lock.sessions[-1].round_trips == 1
+        and words_by == {7: 30}
+        and messages_by == {7: 4, 8: 1}
+        and counted == {7, 8},
+        f"get_member_totals reads everyone with a count of anything in 1 RT ({lock.sessions[-1].round_trips})",
     )
 
     db, lock = make_db(lambda sql, p: Outcome(1, [(100,)], 0))

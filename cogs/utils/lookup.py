@@ -433,15 +433,17 @@ async def _read(
 
 
 def channel_months_statement(guild_id: int, channel_id: int) -> tuple[str, tuple[Any, ...]]:
-    """The SQL of a channel's history, for `channel_months`."""
+    """The SQL of a channel's history, for `channel_months`. Each table is summed by month before the two are put together, so only a row per month goes into the second sum."""
+    typed = "SELECT year, month, SUM(words) AS words, SUM(messages) AS messages, SUM(attachments) AS attachments, SUM(emojis) AS emojis, 0 AS seconds FROM monthly_user_stats WHERE guild_id = ? AND channel_id = ? GROUP BY year, month"
+    spoken = "SELECT year, month, 0, 0, 0, 0, SUM(seconds) FROM voice_monthly WHERE guild_id = ? AND channel_id = ? GROUP BY year, month"
     return (
-        "SELECT year, month, SUM(words), SUM(messages), SUM(attachments), SUM(emojis) FROM monthly_user_stats WHERE guild_id = ? AND channel_id = ? GROUP BY year, month ORDER BY year DESC, month DESC",
-        (guild_id, channel_id),
+        f"SELECT year, month, SUM(words), SUM(messages), SUM(attachments), SUM(emojis), SUM(seconds) FROM ({typed} UNION ALL {spoken}) AS counted GROUP BY year, month ORDER BY year DESC, month DESC",
+        (guild_id, channel_id, guild_id, channel_id),
     )
 
 
 def channel_months(rows: Iterable[Sequence[Any]]) -> list[tuple[int, ...]]:
-    """(year, month, words, messages, attachments, emojis) for each month of a channel, summed over every member, newest first."""
+    """(year, month, words, messages, attachments, emojis, seconds in voice) for each month of a channel, summed over every member, newest first."""
     return [tuple(int(value or 0) for value in row) for row in rows]
 
 

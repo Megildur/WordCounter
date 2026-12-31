@@ -801,7 +801,8 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     def _history_field(self, months: list[tuple[int, ...]]) -> list[tuple[str, str]]:
         lines = [
             f"**{calendar.month_name[month]} {year}**: {activity_line(*counts, bold=False)}"
-            for year, month, *counts in months[:24]
+            + (f" · {lookup.amount('voice', seconds)} in voice" if seconds else "")
+            for year, month, *counts, seconds in months[:24]
         ]
         if len(months) > 24:
             lines.append(f"…and {len(months) - 24} more month(s)")

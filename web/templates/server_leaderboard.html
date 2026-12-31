@@ -34,7 +34,7 @@
           </tbody>
         </table>
       </div>
-      {% if leader.total > leader.rows|length %}<p class="form-hint">Top {{ leader.rows|length }} of {{ leader.total|num }} members.</p>{% endif %}
+      {% if leader.total is none %}<p class="form-hint">Top {{ leader.rows|length }} members.</p>{% elif leader.total > leader.rows|length %}<p class="form-hint">Top {{ leader.rows|length }} of {{ leader.total|num }} members.</p>{% endif %}
     </section>
   {% else %}
     <div class="empty">
@@ -63,24 +63,27 @@
 {% else %}
   <div class="empty">
     <p class="empty__title">Nothing recorded yet.</p>
-    <p>Counts show up here as soon as tracked channels get messages.</p>
+    <p>{% if off %}{{ ui.ticks(off) }}{% else %}Counts show up here as soon as tracked channels get {% if metric == "voice" %}people in voice{% else %}messages{% endif %}.{% endif %}</p>
   </div>
 {% endif %}
+{% if left_unranked %}<p class="form-hint">Members who left the server aren't ranked.</p>{% endif %}
 
 {% if history %}
+  {% set spoken = history|sum(attribute=6) > 0 %}
   <h2 class="subhead display section-gap">Monthly history for {{ channel_label }}</h2>
   <div class="table-wrap">
     <table class="table">
       <caption class="sr-only">Monthly history for {{ channel_label }}</caption>
-      <thead><tr><th scope="col">Month</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th></tr></thead>
+      <thead><tr><th scope="col">Month</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th>{% if spoken %}<th scope="col" class="num">Voice time</th>{% endif %}</tr></thead>
       <tbody>
-        {% for year, month, words, messages, attachments, emojis in history %}
+        {% for year, month, words, messages, attachments, emojis, seconds in history %}
           <tr>
             <th scope="row">{{ month_name(month) }} {{ year }}</th>
             <td class="num">{{ words|num }}</td>
             <td class="num">{{ messages|num }}</td>
             <td class="num">{{ attachments|num }}</td>
             <td class="num">{{ emojis|num }}</td>
+            {% if spoken %}<td class="num">{{ seconds|duration }}</td>{% endif %}
           </tr>
         {% endfor %}
       </tbody>

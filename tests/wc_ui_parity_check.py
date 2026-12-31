@@ -194,7 +194,7 @@ async def run_checks() -> None:
     }, ch_types
 
     # 5. Channel monthly history capped at 24 and UserStatsPaginator channels capped at 20
-    rows_30 = [(2026 - (i // 12), 12 - (i % 12), 100, 10, 1, 2) for i in range(30)]
+    rows_30 = [(2026 - (i // 12), 12 - (i % 12), 100, 10, 1, 2, 0 if i else 3600) for i in range(30)]
     fake_bot = SimpleNamespace(db=SimpleNamespace(get_rules=AsyncMock(return_value=ServerRules())))
     lb = LeaderboardPaginator(fake_bot, guild, 1, SimpleNamespace(id=55, mention="<#55>"))
     nobody = lookup.Result(lookup.Query(1), lookup.Window("all"), rows=[], history=rows_30)
@@ -203,6 +203,8 @@ async def run_checks() -> None:
     assert run.call_args.args[1].history_of == 55
     assert len(lb.history) == 1
     assert "…and 6 more month(s)" in lb.history[0][1]
+    first, second, *_ = lb.history[0][1].split("\n")
+    assert first.endswith(" · 1h 00m in voice") and second.endswith("2 emojis"), (first, second)
 
     months = [
         {

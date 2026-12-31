@@ -2258,20 +2258,27 @@ class WordCounterDatabase(
         )
         return words, messages
 
-    async def get_member_totals(self, guild_id: int) -> tuple[dict[int, int], dict[int, int]]:
-        """Returns ({user_id: words}, {user_id: messages}) for everyone with a count above 0 in the server, in one round trip: the dashboard's former members list needs both for everyone."""
+    async def get_member_totals(
+        self, guild_id: int, user_id: int | None = None
+    ) -> tuple[dict[int, int], dict[int, int], set[int]]:
+        """Returns ({user_id: words}, {user_id: messages}, everyone with a count of anything) for a server or for one person in it, from the counts above 0, in one round trip: the dashboard's former members list shows both numbers for everyone who has any."""
+        # The table and column names come from LEADERBOARD_TABLES and COUNT_TABLES, never from user input.
+        others = [table for metric, (_, table) in LEADERBOARD_TABLES.items() if metric not in ("words", "messages")]
+        reads = [
+            "SELECT user_id, count FROM server WHERE guild_id = ? AND count > 0",
+            "SELECT user_id, messages FROM message_user WHERE guild_id = ? AND messages > 0",
+            "SELECT DISTINCT user_id FROM keyword_user WHERE guild_id = ? AND count > 0",
+            *(f"SELECT user_id FROM {table} WHERE guild_id = ? AND {COUNT_TABLES[table][1]} > 0" for table in others),
+        ]
+        one, params = ("", (guild_id,)) if user_id is None else (" AND user_id = ?", (guild_id, user_id))
         await self.ensure_connected()
         await self.flush_activity()
         async with self.db_session:
-            words_out, msg_out = await self.db.run_many(
-                [
-                    ("SELECT user_id, count FROM server WHERE guild_id = ? AND count > 0", (guild_id,)),
-                    ("SELECT user_id, messages FROM message_user WHERE guild_id = ? AND messages > 0", (guild_id,)),
-                ]
-            )
+            words_out, msg_out, *rest = await self.db.run_many([(sql + one, params) for sql in reads])
         return (
             {int(uid): int(count) for uid, count in words_out.rows},
             {int(uid): int(msgs) for uid, msgs in msg_out.rows},
+            {int(row[0]) for out in (words_out, msg_out, *rest) for row in out.rows},
         )
 
     async def get_global_totals(self) -> tuple[int, int]:

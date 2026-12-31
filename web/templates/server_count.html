@@ -63,23 +63,25 @@
 
 {% if result %}
   <section class="panel count-result" aria-labelledby="result-title" aria-live="polite">
-    <p class="eyebrow" id="result-title">{{ metric_label }} · {{ place }} · {{ result.window.label }}</p>
+    <p class="eyebrow" id="result-title">{{ metric_label }} · {% if who %}{{ who }} · {% endif %}{{ place }} · {{ result.window.label }}</p>
     {% if result.refused %}
       <p>{{ result.refused }}</p>
     {% else %}
       <p class="big-number"><span class="display">{{ result.figure() }}</span> {{ unit(form.what, result.total) }}</p>
       {% if result.servers %}<p class="form-hint">Across {{ result.servers|num }} servers that share their numbers.</p>{% endif %}
       {% if left_out %}<p class="form-hint">Channels in this category that you or WordCounter can't see aren't counted here.</p>{% endif %}
+      {% if tracking_off %}<p class="form-hint">Tracking is off in this server, so nothing new is counted. This is what was counted before. You can turn it on under <a class="link" href="/dashboard/{{ guild.id }}/settings">Tracking &amp; channels</a>.</p>{% endif %}
       {% if result.note %}<p class="form-hint">{{ result.note }}</p>{% endif %}
       {% if rows %}
         <div class="table-wrap">
           <table class="table">
             <thead><tr><th scope="col">#</th><th scope="col">{% if result.query.view == "members" %}Member{% else %}Channel{% endif %}</th><th scope="col" class="num">{{ metric_label }}</th></tr></thead>
             <tbody>
-              {% for row in rows %}<tr><td>{{ row.rank }}</td><td>{{ row.label }}</td><td class="num">{{ row.amount }}</td></tr>{% endfor %}
+              {% for row in rows %}<tr><td>{{ row.rank }}</td><td>{% if row.member %}{{ ui.member_cell(guild.id, row.member) }}{% else %}{{ row.label }}{% endif %}</td><td class="num">{{ row.amount }}</td></tr>{% endfor %}
             </tbody>
           </table>
         </div>
+        {% if more %}<p class="form-hint">{{ more }}</p>{% endif %}
       {% elif result.query.view != "total" %}
         <p class="form-hint">Nothing counted for that yet.</p>
       {% endif %}

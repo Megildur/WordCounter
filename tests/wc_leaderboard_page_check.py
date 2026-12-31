@@ -30,6 +30,9 @@ SQL.execute(
 SQL.execute(
     "CREATE TABLE monthly_user_stats (guild_id INTEGER, user_id INTEGER, channel_id INTEGER, year INTEGER, month INTEGER, words INTEGER, messages INTEGER, attachments INTEGER, emojis INTEGER)"
 )
+SQL.execute(
+    "CREATE TABLE voice_monthly (guild_id INTEGER, user_id INTEGER, channel_id INTEGER, year INTEGER, month INTEGER, seconds INTEGER)"
+)
 # 57 members: most on a handful of equal counts, inserted in a scrambled order.
 MEMBERS = [(7, (u * 37) % 101 + 1000, [5, 5, 5, 3, 3, 1, 1, 1, 1, 9][u % 10]) for u in range(57)]
 SQL.executemany("INSERT INTO server VALUES (?, ?, ?)", MEMBERS)

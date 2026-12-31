@@ -110,7 +110,8 @@ async def test_dashboard_former_members() -> None:
 
     db = MagicMock()
     db.get_member_totals_for_ids = AsyncMock(return_value=({999111: 50}, {999111: 10}))
-    db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}))
+    db.get_member_totals = AsyncMock(return_value=({999111: 50}, {999111: 10}, {999111}))
+    guild.fetch_member = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown"))
     db.get_rules = AsyncMock(return_value=ServerRules())
     bot.db = db
     guild.members = []

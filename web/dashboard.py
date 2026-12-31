@@ -598,6 +598,15 @@ async def leaderboard(request: web.Request) -> web.Response:
         "channel_gone": channel_gone(guild, viewer, request.query.get("channel"), include_categories=False),
         "channel_label": channel_label(guild, channel_id, viewer) if channel_id else None,
     }
+    rules = (await bot.db.get_rules(guild.id)).settings
+
+    def ranked(rows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """The members of a ranking this server shows: without the ones who left where they are hidden, which the page then says."""
+        if rules.include_left:
+            return rows
+        staying = lookup.still_here(guild, rows)
+        context["left_unranked"] = context.get("left_unranked", False) or len(staying) < len(rows)
+        return staying
 
     # Each ranking reads the picked channel's months in its own round trip.
     if metric == "keywords":
@@ -605,28 +614,37 @@ async def leaderboard(request: web.Request) -> web.Response:
             bot.db, guild.id, (channel_id,) if channel_id else (), lookup.window("all"), history_of=channel_id
         )
         context["history"] = board.history
-        context["keyword_leaders"] = [
-            {
-                "keyword": ranking.keyword,
-                "rows": [
-                    {"rank": rank, "count": count, **person(guild, uid, bot)}
-                    for rank, (uid, count) in enumerate(ranking.rows[:KEYWORD_TOP], start=1)
-                ],
-                "total": ranking.members,
-            }
-            for ranking in board.rankings
-        ]
-    else:
-        if metric == lookup.OVERALL:
-            # Overall has no page query of its own: lookup.overall ranks the first RANK_LIMIT members, and this pages through them.
-            channels = (channel_id,) if channel_id else ()
-            result = await lookup.overall(
-                bot.db, lookup.Query(guild.id, "messages", channels, view="members", history_of=channel_id)
+        context["keyword_leaders"] = []
+        for ranking in board.rankings:
+            staying = ranked(ranking.rows)
+            if not staying:
+                continue
+            # A ranking holds its first members only, so how many of the others left isn't known.
+            whole = len(ranking.rows) == ranking.members
+            context["keyword_leaders"].append(
+                {
+                    "keyword": ranking.keyword,
+                    "rows": [
+                        {"rank": rank, "count": count, **person(guild, uid, bot)}
+                        for rank, (uid, count) in enumerate(staying[:KEYWORD_TOP], start=1)
+                    ],
+                    "total": len(staying) if whole else ranking.members if rules.include_left else None,
+                }
             )
-            shown, page, pages = paginate(result.rows, request.query.get("page"))
-            total = len(result.rows)
+    else:
+        if metric == lookup.OVERALL or not rules.include_left:
+            # Overall has no page query of its own, and only the bot knows who left, so these read the first RANK_LIMIT members and page through them.
+            channels = (channel_id,) if channel_id else ()
+            look_up = lookup.overall if metric == lookup.OVERALL else lookup.run
+            asked = "messages" if metric == lookup.OVERALL else metric
+            result = await look_up(
+                bot.db, lookup.Query(guild.id, asked, channels, view="members", history_of=channel_id)
+            )
+            staying = ranked(result.rows)
+            shown, page, pages = paginate(staying, request.query.get("page"))
+            total = len(staying)
             context["history"] = result.history
-            if total >= lookup.RANK_LIMIT:
+            if len(result.rows) >= lookup.RANK_LIMIT:
                 context["rank_limit"] = lookup.RANK_LIMIT
         else:
             page = max(1, whole_number(request.query.get("page")) or 1)
@@ -650,6 +668,7 @@ async def leaderboard(request: web.Request) -> web.Response:
             page=page,
             pages=pages,
             total=total,
+            off="" if shown else lookup.turned_off(metric, rules),
         )
 
     context["channel_menu"] = channel_menu(
@@ -675,12 +694,8 @@ async def members(request: web.Request) -> web.Response:
     needle = query.casefold()
 
     if showing_former:
-        words, messages = await db.get_member_totals(guild.id)
-        former_ids = [
-            uid
-            for uid in words.keys() | messages.keys()
-            if guild.get_member(uid) is None and uid not in bot.blacklisted
-        ]
+        words, messages, counted = await db.get_member_totals(guild.id)
+        former_ids = [uid for uid in counted if guild.get_member(uid) is None and uid not in bot.blacklisted]
         entries = []
         for uid in former_ids:
             info = person(guild, uid, bot)
@@ -711,28 +726,22 @@ async def members(request: web.Request) -> web.Response:
         )
         shown, page, pages = paginate(found, request.query.get("page"))
         shown_ids = [m.id for m in shown]
-        # Numeric ID searches also surface former members who have recorded server stats.
-        extra_former_id: int | None = None
+        total = len(found)
+        # A search by ID also finds someone the member list doesn't have: a member Discord knows, or one who left and has something counted.
+        asked: discord.Member | None = None
         query_id = whole_number(query)
         if not shown and query_id and guild.get_member(query_id) is None and query_id not in bot.blacklisted:
-            shown_ids = [query_id]
-            extra_former_id = query_id
-        words, messages = await db.get_member_totals_for_ids(guild.id, shown_ids)
-        if extra_former_id is not None and (extra_former_id in words or extra_former_id in messages):
-            rows = [
-                {
-                    **person(guild, extra_former_id, bot),
-                    "words": words.get(extra_former_id, 0),
-                    "messages": messages.get(extra_former_id, 0),
-                }
-            ]
-            total = 1
+            words, messages, counted = await db.get_member_totals(guild.id, query_id)
+            asked = await find_member(guild, query_id)
+            listed = query_id in counted if asked is None else not asked.bot or (count_bots and query_id != own_id)
+            shown_ids = [query_id] if listed else []
+            total = len(shown_ids)
         else:
-            rows = [
-                {**person(guild, m.id, bot), "words": words.get(m.id, 0), "messages": messages.get(m.id, 0)}
-                for m in shown
-            ]
-            total = len(found)
+            words, messages = await db.get_member_totals_for_ids(guild.id, shown_ids)
+        rows = [
+            {**person(guild, uid, bot, asked), "words": words.get(uid, 0), "messages": messages.get(uid, 0)}
+            for uid in shown_ids
+        ]
 
     def link(number: int) -> str:
         return page_url(f"/dashboard/{guild.id}/members", q=query, former="1" if showing_former else None, page=number)

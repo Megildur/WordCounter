@@ -15,7 +15,9 @@
     <a class="btn btn--quiet" href="{{ toggle_former_url }}">{% if showing_former %}Current members{% else %}Former members with stats{% endif %}</a>
   </div>
   {% if not chunked and not showing_former %}
-    <p class="form-hint">Showing cached server members. Offline members not yet in Discord's cache appear after they speak or by searching their user ID.</p>
+    <p class="form-hint">Discord hasn't sent WordCounter this server's whole member list yet. Someone who isn't listed shows up after they write something, or when you search their user ID.</p>
+  {% elif not chunked %}
+    <p class="form-hint">Discord hasn't sent WordCounter this server's whole member list yet, so someone listed here may still be in the server.</p>
   {% endif %}
 </form>
 
@@ -39,7 +41,7 @@
 {% else %}
   <div class="empty">
     <p class="empty__title">{% if query %}No members match "{{ query }}".{% else %}No members found.{% endif %}</p>
-    {% if query %}<p><a class="link" href="/dashboard/{{ guild.id }}/members">Show everyone</a></p>{% endif %}
+    {% if query %}<p><a class="link" href="/dashboard/{{ guild.id }}/members{% if showing_former %}?former=1{% endif %}">Show everyone</a></p>{% endif %}
   </div>
 {% endif %}
 {% endblock %}

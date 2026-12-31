@@ -19,7 +19,7 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
-from live_site import MANAGE_SERVER, guild_payload, live_bot, member_payload, role_payload, sign_in  # noqa: E402
+from live_site import MANAGE_SERVER, guild_payload, live_bot, member_payload, role_payload, sign_in, user_payload  # noqa: E402
 from wc_sqlite_db import Block, SqliteSession  # noqa: E402
 
 import web as wc_web  # noqa: E402
@@ -414,6 +414,188 @@ async def member_list() -> None:
         check(not any('name="page"' in form for form in forms(page)), "a list of one page has none")
 
 
+def people(page: str) -> list[str]:
+    """The members a page's table lists, by ID, in order."""
+    table = page.partition("<table")[2]
+    return re.findall(rf'<a href="/dashboard/{GUILD}/members/(\d+)">', table)
+
+
+LEFT, SPOKE, HERE, CACHED = 555, 556, 43, 900
+
+
+async def seeded(s: Site) -> None:
+    """Someone here and two people who left. LEFT has a count of everything, and SPOKE was only ever in voice."""
+    await s.db.add_watched_channels(GUILD, [ONE])
+    await s.db.add_keywords(GUILD, ["cat"])
+    for table, rows in (
+        ("server (guild_id, user_id, count)", [(LEFT, 90), (HERE, 50)]),
+        ("message_user (guild_id, user_id, messages)", [(LEFT, 9), (HERE, 25)]),
+        ("keyword_user (guild_id, user_id, keyword, count)", [(LEFT, "cat", 8), (HERE, "cat", 5)]),
+        ("voice_users (guild_id, user_id, seconds)", [(HERE, 3600), (SPOKE, 7200)]),
+        ("voice_channels (guild_id, user_id, channel_id, seconds)", [(HERE, ONE, 3600), (SPOKE, TWO, 7200)]),
+        (
+            "voice_monthly (guild_id, user_id, channel_id, year, month, seconds)",
+            [(HERE, ONE, 2026, 11, 3600), (SPOKE, TWO, 2026, 12, 7200)],
+        ),
+        (
+            "monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages, attachments, emojis)",
+            [(HERE, ONE, 2026, 11, 50, 25, 0, 0), (HERE, ONE, 2026, 10, 7, 3, 0, 0)],
+        ),
+    ):
+        marks = ", ".join("?" * (len(rows[0]) + 1))
+        s.bot.conn.executemany(f"INSERT INTO {table} VALUES ({marks})", [(GUILD, *row) for row in rows])
+    s.bot.conn.commit()
+
+
+def discord_finds(found: dict):
+    """Discord's answer about members: these ones, and nobody else."""
+
+    async def fetch(self, user_id):
+        if user_id not in found:
+            raise discord.NotFound(mock.Mock(status=404, reason="Not Found"), "Unknown Member")
+        return found[user_id]
+
+    return mock.patch.object(discord.Guild, "fetch_member", fetch)
+
+
+async def who_left() -> None:
+    payload = server()
+    payload["members"].append(member_payload(HERE))
+    async with site(payload) as s:
+        await seeded(s)
+        for metric, everyone, staying in (
+            ("words", [LEFT, HERE], [HERE]),
+            ("overall", [SPOKE, HERE, LEFT], [HERE]),
+            ("voice", [SPOKE, HERE], [HERE]),
+            ("keywords", [LEFT, HERE], [HERE]),
+        ):
+            await s.db.save_settings(GUILD, {"include_left": True})
+            _, page = await s.get(f"/leaderboard?metric={metric}")
+            listed = people(page)
+            check(listed == [str(uid) for uid in everyone], f"the {metric} leaderboard ranks who left too ({listed})")
+            check("left the server aren't ranked" not in page, "and says nothing about them")
+            await s.db.save_settings(GUILD, {"include_left": False})
+            _, page = await s.get(f"/leaderboard?metric={metric}")
+            check(
+                people(page) == [str(uid) for uid in staying],
+                f"and not in a server that hides them ({people(page)})",
+            )
+            check("left the server aren't ranked" in page, "which it says")
+        await s.db.save_settings(GUILD, {"include_left": True})
+
+        _, page = await s.get("/members?former=1")
+        check(
+            set(people(page)) == {str(LEFT), str(SPOKE)}, f"former members include one only in voice ({people(page)})"
+        )
+        with discord_finds({}):
+            _, page = await s.get(f"/members?q={SPOKE}")
+        check(people(page) == [str(SPOKE)], f"who is found by ID as well ({people(page)})")
+        _, page = await s.get("/members?former=1&q=nobody")
+        everyone = re.search(r'<a class="link" href="([^"]+)">Show everyone</a>', page)
+        check(
+            everyone is not None and everyone.group(1) == f"/dashboard/{GUILD}/members?former=1",
+            f"everyone, from a search of former members, is every former member ({everyone and everyone.group(1)})",
+        )
+
+
+async def not_in_the_list() -> None:
+    """A search by ID for someone in the server whom the bot's member list doesn't have."""
+    payload = server()
+    payload["member_count"] = 50
+    async with site(payload) as s:
+        guild = s.bot.get_guild(GUILD)
+        member = discord.Member(data=member_payload(CACHED, name="faraway"), guild=guild, state=s.bot._connection)
+        robot = member_payload(CACHED + 1, name="robot")
+        robot["user"]["bot"] = True
+        found = {CACHED: member, CACHED + 1: discord.Member(data=robot, guild=guild, state=s.bot._connection)}
+        with discord_finds(found):
+            _, page = await s.get(f"/members?q={CACHED}")
+            check(people(page) == [str(CACHED)] and ">faraway</a>" in page, f"is found by it ({people(page)})")
+            s.bot.conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, 5)", (GUILD, CACHED))
+            s.bot.conn.commit()
+            _, page = await s.get(f"/members?q={CACHED}")
+            check(">faraway</a>" in page and ">Former member<" not in page, "and isn't called a former one")
+            await s.db.save_settings(GUILD, {"count_bots": False})
+            _, page = await s.get(f"/members?q={CACHED + 1}")
+            check(not people(page), "a bot isn't, where bots aren't counted")
+            await s.db.save_settings(GUILD, {"count_bots": True})
+            _, page = await s.get(f"/members?q={CACHED + 1}")
+            check(people(page) == [str(CACHED + 1)], "and is where they are")
+            _, page = await s.get("/members?q=77")
+            check(not people(page) and "No members match" in page, "nobody is made up for an ID that isn't here")
+
+
+async def voice_history() -> None:
+    payload = server()
+    payload["members"].append(member_payload(HERE))
+    async with site(payload) as s:
+        await seeded(s)
+        for metric in ("words", "voice", "overall", "keywords"):
+            _, page = await s.get(f"/leaderboard?metric={metric}&channel={ONE}")
+            months = page.partition("Monthly history for")[2]
+            rows = [re.findall(r">([^<>]+)</t[hd]>", row) for row in re.findall(r"<tr>.*?</tr>", months, re.S)[1:]]
+            check(
+                rows == [["November 2026", "50", "25", "0", "0", "1h 00m"], ["October 2026", "7", "3", "0", "0", "0s"]],
+                f"the {metric} leaderboard's history has the voice time ({rows})",
+            )
+        _, page = await s.get(f"/leaderboard?metric=voice&channel={TWO}")
+        check("December 2026" in page and "2h 00m" in page, "a channel with only voice time has a history")
+        s.bot.conn.execute("DELETE FROM voice_monthly")
+        s.bot.conn.commit()
+        _, page = await s.get(f"/leaderboard?channel={ONE}")
+        check(
+            'class="num">Voice time</th>' not in page and "October 2026" in page,
+            "one without any has no column for it",
+        )
+        await s.db.save_settings(GUILD, {"track_voice": False})
+        _, page = await s.get(f"/leaderboard?metric=attachments&channel={TWO}")
+        check("Counts show up here as soon as" in page, "an empty leaderboard says when it fills")
+        s.bot.conn.execute("DELETE FROM voice_users")
+        s.bot.conn.commit()
+        _, page = await s.get("/leaderboard?metric=voice")
+        check(
+            "Counting voice time is turned off" in page and "Counts show up here as soon as" not in page,
+            "or that what it ranks isn't counted",
+        )
+
+
+async def count_lookups() -> None:
+    payload = server()
+    payload["members"] += [member_payload(uid, name=f"m{uid}") for uid in (HERE, *range(1000, 1060))]
+    async with site(payload) as s:
+        await seeded(s)
+        s.bot.conn.executemany(
+            "INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, 1)",
+            [(GUILD, uid) for uid in range(1000, 1060)],
+        )
+        s.bot.conn.commit()
+
+        def title(page: str) -> str:
+            return re.search(r'id="result-title">([^<]*)<', page).group(1)
+
+        _, page = await s.get(f"/count?what=words&member=m{HERE}&timeframe=all")
+        check(f"m{HERE}" in title(page), f"a lookup of one member names them ({title(page)})")
+        elsewhere = 123456789012345678
+        s.bot._connection.store_user(user_payload(elsewhere, "stranger"))
+        _, page = await s.get(f"/count?what=words&member={elsewhere}&timeframe=all")
+        check(
+            str(elsewhere) in title(page) and "stranger" not in page,
+            f"and not someone who was never in this server ({title(page)})",
+        )
+        _, page = await s.get("/count?what=words&view=members&timeframe=all")
+        listed = people(page)
+        check(len(listed) == 50 and str(HERE) in listed, f"the members of a lookup lead to their pages ({len(listed)})")
+        check("Top 50 of 62 members." in page, "and it says how many more there are")
+        check("Tracking is off" not in page, "a server that tracks something isn't told it doesn't")
+        await s.db.disable_server_tracking(GUILD)
+        _, page = await s.get("/count?what=words&timeframe=all")
+        check(
+            "Tracking is off" in page and "result-title" in page, "with tracking off it says so, beside the old counts"
+        )
+        _, page = await s.get("/count?what=words&timeframe=all&scope=global")
+        check("Tracking is off" not in page, "which doesn't matter for every server's")
+
+
 def forms(page: str) -> list[str]:
     return re.findall(r"<form.*?</form>", page, re.S)
 
@@ -538,6 +720,10 @@ async def main() -> None:
         outages,
         round_trips,
         member_list,
+        who_left,
+        not_in_the_list,
+        voice_history,
+        count_lookups,
         shell,
     ):
         print(f"-- {part.__name__}")

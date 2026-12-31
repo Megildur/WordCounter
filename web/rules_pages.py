@@ -784,7 +784,7 @@ async def count_get(request: web.Request) -> web.Response:
             )
         except ValueError as error:
             notice = {"type": "error", "message": str(error)}
-    rows = []
+    rows, more = [], ""
     if result is not None and not result.refused:
         found = result.rows
         if result.query.view == "members" and not settings.include_left:
@@ -797,13 +797,21 @@ async def count_get(request: web.Request) -> web.Response:
             if hidden:
                 found = sorted([*found, (None, hidden)], key=lambda row: -row[1])
         for rank, (key, amount) in enumerate(found[:COUNT_ROWS], start=1):
-            if key is None:
-                label = HIDDEN_CHANNELS
-            elif result.query.view == "members":
-                label = person(guild, key, bot)["name"]
+            if result.query.view == "members":
+                row = {"member": person(guild, key, bot)}
             else:
-                label = channel_label(guild, key, viewer)
-            rows.append({"rank": rank, "label": label, "amount": lookup.number(result.query.metric, amount)})
+                row = {"label": HIDDEN_CHANNELS if key is None else channel_label(guild, key, viewer)}
+            rows.append({**row, "rank": rank, "amount": lookup.number(result.query.metric, amount)})
+        if len(found) > COUNT_ROWS:
+            # A ranking is read to its RANK_LIMIT, so one that long may have more.
+            some = f"more than {len(found) - 1:,}" if len(result.rows) >= lookup.RANK_LIMIT else f"{len(found):,}"
+            more = f"Top {COUNT_ROWS} of {some} {result.query.view}."
+    who = None
+    if result is not None and member_id is not None:
+        # An ID can be typed for anyone, and only someone who is here or has something counted here is named, or this would look up the name of anybody WordCounter meets in other servers.
+        counted_here = form["scope"] == "server" and result.total > 0
+        known_here = counted_here or guild.get_member(member_id) is not None
+        who = person(guild, member_id, bot)["name"] if known_here else str(member_id)
     picker = [{"label": None, "options": [{"id": "", "label": "The whole server"}]}] + channel_groups(
         guild, viewer, include_categories=True
     )
@@ -820,6 +828,9 @@ async def count_get(request: web.Request) -> web.Response:
         channel_picker=picker,
         result=result,
         rows=rows,
+        more=more,
+        who=who,
+        tracking_off=form["scope"] == "server" and not await bot.db.has_tracking_enabled(guild.id),
         place="every server"
         if form["scope"] == "global"
         else (channel_label(guild, form["channel"], viewer) if place.startswith("<#") else place),
