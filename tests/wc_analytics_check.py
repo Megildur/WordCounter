@@ -505,6 +505,34 @@ async def store_checks() -> None:
             found = error
     check(found == [], f"a server without keywords needs no database for them ({found!r})")
 
+    asked = []
+    real_execute = SqliteSession.execute
+
+    async def execute(session, sql, args=()):
+        asked.append((sql, tuple(args)))
+        return await real_execute(session, sql, args)
+
+    everywhere = [1, 2, 3, *range(1000, 5000)]
+    with mock.patch.object(SqliteSession, "execute", execute):
+        used = await db.analytics_adoption(everywhere)
+        check(
+            used == {**dict.fromkeys(used, 0), "tracking": 2, "keywords": 1, "alerts": 1, "voice": 2},
+            f"over all the servers each part is counted once for every server that uses it ({used})",
+        )
+        check(
+            len(asked) == 1 and len(asked[0][1]) == len(everywhere),
+            f"it is one statement, so all of it is from one moment, and names each server once ({len(asked)} statements, {sum(len(params) for _, params in asked)} IDs for {len(everywhere)} servers)",
+        )
+        asked.clear()
+        await db.analytics_commands(GID, TODAY, TODAY)
+        await db.analytics_global(TODAY, TODAY)
+    for sql, params in asked:
+        plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+        check(
+            len(plan) == 1 and plan[0].startswith("SEARCH"),
+            f"reading the daily totals searches their primary key and sorts nothing ({plan})",
+        )
+
     await db.count_events([(None, TODAY, A.WEB, "home page 2xx", 0), (GID, TODAY, A.COMMAND, "/count", 0)])
     check(db.waiting_counts() == 0, f"an event that happened no times is no change ({db.waiting_counts()} waiting)")
     long = [(guild_id, TODAY, "m" * 40, "i" * 400, 1) for guild_id in (None, GID)]

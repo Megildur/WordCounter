@@ -319,6 +319,8 @@ async def test_indexes() -> None:
     for table, wanted in (
         ("daily_counts", ("day",)),
         ("daily_keywords", ("day",)),
+        ("hourly_counts", ("day",)),
+        ("hourly_counts", ("guild_id", "day")),
         ("keyword_user", ("guild_id", "keyword", "count")),
         ("server", ("guild_id", "count")),
         ("message_user", ("guild_id", "messages")),

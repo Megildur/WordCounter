@@ -571,6 +571,8 @@ ADDED_INDEXES = (
     # `prune_daily` deletes old days of every server at once, holding the flush lock.
     ("daily_counts", "idx_daily_counts_prune", "day, metric, guild_id"),
     ("daily_keywords", "idx_daily_keywords_prune", "day"),
+    # A server's analytics page reads the hours of its last days, in every channel.
+    ("hourly_counts", "idx_hourly_counts_guild_day", "guild_id, day"),
     ("keyword_user", "idx_keyword_user_kw", "guild_id, keyword, count"),
     ("server", "idx_server_rank", "guild_id, count"),
     ("message_user", "idx_message_user_rank", "guild_id, messages"),

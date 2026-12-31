@@ -42,7 +42,8 @@ ANALYTICS_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS hourly_counts (
         guild_id BIGINT NOT NULL, channel_id BIGINT NOT NULL, day INT NOT NULL, hour TINYINT NOT NULL, count BIGINT NOT NULL,
         PRIMARY KEY (guild_id, channel_id, day, hour),
-        INDEX idx_hourly_counts_day (day))""",
+        INDEX idx_hourly_counts_day (day),
+        INDEX idx_hourly_counts_guild_day (guild_id, day))""",
 )
 ANALYTICS_TABLES = ("analytics_daily_guild", "analytics_daily_global", "hourly_counts")
 # Same shape as COUNT_TABLES in database.py, which includes these so the waiting counts write them like the others.
@@ -86,7 +87,7 @@ def _marks(values: Collection[Any]) -> str:
 
 # Keywords stay saved while tracking or keyword counting is off in a server, but nothing counts them then.
 _KEYWORDS_COUNT = "guild_id IN (SELECT guild_id FROM channels) AND guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE name = 'track_keywords' AND value = '0')"
-# What the owner's page counts servers by, as (key, the statement's FROM and WHERE). Each is asked as COUNT(DISTINCT guild_id) over the servers WordCounter is in now.
+# What the owner's page counts servers by, as (key, the FROM and WHERE that find their IDs). `analytics_adoption` counts each server once, and only those WordCounter is in now.
 ADOPTION: tuple[tuple[str, str], ...] = (
     ("tracking", "channels WHERE 1 = 1"),
     (
@@ -188,7 +189,7 @@ class AnalyticsQueries:
     async def analytics_commands(self, guild_id: int, first: int, last: int) -> list[tuple[int, str, int]]:
         """Commands used in a server, as (day, command, times)."""
         rows = await self._analytics_rows(
-            "SELECT day, item, SUM(count) FROM analytics_daily_guild WHERE guild_id = ? AND metric = ? AND day BETWEEN ? AND ? GROUP BY day, item",
+            "SELECT day, item, count FROM analytics_daily_guild WHERE guild_id = ? AND metric = ? AND day BETWEEN ? AND ?",
             (guild_id, COMMAND, first, last),
         )
         return [(int(day), str(item), int(total)) for day, item, total in rows]
@@ -198,7 +199,7 @@ class AnalyticsQueries:
         await self.ensure_connected()
         await self.flush_activity()
         rows = await self._analytics_rows(
-            "SELECT day, metric, item, SUM(count) FROM analytics_daily_global WHERE day BETWEEN ? AND ? GROUP BY day, metric, item",
+            "SELECT day, metric, item, count FROM analytics_daily_global WHERE day BETWEEN ? AND ?",
             (first, last),
         )
         return [(int(day), str(metric), str(item), int(total)) for day, metric, item, total in rows]
@@ -212,19 +213,18 @@ class AnalyticsQueries:
         return [(int(day), str(metric), int(total)) for day, metric, total in rows]
 
     async def analytics_adoption(self, guild_ids: Collection[int]) -> dict[str, int]:
-        """How many of these servers use each part of WordCounter (ADOPTION), in one round trip for all of them."""
+        """How many of these servers use each part of WordCounter (ADOPTION). One statement, so every number is from the same moment (the page subtracts one from another) and the servers are listed once."""
+        used = dict.fromkeys((key for key, _ in ADOPTION), 0)
         if not guild_ids:
-            return {key: 0 for key, _ in ADOPTION}
-        await self.ensure_connected()
-        marks, ids = _marks(guild_ids), tuple(guild_ids)
-        async with self.db_session:
-            outcomes = await self.db.run_many(
-                [
-                    (f"SELECT COUNT(DISTINCT guild_id) FROM {source} AND guild_id IN ({marks})", ids)
-                    for _, source in ADOPTION
-                ]
-            )
-        return {key: int(outcome.rows[0][0] or 0) for (key, _), outcome in zip(ADOPTION, outcomes)}
+            return used
+        parts = " UNION ALL ".join(
+            f"SELECT DISTINCT '{key}' AS part, guild_id FROM {source}" for key, source in ADOPTION
+        )
+        rows = await self._analytics_rows(
+            f"SELECT part, COUNT(*) FROM ({parts}) AS used WHERE guild_id IN ({_marks(guild_ids)}) GROUP BY part",
+            tuple(guild_ids),
+        )
+        return used | {str(part): int(servers) for part, servers in rows}
 
     async def analytics_tables(self) -> list[tuple[str, int]]:
         """Every table with the database's own estimate of its rows, biggest first."""
