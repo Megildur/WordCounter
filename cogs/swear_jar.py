@@ -689,7 +689,7 @@ class JarSettingsView(SectionMenu):
         member = f"<@{self.reset_user_id}>" if self.reset_user_id else "Nobody picked"
         container.add_item(
             discord.ui.TextDisplay(
-                f"### Resets\nResetting deletes swear counts, fines, wallets and streaks. Settings, words and the goal stay. Past swears aren't counted again after a reset. A member whose jar is reset loses the clean streak role; after a reset of the whole jar everyone keeps it until they swear.\n\n**Member:** {member}"
+                f"### Resets\nResetting deletes swear counts, fines, wallets and streaks. Settings and words stay, and past swears aren't counted again after a reset. Resetting one member leaves the goal as it is, and resetting the whole jar starts a running goal from zero.\nA member whose jar is reset loses the clean streak role; after a reset of the whole jar everyone keeps it until they swear. The Potty Mouth role stays where it is until it moves on Monday (UTC).\n\n**Member:** {member}"
             )
         )
         if self.pending_confirmation == "reset_member":
@@ -704,13 +704,19 @@ class JarSettingsView(SectionMenu):
         if self.pending_confirmation == "reset_all":
             self._confirmation(
                 container,
-                "**Reset the whole jar?**\nEvery member's swear counts, fines, wallet and streak are deleted, and the goal starts again from zero. It can't be undone.",
+                "**Reset the whole jar?**\nEvery member's swear counts, fines, wallet and streak are deleted, and a running goal starts again from zero. It can't be undone.",
                 "Reset the whole jar",
                 discord.ButtonStyle.danger,
                 self._reset(False),
             )
             return
-        user_select = discord.ui.UserSelect(placeholder="Pick a member", min_values=0, max_values=1)
+        # min_values=0 lets the admin take the pick off, which Discord only offers for one that is shown.
+        user_select = discord.ui.UserSelect(
+            placeholder="Pick a member",
+            min_values=0,
+            max_values=1,
+            default_values=[discord.Object(id=self.reset_user_id)] if self.reset_user_id else [],
+        )
         user_select.callback = self._on_reset_user
         container.add_item(discord.ui.ActionRow(user_select))
         container.add_item(
@@ -1081,13 +1087,19 @@ class JarSettingsView(SectionMenu):
 
     async def _on_reset_user(self, interaction: discord.Interaction) -> None:
         ids = self._selected_ids(interaction)
-        await self.refresh_and_edit(interaction, reset_user_id=ids[0] if ids else None, status_banner=None)
+        # Discord sends what was picked with the press, so this also knows a bot that has left.
+        users = interaction.data.get("resolved", {}).get("users", {})
+        if ids and users.get(str(ids[0]), {}).get("bot"):
+            picked, banner = None, ("Bots are never fined, so they have no jar to reset.", WARNING_COLOR)
+        else:
+            picked, banner = ids[0] if ids else None, None
+        await self.refresh_and_edit(interaction, reset_user_id=picked, status_banner=banner)
 
     def _reset(self, member_only: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
             uid = self.reset_user_id
-            result = f"Reset <@{uid}>'s jar." if member_only else "The whole jar was reset."
+            result = f"<@{uid}>'s jar was reset." if member_only else "The whole jar was reset."
             if not member_only:
                 refused = await resets.reset_jar_all(self.bot, self.guild.id)
             elif uid is None:
@@ -1095,7 +1107,8 @@ class JarSettingsView(SectionMenu):
                 refused = "Pick a member first."
             else:
                 refused = await resets.reset_jar_member(self.bot, self.guild.id, uid)
-            done = self._done(refused, WARNING_COLOR) if refused else self._done(result)
+            # A refused reset keeps the pick, so it can be tried again.
+            done = self._done(refused, WARNING_COLOR) if refused else {**self._done(result), "reset_user_id": None}
             await self.refresh_and_edit(interaction, **done)
 
         return callback

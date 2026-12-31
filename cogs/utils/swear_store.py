@@ -854,7 +854,7 @@ class SwearJarQueries:
     ) -> None:
         """Deletes one member's jar data, or every member's when `user_id` is None. Called through resets.py, whose two functions can't mistake one for the other.
 
-        Resetting everyone also zeroes lifetime_fines and the goal's progress, which reopens a goal that was completed. Settings, words, rules and coverage stay, so past swears aren't counted again. Raises AnalysisBusy, with nothing changed, while an analysis that counts swears is saved for the server, since it would add them again when it resumes (`_free_for_reset`, which calls `before`).
+        Resetting everyone also zeroes lifetime_fines and the progress of a running goal; one that was reached stays reached, or the next fines would fill and announce it again. Settings, words, rules and coverage stay, so past swears aren't counted again. Raises AnalysisBusy, with nothing changed, while an analysis that counts swears is saved for the server, since it would add them again when it resumes (`_free_for_reset`, which calls `before`).
         """
         scope = "guild_id = ?" + (" AND user_id = ?" if user_id is not None else "")
         params = (guild_id,) + ((user_id,) if user_id is not None else ())
@@ -864,7 +864,7 @@ class SwearJarQueries:
         if user_id is None:
             statements += [
                 ("UPDATE jar_settings SET lifetime_fines = 0 WHERE guild_id = ?", [(guild_id,)]),
-                ("UPDATE jar_goals SET progress = 0, completed_at = NULL WHERE guild_id = ?", [(guild_id,)]),
+                ("UPDATE jar_goals SET progress = 0 WHERE guild_id = ? AND completed_at IS NULL", [(guild_id,)]),
             ]
         await self.ensure_connected()
         async with self._free_for_reset(guild_id, before, saved=" AND kind = 'swears'"):

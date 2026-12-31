@@ -96,7 +96,7 @@ async def reset_jar_member(bot: Any, guild_id: int, user_id: int) -> str | None:
 
 
 async def reset_jar_all(bot: Any, guild_id: int) -> str | None:
-    """Deletes every member's jar and starts the goal and the fines total over; the jar's settings stay, and whoever has the clean streak role keeps it until they swear. Refused as `reset_jar_member` is."""
+    """Deletes every member's jar and starts a running goal and the fines total over; the jar's settings and a goal that was reached stay, whoever has the clean streak role keeps it until they swear, and the Potty Mouth role stays where it is until it moves on Monday. Refused as `reset_jar_member` is."""
     jar = bot.get_cog("SwearJar")
     return await _reset(
         bot,

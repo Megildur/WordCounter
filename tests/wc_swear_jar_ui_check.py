@@ -473,6 +473,99 @@ async def goals():
     check(await saved() == ("Cake", 0, NEWS, False), f"and a second yes replaces it ({await saved()})")
 
 
+async def the_resets():
+    """A reset runs once, for whoever is shown as picked, and leaves alone what the panel says it does."""
+    room = Room()
+
+    def fined():
+        room.put(
+            "REPLACE INTO jar_members (guild_id, user_id, balance) VALUES (?, ?, -5), (?, ?, -5)", G, ALICE, G, BOB
+        )
+
+    def owing():
+        return {user_id for (user_id,) in room.rows("SELECT user_id FROM jar_members")}
+
+    def shown():
+        return [user.id for user in picker(message, "Pick a member").default_values]
+
+    fined()
+    message = await room.open("reset")
+    check(shown() == [] and button(message, "Reset this member").disabled, "nobody is picked at first")
+    await pick(message, "Pick a member", ALICE, resolved={"users": {str(ALICE): {"id": str(ALICE)}}})
+    check(shown() == [ALICE], f"the select shows who was picked ({shown()})")
+    await pick(message, "Pick a member")
+    check(shown() == [] and room.shown.reset_user_id is None, "and the pick can be taken off")
+    await pick(message, "Pick a member", ALICE)
+    await pick(message, "Pick a member", ROBOT, resolved={"users": {str(ROBOT): {"id": str(ROBOT), "bot": True}}})
+    check(room.shown.reset_user_id is None and "Bots" in room.said[0], f"a bot can't be picked ({room.said})")
+
+    real, ran = room.db.jar_reset_members, []
+
+    async def counted(*args, **kwargs):
+        ran.append(args)
+        await asyncio.sleep(0.02)
+        await real(*args, **kwargs)
+
+    with patch.object(room.db, "jar_reset_members", counted):
+        for tab_label, yes, left in (
+            ("Reset this member", "Reset member", {BOB}),
+            ("Reset the whole jar", "Reset the whole jar", set()),
+        ):
+            fined()
+            ran.clear()
+            message = await room.open("reset", reset_user_id=ALICE)
+            await click(message, tab_label)
+            presses = [message.press(yes), message.press(yes)]
+            for press in presses:
+                await press.done()
+            check(
+                len(ran) == 1 and owing() == left,
+                f"{tab_label}: two clicks on the yes reset once ({len(ran)}, {owing()})",
+            )
+            check(
+                room.said[1] and room.shown.reset_user_id is None and shown() == [], "and nobody is picked afterwards"
+            )
+
+    # A reset that never got to the database leaves the counts that wait in memory.
+    fined()
+    room.jar.day_counts[(G, ALICE, 1)] = 7
+    message = await room.open("reset", reset_user_id=ALICE)
+    await click(message, "Reset this member")
+    with (
+        patch.object(room.db, "ensure_connected", broken),
+        patch.object(SJ.JarSettingsView, "on_error", quiet),
+    ):
+        await click(message, "Reset member")
+    check(room.jar.day_counts == {(G, ALICE, 1): 7} and owing() == {ALICE, BOB}, "a reset that failed drops no counts")
+    check(room.shown.reset_user_id == ALICE, "and keeps the pick")
+
+    for completed, progress in ((None, 0), (5.0, 400)):
+        room.put(
+            "REPLACE INTO jar_goals (guild_id, label, target, ping, progress, started_at, completed_at) VALUES (?, 'Pizza', 400, 1, ?, 1, ?)",
+            G,
+            progress or 90,
+            completed,
+        )
+        for member_only in (True, False):
+            message = await room.open("reset", reset_user_id=ALICE)
+            await click(message, "Reset this member" if member_only else "Reset the whole jar")
+            await click(message, "Reset member" if member_only else "Reset the whole jar")
+            goal = await room.db.jar_goal(G)
+            expected = 90 if member_only and completed is None else progress
+            check(
+                (goal["progress"], goal["completed_at"]) == (expected, completed),
+                f"{'a member' if member_only else 'the whole jar'} reset, goal reached at {completed}: {goal['progress']}, {goal['completed_at']}",
+            )
+    intro = words(message.on_screen)
+    check(
+        all(
+            text in intro
+            for text in ("one member leaves the goal", "starts a running goal from zero", "Potty Mouth role stays")
+        ),
+        "the tab says what happens to the goal and the roles",
+    )
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -486,6 +579,7 @@ PARTS = (
     cache,
     word_edits,
     goals,
+    the_resets,
 )
 
 
