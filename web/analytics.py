@@ -38,6 +38,7 @@ from web.dashboard import (
     manager_access,
 )
 from web.health import connected
+from web.pages import STARTING
 
 routes = web.RouteTableDef()
 log = logging.getLogger(__name__)
@@ -60,8 +61,8 @@ MEMBERS_UNKNOWN = "WordCounter couldn't get this server's member list from Disco
 _failure_logged: dict[str, float] = {}
 # How long an answer to "send this server's member list" is used. People who have left never come with it, so without this every view of a page that counts one would ask Discord again.
 MEMBER_LIST_AGAIN_SECONDS = 300.0
-# Server -> when its list was asked for, the server object it was asked for, and the request.
-_member_lists: dict[int, tuple[float, discord.Guild, asyncio.Task[Any]]] = {}
+# Server -> the server object its list was asked for, and the request. An entry goes when the request fails or MEMBER_LIST_AGAIN_SECONDS have passed.
+_member_lists: dict[int, tuple[discord.Guild, asyncio.Task[None]]] = {}
 
 
 def period(value: str | None) -> int:
@@ -141,7 +142,9 @@ def ranking(totals: Mapping[str, int] | Iterable[tuple[str, int]], text: Callabl
 
 
 def note_failure(error: BaseException, what: str) -> None:
-    """Logs a failed read without filling the log: an outage is counted on the database's tracker, and anything else is logged at most once in FAILURE_LOG_SECONDS for each kind of read."""
+    """Logs a failed read without filling the log: an outage is counted on the database's tracker, and anything else is logged at most once in FAILURE_LOG_SECONDS for each kind of read. A database that isn't open yet, or not any more, is the bot starting or stopping and no fault."""
+    if isinstance(error, resilience.DatabaseUnavailable):
+        return
     if resilience.is_transient_error(error):
         resilience.tracker("database").record_failure(error, what)
         return
@@ -157,7 +160,9 @@ async def needed(read: Awaitable[Any], what: str) -> Any:
         return await read
     except READ_ERRORS as error:
         note_failure(error, what)
-        raise TryAgain(text=DATABASE_DOWN) from error
+        # Exactly this one: DatabaseClosed, which comes of it, is the bot stopping.
+        starting = type(error) is resilience.DatabaseUnavailable
+        raise TryAgain(text=STARTING if starting else DATABASE_DOWN) from error
 
 
 async def optional(read: Awaitable[Any], what: str) -> Any:
@@ -183,29 +188,40 @@ def page(request: web.Request, template: str, days: int, path: str, **context: A
     return response
 
 
-async def ask_for_members(guild: discord.Guild) -> None:
-    """Has Discord send a server's whole member list, at most once in MEMBER_LIST_AGAIN_SECONDS while it succeeds, and waits MEMBER_LIST_SECONDS for it. A view that gives up leaves the request running: discord.py notes a request before sending it, so one cancelled in between would keep everyone who asks for that list later (like /analyze_chat) waiting for an answer that never comes.
+async def ask_for_members(bot: Any, guild: discord.Guild) -> None:
+    """Has Discord send a server's whole member list, at most once in MEMBER_LIST_AGAIN_SECONDS while it succeeds, and waits MEMBER_LIST_SECONDS for it. A view that gives up leaves the request running: discord.py notes a request before sending it, so one cancelled in between, or made without a connection, would keep everyone who asks for that list later (like /analyze_chat) waiting for an answer that never comes.
 
     An answer counts only for the server object it was asked for. After a reconnect that starts a new session discord.py makes every server again with an empty member list, and ends the requests it had under way with whatever part of the list had come."""
-    now = time.monotonic()
-    for guild_id, (asked, _, request) in list(_member_lists.items()):
-        if now - asked >= MEMBER_LIST_AGAIN_SECONDS:
-            # Long sent by now, so stopping the wait is safe.
-            request.cancel()
-            del _member_lists[guild_id]
-    if guild.id in _member_lists and _member_lists[guild.id][1] is not guild:
+
+    async def whole_list() -> None:
+        if not connected(bot):
+            raise ConnectionError("there is no connection to Discord")
+        # The members are in the server's own cache by now. Returned from here they would be held for as long as this request is.
+        await guild.chunk()
+
+    if guild.id in _member_lists and _member_lists[guild.id][0] is not guild:
         # Not cancelled, for the reason above: it ends by itself.
         del _member_lists[guild.id]
     if guild.id not in _member_lists:
-        request = asyncio.ensure_future(guild.chunk())
+        request = asyncio.ensure_future(whole_list())
 
-        def forget_failure(done: asyncio.Task[Any]) -> None:
-            if (done.cancelled() or done.exception()) and _member_lists.get(guild.id, (0, None, None))[2] is done:
+        def forget() -> None:
+            if _member_lists.get(guild.id, (None, None))[1] is request:
                 del _member_lists[guild.id]
 
+        def forget_failure(done: asyncio.Task[None]) -> None:
+            if done.cancelled() or done.exception():
+                forget()
+
+        def ask_again() -> None:
+            # Long sent by now, so stopping the wait is safe.
+            request.cancel()
+            forget()
+
         request.add_done_callback(forget_failure)
-        _member_lists[guild.id] = now, guild, request
-    await asyncio.wait_for(asyncio.shield(_member_lists[guild.id][2]), MEMBER_LIST_SECONDS)
+        asyncio.get_running_loop().call_later(MEMBER_LIST_AGAIN_SECONDS, ask_again)
+        _member_lists[guild.id] = guild, request
+    await asyncio.wait_for(asyncio.shield(_member_lists[guild.id][1]), MEMBER_LIST_SECONDS)
 
 
 async def left_out_members(
@@ -217,11 +233,11 @@ async def left_out_members(
     by_list = (
         bool(settings.ignored_roles)
         or not settings.count_bots
-        or any(r.people_mode != "everyone" for r in rules.keywords)
+        or (settings.track_keywords and any(r.people_mode != "everyone" for r in rules.keywords))
     )
     if by_list and not guild.chunked and any(guild.get_member(user_id) is None for user_id in user_ids):
         try:
-            await ask_for_members(guild)
+            await ask_for_members(bot, guild)
         except (discord.DiscordException, *resilience.NETWORK_ERRORS) as error:
             log.warning("A server's member list couldn't be read for its analytics (%s)", type(error).__name__)
             raise TryAgain(text=MEMBERS_UNKNOWN) from error
@@ -314,9 +330,11 @@ async def server_analytics(request: web.Request) -> web.Response:
     first, last = number(dates[0]), number(dates[-1])
     on = metrics_on(settings)
 
-    members = await needed(db.analytics_members(guild.id, first, last), "who a server's counts belong to")
-    left_out, bots = await left_out_members(bot, guild, rules, members)
-    activity = await needed(db.analytics_activity(guild.id, first, last, left_out), "a server's daily counts")
+    left_out, bots, activity = [], [], []
+    if watched:
+        members = await needed(db.analytics_members(guild.id, first, last), "who a server's counts belong to")
+        left_out, bots = await left_out_members(bot, guild, rules, members)
+        activity = await needed(db.analytics_activity(guild.id, first, last, left_out), "a server's daily counts")
 
     sight: dict[int, bool] = {}
     places: dict[int, Place | None] = {}
@@ -362,11 +380,18 @@ async def server_analytics(request: web.Request) -> web.Response:
                 totals[hour] += count
         return totals
 
-    # Each in a task and a database block of its own, so one that fails takes nothing else with it.
+    async def used() -> list[tuple[int, str, int]]:
+        if not watched:
+            # Otherwise reading the members has written what is waiting.
+            await db.flush_activity()
+        return await db.analytics_commands(guild.id, first, last)
+
+    # Each in a task and a database block of its own, so one that fails takes nothing else with it. With counting off the page shows only the commands, so nothing else is read.
+    with_keywords = watched and settings.track_keywords and rules.keywords
     top_keywords, by_hour, commands = await asyncio.gather(
-        optional(keywords(), "a server's keyword counts") if settings.track_keywords and rules.keywords else _nothing(),
-        optional(hours(), "a server's hourly counts") if "messages" in on else _nothing(),
-        optional(db.analytics_commands(guild.id, first, last), "a server's command counts"),
+        optional(keywords(), "a server's keyword counts") if with_keywords else _nothing(),
+        optional(hours(), "a server's hourly counts") if watched and "messages" in on else _nothing(),
+        optional(used(), "a server's command counts"),
     )
 
     labels = [day_label(day) for day in dates]

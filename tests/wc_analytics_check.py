@@ -1214,7 +1214,7 @@ async def server_page_checks() -> None:
 
         before, world.guild = world.guild, made_again()
         check(
-            page_module._member_lists[GID][1] is before and await view() == (200, 13),
+            page_module._member_lists[GID][0] is before and await view() == (200, 13),
             "after a reconnect a member the server leaves out is still left out",
         )
         check(
@@ -1453,6 +1453,84 @@ async def small_group_checks() -> None:
         policy.count(f"at least {A.HOURS_PEOPLE} people") == 2,
         "the Privacy Policy gives the same number, where the hours are listed and where the page is described",
     )
+
+
+async def needless_read_checks() -> None:
+    """What the page doesn't show isn't read, so it can't keep the page from opening either."""
+    world = World()
+    db, guild = world.db, world.guild
+    # A member list Discord doesn't send, with someone in the counts who isn't in it.
+    guild.chunked, guild.chunk = False, mock.AsyncMock(side_effect=discord.ClientException("no"))
+    await say(db, 1234, 101, n=5)
+    await db.count_events([(GID, TODAY, A.COMMAND, "/count", 6)])
+    async with server_page(world) as get:
+        world.run("DELETE FROM channels")
+        with mock.patch.object(db, "analytics_members", side_effect=DOWN) as members:
+            response, html = await get()
+        check(
+            response.status == 200 and "Counting is off in this server." in html and "/count" in html,
+            f"with counting off the page opens without the member list, and has the commands ({response.status})",
+        )
+        check(not members.await_count and not guild.chunk.await_count, "neither the counts nor the list is asked for")
+        with mock.patch.object(db, "flush_activity", side_effect=DOWN):
+            response, html = await get()
+        check(
+            response.status == 200 and "can't be read right now" in section(html, "an-commands"),
+            "and a database that doesn't answer costs it only the commands",
+        )
+        resilience._trackers.clear()
+
+        world.run("INSERT INTO channels VALUES (1, 1)")
+        world.setting("count_bots", "1")
+        world.run("INSERT INTO keyword (guild_id, keyword, people_mode) VALUES (1, 'hi', 'ignore')")
+        world.run("INSERT INTO keyword_users VALUES (1, 'hi', 44)")
+        response, _ = await get()
+        check(
+            response.status == 503 and guild.chunk.await_count == 1,
+            "a keyword that picks members needs the member list",
+        )
+        world.setting("track_keywords", "0")
+        guild.chunk.reset_mock()
+        response, html = await get()
+        check(
+            response.status == 200 and not guild.chunk.await_count and "<dt>Messages</dt><dd>5</dd>" in html,
+            f"and not while keywords are off ({response.status})",
+        )
+        world.setting("track_keywords", "1")
+
+        # Asked for while the connection to Discord is gone, discord.py would note the request without sending it, and everyone who asks for that list later would wait for it.
+        guild.chunk = mock.AsyncMock(side_effect=AttributeError("'NoneType' object has no attribute 'request_chunks'"))
+        for gone in (None, types.SimpleNamespace(open=False)):
+            with mock.patch.object(world.bot, "ws", gone):
+                response, html = await get()
+            check(
+                response.status == 503 and "member list" in html and not guild.chunk.await_count,
+                f"without a connection to Discord the list isn't asked for, and the page says to try again ({response.status})",
+            )
+
+        # What Discord sent is in the server's own cache.
+        guild.chunk = mock.AsyncMock(return_value=[person(uid) for uid in range(500)])
+        with mock.patch.object(page_module, "MEMBER_LIST_AGAIN_SECONDS", 0.2):
+            response, _ = await get()
+            *_, kept_for, request = page_module._member_lists[GID]
+            check(
+                response.status == 200 and kept_for is guild and request.result() is None,
+                "the members of an answered list aren't held a second time",
+            )
+            await asyncio.sleep(0.3)
+        check(not page_module._member_lists, "and the note about it goes by itself, without another server's page")
+
+        # The start: the website answers before the database may be used.
+        resilience._trackers.clear()
+        db.forget_kept()
+        db.waiting_at_start = True
+        response, html = await get()
+        db.waiting_at_start = False
+        check(
+            response.status == 503 and "still starting up" in html and "didn&#39;t answer" not in html,
+            f"while WordCounter starts the page says so ({response.status})",
+        )
+        check("database" not in resilience.offline(), "and it isn't taken for a database outage")
 
 
 @contextlib.asynccontextmanager
@@ -1739,6 +1817,7 @@ async def main() -> None:
     chart_checks()
     await hidden_channel_checks()
     await small_group_checks()
+    await needless_read_checks()
     # Its servers have two or three people in them.
     with mock.patch.object(A, "HOURS_PEOPLE", 1):
         await server_page_checks()
