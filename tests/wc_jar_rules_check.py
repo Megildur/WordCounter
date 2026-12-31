@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.abspath("tests/helpers"))
 import discord  # noqa: E402
 
 import wc_sqlite_db  # noqa: E402
+import web_site  # noqa: E402
 from cogs import swear_jar  # noqa: E402
 from cogs.utils import jar, rules, swear_filter, swear_store, swear_words  # noqa: E402
 from cogs.utils.server_settings import parse_keywords  # noqa: E402
@@ -572,8 +573,7 @@ async def typed_on_discord(db: FakeDatabase, action: str, words: str, tier: int 
 
 
 async def typed_on_the_website(db: FakeDatabase, words: str, tier: int) -> str:
-    form = {"words": words, "tier": str(tier)}
-    return await web_swearjar._words(db, SimpleNamespace(id=1), "add", form)
+    return await web_site.jar_form(db, SimpleNamespace(id=1), None, "words_add", words=words, tier=str(tier))
 
 
 async def test_both_places() -> None:
@@ -646,7 +646,7 @@ async def test_goal_forms() -> None:
     for label, saved in (("\u200b", None), ("Movie\nnight", "Movie night"), ("a" * 99 + "   b", "a" * 99)):
         db = FakeDatabase()
         db.jar_set_goal = mock.AsyncMock()
-        await web_swearjar._goal(db, guild, None, db.settings, None, {"label": label, "amount": "50"})
+        await web_site.jar_form(db, guild, None, "goal_set", label=label, amount="50")
         menu = settings_menu(db, SimpleNamespace(id=GUILD, name="Server", icon=None, me=None))
         menu.settings, menu.refresh_and_edit = db.settings, mock.AsyncMock()
         await menu._save_goal(SimpleNamespace(channel=None), [label, "50"])
@@ -694,7 +694,7 @@ async def test_goal_channels() -> None:
         db.jar_update_goal = mock.AsyncMock()
         goal = {"label": "Pizza", "target": 5, "progress": 0, "channel_id": None, "ping": 0, "completed_at": None}
         db.goal = goal
-        await web_swearjar._goal_update(db, server, admin, goal, {"channel": str(channel_id)})
+        await web_site.jar_form(db, server, admin, "goal_update", channel=str(channel_id))
         on_website = db.jar_update_goal.await_count
         menu = settings_menu(db, server)
         menu.goal, menu.refresh_and_edit = goal, mock.AsyncMock()

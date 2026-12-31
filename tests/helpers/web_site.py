@@ -9,12 +9,13 @@ import types
 from unittest import mock
 
 from discord import AppCommandOptionType, AppCommandType
+from multidict import MultiDict
 
 sys.path.insert(0, os.path.abspath("."))
 os.environ.setdefault("API_TOKEN", "test-bot-token")
 os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 
-from web import auth  # noqa: E402
+from web import auth, swearjar  # noqa: E402
 
 MANAGER, GUILD = 42, 1
 
@@ -102,6 +103,15 @@ def sign_in(bot, user_id: int = MANAGER) -> tuple[dict[str, str], str]:
     bot.db.sessions[auth.session_hash(session_id)] = user_id
     cookie = auth.sign_session(user, session_id)
     return {"Cookie": f"{auth.SESSION_COOKIE}={cookie}"}, auth.csrf_token({**user, "sid": session_id})
+
+
+async def jar_form(db, guild, member, action: str, **fields):
+    """Hands a form straight to what carries it out on the swear jar page, for a check with a database or a server of its own, and returns what that says. A field with several values is given as a list."""
+    sent = MultiDict(action=action)
+    for name, value in fields.items():
+        sent.extend((name, one) for one in (value if isinstance(value, list) else [value]))
+    request = types.SimpleNamespace(app={"bot": types.SimpleNamespace(db=db, get_cog=lambda _: None)})
+    return await swearjar.ACTIONS[action](swearjar.Sent(request, guild, member, sent))
 
 
 async def raw_request(port: int, *lines: str, body: bytes = b"", times: int = 1) -> bytes:

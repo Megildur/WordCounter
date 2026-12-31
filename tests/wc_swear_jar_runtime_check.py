@@ -17,12 +17,11 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
+import web_site  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import member_lookup, mysql, resets, resilience, stored_data  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils.sql_batch import errors  # noqa: E402
-from multidict import MultiDict  # noqa: E402
-from web import swearjar as web_swearjar  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 FAILS = []
@@ -718,7 +717,7 @@ async def partial_saves():
 
     # The website's form, when the browser sent no channel with it.
     await w.db.jar_update_goal(G, channel_id=CHANNEL, ping=True)
-    said = await web_swearjar._goal_update(w.db, w.guild, w.person(ALICE), await w.db.jar_goal(G), MultiDict())
+    said = await web_site.jar_form(w.db, w.guild, w.person(ALICE), "goal_update")
     check(
         said == "goal_updated" and w.rows(goal) == [(CHANNEL, 0)],
         f"a goal form without a channel leaves the goal's own ({said}, {w.rows(goal)})",
@@ -817,8 +816,7 @@ async def word_changes():
         await view._apply_words("add", ["hell", "yeet"], 1)
 
     async def on_the_website(w):
-        form = MultiDict({"words": "hell, yeet", "tier": "1"})
-        await web_swearjar._words(w.db, w.guild, "add", form)
+        await web_site.jar_form(w.db, w.guild, None, "words_add", words="hell, yeet", tier="1")
 
     for where, save in (("Discord", on_discord), ("the website", on_the_website)):
         for lost in (True, False):

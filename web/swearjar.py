@@ -4,7 +4,8 @@ The page shows the jar's settings, words, channel rules, roles and goal. One POS
 """
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, NamedTuple
+from collections.abc import Awaitable, Callable
 import discord
 from aiohttp import web
 from cogs.utils import resets
@@ -16,6 +17,7 @@ from cogs.utils.jar import (
     SPAM_NOTE,
     WORDS_LENGTH,
     WORD_TABS,
+    WordEdit,
     can_ping_everyone,
     default_counts,
     goal_channel_fits,
@@ -57,8 +59,8 @@ from web.dashboard import (
     manager_only,
     member_access,
     read_form,
-    refresh_jar,
     run_reset,
+    save_jar,
     valid_channel,
 )
 
@@ -188,8 +190,42 @@ async def swearjar(request: web.Request) -> web.Response:
     )
 
 
-async def _fines(db, guild: discord.Guild, settings: dict[str, Any], form) -> str:
-    currency = form.get("currency") if form.get("currency") in ("money", "tokens") else settings["currency"]
+class Sent(NamedTuple):
+    """A form that was sent from the page: by whom, in which server, and what is in it."""
+
+    request: web.Request
+    guild: discord.Guild
+    member: discord.Member
+    form: Any
+
+    @property
+    def db(self):
+        return self.request.app["bot"].db
+
+    async def saving[T](self, change: Awaitable[T], changed: Callable[[T], bool] = lambda _: True) -> T:
+        """`save_jar` in this server. The goal is saved without it, because the jar keeps none of it in memory."""
+        return await save_jar(self.request, self.guild.id, change, changed)
+
+
+async def _switch(sent: Sent) -> str:
+    today, turning_on = utc_day(), sent.form["action"] == "jar_on"
+    await sent.saving(sent.db.jar_set_enabled(sent.guild.id, turning_on, today, week_index(today)))
+    return "jar_on" if turning_on else "jar_off"
+
+
+async def _mode(sent: Sent) -> str:
+    delete = sent.form.get("mode") == "delete"
+    if delete and not (sent.guild.me and sent.guild.me.guild_permissions.manage_messages):
+        return "need_manage_messages"
+    await sent.saving(sent.db.jar_update(sent.guild.id, delete_mode=int(delete)))
+    return "jar_mode_saved"
+
+
+async def _fines(sent: Sent) -> str:
+    form = sent.form
+    currency = form.get("currency")
+    if currency not in ("money", "tokens"):
+        currency = (await sent.db.jar_settings(sent.guild.id))["currency"]
     new_prices = parse_prices([str(form.get(f"tier{n}", "")) for n in (1, 2, 3)])
     if currency == "money":
         cents = parse_unit_cents(str(form.get("unit", "")))
@@ -200,19 +236,36 @@ async def _fines(db, guild: discord.Guild, settings: dict[str, Any], form) -> st
         )
     if new_prices is None or extra is None:
         return "bad_fines"
-    await db.jar_update(guild.id, currency=currency, **new_prices, **extra)
+    await sent.saving(sent.db.jar_update(sent.guild.id, currency=currency, **new_prices, **extra))
     return "fines_saved"
 
 
-async def _words(db, guild: discord.Guild, action: str, form) -> str:
+async def _language(sent: Sent) -> str:
+    column = LANGUAGE_COLUMNS.get(sent.form.get("lang"))
+    if column is None:
+        return "bad_action"
+    turning_on = sent.form.get("state") == "on"
+    # At least one language has to stay on, checked under the server's database lock as in the Discord menu.
+    if not await sent.saving(sent.db.jar_set_language(sent.guild.id, column, turning_on), bool):
+        return "need_language"
+    return "language_on" if turning_on else "language_off"
+
+
+async def _words(sent: Sent) -> str:
+    form = sent.form
+    action = WORD_ACTIONS[form["action"]]
     tier = parse_tier(str(form.get("tier", ""))) if action in ("add", "tier") else None
+
+    async def edit_words(plan) -> WordEdit:
+        change = sent.db.jar_edit_words(sent.guild.id, plan)
+        return await sent.saving(change, lambda edit: bool(edit.changes or edit.forget))
+
     if action == "add":
         if tier is None:
             return "bad_tier"
         words = parse_keywords(str(form.get("words", ""))[:WORDS_LENGTH])
-        edit = await db.jar_edit_words(
-            guild.id,
-            lambda overrides, settings: word_changes(action, words, tier, overrides, languages_for(settings)),
+        edit = await edit_words(
+            lambda overrides, settings: word_changes(action, words, tier, overrides, languages_for(settings))
         )
         if edit.full:
             return "words_full"
@@ -223,14 +276,46 @@ async def _words(db, guild: discord.Guild, action: str, form) -> str:
         return "no_words_selected"
     if action == "tier" and tier is None:
         return "bad_tier"
-    edit = await db.jar_edit_words(guild.id, lambda overrides, _: picked_changes(action, keys, tier, overrides))
+    edit = await edit_words(lambda overrides, _: picked_changes(action, keys, tier, overrides))
     return WORD_RESULTS[action] if len(edit.skipped) < len(keys) else "no_words_selected"
 
 
-async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, member: discord.Member | None = None) -> str:
+async def _restore_words(sent: Sent) -> str:
+    if sent.form.get("confirm") != "yes":
+        return "confirm_needed"
+    await sent.saving(sent.db.jar_reset_words(sent.guild.id))
+    return "words_restored"
+
+
+async def _add_rules(sent: Sent) -> str:
+    picked = (valid_channel(sent.guild, sent.member, value, True) for value in sent.form.getall("channel", []))
+    ids = [cid for cid in picked if cid]
+    if not ids:
+        return "nothing_selected"
+    await sent.saving(sent.db.jar_set_channel_rule(sent.guild.id, ids, RULE_ACTIONS[sent.form["action"]]))
+    return "rules_saved"
+
+
+async def _remove_rule(sent: Sent) -> str:
+    # A channel that is gone or can't be seen any more is still taken off, so it only has to be a number.
+    channel_id = whole_number(sent.form.get("channel"))
+    if not channel_id:
+        return "bad_action"
+    await sent.saving(sent.db.jar_set_channel_rule(sent.guild.id, [channel_id], None))
+    return "rules_saved"
+
+
+async def _age_restricted(sent: Sent) -> str:
+    skipped = (await sent.db.jar_settings(sent.guild.id))["skip_age_restricted"]
+    await sent.saving(sent.db.jar_update(sent.guild.id, skip_age_restricted=int(not skipped)))
+    return "rules_saved"
+
+
+async def _roles(sent: Sent) -> str:
+    guild = sent.guild
     updates: dict[str, int | None] = {}
     for column in ROLE_COLUMNS:
-        raw = form.get(column)
+        raw = sent.form.get(column)
         # Missing field or explicit "keep" preserves the currently saved role (prevents saving one role from silently wiping an unassignable other role).
         if raw is None or raw == "keep":
             continue
@@ -239,17 +324,19 @@ async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, membe
             continue
         role_id = whole_number(raw)
         if not role_id or role_problem(
-            guild, guild.get_role(role_id), member, single_holder=(column == "potty_role_id")
+            guild, guild.get_role(role_id), sent.member, single_holder=(column == "potty_role_id")
         ):
             return "role_problem"
         updates[column] = role_id
-    if updates and not await db.jar_set_roles(guild.id, **updates):
+    if updates and not await sent.saving(sent.db.jar_set_roles(guild.id, **updates), bool):
         return "same_role"
     return "roles_saved"
 
 
-async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None, form) -> str:
+async def _goal_update(sent: Sent) -> str:
     """Updates an active goal's announcement channel and @everyone ping without resetting progress."""
+    _, guild, member, form = sent
+    goal = await sent.db.jar_goal(guild.id)
     if not goal or goal.get("completed_at"):
         return "no_goal"
     raw_channel = form.get("channel")
@@ -265,12 +352,12 @@ async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: d
     ping = form.get("ping") == "yes"
     if ping and not can_ping_everyone(guild, channel):
         return "need_mention_everyone"
-    return "goal_updated" if await db.jar_update_goal(guild.id, **picked, ping=ping) else "no_goal"
+    return "goal_updated" if await sent.db.jar_update_goal(guild.id, **picked, ping=ping) else "no_goal"
 
 
-async def _goal(
-    db, guild: discord.Guild, member: discord.Member, settings: dict[str, Any], goal: dict[str, Any] | None, form
-) -> str:
+async def _goal(sent: Sent) -> str:
+    _, guild, member, form = sent
+    settings, goal = await sent.db.jar_settings(guild.id), await sent.db.jar_goal(guild.id)
     label = typed_name(str(form.get("label", "")), GOAL_LABEL_LIMIT)
     target = parse_amount(settings, str(form.get("amount", "")))
     if not label or target is None:
@@ -287,79 +374,50 @@ async def _goal(
     if ping and not can_ping_everyone(guild, channel):
         return "need_mention_everyone"
     # Saving a new goal starts from zero progress (explicitly confirmed above when replacing an active goal with progress).
-    await db.jar_set_goal(guild.id, label, target, channel.id if channel else None, ping)
+    await sent.db.jar_set_goal(guild.id, label, target, channel.id if channel else None, ping)
     return "goal_saved"
+
+
+async def _end_goal(sent: Sent) -> str:
+    if sent.form.get("confirm") != "yes":
+        return "confirm_needed"
+    return "goal_ended" if await sent.db.jar_end_goal(sent.guild.id) else "no_goal"
+
+
+async def _reset(sent: Sent) -> str:
+    # What the jar keeps in memory is dropped by the reset itself.
+    return await run_reset(sent.form, lambda: resets.reset_jar_all(sent.request.app["bot"], sent.guild.id), "jar_reset")
+
+
+# What each form's `action` field does. Every one of these answers with the `msg` code to show.
+ACTIONS: dict[str, Callable[[Sent], Awaitable[str]]] = {
+    "jar_on": _switch,
+    "jar_off": _switch,
+    "mode": _mode,
+    "fines": _fines,
+    "language": _language,
+    **dict.fromkeys(WORD_ACTIONS, _words),
+    "words_restore": _restore_words,
+    **dict.fromkeys(RULE_ACTIONS, _add_rules),
+    "rule_remove": _remove_rule,
+    "age_toggle": _age_restricted,
+    "roles": _roles,
+    "goal_update": _goal_update,
+    "goal_set": _goal,
+    "goal_end": _end_goal,
+    "jar_reset": _reset,
+}
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar_action(request: web.Request) -> web.Response:
-    """Handles every form on the page. The `action` field picks what to do, and the result code goes into the redirect as `msg`.
-
-    The _fines, _words, _roles, _goal_update and _goal helpers each return their code. A form with a bad CSRF token changes nothing and gets "expired_form".
-    """
+    """Handles every form on the page. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a bad CSRF token changes nothing and gets "expired_form"."""
     guild, member, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
-    db = request.app["bot"].db
     form, csrf_ok = await read_form(request)
-    action = form.get("action")
-    settings = await db.jar_settings(guild.id)
     result = "expired_form"
     if csrf_ok:
-        result = "bad_action"
-        if action in ("jar_on", "jar_off"):
-            today = utc_day()
-            await db.jar_set_enabled(guild.id, action == "jar_on", today, week_index(today))
-            result = action
-        elif action == "mode":
-            delete = form.get("mode") == "delete"
-            if delete and not (guild.me and guild.me.guild_permissions.manage_messages):
-                result = "need_manage_messages"
-            else:
-                await db.jar_update(guild.id, delete_mode=int(delete))
-                result = "jar_mode_saved"
-        elif action == "fines":
-            result = await _fines(db, guild, settings, form)
-        elif action == "language" and form.get("lang") in LANGUAGE_COLUMNS:
-            column = LANGUAGE_COLUMNS[form.get("lang")]
-            turning_on = form.get("state") == "on"
-            # At least one language has to stay on, checked atomically under the server's database lock as in the Discord menu.
-            if not await db.jar_set_language(guild.id, column, turning_on):
-                result = "need_language"
-            else:
-                result = "language_on" if turning_on else "language_off"
-        elif action in WORD_ACTIONS:
-            result = await _words(db, guild, WORD_ACTIONS[action], form)
-        elif action == "words_restore":
-            result = "words_restored" if form.get("confirm") == "yes" else "confirm_needed"
-            if result == "words_restored":
-                await db.jar_reset_words(guild.id)
-        elif action in RULE_ACTIONS:
-            picked = (valid_channel(guild, member, value, True) for value in form.getall("channel", []))
-            ids = [cid for cid in picked if cid]
-            if ids:
-                await db.jar_set_channel_rule(guild.id, ids, RULE_ACTIONS[action])
-            result = "rules_saved" if ids else "nothing_selected"
-        elif action == "rule_remove" and whole_number(form.get("channel")):
-            await db.jar_set_channel_rule(guild.id, [whole_number(form.get("channel"))], None)
-            result = "rules_saved"
-        elif action == "age_toggle":
-            await db.jar_update(guild.id, skip_age_restricted=int(not settings["skip_age_restricted"]))
-            result = "rules_saved"
-        elif action == "roles":
-            result = await _roles(db, guild, settings, form, member)
-        elif action == "goal_update":
-            result = await _goal_update(db, guild, member, await db.jar_goal(guild.id), form)
-        elif action == "goal_set":
-            result = await _goal(db, guild, member, settings, await db.jar_goal(guild.id), form)
-        elif action == "goal_end":
-            if form.get("confirm") != "yes":
-                result = "confirm_needed"
-            else:
-                result = "goal_ended" if await db.jar_end_goal(guild.id) else "no_goal"
-        elif action == "jar_reset":
-            result = await run_reset(form, lambda: resets.reset_jar_all(request.app["bot"], guild.id), "jar_reset")
-        # Drops the bot's cached jar state only when a recognized action ran.
-        if result != "bad_action":
-            refresh_jar(request, guild.id)
+        action = ACTIONS.get(form.get("action"))
+        result = "bad_action" if action is None else await action(Sent(request, guild, member, form))
     return done(request, guild.id, "swearjar", result, lang=word_tab(form.get("tab") if csrf_ok else None))

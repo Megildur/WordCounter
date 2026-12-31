@@ -469,6 +469,20 @@ def refresh_jar(request: web.Request, guild_id: int) -> None:
         cog.invalidate(guild_id)
 
 
+async def save_jar[T](
+    request: web.Request, guild_id: int, change: Awaitable[T], changed: Callable[[T], bool] = lambda _: True
+) -> T:
+    """Awaits a change to what the swear jar goes by and calls `refresh_jar`, also when the change ended in an error, because one whose answer was lost may have been saved. `changed` tells from what the change returned whether anything was saved: a refusal leaves the state that is kept in memory alone."""
+    saved = True
+    try:
+        outcome = await change
+        saved = changed(outcome)
+        return outcome
+    finally:
+        if saved:
+            refresh_jar(request, guild_id)
+
+
 def guild_context(guild: discord.Guild, can_manage: bool, tab: str) -> dict[str, Any]:
     return {
         "guild": {"id": guild.id, "name": guild.name, "icon_url": icon_url(guild)},
@@ -915,23 +929,21 @@ async def settings_action(request: web.Request) -> web.Response:
         else:
             ignoring = 1 in (await db.get_guild_tracking_config(guild.id))[0]
         if action == "mode" and form.get("mode") in ("whole", "specific"):
-            await (
-                db.enable_whole_server(guild.id)
-                if form.get("mode") == "whole"
-                else db.switch_to_specific_mode(guild.id)
-            )
+            switch = db.enable_whole_server if form.get("mode") == "whole" else db.switch_to_specific_mode
+            await save_jar(request, guild.id, switch(guild.id))
             result = "mode_saved"
         elif action == "add_channels":
             picked = (valid_channel(guild, viewer, value, True) for value in form.getall("channel", []))
             ids = [cid for cid in picked if cid]
             if ids:
                 add = db.add_ignored_channels if ignoring else db.add_watched_channels
-                result = "channels_saved" if await add(guild.id, ids) else "mode_changed"
+                saved = await save_jar(request, guild.id, add(guild.id, ids), bool)
+                result = "channels_saved" if saved else "mode_changed"
             else:
                 result = "nothing_selected"
         elif action == "remove_channel" and whole_number(form.get("channel")):
             remove = db.remove_ignored_channels if ignoring else db.remove_watched_channels
-            saved = await remove(guild.id, [whole_number(form.get("channel"))])
+            saved = await save_jar(request, guild.id, remove(guild.id, [whole_number(form.get("channel"))]), bool)
             result = "channels_saved" if saved else "mode_changed"
         elif action == "keywords":
             raw_keywords = str(form.get("keywords", ""))
@@ -957,7 +969,7 @@ async def settings_action(request: web.Request) -> web.Response:
             elif analysis_running(bot, guild.id):
                 result = "busy"
             else:
-                await db.disable_server_tracking(guild.id)
+                await save_jar(request, guild.id, db.disable_server_tracking(guild.id))
                 result = "tracking_off"
         elif action == "reset_channel":
             channel_id = valid_channel(guild, viewer, form.get("channel"), include_categories=False)
@@ -977,7 +989,4 @@ async def settings_action(request: web.Request) -> web.Response:
                 )
             else:
                 result = "bad_reset"
-        # Drops the swear jar cog's cached tracking config only when a recognized action ran.
-        if result != "bad_action":
-            refresh_jar(request, guild.id)
     return done(request, guild.id, "settings", result)
