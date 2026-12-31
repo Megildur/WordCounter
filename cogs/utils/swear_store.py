@@ -827,21 +827,27 @@ class SwearJarQueries:
             guild=guild_id,
         )
 
-    async def jar_update_goal(self, guild_id: int, **fields: int | None) -> None:
-        """Changes where the goal is announced (`channel_id`, None for no channel) and whether that pings @everyone (`ping`). One that isn't passed stays as it is."""
+    async def jar_update_goal(self, guild_id: int, **fields: int | None) -> bool:
+        """Changes where the running goal is announced (`channel_id`, None for no channel) and whether that pings @everyone (`ping`). One that isn't passed stays as it is. Returns False when no goal is running."""
         unknown = set(fields) - {"channel_id", "ping"}
         if unknown:
             raise ValueError(f"not for changing in a goal: {', '.join(sorted(unknown))}")
-        if not fields:
-            return
-        changes = ", ".join(f"{name} = ?" for name in fields)
+        # With nothing to change it still says whether a goal is running.
+        changes = ", ".join(f"{name} = ?" for name in fields) or "guild_id = guild_id"
         values = [value if value is None else int(value) for value in fields.values()]
-        await self._write(
-            [(f"UPDATE jar_goals SET {changes} WHERE guild_id = ?", [(*values, guild_id)])], guild=guild_id
-        )
+        return await self._change_running_goal(f"UPDATE jar_goals SET {changes}", values, guild_id)
 
-    async def jar_end_goal(self, guild_id: int) -> None:
-        await self._write([("DELETE FROM jar_goals WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
+    async def jar_end_goal(self, guild_id: int) -> bool:
+        """Deletes the running goal. Returns False when no goal is running, so one that was reached meanwhile stays the last goal."""
+        return await self._change_running_goal("DELETE FROM jar_goals", (), guild_id)
+
+    async def _change_running_goal(self, change: str, values: Sequence[Any], guild_id: int) -> bool:
+        await self.ensure_connected()
+        async with self._guild_lock(guild_id), self.db_session:
+            # MySQL counts the rows a statement matched here (FOUND_ROWS), also those that say so already.
+            cursor = await self.db.execute(f"{change} WHERE guild_id = ? AND completed_at IS NULL", (*values, guild_id))
+            await self.db.commit()
+            return cursor.rowcount > 0
 
     async def jar_reset_members(
         self, guild_id: int, user_id: int | None = None, *, before: Callable[[], None] | None = None

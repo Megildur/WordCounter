@@ -251,7 +251,7 @@ async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, membe
 async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None, form) -> str:
     """Updates an active goal's announcement channel and @everyone ping without resetting progress."""
     if not goal or goal.get("completed_at"):
-        return "bad_goal"
+        return "no_goal"
     raw_channel = form.get("channel")
     # A form without a channel leaves the goal's own as it is.
     picked: dict[str, int] = {}
@@ -265,8 +265,7 @@ async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: d
     ping = form.get("ping") == "yes"
     if ping and not can_ping_everyone(guild, channel):
         return "need_mention_everyone"
-    await db.jar_update_goal(guild.id, **picked, ping=ping)
-    return "goal_updated"
+    return "goal_updated" if await db.jar_update_goal(guild.id, **picked, ping=ping) else "no_goal"
 
 
 async def _goal(
@@ -354,9 +353,10 @@ async def swearjar_action(request: web.Request) -> web.Response:
         elif action == "goal_set":
             result = await _goal(db, guild, member, settings, await db.jar_goal(guild.id), form)
         elif action == "goal_end":
-            result = "goal_ended" if form.get("confirm") == "yes" else "confirm_needed"
-            if result == "goal_ended":
-                await db.jar_end_goal(guild.id)
+            if form.get("confirm") != "yes":
+                result = "confirm_needed"
+            else:
+                result = "goal_ended" if await db.jar_end_goal(guild.id) else "no_goal"
         elif action == "jar_reset":
             result = await run_reset(form, lambda: resets.reset_jar_all(request.app["bot"], guild.id), "jar_reset")
         # Drops the bot's cached jar state only when a recognized action ran.

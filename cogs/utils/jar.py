@@ -65,6 +65,7 @@ AMOUNT_LIMIT = 10_000_000
 # Room for the largest goal as money() writes it, $10,000,000,000.00.
 AMOUNT_LENGTH = 18
 BAD_GOAL = "Give the goal a name and an amount above zero, like 50 or 1,000."
+NO_GOAL = "Nothing changed, because no goal is running any more."
 
 JAR_OFF_MESSAGE = (
     "The swear jar is off in this server. Someone with Manage Server can turn it on in `/swearjar settings`."
@@ -215,6 +216,21 @@ def goal_channel_fits(
     """Returns True if `member` may leave or put the goal's announcement in `channel`: the one that is saved, or one they can see and WordCounter can post in."""
     saved = goal is not None and channel is not None and channel.id == goal["channel_id"]
     return saved or (can_announce(guild, channel) and member_can_see(member, channel))
+
+
+def goal_problem(guild: discord.Guild, goal: Mapping[str, Any]) -> str | None:
+    """Returns what will go wrong with a running goal's announcement in the channel that is saved for it, or None. A goal without a channel has no problem here, and neither has one in a server that isn't loaded."""
+    channel_id = goal["channel_id"]
+    if not channel_id or guild.me is None:
+        return None
+    channel = guild.get_channel(channel_id)
+    if channel is None:
+        return "The channel for the announcement was deleted, so nothing will be posted. Pick another one."
+    if not can_announce(guild, channel):
+        return "WordCounter can't send messages in the channel for the announcement, so nothing will be posted."
+    if goal["ping"] and not can_ping_everyone(guild, channel):
+        return "WordCounter doesn't have the Mention Everyone permission in the channel for the announcement, so nobody will be pinged."
+    return None
 
 
 def is_age_restricted(guild: discord.Guild, channel: Channel) -> bool:

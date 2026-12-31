@@ -153,6 +153,7 @@ async def test_swear_jar_goal_and_perms() -> None:
 
     # Channel-level mention_everyone denies ping even if guild_permissions has mention_everyone.
     view.goal = {"channel_id": 777, "ping": False, "completed_at": None}
+    bot.db.jar_goal.return_value = view.goal
     guild.get_channel.return_value = parent
     await view._toggle_goal_ping(inter)
     bot.db.jar_update_goal.assert_not_awaited()

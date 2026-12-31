@@ -85,6 +85,13 @@ def make_guild():
     )
 
 
+def text_channel():
+    """A text channel where everybody may do everything."""
+    channel = MagicMock(spec=discord.TextChannel)
+    channel.permissions_for.return_value = discord.Permissions.all()
+    return channel
+
+
 def make_bot(db):
     guild = make_guild()
     return guild, SimpleNamespace(db=db, get_cog=lambda name: None, get_guild=lambda guild_id: guild)
@@ -298,6 +305,7 @@ async def goal_replaced(state):
     db, conn = make_db()
     await db.jar_set_goal(GUILD_ID, "Pizza", 1000, 111, True)
     menu = await jar_menu(db)
+    menu.guild.get_channel = {111: text_channel()}.get
     menu.active_tab = "goal"
     message = put_up(state, menu, 612)
     await change(message, "Cake", "50")
@@ -345,6 +353,7 @@ async def forms_during_a_redraw(state):
     db, _ = make_db()
     await db.jar_set_goal(GUILD_ID, "Pizza", 1000, 111, True)
     menu = await jar_menu(db)
+    menu.guild.get_channel = {111: text_channel()}.get
     menu.active_tab = "goal"
     message = put_up(state, menu, 610)
     with patch.object(JarSettingsView, "load_state", slow_load):

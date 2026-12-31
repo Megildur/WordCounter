@@ -53,6 +53,7 @@ from cogs.utils.jar import (
     BAD_GOAL,
     GOAL_LABEL_LIMIT,
     JAR_OFF_MESSAGE,
+    NO_GOAL,
     POTTY_ROLE_MAX_HOLDERS,
     REPEAT_BONUS_EVERY,
     SPAM_LIMIT,
@@ -72,6 +73,7 @@ from cogs.utils.jar import (
     goal_channel_fits,
     goal_input,
     goal_percent,
+    goal_problem,
     is_replaced,
     jar_checks,
     left_alone,
@@ -629,12 +631,14 @@ class JarSettingsView(SectionMenu):
             return
         percent = goal_percent(goal)
         channel = f"<#{goal['channel_id']}>" if goal["channel_id"] else "Nowhere yet. Pick a channel below."
+        problem = goal_problem(self.guild, goal)
         container.add_item(
             discord.ui.TextDisplay(
                 f"### Goal\n**Saving up for:** {safe_name(goal['label'])}\n"
                 f"**Progress:** {self._money(goal['progress'])} of {self._money(goal['target'])} ({percent}%)\n"
-                f"**Announced in:** {channel}\n**Pings @everyone:** {'Yes' if goal['ping'] else 'No'}\n\n"
-                "-# Fines fill the jar. Paying debt back with clean days doesn't take money out of it."
+                f"**Announced in:** {channel}\n{f'{problem}\n' if problem else ''}"
+                f"**Pings @everyone:** {'Yes' if goal['ping'] else 'No'}\n\n"
+                "-# Fines fill the jar. Paying debt back with clean days doesn't take money out of it. Changing the goal starts it from zero; its channel and ping can be changed without that."
             )
         )
         if self.pending_confirmation == "end_goal":
@@ -660,6 +664,12 @@ class JarSettingsView(SectionMenu):
             placeholder="Channel to announce it in",
             channel_types=[discord.ChannelType.text, discord.ChannelType.news],
             max_values=1,
+            # Discord refuses a page whose select shows a channel that is gone.
+            default_values=[
+                discord.SelectDefaultValue(id=goal["channel_id"], type=discord.SelectDefaultValueType.channel)
+            ]
+            if goal["channel_id"] and self.guild.get_channel(goal["channel_id"])
+            else [],
         )
         channel_select.callback = self._on_goal_channel
         container.add_item(discord.ui.ActionRow(channel_select))
@@ -986,63 +996,88 @@ class JarSettingsView(SectionMenu):
         # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
         goal = await self.bot.db.jar_goal(self.guild.id)
         if is_replaced(goal):
-            await self.refresh_and_edit(
-                interaction, new_goal=(label, target), pending_confirmation="replace_goal", status_banner=None
-            )
+            await self._ask_to_replace(interaction, label, target)
         else:
             await self._set_goal(interaction, goal, label, target)
 
     async def _replace_goal(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        await self._set_goal(interaction, await self.bot.db.jar_goal(self.guild.id), *self.new_goal)
+        goal = await self.bot.db.jar_goal(self.guild.id)
+        if is_replaced(goal) and not (self.goal and self.goal["started_at"] == goal["started_at"]):
+            # The yes was to replacing another goal than the one that runs by now, so the question is asked about this one.
+            await self._ask_to_replace(interaction, *self.new_goal)
+        else:
+            await self._set_goal(interaction, goal, *self.new_goal)
+
+    async def _ask_to_replace(self, interaction: discord.Interaction, label: str, target: int) -> None:
+        await self.refresh_and_edit(
+            interaction, new_goal=(label, target), pending_confirmation="replace_goal", status_banner=None
+        )
 
     async def _set_goal(
         self, interaction: discord.Interaction, goal: dict[str, Any] | None, label: str, target: int
     ) -> None:
-        """Saves a goal in place of `goal`, the one the server has. It starts from zero, even when an admin only changes one that is running."""
+        """Saves a goal in place of `goal`, the one the server has. It starts from zero, even when an admin only changes one that is running, and keeps the channel and the ping of a running one as long as WordCounter can still use them. Any other goal is announced in the channel the settings are open in, or in its parent when that is a thread."""
         current = goal if goal and not goal["completed_at"] else None
-        # Changing a goal keeps its announcement channel. A new goal defaults to the current text channel (or a thread's parent text channel) if WordCounter can post there.
-        channel_id = (
-            current["channel_id"]
-            if current and current["channel_id"]
-            else self._default_goal_channel_id(interaction.channel)
-        )
-        await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, bool(current and current["ping"]))
-        where = (
+        channel_id, ping = (current["channel_id"], bool(current["ping"])) if current else (None, False)
+        said = [f"Goal set: {safe_name(label)}, {self._money(target)}."]
+        loaded = self.guild.me is not None
+        if channel_id and loaded and not can_announce(self.guild, self.guild.get_channel(channel_id)):
+            channel_id = None
+            said.append("WordCounter can't post in the channel it had any more.")
+        channel_id = channel_id or self._default_goal_channel_id(interaction.channel)
+        said.append(
             f"It's announced in <#{channel_id}>." if channel_id else "Pick a text channel below for its announcement."
         )
-        done = self._done(f"Goal set: {safe_name(label)}, {self._money(target)}. {where}")
-        await self.refresh_and_edit(interaction, new_goal=None, **done)
+        if ping and loaded and not can_ping_everyone(self.guild, self.guild.get_channel(channel_id or 0)):
+            ping = False
+            said.append(
+                "It won't ping @everyone, because WordCounter doesn't have the Mention Everyone permission there."
+            )
+        await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, ping)
+        await self.refresh_and_edit(interaction, new_goal=None, **self._done(" ".join(said)))
 
     async def _on_goal_channel(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         ids = self._selected_ids(interaction)
         channel = self.guild.get_channel(ids[0]) if ids else None
-        if not goal_channel_fits(self.guild, interaction.user, self.goal, channel):
+        goal = await self.bot.db.jar_goal(self.guild.id)
+        if goal is None or goal["completed_at"]:
+            done = self._done(NO_GOAL, WARNING_COLOR)
+        elif not goal_channel_fits(self.guild, interaction.user, goal, channel):
             done = self._done(
                 "That channel can't be used. Pick a text channel that you can see and WordCounter can send messages in.",
                 WARNING_COLOR,
             )
+        elif goal["ping"] and not can_ping_everyone(self.guild, channel):
+            done = self._done(
+                f"This goal pings @everyone, and WordCounter doesn't have the Mention Everyone permission in {channel.mention}. Give it that permission, or turn the ping off first.",
+                WARNING_COLOR,
+            )
+        elif not await self.bot.db.jar_update_goal(self.guild.id, channel_id=channel.id):
+            done = self._done(NO_GOAL, WARNING_COLOR)
         else:
-            await self.bot.db.jar_update_goal(self.guild.id, channel_id=channel.id)
             done = self._done(f"The goal is announced in {channel.mention}.")
         await self.refresh_and_edit(interaction, **done)
 
     async def _toggle_goal_ping(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
+        # What was asked for is what the button said, and where it would ping is where the goal is announced by now.
         ping = not (self.goal and self.goal["ping"])
-        channel = self.guild.get_channel(self.goal["channel_id"]) if self.goal and self.goal.get("channel_id") else None
+        goal = await self.bot.db.jar_goal(self.guild.id) if ping else None
+        channel = self.guild.get_channel(goal["channel_id"]) if goal and goal["channel_id"] else None
         if ping and not can_ping_everyone(self.guild, channel):
             done = self._done("WordCounter needs the Mention Everyone permission to ping @everyone.", WARNING_COLOR)
+        elif not await self.bot.db.jar_update_goal(self.guild.id, ping=ping):
+            done = self._done(NO_GOAL, WARNING_COLOR)
         else:
-            await self.bot.db.jar_update_goal(self.guild.id, ping=ping)
             done = self._done("The announcement pings @everyone." if ping else "The announcement won't ping anyone.")
         await self.refresh_and_edit(interaction, **done)
 
     async def _end_goal(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        await self.bot.db.jar_end_goal(self.guild.id)
-        await self.refresh_and_edit(interaction, **self._done("Goal ended.", WARNING_COLOR))
+        ended = await self.bot.db.jar_end_goal(self.guild.id)
+        await self.refresh_and_edit(interaction, **self._done("Goal ended." if ended else NO_GOAL, WARNING_COLOR))
 
     async def _on_reset_user(self, interaction: discord.Interaction) -> None:
         ids = self._selected_ids(interaction)

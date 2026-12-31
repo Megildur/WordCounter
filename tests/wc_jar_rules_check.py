@@ -686,6 +686,7 @@ async def test_goal_channels() -> None:
         db = FakeDatabase()
         db.jar_update_goal = mock.AsyncMock()
         goal = {"label": "Pizza", "target": 5, "progress": 0, "channel_id": None, "ping": 0, "completed_at": None}
+        db.goal = goal
         await web_swearjar._goal_update(db, server, admin, goal, {"channel": str(channel_id)})
         on_website = db.jar_update_goal.await_count
         menu = settings_menu(db, server)

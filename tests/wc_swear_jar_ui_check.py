@@ -17,7 +17,7 @@ import discord  # noqa: E402
 import hidden_channels as HC  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import mysql  # noqa: E402
-from live_message import Message, controls  # noqa: E402
+from live_message import Message, controls, words  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 FAILS = []
@@ -354,6 +354,125 @@ async def word_edits():
     )
 
 
+async def goals():
+    """The Goal tab acts on the goal the server has at that moment, only while it runs, and announces it only where WordCounter can post and ping."""
+    muted, no_pings = 34, 35
+    allowed = discord.Permissions(view_channel=True, send_messages=True, mention_everyone=True)
+    room = Room(
+        permissions=allowed.value,
+        channels=[
+            HC.channel_payload("text", muted, overwrites=[HC.overwrite(HC.GUILD, deny=1 << 11)]),
+            HC.channel_payload("text", no_pings, overwrites=[HC.overwrite(HC.GUILD, deny=1 << 17)]),
+        ],
+    )
+
+    def goal(progress, channel_id, ping, *, label="Pizza", started=1.0, completed=None):
+        room.put(
+            "REPLACE INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at, completed_at) VALUES (?, ?, 400, ?, ?, ?, ?, ?)",
+            G,
+            label,
+            channel_id,
+            int(ping),
+            progress,
+            started,
+            completed,
+        )
+
+    async def saved():
+        row = await room.db.jar_goal(G)
+        return row and (row["label"], row["progress"], row["channel_id"], bool(row["ping"]))
+
+    # What the tab says about the channel.
+    for channel_id, ping, text in (
+        (GENERAL, True, None),
+        (None, True, None),
+        (555, False, "was deleted"),
+        (muted, False, "can't send messages"),
+        (no_pings, True, "nobody will be pinged"),
+        (no_pings, False, None),
+    ):
+        goal(8, channel_id, ping)
+        message = await room.open("goal")
+        shown = [
+            part
+            for part in ("was deleted", "can't send messages", "nobody will be pinged")
+            if part in words(message.on_screen)
+        ]
+        check(shown == ([text] if text else []), f"a goal in {channel_id}, ping {ping}: the tab warns of {shown}")
+        select = picker(message, "Channel to announce it in")
+        picked = [value.id for value in select.default_values]
+        here = channel_id is not None and channel_id != 555
+        check(picked == ([channel_id] if here else []), f"and its select shows {picked}")
+    check("Changing the goal starts it from zero" in words(message.on_screen), "it says what changing the goal does")
+
+    # A channel where the ping the goal asks for doesn't work.
+    goal(8, GENERAL, True)
+    message = await room.open("goal")
+    await pick(message, "Channel to announce it in", no_pings)
+    check(
+        await saved() == ("Pizza", 8, GENERAL, True), f"a goal that pings isn't moved where it can't ({await saved()})"
+    )
+    check(not room.said[1] and "Mention Everyone" in room.said[0], f"and the panel says why ({room.said})")
+    await pick(message, "Channel to announce it in", NEWS)
+    check(await saved() == ("Pizza", 8, NEWS, True) and room.said[1], f"it is where it can ({room.said})")
+
+    # Moved to another channel after the panel was drawn.
+    goal(8, GENERAL, False)
+    message = await room.open("goal")
+    goal(8, no_pings, False)
+    await click(message, "Ping @everyone")
+    check(
+        await saved() == ("Pizza", 8, no_pings, False) and not room.said[1],
+        f"a ping goes by the channel it has by now ({room.said})",
+    )
+
+    # Ended, or reached, after the panel was drawn.
+    for name, gone in (("ended", True), ("reached", False)):
+        for label, act in (
+            ("the channel", lambda m: pick(m, "Channel to announce it in", NEWS)),
+            ("the ping", lambda m: click(m, "Stop pinging @everyone")),
+            ("the end", lambda m: click(m, "End goal")),
+        ):
+            goal(8, GENERAL, True)
+            message = await room.open("goal", pending_confirmation="end_goal" if label == "the end" else None)
+            if gone:
+                room.put("DELETE FROM jar_goals")
+            else:
+                goal(400, GENERAL, True, completed=5.0)
+            await act(message)
+            check(
+                room.said == ("Nothing changed, because no goal is running any more.", False),
+                f"{label} of a goal that was {name} meanwhile: {room.said}",
+            )
+            check(await saved() == (None if gone else ("Pizza", 400, GENERAL, True)), "and nothing is changed")
+
+    # Changing a goal whose channel can't be used any more.
+    for channel_id, ping, where, kept, said in (
+        (555, False, GENERAL, (GENERAL, False), "can't post in the channel it had"),
+        (muted, True, no_pings, (no_pings, False), "won't ping @everyone"),
+        (NEWS, True, GENERAL, (NEWS, True), "It's announced in <#32>."),
+    ):
+        goal(0, channel_id, ping)
+        message = await room.open("goal")
+        message.channel = room.guild.get_channel(where)
+        await fill(message, "Change goal", "Cake", "50")
+        check(await saved() == ("Cake", 0, *kept), f"a goal in {channel_id} changed from {where}: {await saved()}")
+        check(said in room.said[0], f"and the panel says so ({room.said[0]})")
+
+    # Another goal is set while the question about the last one is open.
+    goal(8, GENERAL, False)
+    message = await room.open("goal")
+    await fill(message, "Change goal", "Cake", "50")
+    goal(20, NEWS, False, label="Boat", started=2.0)
+    await click(message, "Replace goal")
+    check(await saved() == ("Boat", 20, NEWS, False), f"a yes about one goal doesn't replace another ({await saved()})")
+    check(
+        "Boat" in words(message.on_screen) and button(message, "Replace goal"), "the question is asked about that one"
+    )
+    await click(message, "Replace goal")
+    check(await saved() == ("Cake", 0, NEWS, False), f"and a second yes replaces it ({await saved()})")
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -366,6 +485,7 @@ PARTS = (
     questions_need_a_second_look,
     cache,
     word_edits,
+    goals,
 )
 
 
