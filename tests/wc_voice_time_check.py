@@ -4,11 +4,14 @@
 
 import asyncio
 import contextlib
+import logging
 import os
 import sys
 import types
 from datetime import UTC, datetime
 from unittest import mock
+
+from asyncmy.errors import OperationalError
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -17,7 +20,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 from cogs import voice as V  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
 from cogs.utils import lookup as L  # noqa: E402
-from cogs.utils import resets, stored_data  # noqa: E402
+from cogs.utils import resets, resilience, stored_data  # noqa: E402
 from cogs.utils.rules import GuildRules  # noqa: E402
 from cogs.utils.voice_time import (  # noqa: E402
     CHECKPOINT_SECONDS,
@@ -180,11 +183,17 @@ class FakeDb:
         self.queued = []
         # What was read, in order.
         self.asked = []
+        self.forget_listeners = []
+
+    def changed(self, guild_id):
+        """A server's settings were saved, or (None) those of any server may have been."""
+        for heard in self.forget_listeners:
+            heard(guild_id)
 
     def ask(self, what):
         self.asked.append(what)
         if self.fail:
-            raise RuntimeError("database down")
+            raise self.fail if isinstance(self.fail, Exception) else RuntimeError("database down")
 
     async def voice_servers(self, guild_ids):
         self.ask("servers")
@@ -523,6 +532,193 @@ async def last_rules_checks():
             before == {100, 101, 102} and now == want,
             f"the rules can't be read and {what}: {len(want)} go on counting ({now})",
         )
+
+
+@contextlib.contextmanager
+def logged():
+    """What the voice time cog logs, as the bot's own handler gets it: (the records that would be written, how often each outage tracker was told of a failure). The trackers are new ones, so nothing is known to be down yet."""
+    kept = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            kept.append(record)
+
+    handler = Keep()
+    trackers = {}
+    with mock.patch.object(resilience, "_trackers", trackers), mock.patch.object(V.log, "propagate", False):
+        resilience.install_outage_log_filter([handler])
+        V.log.addHandler(handler)
+        try:
+            yield kept, trackers
+        finally:
+            V.log.removeHandler(handler)
+
+
+async def outage_checks():
+    """The database can't be reached for a while, or answers with an error."""
+    clock = [stamp(2026, 12, 10, 12, 0)]
+    gone = OperationalError(2003, "Can't connect to MySQL server")
+    with running(clock):
+        bot, db, cog = many_servers(20, rules())
+        await cog.on_ready()
+        db.asked.clear()
+        db.fail = gone
+        clock[0] += 100
+        bot.guilds[4].voice_channels[0].members = []
+        with logged() as (written, trackers):
+            raised = None
+            try:
+                await cog.checkpoint.coro.__wrapped__(cog)
+            except OperationalError as error:
+                raised = error
+            check(
+                len(db.asked) == 1,
+                f"a checkpoint over 20 servers that count asks a database that is down once ({len(db.asked)} reads)",
+            )
+            check(raised is gone, f"and the loop is told, so it waits and counts the outage ({raised!r})")
+            check(
+                not written and "database" in trackers and trackers["database"].offline,
+                f"nothing is logged for it but the outage itself ({[r.getMessage() for r in written]}, {set(trackers)})",
+            )
+            check(
+                sum(q[4] for q in db.queued) == 20 * 2 * 100 and cog.ledger.open_in(5) == {} and len(cog.ledger) == 38,
+                f"everyone's time so far is saved, and those who left stop counting ({sum(q[4] for q in db.queued)} s, {len(cog.ledger)} open)",
+            )
+        newcomers, db, cog = many_servers(20, rules())
+        db.fail = gone
+        with logged() as (written, trackers):
+            await cog.on_ready()
+            await cog.settle(newcomers.guilds[0])
+            check(
+                len(db.asked) == 2 and not written and "database" in trackers,
+                f"a new session and a voice change during an outage each ask once and log nothing of their own ({len(db.asked)} reads, {len(written)} lines)",
+            )
+
+        bug = RuntimeError("no such column")
+        bot, db, cog = many_servers(2, rules())
+        db.fail = bug
+        with logged() as (written, trackers):
+            await cog.checkpoint.coro(cog)
+            await cog.settle(bot.guilds[0])
+            check(
+                len(written) == 2 and all(r.exc_info and r.exc_info[1] is bug for r in written) and not trackers,
+                f"an error that isn't an outage is logged with its traceback ({[bool(r.exc_info) for r in written]})",
+            )
+
+        for what, error, lines in (("an outage", gone, 0), ("a bug", bug, 2)):
+            bot, db, cog = many_servers(1, rules())
+            await cog.on_ready()
+            clock[0] += 60
+
+            async def refuse(*args, error=error, **kwargs):
+                raise error
+
+            db.queue_activity = db.flush_activity = refuse
+            with logged() as (written, trackers), mock.patch.object(V.config, "ACTIVITY_FLUSH_SECONDS", 0):
+                await cog._save(cog.ledger.close_guild(1, clock[0] - 1_700_000_000)[:1])
+                check(
+                    len(written) == lines and all(r.exc_info for r in written) and bool(trackers) == (lines == 0),
+                    f"voice time that can't be queued or written because of {what} is reported as one ({len(written)} lines, {set(trackers)})",
+                )
+
+
+async def change_checks():
+    """A server changes its settings while members are in a call, through the real saves of /settings and the dashboard."""
+
+    async def voice_off(db):
+        await db.save_settings(1, {"track_voice": False})
+
+    async def tracking_off(db):
+        await db.disable_server_tracking(1)
+
+    async def ignore_one(db):
+        await db.save_settings(1, {}, ignored_users=[102])
+
+    async def zone(db):
+        await db.save_settings(1, {"utc_offset": 60})
+
+    async def elsewhere(db):
+        await db.save_settings(2, {"track_voice": True})
+
+    async def voice_on(db):
+        await db.save_settings(1, {"track_voice": True})
+
+    people = {100, 101, 102}
+    for what, start, change, first, then, saved in (
+        ("voice time is turned off", True, voice_off, people, set(), {100: 1, 101: 1, 102: 1}),
+        ("tracking is turned off", True, tracking_off, people, set(), {100: 1, 101: 1, 102: 1}),
+        ("one of them is no longer counted", True, ignore_one, people, {100, 101}, {100: 300, 101: 300, 102: 1}),
+        ("the time zone is changed", True, zone, people, people, {100: 300, 101: 300, 102: 300}),
+        ("another server turns it on", True, elsewhere, people, people, {100: 300, 101: 300, 102: 300}),
+        ("voice time is turned on", False, voice_on, set(), people, {100: 299, 101: 299, 102: 299}),
+    ):
+        db, conn = make_db()
+        await db.enable_whole_server(1)
+        await db.enable_whole_server(2)
+        await db.save_settings(1, {"track_voice": start})
+        guild = fake_guild({10: [fake_member(uid) for uid in sorted(people)]})
+        other = fake_guild({20: []})
+        other.id = 2
+        servers = {1: guild, 2: other}
+        ready = asyncio.Event()
+        bot = types.SimpleNamespace(
+            db=db,
+            blacklisted=set(),
+            guilds=list(servers.values()),
+            get_guild=servers.get,
+            get_cog=lambda name: None,
+            wait_until_ready=ready.wait,
+        )
+        cog = V.VoiceTime(bot)
+        totals = dict.fromkeys(people, 0)
+
+        async def queue(guild_id, user_id, *args, voice, totals=totals, **kwargs):
+            totals[user_id] += voice
+
+        db.queue_activity = queue
+        clock = [stamp(2026, 12, 10, 12, 0)]
+        with running(clock):
+            await cog.cog_load()
+            await cog.settle(guild)
+            before = set(cog.ledger.open_in(1))
+            clock[0] += 1
+            await change(db)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            now = set(cog.ledger.open_in(1))
+            clock[0] += 299
+            await cog.checkpoint.coro(cog)
+            check(
+                before == first and now == then,
+                f"{what} during a call: it applies at once ({len(before)} counted, then {len(now)})",
+            )
+            check({u: s for u, s in totals.items() if s} == saved, f"and only the counted time is saved ({totals})")
+            await cog.cog_unload()
+            reads = []
+            db.get_rules = lambda guild_id, reads=reads: reads.append(guild_id)
+            await voice_on(db)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            check(not reads and len(cog.ledger) == 0, f"and an unloaded cog no longer hears of changes ({reads})")
+
+    # One settle for a burst of changes, and none for a server with nobody in voice.
+    bot, db, cog = many_servers(3, rules())
+    bot.wait_until_ready = asyncio.Event().wait
+    bot.guilds[2].voice_channels[0].members = []
+    with running([stamp(2026, 12, 10, 12, 0)]):
+        await cog.cog_load()
+        for _ in range(5):
+            db.changed(1)
+        db.changed(3)
+        db.changed(99)
+        db.changed(None)
+        for _ in range(20):
+            await asyncio.sleep(0)
+        check(
+            db.asked == ["channels", "rules"] and cog.ledger.guilds() == {1},
+            f"five changes at once settle the server once, and a server with nobody in voice isn't read ({db.asked})",
+        )
+        await cog.cog_unload()
 
 
 async def stage_checks():
@@ -915,6 +1111,8 @@ async def main():
     await outage_ghost_checks()
     await stage_checks()
     await last_rules_checks()
+    await outage_checks()
+    await change_checks()
     await wiped_checks()
     plan_checks()
     await clear_checks()

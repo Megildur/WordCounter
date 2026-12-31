@@ -736,6 +736,8 @@ class WordCounterDatabase(
         # How many changes `forget_kept` has seen, for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0).
         self._kept_epoch = 0
         self._guild_epochs: OrderedDict[int, int] = OrderedDict()
+        # What `forget_kept` calls with its server ID (None for any server), for whoever acts on a change as soon as it is saved: the voice time cog. They must not wait or raise.
+        self.forget_listeners: list[Callable[[int | None], None]] = []
         # How many times counts were deleted (a reset, a re-analysis, a server wipe, a data deletion), for every server and per server (MAX_KEPT_GUILDS servers at most; a server not listed counts as 0), so what keeps a running total (keyword alerts) knows to read it again (`counts_version`).
         self._counts_cleared_all = 0
         self._counts_cleared: OrderedDict[int, int] = OrderedDict()
@@ -945,24 +947,26 @@ class WordCounterDatabase(
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: int | None = None) -> None:
-        """Drops what is kept in memory of the tracking settings, keywords, counting rules, tracking periods, reset markers and list history, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows."""
+        """Drops what is kept in memory of the tracking settings, keywords, counting rules, tracking periods, reset markers and list history, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows. The `forget_listeners` hear of it last, when nothing old is kept any more."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
             self._keywords_kept.clear()
             getattr(self, "_rules_kept", {}).clear()
             getattr(self, "_history_kept", {}).clear()
-            return
-        guild_epochs = getattr(self, "_guild_epochs", None)
-        if guild_epochs is None:
-            guild_epochs = self._guild_epochs = OrderedDict()
-        if _keep_bounded(guild_epochs, guild_id, guild_epochs.get(guild_id, 0) + 1):
-            # A dropped server's count reads as 0 again, which a read that began before its last change could match; moving the shared count on makes every read in flight miss instead.
-            self._kept_epoch += 1
-        self._config_kept.pop(guild_id, None)
-        self._keywords_kept.pop(guild_id, None)
-        getattr(self, "_rules_kept", {}).pop(guild_id, None)
-        getattr(self, "_history_kept", {}).pop(guild_id, None)
+        else:
+            guild_epochs = getattr(self, "_guild_epochs", None)
+            if guild_epochs is None:
+                guild_epochs = self._guild_epochs = OrderedDict()
+            if _keep_bounded(guild_epochs, guild_id, guild_epochs.get(guild_id, 0) + 1):
+                # A dropped server's count reads as 0 again, which a read that began before its last change could match; moving the shared count on makes every read in flight miss instead.
+                self._kept_epoch += 1
+            self._config_kept.pop(guild_id, None)
+            self._keywords_kept.pop(guild_id, None)
+            getattr(self, "_rules_kept", {}).pop(guild_id, None)
+            getattr(self, "_history_kept", {}).pop(guild_id, None)
+        for heard in getattr(self, "forget_listeners", ()):
+            heard(guild_id)
 
     async def _change_tables(self, creates: Sequence[str], additions: Sequence[tuple[str, str]]) -> None:
         """Runs the CREATE TABLE statements and then the additions, given as (table, its ADD COLUMN or ADD INDEX clause), in one round trip with one ALTER TABLE per table. A table or column the server refuses is raised, and so is a lost connection. An index only makes reads faster, so one it refuses (a full disk, no permission) is logged and left for the next start. Call it inside a block."""

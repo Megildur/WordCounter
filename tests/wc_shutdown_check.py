@@ -260,6 +260,7 @@ class VoiceDb:
         self.reads = 0
         self.delay = delay
         self.queued = []
+        self.forget_listeners = []
 
     async def voice_servers(self, guild_ids):
         self.reads += 1
