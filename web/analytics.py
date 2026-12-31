@@ -15,6 +15,7 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import date, datetime, timedelta, UTC
 from typing import Any
 
@@ -262,14 +263,21 @@ async def left_out_members(
     return sorted(left_out), sorted(bots)
 
 
+def place_now(guild: discord.Guild, channel_id: int, watched: set[int], ignored: set[int]) -> Place:
+    """Where a channel's counts come from, by the server's channel rules now. A deleted channel's category isn't known any more, so while the whole server is counted but for some channels or categories, it isn't tracked: it may have been in one of them."""
+    place = place_of(guild, channel_id, watched, ignored)
+    unsure = 1 in watched and ignored and guild.get_channel(channel_id) is None
+    return replace(place, tracked=False) if unsure else place
+
+
 def shown_place(
     guild: discord.Guild, channel_id: int, settings: GuildRules, watched: set[int], ignored: set[int]
 ) -> Place | None:
-    """Where a channel's message counts come from, by the server's channel rules now, or None when the server doesn't count that kind of channel (its forums, or the chats of its voice channels). A deleted channel's category and kind aren't known any more, so it is None too while the server leaves any of those out."""
+    """`place_now` for a channel's message counts, or None when the server doesn't count that kind of channel (its forums, or the chats of its voice channels). A deleted channel's kind isn't known any more, so it is None too while the server leaves either of those out."""
     channel = guild.get_channel(channel_id)
-    if channel is None and (ignored or not settings.count_forums or not settings.count_voice_chats):
+    if channel is None and not (settings.count_forums and settings.count_voice_chats):
         return None
-    place = place_of(guild, channel_id, watched, ignored)
+    place = place_now(guild, channel_id, watched, ignored)
     kind = getattr(channel, "type", None)
     if kind in (discord.ChannelType.forum, discord.ChannelType.media) and not settings.count_forums:
         return None
@@ -354,16 +362,21 @@ async def server_analytics(request: web.Request) -> web.Response:
         where = place(channel_id)
         return where is not None and where.tracked
 
+    voice_places: dict[int, bool] = {}
+    afk = guild.afk_channel.id if guild.afk_channel else None
+
+    def heard(channel_id: int) -> bool:
+        """Whether voice time counts in a channel. It has a switch of its own, so the channel's chat doesn't have to count, and it never does in the AFK channel."""
+        if channel_id not in voice_places:
+            voice_places[channel_id] = (
+                channel_id != afk and in_sight(channel_id) and place_now(guild, channel_id, watched, ignored).tracked
+            )
+        return voice_places[channel_id]
+
     per_day: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     per_channel: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     for day, channel_id, metric, count in activity:
-        if metric == "voice":
-            # Voice time has its own switch, so it only needs the channel itself to be counted, not its chat. A deleted one may have been in a category that is left out.
-            unsure = 1 in watched and ignored and guild.get_channel(channel_id) is None
-            tracked = in_sight(channel_id) and place_of(guild, channel_id, watched, ignored).tracked and not unsure
-        else:
-            tracked = counted(channel_id)
-        if metric in on and tracked:
+        if metric in on and (heard(channel_id) if metric == "voice" else counted(channel_id)):
             per_day[metric][day] += count
             per_channel[metric][channel_id] += count
 
@@ -427,6 +440,8 @@ async def server_analytics(request: web.Request) -> web.Response:
         )
         if metric in on
     ]
+    if with_keywords:
+        tiles.append(("Keywords", "–" if top_keywords is None else _count(sum(top_keywords.values()))))
     tiles.append(("Commands", _count(sum(per_command.values())) if commands is not None else "–"))
     peak = max(range(24), key=by_hour.__getitem__) if by_hour and any(by_hour) else None
     return page(
@@ -441,16 +456,20 @@ async def server_analytics(request: web.Request) -> web.Response:
             channel.type in TRACKABLE_CHANNEL_TYPES and not in_sight(channel.id) for channel in guild.channels
         ),
         on=on,
-        nothing=not any(totals.values()),
+        # Keywords that can't be read may have been said.
+        nothing=not any(totals.values())
+        and not (with_keywords and (top_keywords is None or any(top_keywords.values()))),
         tiles=tiles,
         messages_chart=daily("messages", "Messages"),
         words_chart=daily("words", "Words"),
         voice_chart=daily("voice", "Voice time", duration),
         attachments_chart=daily("attachments", "Attachments"),
+        emojis_chart=daily("emojis", "Emojis"),
         top_channels=channels("messages" if "messages" in on else "words"),
         top_channels_by="messages" if "messages" in on else "words",
         voice_channels=channels("voice", duration),
         attachment_channels=channels("attachments"),
+        emoji_channels=channels("emojis"),
         keywords_on=settings.track_keywords,
         has_keywords=bool(rules.keywords),
         top_keywords=None if top_keywords is None else ranking(top_keywords),

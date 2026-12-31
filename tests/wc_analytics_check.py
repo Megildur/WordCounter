@@ -726,6 +726,7 @@ class Guild:
 
     get_channel_or_thread = get_channel
     roles: tuple = ()
+    afk_channel = None
 
     @property
     def members(self):
@@ -1533,6 +1534,85 @@ async def needless_read_checks() -> None:
         check("database" not in resilience.offline(), "and it isn't taken for a database outage")
 
 
+async def counted_now_checks() -> None:
+    """The page goes by the rules as they are now, for every kind of count."""
+    world = World()
+    db, guild = world.db, world.guild
+    async with server_page(world) as get:
+        world.setting("track_voice", "1")
+        await db.queue_activity(GID, 43, 104, NOW.year, NOW.month, day=TODAY, voice=3600)
+        _, html = await get()
+        check("1h 00m" in html, "voice time in a channel that is counted")
+        with mock.patch.object(guild, "afk_channel", guild.get_channel(104)):
+            _, html = await get()
+        check("1h 00m" not in html and "#Lounge" not in html, "and none once it is the AFK channel")
+        await db.reset_counts(GID)
+
+        # Keywords in a channel that was deleted since.
+        for keyword, mode in (("anykw", "everywhere"), ("onlykw", "only"), ("herekw", "server"), ("notkw", "exclude")):
+            world.run("INSERT INTO keyword (guild_id, keyword, channel_mode) VALUES (1, ?, ?)", keyword, mode)
+        world.run("INSERT INTO keyword_scope VALUES (1, 'onlykw', 777), (1, 'notkw', 900)")
+        world.run("INSERT INTO `ignore` VALUES (1, 900)")
+        await say(db, 42, 777, n=1, keywords={"anykw": 55, "onlykw": 33, "herekw": 22, "notkw": 11})
+
+        def listed(html: str) -> dict[str, str]:
+            part = section(html, "an-keywords")
+            return dict(re.findall(r'<bdi>(.*?)</bdi></span>\s*<span class="an-rank__value">([\d,]+)<', part))
+
+        _, html = await get()
+        check(
+            listed(html) == {"anykw": "55", "onlykw": "33"},
+            f"a deleted channel may have been left out by the server or a keyword, but not for a keyword that counts everywhere or names it ({listed(html)})",
+        )
+        world.run("DELETE FROM channels")
+        world.run("INSERT INTO channels VALUES (1, 777)")
+        _, html = await get()
+        check(
+            listed(html).get("herekw") == "22" and column_total(section(html, "an-messages")) == 1,
+            "with picked channels an old ignore list leaves nothing out",
+        )
+        world.run("DELETE FROM `ignore`")
+        world.run("UPDATE channels SET channel_id = 1")
+        world.setting("count_forums", "0")
+        _, html = await get()
+        check(listed(html) == {}, "one that may have been a forum is out for every keyword while forums aren't counted")
+        world.setting("count_forums", "1")
+
+        # The "Keyword tracker" setup: keywords and nothing else.
+        for name, value in R.PRESETS["keywords_only"][2].items():
+            world.setting(name, str(int(value)))
+        _, html = await get()
+        # 55, 33 and 22: the deleted channel may have been in the category that notkw leaves out.
+        tile = re.search(r"<dt>Keywords</dt><dd>(.*?)</dd>", html)
+        check(
+            "Nothing was counted" not in html and tile and tile[1] == "110" and "notkw" not in listed(html),
+            f"a server that counts only keywords has them in a tile, and isn't told that nothing was counted ({tile and tile[1]})",
+        )
+        with mock.patch.object(db, "analytics_keywords", side_effect=mysql_errors.ProgrammingError(1146, "no")):
+            _, html = await get()
+        check(
+            "Nothing was counted" not in html and "<dt>Keywords</dt><dd>–</dd>" in html,
+            "nor when they can't be read",
+        )
+        await db.reset_counts(GID)
+        _, html = await get()
+        check("Nothing was counted" in html and "<dt>Keywords</dt><dd>0</dd>" in html, "but it is when there were none")
+        # Emojis and nothing else.
+        world.setting("track_keywords", "0")
+        world.setting("track_custom_emojis", "1")
+        await say(db, 42, 101, n=0, emojis=250)
+        _, html = await get()
+        part = section(html, "an-emojis")
+        check(
+            column_total(part) == 250 and "#general" in part and "an-chart" in part,
+            "a server that counts only emojis has their chart and their channels",
+        )
+        check("<dt>Keywords</dt>" not in html, "and no tile for keywords, which are off")
+        world.setting("track_custom_emojis", "0")
+        _, html = await get()
+        check(not section(html, "an-emojis"), "with emojis off they aren't on the page")
+
+
 @contextlib.asynccontextmanager
 async def owner_page(world: World):
     """The owner's page as `get(query)`, which returns the response and its text."""
@@ -1818,6 +1898,7 @@ async def main() -> None:
     await hidden_channel_checks()
     await small_group_checks()
     await needless_read_checks()
+    await counted_now_checks()
     # Its servers have two or three people in them.
     with mock.patch.object(A, "HOURS_PEOPLE", 1):
         await server_page_checks()
