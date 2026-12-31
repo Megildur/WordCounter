@@ -719,8 +719,7 @@ async def a_banned_servers_panel():
         sent.append("edit")
 
     channel = SimpleNamespace(get_partial_message=lambda _: SimpleNamespace(edit=edit))
-    cog = P.StatsPanel.__new__(P.StatsPanel)
-    cog._backoff = MagicMock()
+    cog = P.StatsPanel(None)
     db = SimpleNamespace(delete_stats_panel=AsyncMock())
     cog.bot = SimpleNamespace(
         blacklisted={G}, db=db, get_guild=here.get, get_channel=lambda _: channel, is_ready=lambda: True
