@@ -12,6 +12,7 @@ A page reads its parts together, in one round trip on one connection, and answer
 from __future__ import annotations
 import asyncio
 import logging
+import math
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -115,19 +116,24 @@ def chart(
     text: Callable[[int], str] = _count,
     mirrored: bool = False,
 ) -> dict[str, Any]:
-    """Everything the column chart in _analytics.html draws: one column per label, 4 units wide in a drawing 100 units high that stretches to the page. With `mirrored` the second series hangs below the line, on the same scale."""
-    above, below = (100.0, 0.0) if not mirrored else (50.0, 50.0)
-    top = max((value for _, values in series for value in values), default=0)
+    """Everything the column chart in _analytics.html draws: one column per label, 4 units wide in a drawing 100 units high that stretches to the page, whose bars stand on a line half a unit thick. Two series need `mirrored`: the second hangs below the line on the same scale, and each side gets the height its biggest count needs. A value that isn't a finite number counts as 0."""
+    if len(series) > 1 and not mirrored:
+        raise ValueError("bars of two series would hide each other, so the second has to hang below the line")
+    series = [(name, [value if math.isfinite(value) else 0 for value in values]) for name, values in series]
+    most = [max((value for value in values if value > 0), default=0) for _, values in series]
+    total = sum(most)
+    # The bars get 92 units. The rest is the line and some air, where a bar too small for the scale fits too.
+    line = round(4.0 + most[0] / total * 92.0, 2) if mirrored and total else 99.5
     columns = []
     for index, label in enumerate(labels):
         bars = []
         for place, (_, values) in enumerate(series):
-            height = round(values[index] / top * 46.0 * (above / 50.0), 2) if top else 0
             if values[index] > 0:
                 # A count too small to see beside the biggest still gets a sliver.
-                height = max(height, 1.0)
-                hangs = mirrored and place == 1
-                bars.append({"slot": place + 1, "y": above + 0.5 if hangs else round(above - height, 2), "h": height})
+                height = max(round(values[index] / total * 92.0, 2), 1.0)
+                bars.append(
+                    {"slot": place + 1, "y": line + 0.5 if place else round(max(0.0, line - height), 2), "h": height}
+                )
         columns.append(
             {
                 "x": index * 4,
@@ -138,25 +144,28 @@ def chart(
             }
         )
     return {
-        "empty": top <= 0,
-        "top": text(top),
+        "empty": not total,
+        "top": text(most[0]),
+        "bottom": text(most[1]) if mirrored else None,
         "width": max(1, len(labels) * 4),
-        "line": above,
-        "mirrored": bool(below),
+        "line": line,
         "names": [name for name, _ in series],
         "columns": columns,
-        "ticks": [labels[0], labels[len(labels) // 2], labels[-1]] if labels else [],
+        # The first, the middle and the last, each once.
+        "ticks": list(dict.fromkeys([labels[0], labels[len(labels) // 2], labels[-1]])) if labels else [],
     }
+
+
+def share(value: int, of: int) -> float:
+    """How wide a bar for `value` out of `of` is, in percent: nothing for none, and otherwise at least enough to see."""
+    return min(100.0, max(1.0, round(value / of * 100, 1))) if value > 0 and of > 0 else 0
 
 
 def ranking(totals: Mapping[str, int] | Iterable[tuple[str, int]], text: Callable[[int], str] = _count) -> list[dict]:
     """The TOP biggest, with each bar's width as a percentage of the first's."""
     rows = totals.items() if isinstance(totals, Mapping) else totals
     found = sorted(((name, value) for name, value in rows if value > 0), key=lambda row: (-row[1], row[0]))[:TOP]
-    return [
-        {"name": name, "value": text(value), "width": max(1.0, round(value / found[0][1] * 100, 1))}
-        for name, value in found
-    ]
+    return [{"name": name, "value": text(value), "width": share(value, found[0][1])} for name, value in found]
 
 
 def note_failure(error: BaseException, what: str) -> None:
@@ -500,7 +509,7 @@ async def server_analytics(request: web.Request) -> web.Response:
     if with_keywords:
         tiles.append(("Keywords", "–" if top_keywords is None else _count(sum(top_keywords.values()))))
     tiles.append(("Commands", _count(sum(per_command.values())) if commands is not None else "–"))
-    peak = max(range(24), key=by_hour.__getitem__) if by_hour and any(by_hour) else None
+    peak = max(range(24), key=by_hour.__getitem__) if by_hour and max(by_hour) > 0 else None
     return page(
         request,
         "server_analytics.html",

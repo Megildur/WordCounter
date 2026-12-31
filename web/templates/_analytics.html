@@ -34,8 +34,9 @@
       {% for bar in column.bars %}<rect class="an-bar-{{ bar.slot }}" x="{{ column.x + 0.5 }}" y="{{ bar.y }}" width="3" height="{{ bar.h }}"/>{% endfor %}
     </g>
     {% endfor %}
-    <rect class="an-chart__line" x="0" y="{{ c.line if c.mirrored else 99.5 }}" width="{{ c.width }}" height="0.5"/>
+    <rect class="an-chart__line" x="0" y="{{ c.line }}" width="{{ c.width }}" height="0.5"/>
   </svg>
+  {% if c.bottom is not none %}<p class="an-chart__top" aria-hidden="true">{{ c.bottom }}</p>{% endif %}
   <p class="an-chart__ticks" aria-hidden="true">{% for tick in c.ticks %}<span>{{ tick }}</span>{% endfor %}</p>
   <details class="an-chart__numbers">
     <summary>Show the numbers</summary>

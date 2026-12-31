@@ -2070,11 +2070,51 @@ def chart_checks() -> None:
         f"bars are drawn to scale, small ones still seen ({heights})",
     )
     check(drawn["width"] == 12 and [c["x"] for c in drawn["columns"]] == [0, 4, 8], "one column per day")
+    sliver = drawn["columns"][1]["bars"][0]
+    check(
+        sliver["y"] + sliver["h"] <= drawn["line"] <= 99.5,
+        f"every bar ends where the line starts, so the line hides none of a small one ({sliver}, line at {drawn['line']})",
+    )
     drawn = page_module.chart(["a"], [("In", [5]), ("Out", [10])], mirrored=True)
     up, down = drawn["columns"][0]["bars"]
-    check(up["h"] == 23.0 and up["y"] == 27.0 and down["h"] == 46.0 and down["y"] == 50.5, "leaves hang below joins")
+    line = drawn["line"]
+    check(
+        abs(down["h"] - 2 * up["h"]) < 0.05 and abs(up["y"] + up["h"] - line) < 0.01 and down["y"] == line + 0.5,
+        f"leaves hang below joins on the same scale ({up}, {down}, line at {line})",
+    )
+    check(up["y"] >= 0 and down["y"] + down["h"] <= 100, "and both stay in the drawing")
+    check((drawn["top"], drawn["bottom"]) == ("5", "10"), "with the most of each at its end")
+    drawn = page_module.chart(["a", "b"], [("In", [0, 0]), ("Out", [0, 12])], mirrored=True)
+    hanging = drawn["columns"][1]["bars"][0]
+    check(
+        hanging["h"] > 90 and (drawn["top"], drawn["bottom"]) == ("0", "12"),
+        f"with only leaves they get the whole height ({hanging})",
+    )
+    drawn = page_module.chart(["a", "b"], [("In", [10**9, 1]), ("Out", [1, 0])], mirrored=True)
+    bars = [bar for column in drawn["columns"] for bar in column["bars"]]
+    check(
+        all(bar["h"] >= 1 and bar["y"] >= 0 and bar["y"] + bar["h"] <= 100 for bar in bars),
+        f"a small count is seen on either side ({bars})",
+    )
+    try:
+        page_module.chart(["a"], [("In", [5]), ("Out", [10])])
+    except ValueError:
+        refused = True
+    else:
+        refused = False
+    check(refused, "two kinds of count can't be drawn over each other")
+    for labels, want in ((["a"], ["a"]), (["a", "b"], ["a", "b"]), (list("abcde"), ["a", "c", "e"])):
+        ticks = page_module.chart(labels, [("In", [1] * len(labels))])["ticks"]
+        check(ticks == want, f"no day is named twice under {len(labels)} columns ({ticks})")
+    drawn = page_module.chart(["a", "b"], [("In", [float("nan"), float("inf")])])
+    check(drawn["empty"] and "nan" not in repr(drawn), "what isn't a number is drawn as nothing")
+    drawn = page_module.chart(["a", "b"], [("In", [float("nan"), 4])])
+    check(drawn["top"] == "4" and drawn["columns"][1]["bars"][0]["h"] == 92.0, "and takes nothing from the rest")
     check(page_module.chart(["a"], [("In", [0])])["empty"], "a chart with nothing in it is empty")
     check(page_module.chart([], [("In", [])])["empty"], "a chart with no days is empty")
+    for value, of, want in ((0, 10, 0), (-1, 10, 0), (5, 0, 0), (1, 2001, 1.0), (1, 4, 25.0), (12, 10, 100.0)):
+        width = page_module.share(value, of)
+        check(width == want, f"{value} of {of} is a bar {want} wide ({width})")
     ranked = page_module.ranking({f"n{n}": n for n in range(30)})
     check(len(ranked) == 10 and ranked[0] == {"name": "n29", "value": "29", "width": 100.0}, "a list shows the top 10")
     check(page_module.ranking({}) == [] and page_module.ranking({"a": 0}) == [], "a list with nothing in it is empty")
