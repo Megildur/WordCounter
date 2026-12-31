@@ -193,7 +193,7 @@ async def test_stats_panel_lock_and_prune() -> None:
         lock_held_on_remove = cog._lock(gid).locked()
 
     db.delete_stats_panel = mock.AsyncMock(side_effect=check_remove_lock)
-    await cog.on_guild_remove(types.SimpleNamespace(id=5))
+    await cog.on_guild_remove(types.SimpleNamespace(id=1))
     check(lock_held_on_remove, "on_guild_remove acquires the server's lock")
 
 

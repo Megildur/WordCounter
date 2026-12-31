@@ -1,6 +1,6 @@
 """The live stats panel: /owner stats_panel posts it in a channel, and a loop edits it every few minutes.
 
-The owner picks the channel (one panel per server). The loop reads every figure from memory and the database totals, draws the card once and edits each panel's message with it, and stops the pass at the first 429, server error or lost connection. A server whose panel can't be updated is tried again after a wait of its own: RATE_LIMITED_WAIT or what Discord asks for after a 429, otherwise one that doubles from FIRST_BACKOFF up to MAX_BACKOFF. A panel whose message was deleted is posted again in the same channel. One whose channel is deleted (also while the bot was offline, noticed once it's back, unless Discord has the server unavailable), or whose server the bot has left, is forgotten.
+The owner picks the channel (one panel per server). The loop reads every figure from memory and the database totals, draws the card once, or keeps the last one while its numbers are the same, and edits each panel's message, uploading the card only when the message doesn't have it yet, and stops the pass at the first 429, server error or lost connection. A server whose panel can't be updated is tried again after a wait of its own: RATE_LIMITED_WAIT or what Discord asks for after a 429, otherwise one that doubles from FIRST_BACKOFF up to MAX_BACKOFF. A panel whose message was deleted is posted again in the same channel. One whose channel is deleted (also while the bot was offline, noticed once it's back, unless Discord has the server unavailable), or whose server the bot has left, is forgotten.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import weakref
 from dataclasses import dataclass
 from typing import NamedTuple
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from cogs.utils import background, cards, people, resilience
 from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view, send_ephemeral
@@ -19,7 +20,6 @@ from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.mysql import DatabaseError, LostCommit
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.stored_data import Kind
-from web.pages import command_reference
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +65,11 @@ def short(number: int | None) -> str:
         if number >= size:
             return f"{number / size:.1f}{suffix}"
     return f"{number:,}"
+
+
+def slash_commands(bot: commands.Bot) -> int:
+    """How many slash commands people can use, each subcommand by itself and /owner's left out, as the home page counts them."""
+    return sum(not isinstance(command, app_commands.Group) for command in bot.tree.walk_commands())
 
 
 def latency_text(latency_ms: int | None) -> str:
@@ -151,6 +156,12 @@ class StatsPanel(commands.Cog):
         self._mutated: set[int] = set()
         # Servers /owner stats_panel is posting in right now. A deletion of a server's data takes it out, which tells `_post` not to keep the panel.
         self._posting: set[int] = set()
+        # The channel of each server's panel, so events in every other server and channel don't reach the database. None before the first read, and for a server whose panel changed while the panels were being read. One that is gone may still be in here until the next read.
+        self._places: dict[int, int | None] | None = None
+        # The last card drawn and the numbers on it.
+        self._card: tuple[tuple[tuple[str, str, str], ...], bytes] | None = None
+        # The message of each server's panel and the card it shows, as far as Discord confirmed it.
+        self._shown: dict[int, tuple[int, bytes]] = {}
         self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
 
     async def cog_load(self) -> None:
@@ -171,6 +182,7 @@ class StatsPanel(commands.Cog):
         self._backoff.clear(target_id)
         self._mutated.add(target_id)
         self._posting.discard(target_id)
+        self._shown.pop(target_id, None)
 
     async def figures(self) -> Figures:
         count, complete = people.unique_users(self.bot)
@@ -189,7 +201,7 @@ class StatsPanel(commands.Cog):
             servers=len(self.bot.guilds),
             people=count,
             people_complete=complete,
-            commands=len(command_reference(self.bot)["slash"]),
+            commands=slash_commands(self.bot),
             words=words,
             messages=messages,
             latency_ms=round(latency * 1000) if math.isfinite(latency) else None,
@@ -197,9 +209,12 @@ class StatsPanel(commands.Cog):
         )
 
     async def _draw(self) -> tuple[Figures, bytes]:
-        """The numbers as they are now, and the card that shows them."""
+        """The numbers as they are now, and the card that shows them: the last one while nothing on it changed."""
         now = await self.figures()
-        return now, await asyncio.to_thread(cards.bot_stats_card, tiles_of(now))
+        tiles = tiles_of(now)
+        if self._card is None or self._card[0] != tiles:
+            self._card = tiles, await asyncio.to_thread(cards.bot_stats_card, tiles)
+        return now, self._card[1]
 
     async def _send(self, channel: discord.abc.Messageable, now: Figures, picture: bytes) -> discord.Message:
         return await channel.send(
@@ -267,11 +282,15 @@ class StatsPanel(commands.Cog):
             else:
                 log.debug("The stats panel's channel %s isn't visible; leaving it for now", channel_id)
             return True
+        # An edit without `attachments` leaves the message its card.
+        files = {}
+        if self._shown.get(guild_id) != (message_id, picture):
+            # An upload that fails partway may have changed the card, so the next update sends it again.
+            self._shown.pop(guild_id, None)
+            files = {"attachments": [cards.picture_file(picture, cards.BOT_STATS_FILE)]}
         try:
-            await channel.get_partial_message(message_id).edit(
-                view=panel_view(now, int(time.time())),
-                attachments=[cards.picture_file(picture, cards.BOT_STATS_FILE)],
-            )
+            await channel.get_partial_message(message_id).edit(view=panel_view(now, int(time.time())), **files)
+            self._shown[guild_id] = (message_id, picture)
             resilience.tracker("network").record_recovery()
             self._backoff.clear(guild_id)
             return True
@@ -309,6 +328,8 @@ class StatsPanel(commands.Cog):
         if not kept:
             # The row went while the panel was being posted (the server's data was deleted, say), so nothing would ever update or delete this message.
             await self._delete_message(channel, message.id)
+        else:
+            self._shown[guild_id] = (message.id, picture)
         self._backoff.clear(guild_id)
         return True
 
@@ -318,6 +339,8 @@ class StatsPanel(commands.Cog):
         # Before the read, so what changes while it runs is noticed below.
         self._mutated.clear()
         panels = await self.bot.db.stats_panels()
+        self._places = {guild_id: channel_id for guild_id, channel_id, _ in panels} | dict.fromkeys(self._mutated)
+        self._shown = {guild_id: shown for guild_id, shown in self._shown.items() if guild_id in self._places}
         # A wait ends with its panel, also when no event said the panel is gone (its channel deleted, or the server left while the bot was offline).
         self._backoff.prune(panel[0] for panel in panels)
         panels = [panel for panel in panels if self._backoff.due(panel[0])]
@@ -343,10 +366,20 @@ class StatsPanel(commands.Cog):
     async def before_updates(self) -> None:
         await self.bot.wait_until_ready()
 
+    def _may_hold(self, guild_id: int, channel_id: int | None = None) -> bool:
+        """Whether a server, or one channel of it, may have the panel, going by `_places`. Read under the server's lock, so a panel being posted there is in it."""
+        if self._places is None:
+            return True
+        if guild_id not in self._places:
+            return False
+        return channel_id is None or self._places[guild_id] in (None, channel_id)
+
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         # Waits for a post or a move in progress, so a channel deleted meanwhile doesn't get a row saved after it.
         async with self._lock(channel.guild.id):
+            if not self._may_hold(channel.guild.id, channel.id):
+                return
             try:
                 await self.bot.db.delete_stats_panel_channel(channel.guild.id, channel.id)
                 self._mutated.add(channel.guild.id)
@@ -357,6 +390,8 @@ class StatsPanel(commands.Cog):
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         async with self._lock(guild.id):
             self._backoff.clear(guild.id)
+            if not self._may_hold(guild.id):
+                return
             try:
                 await self.bot.db.delete_stats_panel(guild.id)
                 self._mutated.add(guild.id)
@@ -434,6 +469,9 @@ class StatsPanel(commands.Cog):
             saved = False
         if saved is not False:
             self._mutated.add(place[0])
+            if self._places is not None:
+                # Saved for sure or only perhaps, when it may still be the old place.
+                self._places[place[0]] = place[1] if saved else None
             # A new panel's message is fresh, whatever kept the old one from being updated.
             self._backoff.clear(place[0])
         return saved
@@ -484,6 +522,7 @@ class StatsPanel(commands.Cog):
                 title = "Couldn't save it"
                 body = "WordCounter took the new panel down again. The old one, if there was one, is still there. Try again in a moment."
             return Answer(title, body, ERROR_COLOR)
+        self._shown[channel.guild.id] = (message.id, picture)
         if current is not None:
             await self._delete_message(self.bot.get_channel(current[1]), current[2])
         verb = "Moved to" if current is not None and current[1] != channel.id else "Posted in"

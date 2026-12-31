@@ -472,7 +472,7 @@ async def stats_panel_outage():
         cog.bot.db.get_global_totals = mock.AsyncMock(side_effect=mysql_errors.OperationalError(code, "x"))
         with (
             mock.patch.object(P.people, "unique_users", lambda bot: (0, True)),
-            mock.patch.object(P, "command_reference", lambda bot: {"slash": []}),
+            mock.patch.object(P, "slash_commands", lambda bot: 0),
             mock.patch.object(P.log, "warning") as logged,
             mock.patch.object(resilience.log, "warning"),
         ):

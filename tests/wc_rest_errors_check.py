@@ -93,8 +93,7 @@ async def gates():
 
 async def stats_panel():
     resilience._trackers.clear()
-    cog = P.StatsPanel.__new__(P.StatsPanel)
-    cog._backoff = resilience.GuildBackoff(P.FIRST_BACKOFF, P.MAX_BACKOFF)
+    cog = P.StatsPanel(None)
 
     async def edit(**kwargs):
         raise aiohttp.ServerDisconnectedError()

@@ -5,6 +5,7 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import dataclasses
 import logging
 import os
 import sys
@@ -17,9 +18,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
 
+# Imported before the cogs, because it sets the owner servers that /owner needs to register.
+from wc_docs_contract_check import load_bot  # noqa: E402, I001
+
 from cogs import stats_panel as P  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
+from web import pages  # noqa: E402
 
 FAILS = []
 G, OTHER = 700000000000000001, 700000000000000002
@@ -334,7 +339,7 @@ async def discord_down():
         down.record_failure(OSError("gone"))
         with (
             mock.patch.object(P.people, "unique_users", lambda bot: (0, True)),
-            mock.patch.object(P, "command_reference", lambda bot: {"slash": []}),
+            mock.patch.object(P, "slash_commands", lambda bot: 0),
         ):
             figures = await world.cog.figures()
         check(figures.words == 0 and not down.offline, f"totals that can be read end the database's outage ({figures})")
@@ -540,9 +545,133 @@ async def side_by_side():
     )
 
 
+async def other_servers_cost_nothing():
+    """Channels deleted and servers left where no panel is don't reach the database, once the panels have been read."""
+    world = World(G, OTHER)
+    cog, writes = world.cog, []
+    real_write = world.db._write
+
+    async def counted(batches, **options):
+        writes.append(options.get("guild"))
+        return await real_write(batches, **options)
+
+    world.db._write = counted
+    await cog.on_guild_channel_delete(world.room(OTHER))
+    await cog.on_guild_remove(world.guilds[OTHER])
+    check(writes == [OTHER, OTHER], f"before the panels are known, the database is asked to be sure ({writes})")
+
+    world.panel(G)
+    await P.StatsPanel.updates.coro(cog)
+    writes.clear()
+    await cog.on_guild_channel_delete(world.room(OTHER))
+    await cog.on_guild_channel_delete(world.room(G, 2))
+    await cog.on_guild_remove(world.guilds[OTHER])
+    check(writes == [] and len(world.saved()) == 1, f"after that, only where a panel is ({writes}, {world.saved()})")
+    await cog.on_guild_channel_delete(world.room(G))
+    check(
+        writes == [G] and world.saved() == [], f"a panel's own channel still takes it along ({writes}, {world.saved()})"
+    )
+
+    for name, event in (
+        ("channel's deletion", lambda: cog.on_guild_channel_delete(world.room(OTHER, 2))),
+        ("server's removal", lambda: cog.on_guild_remove(world.guilds[OTHER])),
+    ):
+        await world.ask(world.room(OTHER), guild_id=OTHER)
+        await world.ask(world.room(OTHER, 2), guild_id=OTHER)
+        posted = [panel[:2] for panel in world.saved()]
+        await event()
+        check(
+            posted == [(OTHER, world.room(OTHER, 2).id)] and world.saved() == [],
+            f"a panel posted or moved by the command goes with its {name} ({posted}, {world.saved()})",
+        )
+
+    # Posted while a pass is reading the panels, which then doesn't have it.
+    world = World(G, OTHER)
+    world.panel(G)
+    read = world.db.stats_panels
+
+    async def posted_meanwhile():
+        panels = await read()
+        await world.ask(world.room(OTHER), guild_id=OTHER)
+        return panels
+
+    world.db.stats_panels = posted_meanwhile
+    await P.StatsPanel.updates.coro(world.cog)
+    await world.cog.on_guild_channel_delete(world.room(OTHER))
+    check(
+        [panel[0] for panel in world.saved()] == [G],
+        f"so does one posted while the panels were being read ({world.saved()})",
+    )
+
+
+async def same_card_once():
+    """The card is drawn, and uploaded to a message, only when a number on it changed. The text is new every time."""
+    world = World()
+    cog, drawn = world.cog, []
+    del cog._draw
+
+    def draw(tiles):
+        drawn.append(tiles)
+        return f"card {len(drawn)}".encode()
+
+    cog.figures = mock.AsyncMock(side_effect=lambda: world.figures)
+    world.panel()
+    room = world.room()
+
+    async def passes():
+        """Runs a pass and returns whether it sent a card with the edit."""
+        room.asked.clear()
+        await P.StatsPanel.updates.coro(cog)
+        return ["attachments" in options for what, options in room.asked if what == "edit"]
+
+    with mock.patch.object(P.cards, "bot_stats_card", draw):
+        first, second = await passes(), await passes()
+        view = room.asked[0][1]["view"]
+        check(
+            (first, second, len(drawn)) == ([True], [False], 1) and view is not None,
+            f"the same numbers are drawn and uploaded once ({first}, {second}, {len(drawn)} drawn)",
+        )
+        world.figures = dataclasses.replace(world.figures, words=99)
+        changed, after = await passes(), await passes()
+        check(
+            (changed, after, len(drawn)) == ([True], [False], 2),
+            f"a changed number gets a new card ({changed}, {after}, {len(drawn)} drawn)",
+        )
+        world.figures = dataclasses.replace(world.figures, words=100)
+        room.fails["edit"] = TimeoutError()
+        lost = await passes()
+        room.fails.clear()
+        cog._backoff.clear(G)
+        retried = await passes()
+        check((lost, retried) == ([True], [True]), f"one whose upload failed is uploaded again ({lost}, {retried})")
+        room.messages.clear()
+        cog._backoff.clear(G)
+        posting = await passes()
+        reposted = len(room.messages)
+        again = await passes()
+        check(
+            (reposted, again) == (1, [False]),
+            f"a reposted panel comes with its card, and keeps it ({posting}, {reposted}, {again})",
+        )
+        await world.ask(world.room(G, 2))
+        room = world.room(G, 2)
+        moved = await passes()
+        check(moved == [False] and len(drawn) == 3, f"and so does a moved one ({moved}, {len(drawn)} drawn)")
+
+
+async def counts_the_commands():
+    """The panel's slash commands are the ones the home page counts."""
+    bot = await load_bot()
+    count, listed = P.slash_commands(bot), len(pages.command_reference(bot)["slash"])
+    check(count == listed > 10, f"the panel counts the slash commands the website lists ({count}, {listed})")
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
     for part in (
+        other_servers_cost_nothing,
+        same_card_once,
+        counts_the_commands,
         the_store,
         deleted_meanwhile,
         deleted_channels,
