@@ -21,6 +21,7 @@ import aiohttp
 import discord
 from aiohttp.test_utils import TestClient, TestServer
 from discord import app_commands
+from discord.ext import commands, tasks
 from asyncmy import errors as mysql_errors
 
 sys.path.insert(0, os.path.abspath("."))
@@ -798,7 +799,9 @@ class World:
             is_ready=lambda: True,
             ws=types.SimpleNamespace(open=True),
             _connection=types.SimpleNamespace(_ready_task=None),
-            is_owner=mock.AsyncMock(side_effect=lambda user: user.id == OWNER),
+            is_owner=mock.AsyncMock(side_effect=AssertionError("a visitor made the bot ask Discord")),
+            owner_id=OWNER,
+            owner_ids=set(),
             tree=web_site.commands("stats"),
         )
         self.cog = cog_module.Analytics(self.bot)
@@ -1898,25 +1901,18 @@ async def owner_page_checks() -> None:
             guarded(response, who, 404)
         world.bot.blacklisted = set()
 
-        async def never(user):
-            # Long past the limit set below, and the answer would be yes.
-            await asyncio.sleep(1)
-            return True
-
-        for what, lookup in (
-            ("fails", mock.AsyncMock(side_effect=discord.DiscordException("no"))),
-            ("never answers", mock.AsyncMock(side_effect=never)),
-        ):
-            with (
-                mock.patch.object(world.bot, "is_owner", lookup),
-                mock.patch.object(dashboard, "OWNER_LOOKUP_SECONDS", 0.01),
-            ):
+        # Until the Analytics cog's loop has learnt who owns the bot, nobody does. A visitor who had to wait for Discord's answer would see that the address isn't like one that doesn't exist.
+        with mock.patch.object(world.bot, "owner_id", None):
+            response, _, _ = await ask("GET", path, owner)
+            guarded(response, "the owner's page before the bot knows its owner", 404)
+            response, text, _ = await ask("GET", "/dashboard", owner)
+            check(response.status == 200 and "owner/analytics" not in text, "and the link is hidden until then")
+            with mock.patch.object(world.bot, "owner_ids", {7, OWNER}):
                 response, _, _ = await ask("GET", path, owner)
-                guarded(response, f"an owner lookup that {what}", 404)
-                response, text, _ = await ask("GET", "/dashboard", owner)
-                check(
-                    response.status == 200 and "owner/analytics" not in text, f"and the link is hidden when it {what}"
-                )
+                guarded(response, "someone on the team that owns the bot", 200)
+                response, _, _ = await ask("GET", path, boss)
+                guarded(response, "and someone who isn't", 404)
+        check(not world.bot.is_owner.await_count, "no visit makes the bot ask Discord who owns it")
         for who, headers, shown in (("the owner", owner, True), ("a manager", boss, False)):
             response, text, _ = await ask("GET", "/dashboard", headers)
             check(
@@ -2120,6 +2116,114 @@ def chart_checks() -> None:
     check(page_module.ranking({}) == [] and page_module.ranking({"a": 0}) == [], "a list with nothing in it is empty")
 
 
+async def owner_health_checks() -> None:
+    """What the owner's page says when the numbers under it are odd."""
+    world = World()
+    db = world.db
+
+    class Base(commands.Cog):
+        @tasks.loop(minutes=1)
+        async def base_loop(self):
+            pass
+
+    class Child(Base):
+        pass
+
+    world.bot.cogs = {"Child": Child()}
+    async with owner_page(world) as get:
+
+        async def part(name: str) -> str:
+            db.owner_kept.clear()
+            response, html = await get()
+            check(response.status == 200, f"the page opens ({response.status})")
+            return section(html, name)
+
+        def bar(html: str, name: str) -> tuple[str, str]:
+            """The number and the bar's width beside one row of a list."""
+            row = html.split(f"<bdi>{name}</bdi>")[1].split("</li>")[0]
+            return re.search(r"__value\">(.*?)<", row)[1], re.search(r'<rect[^>]* width="(.*?)"', row)[1]
+
+        # A server that turned tracking off between the two counts.
+        odd = dict.fromkeys((key for key, _ in A.ADOPTION), 0) | {"messages_off": 1, "keywords": 1, "jar": 9}
+        with mock.patch.object(page_module, "adoption_read", lambda ids: A.Read([], lambda rows: odd)):
+            html = await part("ow-adoption")
+        check(
+            bar(html, "Counting messages") == ("0", "0"),
+            f"no part is used by less than nobody ({bar(html, 'Counting messages')})",
+        )
+        check(float(bar(html, page_module.ADOPTION_NAMES["jar"])[1]) == 100, "and no bar is longer than its place")
+
+        html = await part("ow-health")
+        check("not running: Child.base_loop" in html, "a loop that a cog inherits is listed")
+        for latency, shown in ((0.042, True), (-0.05, False), (float("nan"), False), (float("inf"), False)):
+            world.bot.latency = latency
+            html = await part("ow-health")
+            check((" ms" in html) == shown, f"a latency of {latency} is shown: {shown}")
+        world.bot.ws.open = False
+        check("Discord: not connected" in await part("ow-health"), "a closed gateway isn't called connected")
+        world.bot.ws.open = True
+
+        world.cog.answers.clear()
+        world.cog.answers[TODAY, "ws 1xx"] = 5
+        world.cog.answers[TODAY, "commands 2xx"] = 3
+        html = await part("ow-web")
+        check("commands" in html and ">ws<" not in html, "a part with nothing in any column has no row")
+
+
+async def answers_checks() -> None:
+    """Which part of the site an answer is counted under, and that none is missed."""
+    world = World()
+    app = wc_web.create_app(world.bot)
+    async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
+        async def counted(method: str, address: str, headers: dict | None = None) -> set[str]:
+            calm()
+            world.cog.answers.clear()
+            await client.request(method, address, headers=headers or {}, allow_redirects=False)
+            return {item for _, item in world.cog.answers}
+
+        page = dashboard.OWNER_PAGE
+        for who, headers in (("nobody signed in", {}), ("a manager", world.cookie(42))):
+            found = await counted("GET", page, headers)
+            check(found == {"unknown address 4xx"}, f"{who} at the owner's page counts as an unknown address ({found})")
+        found = await counted("GET", page, world.cookie(OWNER))
+        check(found == {"dashboard 2xx"} or found == set(), f"the owner's own visit doesn't ({found})")
+        found = await counted("PUT", f"/dashboard/{GID}/analytics", world.cookie(42))
+        check(found == {"a server's dashboard 4xx"}, f"a method a server's page doesn't take counts there ({found})")
+        found = await counted("PUT", "/nope", world.cookie(42))
+        check(found == {"unknown address 4xx"}, f"and one at no page at all doesn't ({found})")
+
+    async def through(error: BaseException | None) -> set[str]:
+        """What is counted for an answer that gets out of everything inside `count_answers` as an error."""
+
+        async def handler(request):
+            raise error
+
+        request = types.SimpleNamespace(
+            app={"bot": world.bot},
+            path="/commands",
+            method="GET",
+            match_info=types.SimpleNamespace(
+                route=types.SimpleNamespace(resource=types.SimpleNamespace(canonical="/commands"))
+            ),
+        )
+        world.cog.answers.clear()
+        try:
+            await page_module.count_answers(request, handler)
+        except BaseException as raised:
+            check(raised is error, f"{type(error).__name__} is passed on")
+        return {item for _, item in world.cog.answers}
+
+    for error, want in (
+        (ValueError("bad port"), {"commands 5xx"}),
+        (aiohttp.web.HTTPServiceUnavailable(), {"commands 5xx"}),
+        (aiohttp.web.HTTPNotFound(), {"commands 4xx"}),
+        (asyncio.CancelledError(), set()),
+    ):
+        found = await through(error)
+        check(found == want, f"{type(error).__name__} counts as {want or 'nothing'} ({found})")
+
+
 async def main() -> None:
     if "--log" not in sys.argv:
         logging.disable(logging.CRITICAL)
@@ -2141,6 +2245,8 @@ async def main() -> None:
         await server_page_checks()
     await owner_days_checks()
     await owner_page_checks()
+    await owner_health_checks()
+    await answers_checks()
 
 
 asyncio.run(main())

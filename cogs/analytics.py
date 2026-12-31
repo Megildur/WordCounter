@@ -35,7 +35,7 @@ def command_name(command: Any) -> str | None:
 
 
 class Analytics(commands.Cog):
-    # Its first run asks for the owner before a stranger can (cogs/utils/background.py).
+    # Its first run asks who owns the bot, and the owner's page stays shut until then (cogs/utils/background.py).
     loops_at_once = ("hand_over_regularly",)
 
     def __init__(self, bot: commands.Bot) -> None:
@@ -78,7 +78,7 @@ class Analytics(commands.Cog):
         await self.hand_over()
         if self._owner_asked or self.bot.user is None or self.bot.owner_id or self.bot.owner_ids:
             return
-        # discord.py looks the owner up the first time anyone asks and then remembers. Asked here, as soon as the bot is ready, a stranger who opens the owner's page doesn't wait for it, which would show that the page isn't like an address that doesn't exist.
+        # discord.py looks the owner up the first time anyone asks and then remembers. The website only goes by what it remembers (`is_bot_owner` in web/dashboard.py), so the owner's page opens for nobody until this has an answer.
         try:
             await asyncio.wait_for(self.bot.is_owner(self.bot.user), OWNER_WARM_SECONDS)
         except Exception as error:

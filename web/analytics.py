@@ -53,6 +53,7 @@ from web.dashboard import (
     guild_context,
     is_unseen,
     manager_access,
+    wrong_method_on_a_server,
 )
 from web.health import connected
 from web.pages import STARTING
@@ -564,12 +565,17 @@ ADOPTION_NAMES = {
 }
 
 
+# The kinds of status the owner's page has a column for.
+ANSWER_KINDS = ("2xx", "3xx", "4xx", "5xx")
+
+
 def loops_of(bot: Any) -> tuple[int, list[str]]:
     """How many of the cogs' background loops are running, and the names of the ones that aren't."""
     running, stopped = 0, []
     for name, cog in sorted(getattr(bot, "cogs", {}).items()):
-        for attribute, value in vars(type(cog)).items():
-            if isinstance(value, tasks.Loop):
+        # `dir` and not `vars`, which leaves out what a cog inherits.
+        for attribute in dir(type(cog)):
+            if isinstance(getattr(type(cog), attribute, None), tasks.Loop):
                 if getattr(cog, attribute).is_running():
                     running += 1
                 else:
@@ -610,7 +616,8 @@ async def owner_analytics(request: web.Request) -> web.Response:
             per_command[item] += count
         elif metric == WEB:
             part, _, kind = item.rpartition(" ")
-            answers[part][kind] += count
+            if kind in ANSWER_KINDS:
+                answers[part][kind] += count
     for day, metric, count in totals or ():
         # These go by each server's own day, and a server ahead of UTC is in tomorrow's for up to 14 hours a day. The page has no column for that day yet, so it goes with today's.
         per_day[metric][min(day, last)] += count
@@ -641,7 +648,7 @@ async def owner_analytics(request: web.Request) -> web.Response:
     ]
     if adoption is not None:
         # In a copy, because the answer itself is kept.
-        adoption = adoption | {"messages_on": adoption["tracking"] - adoption["messages_off"]}
+        adoption = adoption | {"messages_on": max(0, adoption["tracking"] - adoption["messages_off"])}
     running, stopped = loops_of(bot)
     latency = getattr(bot, "latency", float("nan"))
     started = getattr(bot, "started_at", None)
@@ -666,14 +673,15 @@ async def owner_analytics(request: web.Request) -> web.Response:
             {
                 "name": name,
                 "value": _count(adoption[key]),
-                "width": round(adoption[key] / max(1, len(guilds)) * 100, 1),
+                # What servers use is kept for some minutes, so the bot can be in fewer of them by now.
+                "width": share(adoption[key], len(guilds)),
             }
             for key, name in ADOPTION_NAMES.items()
         ],
         health={
             "discord": connected(bot),
-            # NaN before the first heartbeat.
-            "latency": round(latency * 1000) if latency == latency and latency < 1000 else None,
+            # NaN before the first heartbeat, which is in no range.
+            "latency": round(latency * 1000) if 0 <= latency < 1000 else None,
             "up": duration(int(time.time() - started)) if started else None,
             "extensions": len(getattr(bot, "extensions", {})),
             "running": running,
@@ -682,7 +690,7 @@ async def owner_analytics(request: web.Request) -> web.Response:
             "waiting": db.waiting_counts(),
         },
         answers=[
-            {"part": part, "counts": [_count(kinds.get(kind, 0)) for kind in ("2xx", "3xx", "4xx", "5xx")]}
+            {"part": part, "counts": [_count(kinds.get(kind, 0)) for kind in ANSWER_KINDS]}
             for part, kinds in sorted(answers.items())
         ],
         tables=None
@@ -692,12 +700,16 @@ async def owner_analytics(request: web.Request) -> web.Response:
     )
 
 
-def part_of_site(request: web.Request) -> str | None:
+def part_of_site(request: web.Request, status: int) -> str | None:
     """The part of the site an answer came from, by the page's pattern and never the address asked for, so no server, member or search ends up in it. None for the files under /static/, which aren't counted."""
     resource = request.match_info.route.resource
     if resource is None:
-        return "unknown address"
+        # A page has no pattern for a method it doesn't take. A server's pages are told by the server in the address.
+        return "a server's dashboard" if wrong_method_on_a_server(request) else "unknown address"
     pattern = resource.canonical
+    if pattern == OWNER_PAGE and status == 404:
+        # What everyone but the owner gets there, the same as at an address that doesn't exist.
+        return "unknown address"
     if pattern.startswith("/static/"):
         return None
     if pattern.startswith("/dashboard/{guild_id}"):
@@ -707,14 +719,26 @@ def part_of_site(request: web.Request) -> str | None:
 
 @web.middleware
 async def count_answers(request: web.Request, handler) -> web.StreamResponse:
-    response = await handler(request)
-    get_cog = getattr(request.app["bot"], "get_cog", None)
-    cog = get_cog("Analytics") if callable(get_cog) else None
-    part = part_of_site(request) if cog is not None else None
-    if part is not None:
-        try:
-            cog.answered(part, response.status)
-        except Exception:
-            # A count that fails never costs the visitor their page.
-            log.exception("Couldn't count one of the website's answers")
+    """Counts every answer, also one that leaves as an error, which aiohttp turns into a page after this. A visitor who went away before it (a cancellation) got none."""
+    try:
+        response = await handler(request)
+    except web.HTTPException as error:
+        _count_answer(request, error.status)
+        raise
+    except Exception:
+        _count_answer(request, 500)
+        raise
+    _count_answer(request, response.status)
     return response
+
+
+def _count_answer(request: web.Request, status: int) -> None:
+    try:
+        get_cog = getattr(request.app["bot"], "get_cog", None)
+        cog = get_cog("Analytics") if callable(get_cog) else None
+        part = part_of_site(request, status) if cog is not None else None
+        if part is not None:
+            cog.answered(part, status)
+    except Exception:
+        # A count that fails never costs the visitor their page.
+        log.exception("Couldn't count one of the website's answers")

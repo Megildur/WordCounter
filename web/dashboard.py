@@ -58,8 +58,6 @@ MEMBER_PAGES = {"/dashboard/{guild_id}"}
 
 # WordCounter's own numbers (web/analytics.py), for the bot's owner alone. `dashboard_guard` answers anyone else as if the address didn't exist.
 OWNER_PAGE = "/dashboard/owner/analytics"
-# How long the owner check may wait when discord.py hasn't asked Discord who owns the application yet.
-OWNER_LOOKUP_SECONDS = 1.0
 
 PAGE_SIZE = 25
 KEYWORD_TOP = 10
@@ -154,6 +152,11 @@ def _server_named(request: web.Request) -> int | None:
     return whole_number(named)
 
 
+def wrong_method_on_a_server(request: web.Request) -> bool:
+    """Whether the request is for one of a server's pages with a method that page doesn't take."""
+    return _wrong_method(request) and _server_named(request) is not None
+
+
 async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Member, bool]:
     """Checks the signed-in person may see this server's dashboard, and returns (guild, their member, whether they may use the manager pages).
 
@@ -188,17 +191,15 @@ async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Me
     return request["access"]
 
 
-async def is_bot_owner(request: web.Request) -> bool:
-    """Whether the signed-in person owns WordCounter's Discord application (or is on its team), by discord.py's `is_owner`. Nobody signed in, a banned account, and a lookup that fails or takes too long all count as no."""
+def is_bot_owner(request: web.Request) -> bool:
+    """Whether the signed-in person owns WordCounter's Discord application (or is on its team), by what discord.py remembers. Nobody signed in and a banned account count as no.
+
+    Discord is never asked here: a visitor who had to wait for its answer would see that OWNER_PAGE isn't like an address that doesn't exist. The Analytics cog's loop (cogs/analytics.py) asks as soon as the bot is ready, and until it has an answer everyone counts as no."""
     user = current_user(request)
     bot = request.app["bot"]
     if user is None or int(user["id"]) in bot.blacklisted:
         return False
-    try:
-        return bool(await asyncio.wait_for(bot.is_owner(discord.Object(int(user["id"]))), OWNER_LOOKUP_SECONDS))
-    except Exception:
-        log.debug("Owner lookup failed for a dashboard page", exc_info=True)
-        return False
+    return int(user["id"]) in {getattr(bot, "owner_id", None), *(getattr(bot, "owner_ids", None) or ())}
 
 
 class NotManager(Refused):
@@ -246,7 +247,7 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
         return await handler(request)
     if pattern == OWNER_PAGE:
         # Checked before anything that answers differently from an address that doesn't exist (the login redirect, the ban page, the request limit, a 405), so none of them tells anyone the page is there.
-        if request.method not in ("GET", "HEAD") or not await is_bot_owner(request):
+        if request.method not in ("GET", "HEAD") or not is_bot_owner(request):
             raise web.HTTPNotFound()
         require_user(request)
         return await handler(request)
@@ -560,7 +561,7 @@ async def dashboard(request: web.Request) -> web.Response:
         servers=servers,
         invitable=invitable,
         loaded=managed is not None,
-        owner_page=OWNER_PAGE if await is_bot_owner(request) else None,
+        owner_page=OWNER_PAGE if is_bot_owner(request) else None,
     )
 
 
