@@ -1,6 +1,6 @@
 """Where the live stats panel is posted, mixed into WordCounterDatabase.
 
-One row per server: the channel and the message the bot keeps up to date, and when the row was made. Public methods open their own database block, so don't call them from inside one.
+One row per server: the channel and the message the bot keeps up to date, and when the row was made. Public methods open their own database block, so don't call them from inside one. Each write holds the server's lock (`_guild_lock`), so it comes wholly before or after a deletion of that server's data.
 """
 
 from __future__ import annotations
@@ -48,23 +48,26 @@ class StatsPanelQueries:
                     "ON DUPLICATE KEY UPDATE channel_id = VALUES(channel_id), message_id = VALUES(message_id)",
                     [(guild_id, channel_id, message_id)],
                 )
-            ]
+            ],
+            guild=guild_id,
         )
 
-    async def set_stats_panel_message(self, guild_id: int, channel_id: int, message_id: int) -> None:
-        """Remember a reposted panel, unless the panel was moved or taken down while it was being posted."""
-        await self._write(
-            [
-                (
-                    "UPDATE stats_panels SET message_id = ? WHERE guild_id = ? AND channel_id = ?",
-                    [(message_id, guild_id, channel_id)],
-                )
-            ]
-        )
+    async def set_stats_panel_message(self, guild_id: int, channel_id: int, message_id: int) -> bool:
+        """Remember a reposted panel. Returns False, with nothing saved, when the panel was moved or its row deleted while it was being posted."""
+        await self.ensure_connected()
+        async with self._guild_lock(guild_id), self.db_session:
+            cursor = await self.db.execute(
+                "UPDATE stats_panels SET message_id = ? WHERE guild_id = ? AND channel_id = ?",
+                (message_id, guild_id, channel_id),
+            )
+            return bool(cursor.rowcount)
 
     async def delete_stats_panel(self, guild_id: int) -> None:
-        await self._write([("DELETE FROM stats_panels WHERE guild_id = ?", [(guild_id,)])])
+        await self._write([("DELETE FROM stats_panels WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
 
-    async def delete_stats_panel_channel(self, channel_id: int) -> None:
-        """A channel was deleted: its panel goes with it."""
-        await self._write([("DELETE FROM stats_panels WHERE channel_id = ?", [(channel_id,)])])
+    async def delete_stats_panel_channel(self, guild_id: int, channel_id: int) -> None:
+        """A server's channel was deleted: a panel in it goes with it, and one in another channel stays."""
+        await self._write(
+            [("DELETE FROM stats_panels WHERE guild_id = ? AND channel_id = ?", [(guild_id, channel_id)])],
+            guild=guild_id,
+        )

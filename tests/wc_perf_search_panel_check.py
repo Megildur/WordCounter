@@ -174,7 +174,7 @@ async def test_stats_panel_lock_and_prune() -> None:
     bot.is_ready.return_value = True
     res_ready = await stats_panel.StatsPanel.refresh(cog, (1, 99, 999), mock.MagicMock(), b"png")
     check(res_ready is True and db.delete_stats_panel_channel.await_count == 1, "ready bot prunes missing channel")
-    db.delete_stats_panel_channel.assert_awaited_once_with(99)
+    db.delete_stats_panel_channel.assert_awaited_once_with(1, 99)
 
     # A server Discord has unavailable (an outage) may have no channels loaded at all: its panel is kept.
     db.delete_stats_panel_channel.reset_mock()

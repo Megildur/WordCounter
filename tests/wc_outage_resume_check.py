@@ -519,6 +519,7 @@ async def stats_panel_backoff():
     async def set_message(*_args):
         if saving:
             raise saving[0]
+        return True
 
     guilds = {1: SimpleNamespace(id=1, unavailable=False, me=object())}
     guilds[2] = SimpleNamespace(id=2, unavailable=False, me=object())

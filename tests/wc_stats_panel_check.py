@@ -1,0 +1,264 @@
+r"""Checks the live stats panel (`cogs/stats_panel.py`) and where it is stored (`cogs/utils/stats_panel_store.py`), on the real database methods over SQLite and a stand-in Discord that keeps each channel's messages.
+
+Run from the WordCounter repo root:
+    .venv\Scripts\python.exe tests\wc_stats_panel_check.py
+"""
+
+import asyncio
+import logging
+import os
+import sys
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+
+import discord  # noqa: E402
+
+from cogs import stats_panel as P  # noqa: E402
+from cogs.utils import resilience  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
+
+FAILS = []
+G, OTHER = 700000000000000001, 700000000000000002
+OLD_MESSAGE = 900000000000000000
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def refusal(status, code=0, headers=None):
+    """What discord.py raises for this answer from Discord."""
+    kind = {403: discord.Forbidden, 404: discord.NotFound}.get(status, discord.HTTPException)
+    response = SimpleNamespace(status=status, reason="x", headers=headers or {})
+    return kind(response, {"code": code, "message": "refused"})
+
+
+UNKNOWN_CHANNEL, UNKNOWN_MESSAGE = 10003, 10008
+
+
+class Room:
+    """A text channel with the messages in it, by ID. `fails` holds the error the next "edit", "send" or "delete" raises, until it is taken out, and `asked` what Discord was asked to do."""
+
+    def __init__(self, channel_id, guild):
+        self.id, self.guild, self.mention = channel_id, guild, f"<#{channel_id}>"
+        self.permissions = discord.Permissions.all()
+        self.messages, self.fails, self.asked = {}, {}, []
+
+    def permissions_for(self, member):
+        return self.permissions
+
+    def _ask(self, what, options=None):
+        self.asked.append((what, options))
+        if what in self.fails:
+            raise self.fails[what]
+
+    async def send(self, **options):
+        self._ask("send", options)
+        Room.newest += 1
+        self.messages[Room.newest] = options
+        return SimpleNamespace(id=Room.newest)
+
+    def get_partial_message(self, message_id):
+        async def edit(**options):
+            self._ask("edit", options)
+            if message_id not in self.messages:
+                raise refusal(404, UNKNOWN_MESSAGE)
+            self.messages[message_id] = {**self.messages[message_id], **options}
+
+        async def delete():
+            self._ask("delete")
+            if self.messages.pop(message_id, None) is None:
+                raise refusal(404, UNKNOWN_MESSAGE)
+
+        return SimpleNamespace(edit=edit, delete=delete)
+
+    def count(self, what):
+        return sum(asked == what for asked, _ in self.asked)
+
+
+Room.newest = OLD_MESSAGE
+
+
+class World:
+    """A database, servers with two channels each (`rooms`) and the cog that keeps their panels, without its loop."""
+
+    def __init__(self, *guild_ids):
+        resilience._trackers.clear()
+        self.db, self.conn = make_db()
+        self.guilds, self.rooms = {}, {}
+        for guild_id in guild_ids or (G,):
+            guild = SimpleNamespace(id=guild_id, me=object(), unavailable=False)
+            guild.get_channel = self.rooms.get
+            self.guilds[guild_id] = guild
+            for channel_id in (guild_id * 10 + 1, guild_id * 10 + 2):
+                self.rooms[channel_id] = Room(channel_id, guild)
+        self.ready = True
+        self.bot = SimpleNamespace(
+            db=self.db,
+            blacklisted=set(),
+            guilds=list(self.guilds.values()),
+            latency=0.05,
+            get_guild=self.guilds.get,
+            get_channel=self.rooms.get,
+            is_ready=lambda: self.ready,
+        )
+        with mock.patch.object(P.tasks.Loop, "start"):
+            self.cog = P.StatsPanel(self.bot)
+        self.figures = P.Figures(1, 2, True, 3, 4, 5, 50, None)
+        self.cog._draw = mock.AsyncMock(side_effect=lambda: (self.figures, b"png"))
+
+    def room(self, guild_id=G, number=1):
+        return self.rooms[guild_id * 10 + number]
+
+    def panel(self, guild_id=G, number=1):
+        """Saves a panel that is posted in one of the server's channels, and returns it."""
+        room = self.room(guild_id, number)
+        Room.newest += 1
+        room.messages[Room.newest] = {}
+        self.conn.execute(
+            "INSERT INTO stats_panels (guild_id, channel_id, message_id) VALUES (?, ?, ?)",
+            (guild_id, room.id, Room.newest),
+        )
+        self.conn.commit()
+        return (guild_id, room.id, Room.newest)
+
+    def saved(self):
+        return self.conn.execute(
+            "SELECT guild_id, channel_id, message_id FROM stats_panels ORDER BY guild_id"
+        ).fetchall()
+
+    async def refresh(self, panel):
+        return await self.cog.refresh(panel, self.figures, b"png")
+
+    async def ask(self, room=None, remove=False, guild_id=G):
+        """/owner stats_panel. Returns the text of every private answer it gave."""
+        answers = []
+
+        async def answer(*, view, **options):
+            answers.append("\n".join(item.content for item in view.walk_children() if hasattr(item, "content")))
+
+        press = SimpleNamespace(
+            guild=self.guilds[guild_id],
+            guild_id=guild_id,
+            response=SimpleNamespace(defer=mock.AsyncMock(), send_message=answer),
+            followup=SimpleNamespace(send=answer),
+        )
+        await self.cog.owner_panel(press, room, remove)
+        return "\n".join(answers)
+
+
+async def turns(count=20):
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+async def the_store():
+    """Every write of the panel's row takes turns with the server's other writes and with its deletion, and saving a reposted panel says whether there still was one."""
+    world = World()
+    db, room = world.db, world.room()
+    guild_id, channel_id, message_id = world.panel()
+    writes = (
+        ("a new place", lambda: db.save_stats_panel(G, channel_id, 5), [(G, channel_id, 5)]),
+        ("a new message", lambda: db.set_stats_panel_message(G, channel_id, 6), [(G, channel_id, 6)]),
+        ("a deleted channel", lambda: db.delete_stats_panel_channel(G, channel_id), []),
+        ("a panel's end", lambda: db.delete_stats_panel(G), []),
+    )
+    for name, write, after in writes:
+        db_before = [(G, channel_id, message_id)]
+        world.conn.execute("DELETE FROM stats_panels")
+        world.conn.execute("INSERT INTO stats_panels (guild_id, channel_id, message_id) VALUES (?, ?, ?)", db_before[0])
+        world.conn.commit()
+        async with db._guild_lock(G):
+            task = asyncio.create_task(write())
+            await turns()
+            waited = not task.done() and world.saved() == db_before
+        await asyncio.wait([task])
+        error = task.exception()
+        check(
+            waited and error is None and world.saved() == after,
+            f"{name} waits for the server's lock before it is written ({waited}, {error!r}, {world.saved()})",
+        )
+
+    panel = world.panel()
+    kept = await db.set_stats_panel_message(G, room.id, 7)
+    moved = await db.set_stats_panel_message(G, room.id + 1, 8)
+    await db.delete_stats_panel_channel(G, room.id + 1)
+    check(
+        (kept, moved) == (True, False) and world.saved() == [(G, room.id, 7)],
+        f"a new message is saved only for the channel the panel is in, and it says so ({kept}, {moved}, {world.saved()})",
+    )
+    await db.delete_stats_panel(panel[0])
+    gone = await db.set_stats_panel_message(G, room.id, 9)
+    check(
+        gone is False and world.saved() == [], f"one whose panel is gone isn't brought back ({gone}, {world.saved()})"
+    )
+
+
+async def deleted_meanwhile():
+    """A panel whose row goes while it is posted leaves no message behind that nobody updates, and no row either."""
+    world = World()
+    panel, room = world.panel(), world.room()
+    room.messages.clear()
+    send = room.send
+
+    async def deleted_first(**options):
+        await world.db.delete_by_id(G, "server")
+        return await send(**options)
+
+    room.send = deleted_first
+    went_on = await world.refresh(panel)
+    check(
+        went_on and room.count("send") == 1 and not room.messages and world.saved() == [],
+        f"a panel posted again after its row was deleted is taken down ({room.messages}, {world.saved()})",
+    )
+
+    # The server's data is deleted while /owner stats_panel posts there, before and after the row is saved.
+    for moment in ("before", "after"):
+        world = World()
+        room = world.room()
+        save = world.db.save_stats_panel
+
+        async def saving(*place, moment=moment, world=world, save=save):
+            async def delete():
+                await world.cog.forget_target(G, "server")
+                await world.db.delete_by_id(G, "server")
+                await world.cog.forget_target(G, "server")
+
+            if moment == "before":
+                await delete()
+            await save(*place)
+            if moment == "after":
+                await delete()
+
+        world.db.save_stats_panel = saving
+        said = await world.ask(room)
+        check(
+            not room.messages and world.saved() == [] and "is live" not in said,
+            f"a panel posted while its server's data is deleted ({moment} the save) goes too ({room.messages}, {world.saved()}, {said!r})",
+        )
+    world.db.save_stats_panel = save
+    said = await world.ask(room)
+    check(
+        len(room.messages) == 1 and len(world.saved()) == 1 and "is live" in said,
+        f"and the next one is posted as usual ({said!r})",
+    )
+
+
+async def main():
+    logging.getLogger().setLevel(logging.CRITICAL)
+    for part in (the_store, deleted_meanwhile):
+        try:
+            await part()
+        except Exception as error:
+            check(False, f"{part.__name__} broke off: {error!r}")
+    print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

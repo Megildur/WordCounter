@@ -136,6 +136,8 @@ class StatsPanel(commands.Cog):
         # Held per panel mutation or edit so channel/guild events or /owner stats_panel can run between panels during a pass.
         self.lock = asyncio.Lock()
         self._mutated: set[int] = set()
+        # Servers /owner stats_panel is posting in right now. A deletion of a server's data takes it out, which tells `_post` not to keep the panel.
+        self._posting: set[int] = set()
         self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
         self.updates.start()
 
@@ -143,9 +145,10 @@ class StatsPanel(commands.Cog):
         await background.cancel_loop(self.updates)
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
-        """For a data deletion (`stored_data.delete`): a server's panel goes with its rows, so its wait ends and a pass under way looks the panel up again before it edits or reposts it. A user's ID is no server's, and changes nothing."""
+        """For a data deletion (`stored_data.delete`): a server's panel goes with its rows, so its wait ends, a pass under way looks the panel up again before it edits or reposts it, and a panel /owner stats_panel is posting there is taken back (`_post`). A user's ID is no server's, and changes nothing."""
         self._backoff.clear(target_id)
         self._mutated.add(target_id)
+        self._posting.discard(target_id)
 
     async def figures(self) -> Figures:
         count, complete = people.unique_users(self.bot)
@@ -214,7 +217,7 @@ class StatsPanel(commands.Cog):
         if channel is None:
             if self.bot.is_ready() and not guild.unavailable and guild.get_channel(channel_id) is None:
                 # The channel was deleted while the bot was offline, so no event removed the row. A server Discord has unavailable (an outage) may have no channels loaded at all, so its panel is left alone.
-                await self.bot.db.delete_stats_panel_channel(channel_id)
+                await self.bot.db.delete_stats_panel_channel(guild_id, channel_id)
             else:
                 log.debug("The stats panel's channel %s isn't visible; leaving it for now", channel_id)
             return True
@@ -267,7 +270,7 @@ class StatsPanel(commands.Cog):
             self._backoff.fail(guild_id)
             return False
         try:
-            await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
+            kept = await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
         except Exception as error:
             # A copy nobody edits would stay in the channel with frozen numbers, and the next pass would post another.
             await self._delete_message(channel, message.id)
@@ -276,6 +279,9 @@ class StatsPanel(commands.Cog):
             log.warning("Could not save the reposted stats panel in channel %s", channel_id, exc_info=True)
             self._backoff.fail(guild_id)
             return True
+        if not kept:
+            # The row went while the panel was being posted (the server's data was deleted, say), so nothing would ever update or delete this message.
+            await self._delete_message(channel, message.id)
         self._backoff.clear(guild_id)
         return True
 
@@ -317,7 +323,7 @@ class StatsPanel(commands.Cog):
         # Waits for a post or a move in progress, so a channel deleted meanwhile doesn't get a row saved after it.
         async with self.lock:
             try:
-                await self.bot.db.delete_stats_panel_channel(channel.id)
+                await self.bot.db.delete_stats_panel_channel(channel.guild.id, channel.id)
                 self._mutated.add(channel.guild.id)
             except Exception:
                 log.warning("Could not forget the stats panel of deleted channel %s", channel.id, exc_info=True)
@@ -431,8 +437,11 @@ class StatsPanel(commands.Cog):
             )
             return
         now, picture = await self._draw()
+        self._posting.add(channel.guild.id)
         try:
             message = await self._send(channel, now, picture)
+            saved = await self._save_place((channel.guild.id, channel.id, message.id))
+            deleted = channel.guild.id not in self._posting
         except discord.HTTPException:
             log.warning("Could not post the stats panel in channel %s", channel.id, exc_info=True)
             await self._say(
@@ -442,7 +451,21 @@ class StatsPanel(commands.Cog):
                 ERROR_COLOR,
             )
             return
-        saved = await self._save_place((channel.guild.id, channel.id, message.id))
+        finally:
+            self._posting.discard(channel.guild.id)
+        if deleted:
+            # The server's data was deleted meanwhile, so neither panel may stay, nor a row saved after the deletion.
+            await self._delete_message(channel, message.id)
+            if current is not None:
+                await self._delete_message(self.bot.get_channel(current[1]), current[2])
+            await self.bot.db.delete_stats_panel(channel.guild.id)
+            await self._say(
+                interaction,
+                "Not posted",
+                "This server's data was deleted while the panel was being posted, so WordCounter took the panel down again. Use the command again if you still want one here.",
+                ERROR_COLOR,
+            )
+            return
         if not saved:
             # A panel nobody updates is worse than saying it failed. If it was saved after all, the next update posts it again.
             await self._delete_message(channel, message.id)
