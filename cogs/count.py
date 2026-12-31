@@ -43,6 +43,7 @@ from cogs.utils.components import (
     rules_in_time,
     safe_name,
     send_ephemeral,
+    short_hash,
 )
 from cogs.utils.counting import NOTHING
 from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN
@@ -75,25 +76,31 @@ CHOICE_LIMIT = 100
 
 
 def resolve_metric(rules: ServerRules, text: str) -> str | None:
-    """Turns what was typed or picked into a lookup metric: an autocomplete value as it is, a metric's name, or a tracked keyword in any case. A keyword's autocomplete value is cut to Discord's CHOICE_LIMIT characters, so a cut value stands for the one keyword it starts. None when it is neither, or when a cut value starts more than one keyword."""
+    """Turns what was typed or picked into a lookup metric: a suggestion's value (`keyword_choice`), a metric's name, or a tracked keyword in any case, with or without KEYWORD_PREFIX. None when it is none of them."""
     cleaned = (text or "").strip()
-    if cleaned in lookup.METRICS or (
-        cleaned.startswith(lookup.KEYWORD_PREFIX) and rules.keyword(cleaned[len(lookup.KEYWORD_PREFIX) :])
-    ):
+    if cleaned in lookup.METRICS:
         return cleaned
-    if cleaned.startswith(lookup.KEYWORD_PREFIX) and len(cleaned) == CHOICE_LIMIT:
-        started = [
-            rule.keyword for rule in rules.keywords if (lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT] == cleaned
-        ]
-        if len(started) == 1:
-            return lookup.KEYWORD_PREFIX + started[0]
-    for metric, label in lookup.METRIC_LABELS.items():
-        if folded(cleaned) in (metric, folded(label)):
-            return metric
     for rule in rules.keywords:
-        if folded(rule.keyword) == folded(cleaned):
+        if cleaned == keyword_choice(rule.keyword).value:
             return lookup.KEYWORD_PREFIX + rule.keyword
+    asked = folded(cleaned)
+    for metric, label in lookup.METRIC_LABELS.items():
+        if asked in (metric, folded(label)):
+            return metric
+    for wanted in (asked, asked.removeprefix(lookup.KEYWORD_PREFIX)):
+        for rule in rules.keywords:
+            if folded(rule.keyword) == wanted:
+                return lookup.KEYWORD_PREFIX + rule.keyword
     return None
+
+
+def keyword_choice(keyword: str) -> app_commands.Choice[str]:
+    """The suggestion for a keyword. Discord takes CHOICE_LIMIT characters of a name and of a value, so a longer keyword is named by its two ends, which is where long ones differ, and its value is a short code that only it has."""
+    name, value = f"Keyword: {keyword}", lookup.KEYWORD_PREFIX + keyword
+    if len(name) > CHOICE_LIMIT:
+        half = (CHOICE_LIMIT - 1) // 2
+        name = f"{name[:half]}…{name[-half:]}"
+    return app_commands.Choice(name=name, value=value if len(value) <= CHOICE_LIMIT else f"kw#{short_hash(keyword)}")
 
 
 def effective_channel(guild: discord.Guild, channel: discord.abc.GuildChannel | None) -> int | None:
@@ -341,26 +348,24 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
 async def metric_choices(
     bot: commands.Bot, interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
-    """Autocomplete for 'what': the four metrics, then the server's keywords, filtered by what has been typed. Discord shows 25 at most."""
-    typed = (current or "").casefold()
+    """Autocomplete for 'what': the five metrics, then the server's keywords, filtered by what has been typed. Discord shows 25 at most. When the keywords can't be read in time, the metrics are suggested alone, because Discord takes no suggestions after 3 seconds."""
+    typed = folded((current or "").strip())
     choices = [
         app_commands.Choice(name=label, value=metric)
         for metric, label in lookup.METRIC_LABELS.items()
-        if typed in label.casefold()
+        if typed in folded(label)
     ]
     if interaction.guild_id is not None:
         try:
-            rules = await bot.db.get_rules(interaction.guild_id)
+            rules = await rules_in_time(bot, interaction.guild_id)
         except Exception:
             rules = ServerRules()
-        for rule in rules.keywords:
-            if typed in rule.keyword.casefold():
-                choices.append(
-                    app_commands.Choice(
-                        name=f"Keyword: {rule.keyword}"[:CHOICE_LIMIT],
-                        value=(lookup.KEYWORD_PREFIX + rule.keyword)[:CHOICE_LIMIT],
-                    )
-                )
+        wanted = typed.removeprefix(lookup.KEYWORD_PREFIX)
+        choices += [
+            keyword_choice(rule.keyword)
+            for rule in rules.keywords
+            if typed in folded(rule.keyword) or wanted in folded(rule.keyword)
+        ]
     return choices[:25]
 
 

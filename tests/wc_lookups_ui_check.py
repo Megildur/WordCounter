@@ -562,12 +562,63 @@ async def update_note():
         check(asked.on.heard(asked.on.id_of("Got it, hide this")), "and the button goes on answering")
 
 
+async def suggestions():
+    """WC-C11-08: every keyword suggested for /count is one that Discord takes and that /count then finds, and suggestions never wait for a slow database."""
+    world = World()
+    alike = [f"{'a' * 97}{end}" for end in ("", "111", "222", "x" * 150)]
+    await world.track("Bruh", "kw:odd", *alike)
+    rules = await world.db.get_rules(GUILD)
+
+    async def suggested(typed):
+        return await C.metric_choices(world.client, Asked(world, ADA, LOBBY), typed)
+
+    choices = await suggested("aaa")
+    check(
+        len(choices) == 4 and len({c.value for c in choices}) == 4 and len({c.name for c in choices}) == 4,
+        f"keywords that start alike are told apart ({[(c.name, c.value) for c in choices]})",
+    )
+    check(all(len(c.name) <= 100 and len(c.value) <= 100 for c in choices), "in what Discord takes")
+    found = [C.resolve_metric(rules, choice.value) for choice in choices]
+    check(
+        sorted(found, key=str) == sorted(f"kw:{keyword}" for keyword in alike), "and each finds the one it was made for"
+    )
+    for typed in ("kw:bruh", "KW:Bruh", "bruh", " BRUH "):
+        check(C.resolve_metric(rules, typed) == "kw:Bruh", f"{typed!r} finds the keyword in any case")
+    check(C.resolve_metric(rules, "kw:odd") == "kw:kw:odd", "also one that begins like that itself")
+    for typed in ("kw:bru", "BRU"):
+        check([c.value for c in await suggested(typed)] == ["kw:Bruh"], f"{typed!r} suggests it")
+    check(len(await suggested("")) == 11, "with nothing typed, the five stats come before the keywords")
+
+    async def hanging(guild_id):
+        await asyncio.sleep(30)
+
+    began = time.monotonic()
+    with mock.patch.object(world.db, "get_rules", hanging), mock.patch.object(components, "RULES_WAIT", 0.05):
+        try:
+            stats = await asyncio.wait_for(suggested(""), 2)
+        except TimeoutError:
+            stats = []
+    check(len(stats) == 5 and time.monotonic() - began < 1.5, "a database that doesn't answer leaves the five stats")
+
+
+PARTS = (
+    private_channels,
+    bypasses,
+    raw_text,
+    in_step,
+    who_it_is_about,
+    track_a_word,
+    update_note,
+    suggestions,
+)
+
+
 async def main():
     discord_shims.install_channel_obfuscation_shim()
     with ExitStack() as pictures:
         pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
         pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
-        for part in (private_channels, bypasses, raw_text, in_step, who_it_is_about, track_a_word, update_note):
+        for part in PARTS:
             try:
                 await asyncio.wait_for(part(), 30)
             except Exception:

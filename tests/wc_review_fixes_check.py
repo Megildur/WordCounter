@@ -665,18 +665,20 @@ async def web_rechecks():
 
 
 def long_keywords():
-    """A keyword longer than an autocomplete value can hold is still found from its cut value, unless two keywords start the same."""
+    """A keyword longer than an autocomplete value can hold is still found from its suggestion, also when two keywords start the same."""
     from cogs.utils import lookup as L
 
     long_one = "a" * 150
     rules = R.ServerRules(R.GuildRules(), (R.KeywordRule(long_one), R.KeywordRule("bruh")))
-    cut = (L.KEYWORD_PREFIX + long_one)[: C.CHOICE_LIMIT]
     check(
-        C.resolve_metric(rules, cut) == L.KEYWORD_PREFIX + long_one,
+        C.resolve_metric(rules, C.keyword_choice(long_one).value) == L.KEYWORD_PREFIX + long_one,
         "a 150-character keyword picked from the suggestions is found",
     )
     twins = R.ServerRules(R.GuildRules(), (R.KeywordRule(long_one), R.KeywordRule(long_one + "b")))
-    check(C.resolve_metric(twins, cut) is None, "a cut value two keywords start is refused rather than guessed")
+    check(
+        C.resolve_metric(twins, C.keyword_choice(long_one + "b").value) == L.KEYWORD_PREFIX + long_one + "b",
+        "and isn't taken for another that starts the same",
+    )
     check(
         C.resolve_metric(rules, "kw:bruh") == "kw:bruh" and C.resolve_metric(rules, "BRUH") == "kw:bruh",
         "short keywords resolve as before",
