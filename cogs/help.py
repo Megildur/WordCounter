@@ -5,13 +5,12 @@ All three are Components v2 with a pixel-art banner from `assets/` attached as a
 
 from __future__ import annotations
 import asyncio
-import io
 import logging
 from pathlib import Path
 import discord
 from discord import app_commands
 from discord.ext import commands
-from cogs.utils import discord_shims
+from cogs.utils import cards, discord_shims
 from cogs.utils.components import (
     ATTACH_FILES_NEEDED,
     BRAND_COLOR,
@@ -298,13 +297,13 @@ def take_ad_turn(interaction: discord.Interaction) -> AdTurn:
 def picture_file(picture: Picture) -> discord.File:
     """Builds a new discord.File from cached banner bytes. Make one for each message, because a File is used up once it has been sent."""
     name, filename, _ = picture
-    return discord.File(io.BytesIO(_load_banner_bytes(name)), filename=filename)
+    return cards.picture_file(_load_banner_bytes(name), filename)
 
 
 def gallery(picture: Picture) -> discord.ui.MediaGallery:
     """A media gallery showing the banner attached to the same message, found by its filename."""
     _, filename, description = picture
-    return discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{filename}", description=description))
+    return cards.gallery(filename, description)
 
 
 def link_buttons(

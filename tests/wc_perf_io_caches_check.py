@@ -114,6 +114,12 @@ def test_cards_and_help_banners() -> None:
         isinstance(f2.fp, io.BytesIO) and f2.filename == help_cog.AD_POSTER[1],
         "picture_file reuses cached poster bytes",
     )
+    name, filename, _ = help_cog.HELP_BANNER
+    (shown,) = help_cog.gallery((name, filename, "x" * 2000)).items
+    check(
+        shown.media.url == f"attachment://{filename}" and len(shown.description) == 1024,
+        f"a banner's description is cut to what Discord takes ({len(shown.description)})",
+    )
 
 
 async def test_components_and_lru_caches() -> None:
