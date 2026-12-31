@@ -1,0 +1,250 @@
+"""The lookups as people use them: /count, /leaderboard, /keyword list, Keyword Counts, Message Stats, Track a Word and the update note, run by a member of a server that discord.py's own ConnectionState built, over real counts on SQLite, with every press sent through discord.py's own view store.
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_lookups_ui_check.py
+"""
+
+import asyncio
+import itertools
+import os
+import sys
+import traceback
+import types
+from contextlib import ExitStack
+from datetime import UTC, datetime
+from unittest import mock
+from unittest.mock import AsyncMock
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+
+import discord  # noqa: E402
+from hidden_channels import (  # noqa: E402
+    ADMIN_ROLE,
+    GUILD,
+    channel_payload,
+    member_payload,
+    overwrite,
+    server,
+    thread_in,
+)
+from live_message import Message, words  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
+
+from cogs import count as C  # noqa: E402
+from cogs.counter_cmds import Counter_Cmds  # noqa: E402
+from cogs.utils import cards, discord_shims  # noqa: E402
+from cogs.utils import rules as R  # noqa: E402
+
+FAILS = []
+LOBBY, GAMES, STAFF, STAFF_CHAT, CHAT, TWIN = 10, 11, 12, 13, 20, 14
+ADA, BOSS, CYD, DEE = 1, 2, 3, 4
+VIEW = discord.Permissions(view_channel=True).value
+STAFF_ONLY = (overwrite(GUILD, deny=VIEW),)
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class World:
+    """A server with its counts: #lobby and #games in the category Chat, open to everyone, and #staff and #staff-chat, which only administrators see. Boss is one and Ada, Cyd and Dee aren't."""
+
+    def __init__(self, *, lobby=(), staff=STAFF_ONLY):
+        self.client, self.state, self.guild = server(
+            [
+                channel_payload("category", CHAT, name="Chat"),
+                channel_payload("text", LOBBY, name="lobby", parent_id=str(CHAT), overwrites=lobby),
+                channel_payload("text", GAMES, name="games", parent_id=str(CHAT)),
+                channel_payload("text", STAFF, name="staff", overwrites=staff),
+                channel_payload("text", STAFF_CHAT, name="staff-chat", overwrites=staff),
+            ],
+            everyone=VIEW,
+            members=[
+                member_payload(ADA, name="Ada"),
+                member_payload(BOSS, ADMIN_ROLE, name="Boss"),
+                member_payload(CYD, name="Cyd"),
+                member_payload(DEE, name="Dee"),
+            ],
+        )
+        self.guild._add_thread(thread_in(self.guild, LOBBY))
+        self.db, self.conn = make_db()
+        self.client.db = self.db
+        self.client.fetch_user = AsyncMock(side_effect=lambda uid: types.SimpleNamespace(display_name=f"Gone {uid}"))
+        self.ids = itertools.count(9000)
+        self.cog = types.SimpleNamespace(bot=self.client)
+
+    async def track(self, *keywords, **settings):
+        await self.db.enable_whole_server(GUILD)
+        if keywords:
+            await self.db.add_keywords(GUILD, list(keywords))
+        if settings:
+            await self.db.save_settings(GUILD, settings)
+
+    async def said(self, user_id, channel_id, words=0, *, keywords=None, messages=1):
+        when = datetime.now(UTC)
+        await self.db.apply_activity(
+            GUILD,
+            user_id,
+            channel_id,
+            when.year,
+            when.month,
+            words=words,
+            messages=messages,
+            keywords=keywords,
+            day=R.day_number(when, 0),
+        )
+
+    async def ask(self, run, who=ADA, where=LOBBY):
+        """Runs a command as `who` in `where`, and returns what came of it."""
+        asked = Asked(self, who, where)
+        await run(asked)
+        return asked
+
+    async def count(self, who=ADA, where=LOBBY, what="words", **options):
+        if isinstance(options.get("channel"), int):
+            options["channel"] = self.guild.get_channel_or_thread(options["channel"])
+        return await self.ask(lambda asked: C.Count.count.callback(self.cog, asked, what, **options), who, where)
+
+    async def leaderboard(self, who=ADA, where=LOBBY, **options):
+        if isinstance(options.get("channel"), int):
+            options["channel"] = self.guild.get_channel_or_thread(options["channel"])
+        return await self.ask(lambda asked: Counter_Cmds.leaderboard.callback(self.cog, asked, **options), who, where)
+
+
+class Asked:
+    """One use of a command: what it was answered (`answers`: the words, and whether only the member sees them) and the message with buttons it left (`on`)."""
+
+    type = discord.InteractionType.application_command
+    # A paginator asks whether it was given an interaction or a channel.
+    __class__ = discord.Interaction
+
+    def __init__(self, world, who, where):
+        self.world, self.client, self.guild, self.guild_id = world, world.client, world.guild, GUILD
+        self.user = world.guild.get_member(who)
+        self.channel = world.guild.get_channel_or_thread(where)
+        self.channel_id = where
+        self.app_permissions = discord.Permissions.all()
+        self.permissions = discord.Permissions.none()
+        self.extras, self.data, self.command = {}, {}, None
+        self.answers, self.on, self.deferred, self.loading = [], None, None, False
+        self.response = types.SimpleNamespace(
+            is_done=lambda: self.deferred is not None or bool(self.answers),
+            defer=self._defer,
+            send_message=self._answer,
+        )
+        self.followup = types.SimpleNamespace(send=self._follow_up)
+
+    @property
+    def text(self):
+        return "\n".join(said for said, _ in self.answers)
+
+    @property
+    def private(self):
+        """Whether nobody else saw any of it."""
+        return all(private for _, private in self.answers)
+
+    async def _defer(self, *, ephemeral=False, thinking=False):
+        self.deferred, self.loading = ephemeral, True
+
+    async def _follow_up(self, *, view, ephemeral=False, wait=False, **more):
+        # The first follow-up fills the "thinking" message, so it is seen by whoever sees that.
+        if self.loading:
+            ephemeral, self.loading = self.deferred, False
+        return await self._answer(view=view, ephemeral=ephemeral, **more)
+
+    async def _answer(self, *, view, ephemeral=False, **more):
+        message = Message(self.world.state, view, user=self.user, client=self.client, message_id=next(self.world.ids))
+        message.channel = self.channel
+        message.sent_with.append(more)
+        self.answers.append((words(view), ephemeral))
+        if self.on is None and view.is_dispatchable():
+            self.on = message
+        return types.SimpleNamespace(id=message.id, edit=lambda *, view, **kwargs: message.edit(view, kwargs))
+
+    async def delete_original_response(self):
+        self.loading = False
+
+    async def original_response(self):
+        flags = types.SimpleNamespace(loading=self.loading, ephemeral=bool(self.deferred))
+        return types.SimpleNamespace(id=self.on.id if self.on else 1, flags=flags)
+
+    async def edit_original_response(self, *, view, **kwargs):
+        await self.on.edit(view, kwargs)
+
+
+def shown(asked):
+    """The words on the message now."""
+    return words(asked.on.on_screen)
+
+
+async def private_channels():
+    """WC-C11-01: a channel only some can see is never answered about in front of everyone."""
+    world = World()
+    await world.track("bruh")
+    await world.said(BOSS, STAFF, 700)
+    await world.said(ADA, LOBBY, 30)
+    kept = "not everyone in this server can see that channel"
+    for private in (None, False):
+        asked = await world.count(BOSS, channel=STAFF, private=private)
+        check(asked.private and "700" in asked.text, f"/count about a staff channel answers privately ({private})")
+        check(kept in asked.text, f"and says why ({asked.text!r})")
+        asked = await world.leaderboard(BOSS, channel=STAFF, private=private)
+        check(asked.private and "700" in asked.text, f"so does /leaderboard ({private})")
+        check(kept in asked.text, "and it says why too")
+    asked = await world.count(BOSS, channel=STAFF, private=True)
+    check(asked.private and kept not in asked.text, "somebody who asked for a private answer isn't told why it is one")
+    asked = await world.count(BOSS, where=STAFF, channel=STAFF)
+    check(not asked.private and kept not in asked.text, "in the staff channel itself the answer is public")
+    asked = await world.count(BOSS, where=STAFF, channel=STAFF_CHAT)
+    check(not asked.private, "and in one the same people see")
+    asked = await world.count(BOSS, where=LOBBY, channel=GAMES)
+    check(not asked.private and kept not in asked.text, "a channel everyone sees is answered about in public")
+    asked = await world.count(ADA, channel=LOBBY + 1000)
+    check(not asked.private, "so is a thread in one")
+
+    # The channel closes to most people while a public answer about it is up.
+    for ask in (world.count, world.leaderboard):
+        asked = await ask(BOSS, where=GAMES, channel=LOBBY)
+        before = shown(asked)
+        world.guild.get_channel(LOBBY)._overwrites = list(world.guild.get_channel(STAFF)._overwrites)
+        await world.said(ADA, LOBBY, 5)
+        if ask == world.count:
+            press = asked.on.press(values=("members",), custom_id=menu_id(asked, "Show"))
+        else:
+            press = asked.on.press("Messages")
+        await press.done()
+        check(
+            shown(asked) == before and any("can see that channel" in told for told in press.told),
+            f"a public {ask.__name__} answer stops once its channel isn't open to everyone ({press.told})",
+        )
+        world.guild.get_channel(LOBBY)._overwrites = []
+
+
+def menu_id(asked, placeholder):
+    """The id of the menu with these words on the message."""
+    return next(
+        item.custom_id
+        for item in asked.on.on_screen.walk_children()
+        if isinstance(item, discord.ui.Select) and item.placeholder == placeholder
+    )
+
+
+async def main():
+    discord_shims.install_channel_obfuscation_shim()
+    with ExitStack() as pictures:
+        pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
+        pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
+        for part in (private_channels,):
+            try:
+                await asyncio.wait_for(part(), 30)
+            except Exception:
+                traceback.print_exc()
+                check(False, f"{part.__name__} ran to its end")
+    print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
+
+
+asyncio.run(main())
+sys.exit(1 if FAILS else 0)

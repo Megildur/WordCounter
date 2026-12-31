@@ -599,7 +599,7 @@ async def private_reasons():
 
     for path in ("cogs/count.py", "cogs/counter.py", "cogs/counter_cmds.py", "cogs/keyword.py"):
         source = open(path, encoding="utf-8").read()
-        callers = re.findall(r"(\w+), (\w+) = await reply_privately", source)
+        callers = re.findall(r"(\w+), (\w+) = await (?:reply|lookup\.answer)_privately", source)
         dropped = [why for _, why in callers if why == "_"]
         check(
             callers and not dropped and all(source.count(why) >= 2 for _, why in callers),

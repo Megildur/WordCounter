@@ -93,7 +93,7 @@ class Press:
         self.client = shown_on.client
         self.guild = getattr(user, "guild", None)
         self.guild_id = getattr(self.guild, "id", None)
-        self.channel = None
+        self.channel = shown_on.channel
         self.extras: dict[str, Any] = {}
         self.command = None
         self.id = 1001
@@ -118,6 +118,9 @@ class Press:
 
 
 class Message:
+    # The channel it is in, which its presses come from.
+    channel: Any = None
+
     def __init__(self, state: Any, view: Any, *, user: Any = None, client: Any = None, message_id: int = 555) -> None:
         self.state = state
         self.client = client

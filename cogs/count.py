@@ -640,7 +640,7 @@ class Count(commands.Cog):
         name="count",
         description="Count a word, keyword or stat for a channel, a member or the whole server",
         extras={
-            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
+            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels, and one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
         },
     )
     @app_commands.describe(
@@ -699,7 +699,7 @@ class Count(commands.Cog):
         if channel is not None and not lookup.can_ask_about(interaction.user, channel):
             await interaction.response.send_message(view=error_view(lookup.CANT_ASK), ephemeral=True)
             return
-        hidden, why = await reply_privately(self.bot, interaction, private)
+        hidden, why = await lookup.answer_privately(self.bot, interaction, private, channel)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
         if scope != "global" and not await self.bot.db.has_tracking_enabled(guild.id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)

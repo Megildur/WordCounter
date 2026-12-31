@@ -16,7 +16,14 @@ from collections.abc import Callable, Iterable, Sequence
 
 import discord
 from cogs.utils import resilience
-from cogs.utils.components import error_view, member_can_see, safe_name, send_ephemeral
+from cogs.utils.components import (
+    error_view,
+    is_hidden,
+    member_can_see,
+    reply_privately,
+    safe_name,
+    send_ephemeral,
+)
 from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.rules import TIMEFRAMES, folded
 from cogs.utils.voice_time import duration
@@ -55,6 +62,9 @@ OTHERS_PRIVATE = "Deleted channels and ones you can't see."
 LEFT_OUT_PUBLIC = "Channels in this category that not everyone in this server can see aren't counted here. Set `private` to count the ones you can see."
 LEFT_OUT_PRIVATE = "Channels in this category that you or WordCounter can't see aren't counted here."
 CANT_ASK = "You or WordCounter can't see that channel, so nothing was looked up. Pick another one."
+# On an answer about a channel that not everybody who would read it can see, and for a press on a public one whose channel was closed since.
+KEPT_PRIVATE = "Answered privately: not everyone in this server can see that channel."
+CLOSED_SINCE = "Not everyone here can see that channel any more, so this public answer can't be changed. Use the command again for one that only you see."
 # A metric is a key of METRICS, or this prefix and a keyword.
 KEYWORD_PREFIX = "kw:"
 VIEWS = {"total": "Total", "members": "Top members", "channels": "Top channels"}
@@ -590,8 +600,37 @@ def can_ask_about(member: Any, channel: Any) -> bool:
     )
 
 
+def _who_sees(channel: Any) -> dict[int, bool]:
+    """What a channel's own permissions say about seeing it, by role and member. Two channels with the same are seen by the same people."""
+    return {
+        target.id: allowed.view_channel
+        for target, allowed in channel.overwrites.items()
+        if allowed.view_channel is not None
+    }
+
+
+def open_to_readers(guild: Any, channel: Any, posted_in: Any) -> bool:
+    """Whether an answer about `channel` may be read by everybody in `posted_in`: everyone in the server can ask about it, it is the channel the answer is in, or both have the same permissions. A thread is taken as its channel."""
+    if can_ask_about(guild.default_role, channel):
+        return True
+    channel, posted_in = getattr(channel, "parent", None) or channel, getattr(posted_in, "parent", None) or posted_in
+    if getattr(channel, "channels", None) is not None or posted_in is None or is_hidden(posted_in):
+        return False
+    return channel.id == posted_in.id or _who_sees(channel) == _who_sees(posted_in)
+
+
+async def answer_privately(
+    bot: Any, interaction: discord.Interaction, private: bool | None, channel: Any
+) -> tuple[bool, str]:
+    """`reply_privately` for an answer about `channel` (None for the whole server): one that not everybody who would read it can see is only answered about privately, whatever the person or the server chose."""
+    hidden, why = await reply_privately(bot, interaction, private)
+    if hidden or channel is None or open_to_readers(interaction.guild, channel, interaction.channel):
+        return hidden, why
+    return True, KEPT_PRIVATE
+
+
 class SeenAtEachPress:
-    """For an answer with buttons that names channels or counts in them, listed before the view's own base class (an AuthorOnlyView): it goes by what its readers can see at each press, not by what they could when it was sent, because the member and the server a view was made with never change.
+    """For an answer with buttons that names channels or counts in them, listed before the view's own base class (an AuthorOnlyView): it goes by what its readers can see at each press, not by what they could when it was sent, because the member and the server a view was made with never change. A public answer about a channel that was closed to some of its readers since isn't changed any more.
 
     `viewer` is the member who alone sees the answer, or None when everybody can, and `picked_id` the channel or category that was asked about, or None for the whole server.
     """
@@ -609,6 +648,13 @@ class SeenAtEachPress:
         channel = self.guild.get_channel_or_thread(self.picked_id) if self.picked_id is not None else None
         if channel is not None and not can_ask_about(interaction.user, channel):
             await send_ephemeral(interaction, error_view(CANT_ASK))
+            return False
+        if (
+            channel is not None
+            and self.viewer is None
+            and not open_to_readers(self.guild, channel, interaction.channel)
+        ):
+            await send_ephemeral(interaction, error_view(CLOSED_SINCE))
             return False
         return True
 

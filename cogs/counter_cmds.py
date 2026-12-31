@@ -38,7 +38,6 @@ from cogs.utils.components import (
     member_names,
     safe_name,
     rank_prefix,
-    reply_privately,
     send_ephemeral,
     summarize_channels,
 )
@@ -1014,7 +1013,7 @@ class Counter_Cmds(commands.Cog):
         name="leaderboard",
         description="Leaderboards for words, messages, attachments, emojis, voice time, overall, keywords and swears",
         extras={
-            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank the channels in it that whoever reads the answer can see. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch (days in the server's time zone, months in UTC); swears are always all time. A board ranks the first 1,000 members. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone. It works once tracking is on in /settings.",
+            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank the channels in it that whoever reads the answer can see. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch (days in the server's time zone, months in UTC); swears are always all time. A board ranks the first 1,000 members. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone; one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the podium"),
         },
     )
@@ -1050,7 +1049,7 @@ class Counter_Cmds(commands.Cog):
         # can_attach answers the interaction itself when it fails, so it comes before the defer.
         if not await can_attach(interaction, "Can't show the leaderboard here"):
             return
-        hidden, why = await reply_privately(self.bot, interaction, private)
+        hidden, why = await lookup.answer_privately(self.bot, interaction, private, channel)
         # The tracking check, loading the rankings and drawing the podium can take longer than the 3 seconds a slash command gets, so defer before any of them.
         await interaction.response.defer(ephemeral=hidden)
         if not await self.bot.db.has_tracking_enabled(interaction.guild.id):

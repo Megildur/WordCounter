@@ -175,7 +175,7 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         False,
         "Private replies",
-        "Lookups answer only the person who asked. Anyone can still share by turning `private` off on a command.",
+        "Lookups answer only the person who asked. Anyone can still share by turning `private` off on a command, but not an answer about a channel that isn't open to everyone.",
         "display",
         counting=False,
     ),
