@@ -47,6 +47,7 @@ from cogs.utils.components import (
     safe_name,
     summarize_channels,
     toggle_button,
+    you,
 )
 from cogs.utils.jar import (
     ACTIVE_DAY_MESSAGES,
@@ -109,6 +110,7 @@ from cogs.utils.jar import (
 )
 from cogs.utils import background, blacklist, cards, member_lookup, resets, resilience
 from cogs.utils.database import MAX_KEPT_GUILDS
+from cogs.utils.lookup import own_place
 from cogs.utils.menus import PAGE_SIZE, SectionMenu
 from cogs.utils.rules import on_off
 from cogs.utils.server_settings import (
@@ -324,15 +326,19 @@ class JarTopPaginator(TabbedPaginator):
     async def format_page(self, chunk: list[tuple[int, int]]) -> discord.ui.Container:
         names = await member_names(self.bot, self.guild, [uid for uid, _ in chunk])
         lines = [
-            f"{rank_prefix(rank)} **{names[uid]}** · {self._value(value)}"
+            f"{rank_prefix(rank)} **{names[uid]}** · {self._value(value)}{you(uid, self.author_id)}"
             for rank, (uid, value) in enumerate(chunk, start=self.current_page * 10 + 1)
         ]
         listed = sum(len(page) for page in self.pages)
-        cut = f", the first {listed:,} listed" if listed < self.entry_count else ""
+        footer = f"{self.entry_count:,} member(s)"
+        if listed < self.entry_count:
+            footer += f", the first {listed:,} listed"
+        if place := own_place((row for page in self.pages for row in page), self.author_id, chunk):
+            footer += f" · {place}"
         return create_v2_container(
             title=f"Swear jar: {TOP_TABS[self.active_tab]}",
             description=f"{TOP_DESCRIPTIONS[self.active_tab]}\n\n" + ("\n".join(lines) or "Nobody here yet."),
-            footer=f"{self.entry_count:,} member(s){cut}",
+            footer=footer,
             color=BRAND_COLOR,
         )
 
@@ -2023,7 +2029,7 @@ class SwearJar(commands.Cog):
         name="top",
         description="Who swears most, owes most, saved most and has the longest clean streak",
         extras={
-            "details": "Four rankings: who swears most, who owes most, who has saved most and who has the longest clean streak, with buttons to switch between them and pages of ten, up to the first 1,000 members of each. Members who left show by name, and nobody is pinged. Only you see the answer where the server makes lookups private, and outside its command channels.",
+            "details": "Four rankings: who swears most, who owes most, who has saved most and who has the longest clean streak, with buttons to switch between them and pages of ten, up to the first 1,000 members of each. Your own line is marked, and a page without it says your place. Members who left show by name, and nobody is pinged. Only you see the answer where the server makes lookups private, and outside its command channels.",
         },
     )
     async def top(self, interaction: discord.Interaction) -> None:

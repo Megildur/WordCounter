@@ -978,6 +978,39 @@ async def resets_during_an_analysis():
         check(found == ([text] if text else []), f"{name}: the tab says {found}")
 
 
+async def rankings():
+    """/swearjar top marks the line of whoever ran it, and under a page that doesn't list them it says their place, in all four rankings."""
+    room = Room()
+    crowd = range(2000, 2014)
+    for place, user_id in enumerate((*crowd, ALICE), start=1):
+        room.put("INSERT INTO swears_users VALUES (?, ?, ?)", G, user_id, 100 - place)
+    room.put("INSERT INTO jar_members (guild_id, user_id, balance, streak) VALUES (?, ?, 7, 3)", G, ALICE)
+    room.put("INSERT INTO jar_members (guild_id, user_id, balance, streak) VALUES (?, ?, -7, 0)", G, BOB)
+
+    async def shown(user_id, tab, page=0):
+        board = SJ.JarTopPaginator(room.bot, room.guild, user_id, await room.settings())
+        await board.load(tab)
+        board.current_page = page
+        box = await board.format_page(board.pages[page])
+        return "\n".join(item.content for item in box.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+    first, second = await shown(ALICE, "swears"), await shown(ALICE, "swears", 1)
+    check(
+        f"<@{ALICE}> is number 15." in first and "← you" not in first, f"their place is under page 1 ({first[-60:]!r})"
+    )
+    marked = [line for line in second.splitlines() if "← you" in line]
+    check(len(marked) == 1 and "Alice" in marked[0], f"and their line marked on page 2 ({marked})")
+    check("is number" not in second, "where it isn't said again")
+    for tab, user_id, expected in (
+        ("wallet", ALICE, True),
+        ("streak", ALICE, True),
+        ("debt", BOB, True),
+        ("debt", ALICE, False),
+    ):
+        text = await shown(user_id, tab)
+        check(("← you" in text) is expected and "is number" not in text, f"{tab}: marked for {user_id}: {expected}")
+
+
 async def full_pages():
     """Every section and every question fits Discord's limits with everything it can hold, before anything has to be cut, with no ID used twice and no question answered by the button that asks it."""
     categories = range(5000, 5080)
@@ -1120,6 +1153,7 @@ PARTS = (
     words_back,
     where_it_listens,
     resets_during_an_analysis,
+    rankings,
     full_pages,
 )
 
