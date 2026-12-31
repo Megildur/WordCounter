@@ -10,6 +10,7 @@ import logging
 import math
 import re
 import threading
+import unicodedata
 from pathlib import Path
 from collections.abc import Sequence
 import discord
@@ -62,6 +63,8 @@ LIVE_GREEN = (34, 197, 94)
 # Whether the font has a glyph for a character, per (bold, character). Stops growing at 5000 entries.
 _glyphs: dict[tuple[bool, str], bool] = {}
 _glyph_lock = threading.Lock()
+# Control and formatting characters, half pairs and private-use ones, which nobody is meant to see. The font has marks for some, such as the joiner that holds 👩‍💻 together.
+UNSEEN = ("Cc", "Cf", "Cs", "Co")
 _base_images: dict[str, Image.Image] = {}
 _scaled_images: dict[str, Image.Image] = {}
 _image_lock = threading.Lock()
@@ -136,6 +139,8 @@ def _has_glyph(bold: bool, char: str) -> bool:
         return cached
     if char.isspace():
         result = True
+    elif unicodedata.category(char) in UNSEEN:
+        result = False
     else:
         face = font(bold, 48)
         pixels = _glyph(face, char)
@@ -148,8 +153,8 @@ def _has_glyph(bold: bool, char: str) -> bool:
 
 
 def drawable(text: str, bold: bool = True) -> str:
-    """Returns the text without characters the card font can't draw, such as emoji, with runs of spaces collapsed. The result can be empty, and the callers that draw a name then use a default."""
-    kept = "".join(char for char in text if _has_glyph(bold, char))
+    """Returns the text without characters the card font can't draw, such as emoji, with runs of spaces collapsed. A letter typed as a base and a separate accent becomes the one letter the font has for both. The result can be empty, and the callers that draw a name then use a default."""
+    kept = "".join(char for char in unicodedata.normalize("NFC", text) if _has_glyph(bold, char))
     return re.sub(r"\s+", " ", kept).strip()
 
 
@@ -311,6 +316,7 @@ def stats_card(
     """Draws a member's stats card and returns PNG bytes: their avatar, name and the server's name, the word count on the flip counter, and chips for messages, attachments and emojis."""
     small = _base_image("stats.png")
     digits = _base_image("digits.png")
+    words, messages, attachments, emojis = (max(count, 0) for count in (words, messages, attachments, emojis))
     # The flip counter has STATS_DIGITS digits, so a bigger word count shows as all nines.
     shown = str(min(words, 10**STATS_DIGITS - 1)).rjust(STATS_DIGITS, "0")
     for i, digit in enumerate(shown):

@@ -1,9 +1,12 @@
-"""Checks that WordCounter's cards.py keeps FreeTypeFont instances thread-local and synchronizes glyph caching across concurrent worker threads."""
+"""Checks what WordCounter's cards.py keeps of a name, and that it keeps FreeTypeFont instances thread-local and synchronizes glyph caching across concurrent worker threads."""
 
 import concurrent.futures
+import io
 import os
 import sys
 import threading
+
+from PIL import Image
 
 sys.path.insert(0, os.getcwd())
 from cogs.utils import cards
@@ -17,7 +20,48 @@ def check(cond, msg):
         FAILS.append(msg)
 
 
+def picture(data):
+    return Image.open(io.BytesIO(data)).convert("RGB")
+
+
+def text_checks():
+    """What the cards keep of a name, and a card for numbers no one should have."""
+    joined = {
+        "a family": "👨‍👩‍👧‍👦",
+        "a pride flag": "🏳️‍🌈",
+        "a coder": "👩‍💻",
+        "a soft hyphen": "\u00ad",
+        "a non-joiner": "\u200c",
+        "half an emoji": "\ud83d",
+        "a private-use character": "\ue000",
+    }
+    left = {label: cards.drawable(text, bold) for label, text in joined.items() for bold in (True, False)}
+    check(not any(left.values()), f"nothing is left of a name that is only joined emoji or unseen characters ({left})")
+    check(
+        cards.drawable("Ana 👩‍💻 B\u00adob") == "Ana Bob" and cards.drawable("नमस्ते") == "नमस्ते",
+        "the rest of a name with them stays, and so does a script the font has",
+    )
+    check(cards.drawable("Jose\u0301") == "José", "an accent typed on its own joins the letter before it")
+
+    cards_for = {}
+    for words in (-5, 0, 10**12):
+        try:
+            cards_for[words] = picture(cards.stats_card("Ana", "Server", None, words, -1, 0, 0)).tobytes()
+        except ValueError as error:
+            cards_for[words] = error
+    check(
+        cards_for[-5] == cards_for[0] and isinstance(cards_for[10**12], bytes),
+        f"a count below zero draws as zero, and one too long for the counter still draws ({[type(v).__name__ for v in cards_for.values()]})",
+    )
+    check(
+        picture(cards.podium([("👩‍💻", None, "5 words")])).tobytes()
+        == picture(cards.podium([("Member", None, "5 words")])).tobytes(),
+        "someone whose name is one joined emoji stands on the podium as Member",
+    )
+
+
 def main():
+    text_checks()
     cards._glyphs.clear()
     barrier = threading.Barrier(6)
 
