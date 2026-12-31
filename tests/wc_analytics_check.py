@@ -7,6 +7,7 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -475,6 +476,118 @@ async def cog_checks() -> None:
     check(cog.hand_over_regularly.start.called, "loading the cog starts its loop and asks the database nothing")
     await cog.cog_unload()
     check(not cog.answers and db.waiting_counts() == 1, "unloading hands the last answers over to be saved")
+
+
+async def cog_trouble_checks() -> None:
+    """The cog when a read, a write or Discord fails under it, and when its server is deleted while it reads."""
+    command = types.SimpleNamespace(qualified_name="count")
+    used = types.SimpleNamespace(guild_id=GID)
+
+    def fresh():
+        db, conn = make_db()
+        here = {GID: object()}
+        return db, conn, here, types.SimpleNamespace(db=db, blacklisted=set(), get_guild=here.get)
+
+    db, conn, here, bot = fresh()
+    cog = cog_module.Analytics(bot)
+    db.get_rules = mock.AsyncMock(side_effect=ValueError("a damaged setting"))
+    raised = None
+    with mock.patch.object(cog_module, "log", create=True) as logged:
+        try:
+            await cog.on_app_command_completion(used, command)
+        except ValueError as error:
+            raised = error
+    await settle(db)
+    counted = [len(rows(conn, table)) for table in ("analytics_daily_global", "analytics_daily_guild")]
+    traced = ["exc_info" in line.kwargs for line in logged.warning.call_args_list]
+    check(
+        raised is None and counted == [1, 1] and traced == [True],
+        f"a command counts for the bot and its server though the server's settings are damaged, which is logged ({raised!r}, {counted}, {traced})",
+    )
+
+    async def banned(db, here, bot):
+        bot.blacklisted.add(GID)
+        await db.delete_by_id(GID, "server")
+
+    async def left(db, here, bot):
+        del here[GID]
+
+    async def deleted(db, here, bot):
+        await db.delete_by_id(GID, "server")
+
+    for what, event in (("banned and deleted", banned), ("left", left), ("deleted", deleted)):
+        db, conn, here, bot = fresh()
+        cog = cog_module.Analytics(bot)
+
+        async def meanwhile(guild_id, event=event, db=db, here=here, bot=bot):
+            await event(db, here, bot)
+            return R.ServerRules(R.GuildRules())
+
+        db.get_rules = meanwhile
+        await cog.on_app_command_completion(used, command)
+        await settle(db)
+        counted = [len(rows(conn, table)) for table in ("analytics_daily_global", "analytics_daily_guild")]
+        check(
+            counted == [1, 0],
+            f"a server {what} while a command's day is worked out gets no count again, and the bot's total does ({counted})",
+        )
+
+    db, conn, here, bot = fresh()
+    cog = cog_module.Analytics(bot)
+    with (
+        mock.patch.object(D.config, "ACTIVITY_FLUSH_SECONDS", 0),
+        mock.patch.object(cog_module, "log", create=True) as logged,
+        mock.patch.object(db, "flush_activity", side_effect=DOWN) as flushed,
+    ):
+        with contextlib.suppress(mysql_errors.OperationalError):
+            await cog.hand_over()
+        check(flushed.call_count == 0, f"with no answers to hand over nothing is written ({flushed.call_count} writes)")
+        guild = types.SimpleNamespace(id=GID)
+        for what, event in (
+            ("a command", lambda: cog.on_app_command_completion(used, command)),
+            ("a server joined", lambda: cog.on_guild_join(guild)),
+            ("a server left", lambda: cog.on_guild_remove(guild)),
+        ):
+            raised = None
+            logged.reset_mock()
+            try:
+                await event()
+            except mysql_errors.OperationalError as error:
+                raised = error
+            traced = ["exc_info" in line.kwargs for line in logged.warning.call_args_list]
+            check(
+                raised is None and traced == [True],
+                f"{what} that can't be written at once is reported by the cog and isn't an unhandled error ({raised!r}, {traced})",
+            )
+    check(db.waiting_counts() == 4, f"and all of it still waits to be written ({db.waiting_counts()})")
+
+    # A team without an admin or a developer leaves discord.py with no owner to remember.
+    db, conn, here, bot = fresh()
+    bot.user, bot.owner_id, bot.owner_ids = types.SimpleNamespace(id=1), None, set()
+    cog = cog_module.Analytics(bot)
+    turn = type(cog).hand_over_regularly.coro
+    bot.is_owner = mock.AsyncMock(return_value=False)
+    for _ in range(3):
+        await turn(cog)
+    check(bot.is_owner.await_count == 1, f"a bot without an owner is looked up once ({bot.is_owner.await_count} times)")
+
+    async def never(user):
+        await asyncio.sleep(30)
+
+    for what, failing in (("fails", mock.AsyncMock(side_effect=discord.DiscordException("no"))), ("hangs", never)):
+        cog = cog_module.Analytics(bot)
+        bot.is_owner = failing
+        cog.answered("home page", 200)
+        ended = True
+        with mock.patch.object(cog_module, "OWNER_WARM_SECONDS", 0.01, create=True):
+            try:
+                await asyncio.wait_for(turn.__wrapped__(cog), 0.5)
+            except TimeoutError, discord.DiscordException:
+                ended = False
+        check(ended and not cog.answers, f"an owner look-up that {what} doesn't hold up or fail the loop")
+        bot.is_owner = mock.AsyncMock(return_value=False)
+        await turn(cog)
+        check(bot.is_owner.await_count == 1, f"and one that {what} is tried again at the next turn")
 
 
 # ---- The pages ----
@@ -1369,6 +1482,7 @@ async def main() -> None:
     await saving_checks()
     await deletion_checks()
     await cog_checks()
+    await cog_trouble_checks()
     chart_checks()
     await server_page_checks()
     await owner_page_checks()
