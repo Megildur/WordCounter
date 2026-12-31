@@ -487,7 +487,7 @@ async def owner_analytics(request: web.Request) -> web.Response:
     counts = await needed(db.analytics_global(first, last), "the bot's daily totals")
     guilds = [guild for guild in bot.guilds if guild.id not in bot.blacklisted]
     totals, adoption, tables, all_time = await asyncio.gather(
-        optional(db.analytics_totals(first, last), "every server's totals"),
+        optional(db.analytics_totals(first, number(dates[-1] + timedelta(days=1))), "every server's totals"),
         optional(db.analytics_adoption([guild.id for guild in guilds]), "what servers use"),
         optional(db.analytics_tables(), "the table sizes"),
         optional(db.get_global_totals(), "the all-time totals"),
@@ -504,7 +504,8 @@ async def owner_analytics(request: web.Request) -> web.Response:
             part, _, kind = item.rpartition(" ")
             answers[part][kind] += count
     for day, metric, count in totals or ():
-        per_day[metric][day] += count
+        # These go by each server's own day, and a server ahead of UTC is in tomorrow's for up to 14 hours a day. The page has no column for that day yet, so it goes with today's.
+        per_day[metric][min(day, last)] += count
 
     labels = [day_label(day) for day in dates]
 

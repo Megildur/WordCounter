@@ -10,7 +10,7 @@
     <header class="page-head">
       <p class="eyebrow"><a class="link" href="/dashboard">Dashboard</a> / Owner only</p>
       <h1 class="page-title display">The last {{ days }} days</h1>
-      <p class="page-lede">Every server together, per UTC day, today included. No server or person is named. Read at {{ read_at }}.</p>
+      <p class="page-lede">Every server together, today included. Days are UTC days, except where it says otherwise. No server or person is named. Read at {{ read_at }}.</p>
     </header>
     {{ an.period_links(periods) }}
     {{ an.tiles(tiles, "Totals for the last " ~ days ~ " days") }}
@@ -23,7 +23,7 @@
 
     <section class="an-section" aria-labelledby="ow-counted">
       <h2 id="ow-counted" class="display">Counted everywhere</h2>
-      <p class="form-hint">Servers that stopped sharing their numbers aren't in these.{% if all_time %} Since the beginning: {{ all_time[0]|num }} messages and {{ all_time[1]|num }} words.{% endif %}</p>
+      <p class="form-hint">These go by each server's own day, and what a server ahead of UTC has counted for tomorrow already is in today's column. Servers that stopped sharing their numbers aren't in these.{% if all_time %} Since the beginning: {{ all_time[0]|num }} messages and {{ all_time[1]|num }} words.{% endif %}</p>
       {% if not totals_read %}
         {{ an.unread() }}
       {% else %}

@@ -208,7 +208,7 @@ class AnalyticsQueries:
         return [(int(day), str(metric), str(item), int(total)) for day, metric, item, total in rows]
 
     async def analytics_totals(self, first: int, last: int) -> list[tuple[int, str, int]]:
-        """Messages, words and voice seconds per day, added up over every server that shares its numbers (`contribute_global`), as (day, metric, total)."""
+        """Messages, words and voice seconds per day, added up over every server that shares its numbers (`contribute_global`), as (day, metric, total). A day is each server's own, so the servers ahead of UTC have rows for tomorrow's date."""
         rows = await self._analytics_rows(
             f"SELECT day, metric, SUM(count) FROM daily_counts WHERE day BETWEEN ? AND ? AND metric IN ('messages', 'words', 'voice') AND {SHARING_SERVERS} GROUP BY day, metric",
             (first, last),

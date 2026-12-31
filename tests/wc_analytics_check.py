@@ -1455,6 +1455,45 @@ async def small_group_checks() -> None:
     )
 
 
+@contextlib.asynccontextmanager
+async def owner_page(world: World):
+    """The owner's page as `get(query)`, which returns the response and its text."""
+    async with TestClient(TestServer(wc_web.create_app(world.bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
+        async def get(query: str = "?days=7"):
+            calm()
+            response = await client.get(dashboard.OWNER_PAGE + query, headers=world.cookie(OWNER))
+            return response, await response.text()
+
+        yield get
+    await settle(world.db)
+
+
+async def owner_days_checks() -> None:
+    """The daily counts go by each server's own day, and for up to 14 hours a day that is already tomorrow in UTC."""
+    world = World()
+    db = world.db
+    # Tokyo is in its next day already, Los Angeles may still be in the last one.
+    await say(db, 42, 101, back=-1, n=100, words=1000, guild=OTHER)
+    ahead = NOW + timedelta(days=1)
+    await db.queue_activity(OTHER, 42, 104, ahead.year, ahead.month, day=day(-1), voice=3600)
+    await say(db, 42, 101, back=0, n=5, words=50)
+    await say(db, 42, 101, back=6, n=7, words=70)
+    await say(db, 42, 101, back=7, n=900, words=900)
+    async with owner_page(world) as get:
+        _, html = await get()
+        check(
+            "<dt>Messages</dt><dd>112</dd>" in html
+            and "<dt>Words</dt><dd>1,120</dd>" in html
+            and "<dt>Voice time</dt><dd>1h 00m</dd>" in html,
+            "what servers ahead of UTC count after their midnight is in the owner's totals at once",
+        )
+        table = section(html, "ow-counted").split("</table>")[0]
+        cells = [int(count) for count in re.findall(r'<td class="num">([\d,]+)</td>', table)]
+        check(cells == [7, 0, 0, 0, 0, 0, 105], f"in the last day's column, and no day is added ({cells})")
+        check("each server's own day" in html, "and the page says whose days these are")
+
+
 async def owner_page_checks() -> None:
     world = World()
     db = world.db
@@ -1703,6 +1742,7 @@ async def main() -> None:
     # Its servers have two or three people in them.
     with mock.patch.object(A, "HOURS_PEOPLE", 1):
         await server_page_checks()
+    await owner_days_checks()
     await owner_page_checks()
 
 
