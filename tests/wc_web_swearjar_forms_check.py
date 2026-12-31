@@ -385,6 +385,32 @@ async def a_yes_to_one_goal(page: Page) -> None:
         check(status == 422 and goal is not None, f"goal_end for started_at {started[:9]!r} ends nothing ({status})")
     status, said = await page.send("goal_end", started_at=repr(goal["started_at"]), confirm="yes")
     check(status == 200 and await page.db.jar_goal(GUILD) is None, f"and the goal it was opened with ends ({status})")
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    status, said = await page.send("goal_end", **await page.opened("goal_end"))
+    check(
+        status == 422 and "Tick the" in said["message"] and await page.db.jar_goal(GUILD),
+        f"without the yes its own goal isn't ended either ({status}, {said['message']})",
+    )
+    # Another goal set in the moment between the form's look at the goal and its write is left alone too.
+    for action, lookup in (("goal_end", "jar_lookup"), ("goal_update", "jar_goal")):
+        await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+        form = await page.opened(action) | {"confirm": "yes", "channel": str(QUIET)}
+        real = getattr(page.db, lookup)
+
+        async def then_replaced(*args, **kwargs):
+            found = await real(*args, **kwargs)
+            await page.db.jar_set_goal(GUILD, "Bowling", 80, OPEN, False)
+            return found
+
+        await asyncio.sleep(0.01)
+        with mock.patch.object(page.db, lookup, then_replaced):
+            status, said = await page.send(action, **form)
+        goal = await page.db.jar_goal(GUILD)
+        check(
+            status == 422 and goal and (goal["label"], goal["channel_id"]) == ("Bowling", OPEN),
+            f"{action} as another goal is set ({status}, {said['message']}, {goal})",
+        )
+    await page.db.jar_end_goal(GUILD)
     for action, form in (("goal_end", {"confirm": "yes"}), ("goal_update", {})):
         status, said = await page.send(action, started_at="1.5", **form)
         check(status == 422 and "no goal is running" in said["message"], f"{action} with no goal ({status}, {said})")

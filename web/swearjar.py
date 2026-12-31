@@ -606,7 +606,7 @@ async def _goal_update(sent: Sent) -> str | Refused:
         errors = errors or _ping_problem(sent.guild, result["channel_id"])
     if errors:
         return Refused(errors)
-    if changes and not await sent.db.jar_update_goal(sent.guild.id, **changes):
+    if changes and not await sent.db.jar_update_goal(sent.guild.id, goal["started_at"], **changes):
         return "no_goal"
     return _quietly(sent, "goal_updated", result["channel_id"])
 

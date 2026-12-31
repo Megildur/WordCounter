@@ -1250,7 +1250,7 @@ class JarSettingsView(SectionMenu):
                 f"This goal pings @everyone, and WordCounter doesn't have the Mention Everyone permission in {channel.mention}. Give it that permission, or turn the ping off first.",
                 WARNING_COLOR,
             )
-        elif not await self.bot.db.jar_update_goal(self.guild.id, channel_id=channel.id):
+        elif not await self.bot.db.jar_update_goal(self.guild.id, goal["started_at"], channel_id=channel.id):
             done = self._done(NO_GOAL, WARNING_COLOR)
         # The channel the goal has already can be picked again when WordCounter can't post in it.
         elif problem := goal_problem(self.guild, {**goal, "channel_id": channel.id}):
@@ -1267,7 +1267,7 @@ class JarSettingsView(SectionMenu):
         channel = self.guild.get_channel(goal["channel_id"]) if goal and goal["channel_id"] else None
         if ping and not can_ping_everyone(self.guild, channel):
             done = self._done("WordCounter needs the Mention Everyone permission to ping @everyone.", WARNING_COLOR)
-        elif not await self.bot.db.jar_update_goal(self.guild.id, ping=ping):
+        elif not await self.bot.db.jar_update_goal(self.guild.id, goal["started_at"] if goal else None, ping=ping):
             done = self._done(NO_GOAL, WARNING_COLOR)
         else:
             done = self._done("The announcement pings @everyone." if ping else "The announcement won't ping anyone.")
