@@ -179,8 +179,8 @@ async def main() -> None:
             "tier1": 1,
             "tier2": 2,
             "tier3": 4,
-            "lang_en": 1,
-            "lang_pl": 0,
+            "english": 1,
+            "polish": 0,
             "skip_age_restricted": 1,
             "potty_role_id": high_role.id,
             "clean_role_id": None,
@@ -218,11 +218,14 @@ async def main() -> None:
         web_servers=lambda uid: [],
         jar_settings=mock.AsyncMock(side_effect=lambda gid: dict(state["settings"])),
         jar_bundle=mock.AsyncMock(
-            side_effect=lambda gid, include_goal: {
+            side_effect=lambda gid, **parts: {
                 "settings": dict(state["settings"]),
                 "overrides": [],
                 "rules": {},
                 "goal": dict(state["goal"]) if state["goal"] else None,
+                "analysis": state["analysis"].saved,
+                "watched": {1},
+                "ignored": set(),
             }
         ),
         jar_goal=mock.AsyncMock(side_effect=lambda gid: dict(state["goal"]) if state["goal"] else None),
@@ -258,6 +261,9 @@ async def main() -> None:
         take_clean_role=mock.AsyncMock(),
     )
 
+    def analyze_cog():
+        return types.SimpleNamespace(running_guilds={guild.id: set()} if state["analysis"].running else {})
+
     bot = types.SimpleNamespace(
         application_id=123456,
         user=types.SimpleNamespace(id=999),
@@ -265,7 +271,7 @@ async def main() -> None:
         blacklisted=set(),
         db=db,
         get_guild=lambda gid: guild if gid == guild.id else None,
-        get_cog=lambda name: jar_cog if name == "SwearJar" else None,
+        get_cog=lambda name: {"SwearJar": jar_cog, "AnalyzeChat": analyze_cog()}.get(name),
     )
 
     app = wc_web.create_app(bot)
@@ -273,10 +279,7 @@ async def main() -> None:
     async def fake_analysis_state(_bot, _gid):
         return state["analysis"]
 
-    with (
-        mock.patch.object(swearjar, "analysis_state", side_effect=fake_analysis_state),
-        mock.patch.object(dashboard, "analysis_state", side_effect=fake_analysis_state),
-    ):
+    with mock.patch.object(dashboard, "analysis_state", side_effect=fake_analysis_state):
         async with TestClient(TestServer(app)) as client:
             base_user = {
                 "id": "42",

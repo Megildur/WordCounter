@@ -621,6 +621,68 @@ async def role_forms(page: Page) -> None:
     check((status, saved["potty_role_id"], saved["clean_role_id"]) == (200, POTTY, None), f"{status}, {saved}")
 
 
+@contextlib.contextmanager
+def round_trips():
+    """Lists what is sent to the database while the block runs, a batch as one entry. A COMMIT isn't listed."""
+    sent, real_batch, real_execute = [], SqliteSession.run_many, SqliteSession.execute
+
+    async def batch(self, statements):
+        statements, before = list(statements), len(sent)
+        answers = await real_batch(self, statements)
+        # The fake sends a batch one statement at a time, and each was listed on its way.
+        sent[before:] = [" / ".join(" ".join(sql.split()[:4]) for sql, _ in statements)]
+        return answers
+
+    async def alone(self, sql, args=()):
+        sent.append(" ".join(sql.split()[:4]))
+        return await real_execute(self, sql, args)
+
+    with mock.patch.object(SqliteSession, "run_many", batch), mock.patch.object(SqliteSession, "execute", alone):
+        yield sent
+
+
+# How often a form that is saved asks the database. The ones with two have to know what is saved before they change it.
+TRIPS = {
+    "jar_on": ({}, 1),
+    "mode": ({"mode": "delete"}, 1),
+    "fines": (FINES, 1),
+    "language": ({"lang": "pl", "state": "on"}, 2),
+    "words_add": ({"words": "bajaderka", "tier": "2"}, 2),
+    "words_restore": ({"confirm": "yes"}, 1),
+    "rule_exclude": ({"channel": [str(OPEN), str(QUIET)]}, 1),
+    "rule_remove": ({"channel": str(OPEN)}, 1),
+    "age_toggle": ({"state": "check"}, 1),
+    "goal_set": ({"label": "Pizza", "amount": "50", "channel": "", "currency": "money"}, 2),
+    "goal_update": ({"channel": str(QUIET)}, 2),
+    "roles": ({"potty_role_id": str(POTTY), "clean_role_id": ""}, 2),
+    "jar_reset": ({"confirm": "yes"}, 2),
+    "nonsense": ({}, 0),
+}
+
+
+async def few_round_trips(page: Page) -> None:
+    """Opening the page and saving its forms ask the database no more often than they have to: each time is some 90 ms on the host."""
+    with round_trips() as sent:
+        await page.read()
+    check(len(sent) == 1, f"the page is read in one round trip ({sent})")
+    for action, (fields, most) in TRIPS.items():
+        with round_trips() as sent:
+            await page.send(action, **fields)
+        check(len(sent) <= most, f"{action} takes {most} at most ({sent})")
+    page.bot.conn.execute(
+        "INSERT INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, 'swears', 1, 1, '{}')",
+        (GUILD,),
+    )
+    with round_trips() as sent:
+        shown = await page.read()
+    check(len(sent) == 1 and "An interrupted analysis is saved" in shown, f"nor with an analysis saved ({sent})")
+    page.bot.conn.execute("UPDATE analysis_runs SET kind = 'server' WHERE guild_id = ?", (GUILD,))
+    check("An interrupted analysis is saved" not in await page.read(), "a saved count of messages leaves the jar alone")
+    # The cog is asked about a running one, and the page's other parts leave it alone.
+    page.bot.get_cog = lambda name: mock.MagicMock(running_guilds={GUILD: set()}) if name == "AnalyzeChat" else None
+    check("An analysis is running in this server" in await page.read(), "a running one is told apart")
+
+
 class Tracked(HTMLParser):
     """The forms the dashboard's script keeps track of: each one's name, its number of buttons, and whether it is a list to tick, which only asks before its ticks are lost."""
 
@@ -661,6 +723,7 @@ PARTS = (
     reactions_and_channels,
     fines_forms,
     role_forms,
+    few_round_trips,
     unsaved_changes,
 )
 

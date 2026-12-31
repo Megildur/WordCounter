@@ -57,7 +57,7 @@ from cogs.utils.jar import (
     words_in_use,
 )
 from cogs.utils.rules import whole_number
-from cogs.utils.server_settings import analysis_state, parse_keywords
+from cogs.utils.server_settings import AnalysisState, analysis_running, parse_keywords
 from cogs.utils.swear_filter import DEFAULT_KEYS, WORD_LIMIT, Override, languages_for
 from cogs.utils.swear_store import ROLE_COLUMNS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
@@ -214,10 +214,10 @@ async def swearjar(request: web.Request) -> web.Response:
 
 
 async def _read(request: web.Request, guild: discord.Guild) -> dict[str, Any]:
-    """What the page shows of the server's jar: `jar_bundle` with the goal, and the server's analysis (an `AnalysisState`)."""
+    """What the page shows of the server's jar, read in one round trip: `jar_bundle` with the goal, and with the server's analysis as an `AnalysisState`."""
     bot = request.app["bot"]
-    bundle = await bot.db.jar_bundle(guild.id, include_goal=True)
-    return bundle | {"analysis": await analysis_state(bot, guild.id)}
+    bundle = await bot.db.jar_bundle(guild.id, include_goal=True, include_analysis=True)
+    return bundle | {"analysis": AnalysisState(analysis_running(bot, guild.id), bundle["analysis"])}
 
 
 def _page(
