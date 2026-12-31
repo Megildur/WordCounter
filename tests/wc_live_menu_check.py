@@ -55,6 +55,7 @@ class Shop(SectionMenu):
             discord.ui.ActionRow(
                 make_button("Shut" if self.open else "Open", callback=toggle),
                 make_button("Empty", callback=self._prompt("empty")),
+                make_button("Till", callback=self._till),
             )
         )
 
@@ -81,6 +82,33 @@ class Shop(SectionMenu):
             await gate.wait()
         self.bot.saved["writes"].append("emptied")
         await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=("Emptied", SUCCESS_COLOR))
+
+    async def _till(self, interaction):
+        await self.open_menu(interaction, Till(self.bot, self.guild), back="Back to the shop")
+
+
+class Till(SectionMenu):
+    """A menu of its own that the shop opens on its message, with other sections and values."""
+
+    sections = (("drawer", "Drawer", "d"), ("coins", "Coins", "c"))
+    title = "Till"
+
+    def __init__(self, bot, guild):
+        super().__init__(bot, guild, 42, denied_message="No")
+        self.coins = 0
+
+    async def load_state(self):
+        if self.bot.saved.pop("broken", None):
+            raise RuntimeError("the database is away")
+
+    def _populate_drawer_tab(self, container):
+        container.add_item(discord.ui.ActionRow(make_button(f"Coins: {self.coins}", callback=self._add, key="add")))
+
+    def _populate_coins_tab(self, container):
+        container.add_item(discord.ui.TextDisplay("The coins"))
+
+    async def _add(self, interaction):
+        await self.refresh_and_edit(interaction, coins=self.coins + 1)
 
 
 async def shop(state, message_id):
@@ -388,6 +416,85 @@ async def fresh_panels(state):
     )
 
 
+async def another_menu(state):
+    """A menu can open another one on its own message, with a button back, and a press on the one that isn't there any more never lands on the other."""
+    saved, menu, message = await shop(state, 515)
+    await message.press("Shut").done()
+    first, second = message.press("Till"), message.press("Till")
+    await first.done()
+    await second.done()
+    till = message.on_screen
+    check(
+        type(till) is Till and till is menu.current and not first.told and not second.told and len(message.edits) == 2,
+        f"the other menu is put up once, on the same message ({len(message.edits)} edits, {first.told})",
+    )
+    check(not deaf(message) and till.message is menu.message, "and answers everywhere")
+    check("Back to the shop" in labels(message) and "Close" in labels(message), f"with a way back ({labels(message)})")
+    await message.press("Coins: 0").done()
+    await message.press(values=("coins",), custom_id=section_select(message)).done()
+    check(
+        "Back to the shop" not in labels(message) and "Back to overview" in labels(message),
+        f"which stands on its first section, like the button that opened it ({labels(message)})",
+    )
+    await message.press("Back to overview").done()
+    check({"Coins: 1", "Back to the shop"} <= set(labels(message)), "and is still there after redraws")
+
+    saved["open"] = True
+    first, second = message.press("Back to the shop"), message.press("Back to the shop")
+    await first.done()
+    await second.done()
+    check(
+        type(message.on_screen) is Shop and "Shut" in labels(message) and "Open:" not in words(message.on_screen),
+        f"the way back shows the first menu as things are now ({labels(message)})",
+    )
+    check(not deaf(message) and "Back to the shop" not in labels(message), "and it answers everywhere again")
+
+    for tab, change in (("a section", None), ("a switch", "Open: False")):
+        _, _, message = await shop(state, 516)
+        message.gate = asyncio.Event()
+        opening = message.press("Till")
+        await turn(message)
+        late = message.press("Shut") if change else message.press(values=("prices",), custom_id=section_select(message))
+        await turn(message)
+        message.gate.set()
+        await opening.done()
+        await late.done()
+        said = words(message.on_screen)
+        check(
+            type(message.on_screen) is Till and "Coins: 0" in labels(message) and not deaf(message),
+            f"{tab} pressed on the first menu too late leaves the other one up ({labels(message)})",
+        )
+        check(
+            (change or "Open") in said if change else "Open" not in said, f"with what was saved, if anything ({said!r})"
+        )
+
+    saved, _, message = await shop(state, 517)
+    before = labels(message)
+    message.fail = http_error(500, 0)
+    press = message.press("Till")
+    await press.done()
+    check(
+        labels(message) == before and len(press.told) == 1, f"if Discord refuses it, the first one stays ({press.told})"
+    )
+    saved["broken"] = True
+    await message.press("Till").done()
+    check(labels(message) == before and not deaf(message), "if it can't be read, too")
+    shop_page = message.on_screen
+    await message.press("Till").done()
+    check(type(message.on_screen) is Till, "and it opens at the next press")
+    message.expire(shop_page)
+    await turn(message)
+    check(not any(c.disabled for c in controls(message.on_screen)), "the first one's time doesn't end the other")
+    message.expire(message.on_screen)
+    await turn(message)
+    check(all(c.disabled for c in controls(message.on_screen)), "which is greyed out at the end of its own")
+
+    _, menu, message = await shop(state, 518)
+    await message.press("Till").done()
+    await message.press("Close").done()
+    check("Till closed" in words(message.on_screen) and menu.current.is_finished(), "Close ends the message's menu")
+
+
 async def stored(state):
     view = discord.ui.LayoutView(timeout=5)
     view.add_item(discord.ui.ActionRow(discord.ui.Button(label="x", custom_id="x")))
@@ -410,6 +517,7 @@ async def main():
         too_late,
         through_the_last_press,
         fresh_panels,
+        another_menu,
     ):
         try:
             async with asyncio.timeout(20):

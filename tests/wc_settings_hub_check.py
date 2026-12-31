@@ -14,7 +14,7 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
-from live_message import Shown, http_error  # noqa: E402
+from live_message import Message, Shown, http_error  # noqa: E402
 import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.counter_cmds import SECTIONS, AddKeywordModal, SettingsMenuView  # noqa: E402
@@ -1113,6 +1113,49 @@ async def short_overview():
     check(count <= 24, f"the overview is short ({count} components)")
 
 
+async def swear_jar_on_the_same_message():
+    """“Swear jar” puts the jar's settings on the same message, with a way back to /settings, instead of leaving two menus open."""
+    db, _ = make_db()
+    await db.add_watched_channels(GUILD_ID, [31])
+    cogs = {}
+    bot = SimpleNamespace(db=db, get_cog=cogs.get)
+    menu = SettingsMenuView(bot, guild(), 1)
+    await menu.load_state()
+    menu.build_ui()
+    owner = SimpleNamespace(id=1, guild=guild(), guild_permissions=discord.Permissions.all())
+    message = Message(discord.Client(intents=discord.Intents.none())._connection, menu, user=owner)
+    opening = message.press("Swear jar")
+    await opening.done()
+    check(
+        "isn't loaded" in "".join(opening.told) and message.on_screen is menu,
+        f"without the swear jar the button says so, and the menu stays ({opening.told})",
+    )
+    cogs["SwearJar"] = SimpleNamespace(bot=bot, invalidate=lambda guild_id: None)
+    opening = message.press("Swear jar")
+    await opening.done()
+    shown = message.on_screen
+    check(
+        type(shown) is JarSettingsView and not opening.told and shown.viewer is owner,
+        f"the swear jar's settings come up on the same message ({type(shown).__name__}, {opening.told})",
+    )
+    if type(shown) is not JarSettingsView:
+        return
+    await message.press("Turn on").done()
+    check((await db.jar_settings(GUILD_ID))["enabled"], "and save as they do in /swearjar settings")
+    await message.press("Back to /settings").done()
+    check(
+        type(message.on_screen) is SettingsMenuView and "Specific channels" in page_text(message.on_screen),
+        "Back to /settings shows the overview again",
+    )
+    alone = JarSettingsView(cogs["SwearJar"], guild(), 1)
+    await alone.load_state()
+    alone.build_ui()
+    check(
+        "Back to /settings" not in [button.label for button in buttons_of(alone)],
+        "/swearjar settings, opened by itself, has no such button",
+    )
+
+
 async def setting_lines():
     """Each setting is on a line of its own beside its button, and the two pages with too many for that have one menu, ticked for what is on. A change there saves only what was ticked or unticked."""
     db, _ = make_db()
@@ -1370,6 +1413,7 @@ async def main():
     await nothing_counted()
     await rule_of_a_new_keyword()
     await short_overview()
+    await swear_jar_on_the_same_message()
     await setting_lines()
     await one_round_trip()
     await presses_too_late()

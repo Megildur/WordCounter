@@ -21,7 +21,6 @@ from cogs.utils.components import (
     clip_text,
     code_list,
     code_span,
-    error_view,
     make_button,
     short_hash,
     summarize_channels,
@@ -848,22 +847,6 @@ class RulesPages:
             waiting_mode=None,
             status_banner=(f"Saved how {code_span(rule.keyword)} is counted.", SUCCESS_COLOR),
         )
-
-    async def _open_swear_jar(self, interaction: discord.Interaction) -> None:
-        """Opens the swear jar's own settings in a new private message, as /swearjar settings does, leaving this menu where it is."""
-        from cogs.swear_jar import JarSettingsView
-
-        cog = self.bot.get_cog("SwearJar")
-        if cog is None:
-            await interaction.response.send_message(
-                view=error_view("The swear jar isn't loaded right now. Try again in a minute."), ephemeral=True
-            )
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        menu = JarSettingsView(cog, self.guild, interaction.user.id, viewer=interaction.user)
-        await menu.load_state()
-        menu.build_ui()
-        menu.message = await interaction.followup.send(view=menu, ephemeral=True, wait=True)
 
     def rules_summary(self) -> str:
         """One line each for the overview: what's counted, keywords' special rules, replies."""

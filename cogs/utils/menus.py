@@ -5,7 +5,7 @@ One message with a select to switch between sections, a body that changes with t
 
 from __future__ import annotations
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import functools
 import logging
 from typing import Any, Self
@@ -57,6 +57,10 @@ class _Lineage:
         self.closed = False
 
 
+# Makes the next panel from the one on the message, and the server and member of the press.
+type NextPanel = Callable[[SectionMenu, discord.Guild | None, discord.Member | None], SectionMenu | None]
+
+
 class SectionMenu(AuthorOnlyView):
     """A menu in one message that puts up a new panel on every change.
 
@@ -89,6 +93,8 @@ class SectionMenu(AuthorOnlyView):
         self.status_banner: Banner | None = None
         # Whether one of the buttons under this panel's question was pressed.
         self._answered = False
+        # What the button back to the menu this one was opened from says, and that menu's last panel.
+        self.came_from: tuple[str, SectionMenu] | None = None
         self._lineage = _Lineage(self)
 
     @property
@@ -112,7 +118,7 @@ class SectionMenu(AuthorOnlyView):
         return ""
 
     def way_back(self) -> tuple[str, str]:
-        """What the Back button at the bottom says, and the section it goes to. The first section has no such button."""
+        """What the Back button at the bottom says, and the section it goes to. The first section has no such button, only the one that goes back to the menu this one was opened from (`open_menu`)."""
         return "Back to overview", self.sections[0][0]
 
     def build_ui(self) -> None:
@@ -150,6 +156,8 @@ class SectionMenu(AuthorOnlyView):
         if self.active_tab != self.sections[0][0]:
             label, section = self.way_back()
             bottom.append(make_button(label, discord.ButtonStyle.primary, self._goto(section)))
+        elif self.came_from is not None:
+            bottom.append(make_button(self.came_from[0], discord.ButtonStyle.primary, self._reopen_first))
         bottom.append(make_button("Close", discord.ButtonStyle.secondary, self._on_close_menu))
         container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.ActionRow(*bottom))
@@ -292,21 +300,66 @@ class SectionMenu(AuthorOnlyView):
     async def refresh_and_edit(self, interaction: discord.Interaction, **changes: Any) -> None:
         """Puts up a new panel with `changes` made: answers the press if the handler hasn't, reloads the state from the database, builds the panel and edits the message.
 
-        Handlers that write to the database call `acknowledge` first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. The panel on the message answers presses until the new one is there. If Discord refuses the new one, the old one stays as it was and the person is told.
+        Handlers that write to the database call `acknowledge` first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. When that is another menu (`open_menu`), it stays as it is, and only shows the banner of something that was saved.
+        """
+        banner = changes.get("status_banner")
+
+        def next_panel(old: SectionMenu, guild: discord.Guild | None, viewer: discord.Member | None) -> Any:
+            if type(old) is type(self):
+                return old._next_panel(guild, viewer, changes)
+            if banner in (None, CANCELLED, FORM_TOO_LATE):
+                return None
+            return old._next_panel(guild, viewer, {"status_banner": banner})
+
+        await self._replace(interaction, next_panel, banner)
+
+    async def open_menu(self, interaction: discord.Interaction, menu: SectionMenu, *, back: str) -> None:
+        """Puts `menu`, a new menu of another class, in this one's place on the same message. `back` is the label of the button on its first section that brings this one back."""
+
+        def opened(old: SectionMenu, guild: discord.Guild | None, viewer: discord.Member | None) -> SectionMenu | None:
+            # A second click on the button that opens it.
+            if type(old) is not type(self):
+                return None
+            menu.guild, menu.viewer = guild or old.guild, viewer or old.viewer
+            menu.came_from = (back, old)
+            menu._lineage = self._lineage
+            menu.steady_ids_from(old)
+            return menu
+
+        await self._replace(interaction, opened)
+
+    async def _reopen_first(self, interaction: discord.Interaction) -> None:
+        """Puts the menu this one was opened from back on the message, on the section it was on."""
+
+        def first(old: SectionMenu, guild: discord.Guild | None, viewer: discord.Member | None) -> SectionMenu | None:
+            if type(old) is not type(self) or old.came_from is None:
+                return None
+            return old.came_from[1]._next_panel(guild, viewer, {"pending_confirmation": None, "status_banner": None})
+
+        await self._replace(interaction, first)
+
+    async def _replace(
+        self, interaction: discord.Interaction, next_panel: NextPanel, banner: Banner | None = None
+    ) -> None:
+        """Puts up the panel that `next_panel` makes from the one on the message and the press's server and member, or leaves the message alone when it returns None. `banner` is what the press did, for the person to be told if the panel can't be shown.
+
+        The panel on the message answers presses until the new one is there. If Discord refuses the new one, the old one stays as it was and the person is told.
         """
         await acknowledge(interaction, f"a press on {self.title or 'a settings menu'}")
         lineage = self._lineage
         async with lineage.lock:
             if lineage.closed:
-                await self._tell_ended(interaction, changes.get("status_banner"))
+                await self._tell_ended(interaction, banner)
                 return
             old = lineage.shown
-            panel = old._next_panel(getattr(interaction, "guild", None), getattr(interaction, "user", None), changes)
+            panel = next_panel(old, getattr(interaction, "guild", None), getattr(interaction, "user", None))
+            if panel is None:
+                return
             try:
                 await panel.load_state()
                 panel.build_ui()
                 listen_before_edit(interaction, panel, lineage.message)
-                shown = await self._put_up(interaction, panel, changes.get("status_banner"))
+                shown = await self._put_up(interaction, panel, banner)
             except BaseException:
                 self._keep(old, panel, interaction)
                 raise

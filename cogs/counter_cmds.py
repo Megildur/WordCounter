@@ -39,6 +39,7 @@ from cogs.utils.components import (
     safe_name,
     rank_prefix,
     reply_privately,
+    send_ephemeral,
     summarize_channels,
 )
 from cogs.utils import cards, lookup, resets
@@ -529,6 +530,19 @@ class SettingsMenuView(RulesPages, SectionMenu):
             interaction,
             status_banner=("Hidden. The update note won't show again, here or on the website.", SUCCESS_COLOR),
         )
+
+    async def _open_swear_jar(self, interaction: discord.Interaction) -> None:
+        """Puts the swear jar's settings (/swearjar settings) on this message, with a button back to these."""
+        # Imported at the press, so it is the class of the swear jar extension that is loaded then.
+        from cogs.swear_jar import JarSettingsView
+
+        cog = self.bot.get_cog("SwearJar")
+        if cog is None:
+            text = "The swear jar isn't loaded right now. Try again in a minute."
+            await send_ephemeral(interaction, error_view(text))
+            return
+        jar = JarSettingsView(cog, self.guild, self.author_id, viewer=self.viewer)
+        await self.open_menu(interaction, jar, back="Back to /settings")
 
     async def _btn_enable_whole_server(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in /settings")
