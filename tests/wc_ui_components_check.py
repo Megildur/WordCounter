@@ -1205,7 +1205,7 @@ async def last_presses(state):
     card, keywords = count_cards(guild)
 
     async def leaders(*args):
-        return []
+        return lookup.KeywordBoard([], "")
 
     with patch.object(lookup, "keyword_leaders", leaders):
         for view, change in (

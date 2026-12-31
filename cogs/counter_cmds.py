@@ -748,8 +748,10 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. All time for the server or one channel reads the running totals directly; a category or a time frame goes through the lookups (cogs/utils/lookup.py), the same numbers /count gives. Swears are kept all time only, so their tab ignores the time frame and says so.
     """
 
-    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium")
+    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window")
     tabs = LEADERBOARDS
+    # The characters a page of the keywords tab may use for its keywords and members, which leaves the heading and footer theirs in a message.
+    KEYWORDS_ROOM = 3000
 
     def __init__(
         self,
@@ -804,14 +806,16 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             self._history_loaded = True
 
         channel_ids, left_out = self.channels_now(self.channel_ids)
+        # Worked out for every read, because a board can stay open past midnight.
+        win = lookup.window(self.timeframe, self.utc_offset)
         notes = []
         if category == "keywords":
-            rankings = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, self.window)
+            board = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win)
             listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
             entries: list = [
-                (ranking.keyword, ranking.rows) for ranking in rankings if folded(ranking.keyword) in listed
+                (ranking.keyword, ranking.rows) for ranking in board.rankings if folded(ranking.keyword) in listed
             ]
-            notes.append(self.window.note)
+            notes.append(board.note)
             size = 5
         else:
             swears = category == "swears"
@@ -825,7 +829,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             )
             result = await (lookup.overall if category == lookup.OVERALL else lookup.run)(self.bot.db, query)
             entries = result.rows
-            if swears and self.window.kind != "all":
+            if swears and win.kind != "all":
                 notes.append("Swears are counted all time only.")
             notes.append(result.note)
             notes.append(lookup.cut_note(entries))
@@ -841,6 +845,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             "entry_count": len(entries),
             "note": " ".join(part for part in (*notes, left_out) if part),
             "podium": await self._draw_podium(category, entries[:3]) if category != "keywords" and entries else None,
+            "window": win,
         }
 
     async def _draw_podium(self, category: str, top: list[tuple[int, int]]) -> bytes:
@@ -866,17 +871,20 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             if not chunk:
                 description += "\n\nNo keyword use recorded yet."
             names = await member_names(self.bot, self.guild, [uid for _, users in chunk for uid, _ in users[:10]])
-            for keyword, users in chunk:
-                top = users[:10]
-                fields.append(
+            # Ten members for each keyword, or as many as leave every keyword of the page whole.
+            for most in range(10, 0, -1):
+                fields = [
                     (
                         code_span(keyword),
                         "\n".join(
                             f"{rank_prefix(rank)} **{names[uid]}** · {count:,}"
-                            for rank, (uid, count) in enumerate(top, start=1)
+                            for rank, (uid, count) in enumerate(users[:most], start=1)
                         ),
                     )
-                )
+                    for keyword, users in chunk
+                ]
+                if sum(len(part) for field in fields for part in field) <= self.KEYWORDS_ROOM:
+                    break
             footer = f"{self.entry_count} keyword(s)"
         else:
             start = self.current_page * 10 + 1
@@ -887,6 +895,8 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             ]
             description = f"Top members in {where}\n\n" + ("\n".join(lines) or "Nothing recorded yet.")
             footer = f"{self.entry_count} member(s)"
+            if self.current_page == 0:
+                fields = self.history
 
         if self.note:
             footer += f" · {self.note}"
@@ -896,7 +906,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         container = create_v2_container(
             title=title,
             description=description,
-            fields=(fields + self.history) or None,
+            fields=fields or None,
             footer=footer,
             color=BRAND_COLOR,
         )
@@ -1017,7 +1027,7 @@ class Counter_Cmds(commands.Cog):
         name="leaderboard",
         description="Leaderboards for words, messages, attachments, emojis, voice time, overall, keywords and swears",
         extras={
-            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the list, or a category to rank the channels in it that whoever reads the answer can see. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch (days in the server's time zone, months in UTC); swears are always all time. A board ranks the first 1,000 members. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone; one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. It works once tracking is on in /settings.",
+            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the first ten, or a category to rank the channels in it that whoever reads the answer can see. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch (days in the server's time zone, months in UTC); swears are always all time. A board ranks the first 1,000 members. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone; one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the podium"),
         },
     )

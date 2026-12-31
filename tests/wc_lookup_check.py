@@ -177,7 +177,7 @@ async def months():
 
     with mock.patch.object(SqliteSession, "run_many", noted):
         for low, high in ((202612, 202612), (202601, 202612), (202603, 202605), (202511, 202602)):
-            leaders = await L.keyword_leaders(db, 1, (), L.Window("months", low, high))
+            leaders = (await L.keyword_leaders(db, 1, (), L.Window("months", low, high))).rankings
             want = sum(value for stamp, value in values.items() if low <= stamp <= high)
             check(leaders == [("bruh", [(7, want)], 1)], f"the keyword leaderboard reads {low} to {high} ({leaders})")
     asked = [sql.replace("COUNT(*)", "") for sql in asked if "monthly_user_keywords" in sql]
@@ -585,13 +585,13 @@ async def rankings():
     )
     conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (1, 1, 'none', 0)")
     conn.commit()
-    (keyword, rows, members), *others = await L.keyword_leaders(db, 1, (), L.Window("all"))
+    (keyword, rows, members), *others = (await L.keyword_leaders(db, 1, (), L.Window("all"))).rankings
     check(
         (keyword, len(rows), members, others) == ("gg", L.KEYWORD_RANK_LIMIT, 300, [])
         and rows[:2] == [(300, 5), (299, 5)],
         f"a keyword's ranking is its first members and how many there are ({len(rows)} of {members}, {rows[:2]})",
     )
-    (only,) = await L.keyword_leaders(db, 1, (), L.Window("all"), 7)
+    (only,) = (await L.keyword_leaders(db, 1, (), L.Window("all"), 7)).rankings
     check(only == ("gg", [(7, 5)], 1), f"and one member's is their count ({only})")
 
 

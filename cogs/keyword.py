@@ -1,6 +1,6 @@
 """The /keyword list command.
 
-Reads a server's tracked keywords and their rules through `bot.db.get_rules` and shows them 30 to a page with the shared paginator, each with badges for what is special about its rule. Staff change the list in /settings (`cogs/counter_cmds.py`).
+Reads a server's tracked keywords and their rules through `bot.db.get_rules` and shows them, up to 30 to a page and fewer when they are long, with the shared paginator, each with badges for what is special about its rule. Staff change the list in /settings (`cogs/counter_cmds.py`).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from cogs.utils.components import (
     create_v2_container,
     error_view,
     explain_private,
+    packed,
     private_followup,
     reply_privately,
 )
@@ -21,6 +22,8 @@ from cogs.utils.rules import rule_badges
 from paginator import ButtonPaginator
 
 KEYWORDS_PER_PAGE = 30
+# The characters a page's keywords may take, which leaves the heading and footer theirs in a message.
+PAGE_ROOM = 3200
 
 
 class Keyword(commands.Cog):
@@ -33,7 +36,7 @@ class Keyword(commands.Cog):
         name="list",
         description="View the keywords watched in the server",
         extras={
-            "details": "Lists the keywords this server counts, 30 a page, each with what is special about how it is counted (inside words too, exact case, once per message, every channel or only some, only some people, milestones, replies, reactions). Staff add, remove and change them in /settings, /count gives any keyword's count in any channel, and the keywords tab of /leaderboard shows who says each one most. The server can make the list private or keep it in its command channels.",
+            "details": "Lists the keywords this server counts, up to 30 a page, each with what is special about how it is counted (inside words too, exact case, once per message, every channel or only some, only some people, milestones, replies, reactions). Staff add, remove and change them in /settings, /count gives any keyword's count in any channel, and the keywords tab of /leaderboard shows who says each one most. The server can make the list private or keep it in its command channels.",
         },
     )
     async def keyword_list(self, interaction: discord.Interaction) -> None:
@@ -60,12 +63,11 @@ class Keyword(commands.Cog):
         pages = [
             create_v2_container(
                 title="Tracked keywords",
-                description=f"{len(rules)} keyword(s) are counted in this server:\n\n"
-                + "\n".join(line(rule) for rule in rules[start : start + KEYWORDS_PER_PAGE]),
+                description=f"{len(rules)} keyword(s) are counted in this server:\n\n" + "\n".join(page),
                 footer="Admins can change these in /settings",
                 color=BRAND_COLOR,
             )
-            for start in range(0, len(rules), KEYWORDS_PER_PAGE)
+            for page in packed(map(line, rules), KEYWORDS_PER_PAGE, PAGE_ROOM)
         ]
         await ButtonPaginator(pages, author_id=interaction.user.id).start(interaction)
         await explain_private(interaction, why)

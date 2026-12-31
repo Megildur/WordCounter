@@ -380,7 +380,7 @@ async def run(db: Any, query: Query) -> Result:
         return await _run_global(db, query, win)
     await db.ensure_connected()
     await db.flush_activity()
-    sql = statements(query, win) + _earliest_statement(query, win)
+    sql = statements(query, win) + _earliest_statement(query.guild_id, win, query.keyword is not None)
     async with db.db_session:
         outcomes = await db.db.run_many(sql)
     result = Result(query, win, total=_value(outcomes[0]), note=_window_note(win, outcomes[-1]))
@@ -389,12 +389,12 @@ async def run(db: Any, query: Query) -> Result:
     return result
 
 
-def _earliest_statement(query: Query, win: Window) -> list[tuple[str, tuple[Any, ...]]]:
-    """The read of the server's first day in the daily tables, for a lookup that reads them; it goes last."""
+def _earliest_statement(guild_id: int, win: Window, keywords: bool) -> list[tuple[str, tuple[Any, ...]]]:
+    """The read of the server's first day in the daily table of its keywords or of its other counts, for a lookup that reads it; it goes last."""
     if win.kind != "days":
         return []
-    table = "daily_keywords" if query.keyword is not None else "daily_counts"
-    return [(f"SELECT MIN(day) FROM {table} WHERE guild_id = ?", (query.guild_id,))]
+    table = "daily_keywords" if keywords else "daily_counts"
+    return [(f"SELECT MIN(day) FROM {table} WHERE guild_id = ?", (guild_id,))]
 
 
 def _window_note(win: Window, earliest_out: Any) -> str:
@@ -433,7 +433,9 @@ async def overall(db: Any, query: Query) -> Result:
     await db.ensure_connected()
     await db.flush_activity()
     async with db.db_session:
-        outcomes = await db.db.run_many([overall_statement(query, win), *_earliest_statement(query, win)])
+        outcomes = await db.db.run_many(
+            [overall_statement(query, win), *_earliest_statement(query.guild_id, win, False)]
+        )
     rows = outcomes[0].rows
     return Result(
         replace(query, metric=OVERALL),
@@ -538,9 +540,16 @@ class KeywordRanking(NamedTuple):
     members: int
 
 
+class KeywordBoard(NamedTuple):
+    """The rankings of a server's keywords, and what to say about the time frame they cover."""
+
+    rankings: list[KeywordRanking]
+    note: str
+
+
 async def keyword_leaders(
     db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: int | None = None
-) -> list[KeywordRanking]:
+) -> KeywordBoard:
     """Every counted keyword's ranking, also of keywords taken off the server's list since, sorted by keyword, for the leaderboards' keyword tab over any channels and time frame (or with only one member, for the Keyword Counts menu)."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
         win.kind, "keyword_channel" if channel_ids else "keyword_user"
@@ -564,18 +573,19 @@ async def keyword_leaders(
     await db.ensure_connected()
     await db.flush_activity()
     async with db.db_session:
-        (outcome,) = await db.db.run_many(
+        outcomes = await db.db.run_many(
             [
                 (
                     f"SELECT keyword, user_id, amount, members FROM ({placed}) AS placed WHERE place <= {KEYWORD_RANK_LIMIT} ORDER BY keyword, place",
                     tuple(params),
-                )
+                ),
+                *_earliest_statement(guild_id, win, True),
             ]
         )
     rankings: dict[str, KeywordRanking] = {}
-    for keyword, user_id, amount, members in outcome.rows:
+    for keyword, user_id, amount, members in outcomes[0].rows:
         rankings.setdefault(keyword, KeywordRanking(keyword, [], int(members))).rows.append((int(user_id), int(amount)))
-    return list(rankings.values())
+    return KeywordBoard(list(rankings.values()), _window_note(win, outcomes[-1]))
 
 
 def expand_channels(

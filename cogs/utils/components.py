@@ -316,6 +316,19 @@ def code_list(names: Iterable[str], limit: int = 1500) -> str:
     return f"{text} and {len(spans) - shown:,} more" if shown < len(spans) else text
 
 
+def packed(lines: Iterable[str], most: int, room: int) -> list[list[str]]:
+    """Puts lines on pages in their order, each page with at most `most` of them in about `room` characters, so none is cut off or left out. A line longer than that gets a page of its own, and no lines at all make one empty page."""
+    pages: list[list[str]] = [[]]
+    used = 0
+    for line in lines:
+        if pages[-1] and (len(pages[-1]) == most or used + len(line) + 1 > room):
+            pages.append([])
+            used = 0
+        pages[-1].append(line)
+        used += len(line) + 1
+    return pages
+
+
 def keyword_summary(
     counts: Iterable[tuple[str, int]], most: int = 20, room: int = 500, unnamed: Container[str] = ()
 ) -> str:

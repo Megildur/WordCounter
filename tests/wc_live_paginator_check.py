@@ -321,7 +321,7 @@ class Board:
 
     async def keyword_leaders(self, *_):
         """In place of lookup.keyword_leaders."""
-        return [lookup.KeywordRanking("cat", [(1, 5)], 1)]
+        return lookup.KeywordBoard([lookup.KeywordRanking("cat", [(1, 5)], 1)], "")
 
     async def get_keywords(self, guild_id):
         return ["cat"]

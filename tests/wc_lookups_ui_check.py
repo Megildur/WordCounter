@@ -12,7 +12,7 @@ import time
 import traceback
 import types
 from contextlib import ExitStack
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -664,6 +664,79 @@ async def message_stats():
     )
 
 
+async def nothing_cut():
+    """WC-C11-10: long lists show every keyword on some page, a channel's history stands once, and every board says which days it has."""
+
+    async def through(asked):
+        """What each page says, from the one shown to the last."""
+        pages = [shown(asked)]
+        while any(getattr(i, "label", "") == "Next" and not i.disabled for i in asked.on.on_screen.walk_children()):
+            await asked.press("Next")
+            pages.append(shown(asked))
+        return pages
+
+    world = World()
+    await world.track(*(f"{n:02}{'k' * 200}" for n in range(35)))
+    pages = await through(await world.ask(lambda asked: Keyword.keyword_list.callback(world.cog, asked)))
+    lost = [n for n in range(35) if not any(f"`{n:02}{'k' * 200}`" in page for page in pages)]
+    check(not lost, f"/keyword list has every long keyword on some page ({lost} on none of {len(pages)})")
+    world = World()
+    await world.track(*(f"word{n:02}" for n in range(35)))
+    pages = await through(await world.ask(lambda asked: Keyword.keyword_list.callback(world.cog, asked)))
+    check([page.count("`word") for page in pages] == [30, 5], "and short ones thirty to a page")
+
+    world = World()
+    long_ones = [f"{n}{'q' * 249}" for n in range(5)]
+    await world.track(*long_ones)
+    for person in range(100, 114):
+        await world.said(person, LOBBY, person, keywords=dict.fromkeys(long_ones, person))
+    world.conn.executemany(
+        "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words, messages) VALUES (?, 1, ?, ?, ?, 9, 1)",
+        [(GUILD, LOBBY, 2020 + n // 12, n % 12 + 1) for n in range(23)],
+    )
+    world.conn.commit()
+    asked = await world.leaderboard(channel=LOBBY)
+    check(shown(asked).count("words · ") == 24, f"a channel's months stand on its first page ({shown(asked)!r})")
+    await asked.press("Next")
+    check("Monthly history" not in shown(asked), "and not again on the next")
+    await asked.press("Keywords")
+    text = shown(asked)
+    check(
+        all(f"`{keyword}`" in text for keyword in long_ones) and "Monthly history" not in text and "…" not in text,
+        f"the keywords tab has all of its keywords whole ({text[:300]!r}, {len(text)} characters)",
+    )
+    check(text.count("🥇") == 5, "each with who says it most")
+
+    world = World()
+    many = [f"{n:02}{'z' * 200}" for n in range(30)]
+    await world.track(*many)
+    await world.said(ADA, LOBBY, 9, keywords=dict.fromkeys(many, 4))
+    asked = await world.keyword_counts()
+    named = shown(asked).count("**4**")
+    check(
+        named > 10 and f"and {30 - named} more" in shown(asked),
+        f"Keyword Counts says how many it has no room for ({named}, {shown(asked)[-80:]!r})",
+    )
+
+    starts = "Day-by-day counts here start on"
+    asked = await world.leaderboard(timeframe="30d")
+    check(starts in shown(asked), "a board of 30 days says when the days begin")
+    await asked.press("Keywords")
+    check(starts in shown(asked), f"the keywords tab says it too ({shown(asked)[-150:]!r})")
+    asked = await world.keyword_counts()
+    await asked.pick("Time frame", "30d")
+    check(starts in shown(asked), "and so does Keyword Counts")
+
+    asked = await world.leaderboard(timeframe="month")
+    real, later = C.lookup.window, datetime.now(UTC) + timedelta(days=40)
+    with mock.patch.object(C.lookup, "window", lambda *args, **options: real(*args, **{**options, "now": later})):
+        await asked.press("Keywords")
+        check(
+            f"{later:%B %Y}" in shown(asked) and "No keyword use" in shown(asked),
+            f"a board left open into the next month reads that month, and says so ({shown(asked)[:200]!r})",
+        )
+
+
 PARTS = (
     private_channels,
     bypasses,
@@ -674,6 +747,7 @@ PARTS = (
     update_note,
     suggestions,
     message_stats,
+    nothing_cut,
 )
 
 

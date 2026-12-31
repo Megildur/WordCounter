@@ -34,6 +34,7 @@ from cogs.utils.components import (
     manager_check_error,
     member_can_see,
     member_names,
+    packed,
     pagination_row,
     place_of,
     posted_by_discord,
@@ -372,7 +373,7 @@ async def metric_choices(
 class KeywordCountsView(RedrawnView):
     """A member's count of every keyword, for the whole server or the channel it was opened in, over a time frame the person picks."""
 
-    SHOWN = ("here", "timeframe", "window", "rows")
+    SHOWN = ("here", "timeframe", "window", "rows", "note")
 
     def __init__(
         self,
@@ -389,15 +390,16 @@ class KeywordCountsView(RedrawnView):
         self.utc_offset, self.timeframe, self.here = utc_offset, timeframe, False
         self.window = lookup.window(timeframe, utc_offset)
         self.rows: list = []
+        self.note = ""
 
     async def read(self, *, here: bool, timeframe: str) -> dict[str, Any]:
         """The counts for a place and a time frame, read now, as the attributes `SHOWN` names."""
         win = lookup.window(timeframe, self.utc_offset)
         channel_ids = (self.here_id,) if here and self.here_id is not None else ()
-        rankings = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
+        board = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
         listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
-        rows = [(ranking.keyword, ranking.rows) for ranking in rankings if folded(ranking.keyword) in listed]
-        return {"here": here, "timeframe": timeframe, "window": win, "rows": rows}
+        rows = [(ranking.keyword, ranking.rows) for ranking in board.rankings if folded(ranking.keyword) in listed]
+        return {"here": here, "timeframe": timeframe, "window": win, "rows": rows, "note": board.note}
 
     async def load(self) -> None:
         self._set_shown(await self.read(here=self.here, timeframe=self.timeframe))
@@ -410,14 +412,12 @@ class KeywordCountsView(RedrawnView):
         counts = sorted(
             ((keyword, users[0][1]) for keyword, users in self.rows if users), key=lambda item: (-item[1], item[0])
         )
-        lines = (
-            "\n".join(f"- {code_span(keyword)}: **{amount:,}**" for keyword, amount in counts[:40])
-            or "None of the tracked keywords yet."
-        )
-        if len(counts) > 40:
-            lines += f"\n…and {len(counts) - 40} more"
-        if win.note:
-            lines += f"\n-# {win.note}"
+        listed = packed((f"- {code_span(keyword)}: **{amount:,}**" for keyword, amount in counts), 40, 3000)[0]
+        lines = "\n".join(listed) or "None of the tracked keywords yet."
+        if len(counts) > len(listed):
+            lines += f"\n…and {len(counts) - len(listed)} more"
+        if self.note:
+            lines += f"\n-# {self.note}"
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         container.add_item(
             discord.ui.TextDisplay(
