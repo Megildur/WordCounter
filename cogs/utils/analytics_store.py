@@ -66,14 +66,15 @@ def event_change(event: Event) -> tuple[str, tuple[Any, ...], int]:
 def member_hours_delete(
     user_id: int, guild_id: int | None = None, channel_id: int | None = None
 ) -> tuple[str, tuple[Any, ...]]:
-    """The statement that deletes every hourly count a member's messages may be part of, in one server or channel or everywhere. The hours name nobody, so the whole day of each channel the member wrote in goes. It finds those days in daily_counts, so it has to run before the member's rows there are deleted."""
-    scope = [(column, value) for column, value in (("guild_id", guild_id), ("channel_id", channel_id)) if value]
-    where = "".join(f"hourly_counts.{column} = ? AND " for column, _ in scope)
+    """The statement that deletes every hourly count a member's messages may be part of, in one server or channel or everywhere. The hours name nobody, so the whole day of each channel the member wrote in goes. It finds those days in daily_counts, so it has to run before the member's rows there are deleted. Written with IN, MariaDB starts from those few days; with EXISTS it reads, and locks, every server's hours."""
+    scope = [
+        (column, value) for column, value in (("guild_id", guild_id), ("channel_id", channel_id)) if value is not None
+    ]
+    where = "".join(f" AND {column} = ?" for column, _ in scope)
     return (
-        f"DELETE FROM hourly_counts WHERE {where}EXISTS (SELECT 1 FROM daily_counts WHERE daily_counts.guild_id = hourly_counts.guild_id "
-        "AND daily_counts.channel_id = hourly_counts.channel_id AND daily_counts.day = hourly_counts.day "
-        "AND daily_counts.user_id = ? AND daily_counts.metric = 'messages')",
-        (*(value for _, value in scope), user_id),
+        "DELETE FROM hourly_counts WHERE (guild_id, channel_id, day) IN "
+        f"(SELECT guild_id, channel_id, day FROM daily_counts WHERE user_id = ? AND metric = 'messages'{where})",
+        (user_id, *(value for _, value in scope)),
     )
 
 

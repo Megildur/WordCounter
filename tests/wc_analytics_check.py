@@ -321,6 +321,20 @@ async def deletion_checks() -> None:
     )
     check(deleted.removed.get("hourly_counts") == 4, f"each row is counted once ({deleted.removed})")
 
+    for scope in ({}, {"guild_id": GID}, {"guild_id": GID, "channel_id": 5}):
+        statement, params = A.member_hours_delete(7, **scope)
+        steps = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}", params)]
+        check(
+            [step.partition(" (")[2] for step in steps if "hourly_counts" in step]
+            == ["guild_id=? AND channel_id=? AND day=?)"],
+            f"a member's hours are found from the days they wrote on, not by reading everyone's ({scope}: {steps})",
+        )
+    for scope in ({"guild_id": 0}, {"channel_id": 0}, {"guild_id": GID, "channel_id": 0}):
+        db, conn = await seeded()
+        statement, params = A.member_hours_delete(7, **scope)
+        gone = conn.execute(statement, params).rowcount
+        check(gone == 0, f"an ID of 0 is no server or channel, never all of them ({scope}: {gone} rows deleted)")
+
     # Counts still in memory.
     db, conn = make_db()
     await say(db, 7, 5, n=2, hour=9)
