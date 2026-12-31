@@ -310,8 +310,8 @@ class SwearJarQueries:
             await self.db.commit()
         return True
 
-    async def jar_set_roles(self, guild_id: int, **roles: int | None) -> bool:
-        """Saves the roles the jar hands out (`ROLE_COLUMNS`, None for no role). One that isn't passed stays as it is. Returns False, with nothing changed, when one role would be both of them, because each of the two is taken from people who should keep the other."""
+    async def jar_set_roles(self, guild_id: int, **roles: int | None) -> dict[str, int | None] | None:
+        """Saves the roles the jar hands out (`ROLE_COLUMNS`, None for no role). One that isn't passed stays as it is. Returns the roles there were until then, by column, or None, with nothing changed, when one role would be both of them, because each of the two is taken from people who should keep the other."""
         unknown = set(roles) - set(ROLE_COLUMNS)
         if unknown:
             raise ValueError(f"unknown swear jar roles: {', '.join(sorted(unknown))}")
@@ -323,14 +323,14 @@ class SwearJarQueries:
             saved = dict(zip(ROLE_COLUMNS, await cursor.fetchone() or (None, None), strict=True))
             potty, clean = (saved | roles).values()
             if potty and potty == clean:
-                return False
+                return None
             await self.db.execute(
                 """INSERT INTO jar_settings (guild_id, potty_role_id, clean_role_id) VALUES (?, ?, ?)
                 ON DUPLICATE KEY UPDATE potty_role_id = VALUES(potty_role_id), clean_role_id = VALUES(clean_role_id)""",
                 (guild_id, potty, clean),
             )
             await self.db.commit()
-        return True
+        return saved
 
     async def jar_set_enabled(self, guild_id: int, enabled: bool, today: int, week: int) -> None:
         """Turns a server's jar on or off, and opens or closes its coverage period. `today` and `week` are only used when turning it on, and turning on a jar that is on changes nothing."""
@@ -929,15 +929,22 @@ class SwearJarQueries:
         values = [value if value is None else int(value) for value in fields.values()]
         return await self._change_running_goal(f"UPDATE jar_goals SET {changes}", values, guild_id)
 
-    async def jar_end_goal(self, guild_id: int) -> bool:
-        """Deletes the running goal. Returns False when no goal is running, so one that was reached meanwhile stays the last goal."""
-        return await self._change_running_goal("DELETE FROM jar_goals", (), guild_id)
+    async def jar_end_goal(self, guild_id: int, started_at: float | None = None) -> bool:
+        """Deletes the running goal, or with `started_at` only the one that was set then. Returns False when no such goal is running, so one that was reached meanwhile stays the last goal."""
+        return await self._change_running_goal("DELETE FROM jar_goals", (), guild_id, started_at)
 
-    async def _change_running_goal(self, change: str, values: Sequence[Any], guild_id: int) -> bool:
+    async def _change_running_goal(
+        self, change: str, values: Sequence[Any], guild_id: int, started_at: float | None = None
+    ) -> bool:
+        where, values = "guild_id = ? AND completed_at IS NULL", [*values, guild_id]
+        if started_at is not None:
+            # A millisecond either way, so it doesn't matter how the driver and the server write the last digits of a DOUBLE.
+            where += " AND started_at BETWEEN ? AND ?"
+            values += [started_at - 0.001, started_at + 0.001]
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
             # MySQL counts the rows a statement matched here (FOUND_ROWS), also those that say so already.
-            cursor = await self.db.execute(f"{change} WHERE guild_id = ? AND completed_at IS NULL", (*values, guild_id))
+            cursor = await self.db.execute(f"{change} WHERE {where}", tuple(values))
             await self.db.commit()
             return cursor.rowcount > 0
 

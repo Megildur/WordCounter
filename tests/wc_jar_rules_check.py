@@ -552,6 +552,10 @@ class FakeDatabase:
     async def jar_goal(self, _guild_id: int) -> dict | None:
         return self.goal
 
+    async def jar_bundle(self, _guild_id: int, *, include_goal: bool = False) -> dict:
+        bundle = {"settings": dict(self.settings), "overrides": list(self.overrides), "rules": {}}
+        return bundle | ({"goal": self.goal} if include_goal else {})
+
     async def jar_edit_words(self, _guild_id: int, plan: object) -> jar.WordEdit:
         edit = plan(list(self.overrides), dict(self.settings))
         self.overrides = apply(self.overrides, edit.changes, edit.forget)

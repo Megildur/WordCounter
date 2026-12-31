@@ -9,7 +9,7 @@ import contextlib
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -18,6 +18,7 @@ import hidden_channels as HC  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import jar, mysql  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET  # noqa: E402
+from cogs.utils.swear_filter import matcher_for  # noqa: E402
 from live_message import Message, controls, words  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
@@ -598,7 +599,10 @@ async def roles():
         await room.db.jar_set_roles(G, potty_role_id=CLEAN),
         await room.db.jar_set_roles(G, clean_role_id=CLEAN),
     )
-    check((first, second, await saved()) == (True, False, (CLEAN, None)), "the database refuses the second one")
+    check(
+        first == {"potty_role_id": None, "clean_role_id": None} and second is None and await saved() == (CLEAN, None),
+        f"the database refuses the second one, and names the roles there were before the first ({first}, {second})",
+    )
     check(
         await room.db.jar_set_roles(G, potty_role_id=POTTY, clean_role_id=CLEAN) and await saved() == (POTTY, CLEAN),
         "two roles that change places with one save are saved",
@@ -1136,6 +1140,139 @@ async def picks():
     check(room.said == ("Money value saved: $0.30 per unit.", True), f"a money value: {room.said}")
 
 
+async def goal_questions():
+    """A yes ends the goal the question was about, never one that took its place meanwhile."""
+    room = Room()
+
+    def goal(label, started):
+        room.put(
+            "REPLACE INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at) VALUES (?, ?, 400, NULL, 0, 8, ?)",
+            G,
+            label,
+            started,
+        )
+
+    async def saved():
+        row = await room.db.jar_goal(G)
+        return row and row["label"]
+
+    goal("Pizza", 1.0)
+    message = await room.open("goal")
+    await click(message, "End goal")
+    check("Pizza" in words(message.on_screen).split("End this goal?")[-1], "the question names the goal it ends")
+    # As exact as the clock gives it.
+    goal("Boat", 1767167999.1234567)
+    await click(message, "End goal")
+    check(await saved() == "Boat", f"a yes about one goal doesn't end another ({await saved()})")
+    check("Boat" in words(message.on_screen).split("End this goal?")[-1], "the question is asked about that one")
+    await click(message, "End goal")
+    check(await saved() is None and room.said[0] == "Goal ended.", f"and a second yes ends it ({room.said})")
+
+
+async def goal_amounts():
+    """A goal is saved for the amount that was typed, or that its question named, in the currency the server has by then."""
+    room = Room()
+
+    async def saved():
+        row = await room.db.jar_goal(G)
+        return row and (row["label"], row["target"], row["progress"])
+
+    # The form was opened for another currency than the server has when it is sent.
+    message = await room.open("goal")
+    opened = await click(message, "Set a goal")
+    for field, answer in zip(opened.response.modal.inputs, ("Trip", "50"), strict=True):
+        field._value = answer
+    await room.db.jar_update(G, currency="tokens", token_name="Pog", token_plural="Pogs", tokens_per_unit=5)
+    await message.submit(opened).done()
+    check(await saved() is None, f"dollars typed aren't saved as tokens ({await saved()})")
+    check("currency" in room.said[0] and not room.said[1], f"and the panel says why ({room.said})")
+    await fill(message, "Set a goal", "Trip", "50")
+    check(await saved() == ("Trip", 10, 0) and "50 Pogs" in room.said[0], f"typed again it is saved ({room.said})")
+
+    # What a unit is worth changes while the form, or the question, is open.
+    message = await room.open("goal")
+    opened = await click(message, "Change goal")
+    for field, answer in zip(opened.response.modal.inputs, ("Trip", "50"), strict=True):
+        field._value = answer
+    await room.db.jar_update(G, tokens_per_unit=10)
+    await message.submit(opened).done()
+    check(await saved() == ("Trip", 5, 0) and "50 Pogs" in room.said[0], f"50 typed stays 50 ({await saved()})")
+    room.put("UPDATE jar_goals SET label = 'Pizza', target = 400, progress = 8")
+    message = await room.open("goal")
+    await fill(message, "Change goal", "Cake", "50")
+    await room.db.jar_update(G, tokens_per_unit=20)
+    await click(message, "Replace goal")
+    check(await saved() == ("Pizza", 400, 8), f"a yes to 50 doesn't set a goal of 100 ({await saved()})")
+    check("currency changed" in room.said[0] and not room.said[1], f"and the panel says why ({room.said})")
+
+
+async def changed_elsewhere():
+    """A panel that is out of date doesn't undo or misname what somebody else changed meanwhile, and an own copy of a default word follows the tier it is given."""
+    other = 407
+    room = Room(roles=[HC.role_payload(other, 1, name="Other")])
+    await room.db.jar_set_roles(G, potty_role_id=POTTY)
+    message = await room.open("roles")
+    await room.db.jar_set_roles(G, potty_role_id=other)
+    await click(message, "Clear Potty Mouth role")
+    check(
+        f"<@&{other}> keep it" in room.said[0] and f"<@&{POTTY}>" not in room.said[0],
+        f"the notice names the role that was saved ({room.said[0]})",
+    )
+
+    message = await room.open("fines")
+    opened = await click(message, "Set tier prices")
+    await room.db.jar_update(G, tier3=77)
+    for field, answer in zip(opened.response.modal.inputs, ("9", None, None), strict=True):
+        field._value = field.default if answer is None else answer
+    await message.submit(opened).done()
+    settings = await room.settings()
+    check((settings["tier1"], settings["tier3"]) == (9, 77), f"a price nobody touched in the form stays ({settings})")
+
+    await room.db.jar_set_language(G, "polish", False)
+    message = await room.open("words")
+    await fill(message, "Add words", "dupa", "3")
+    await room.db.jar_set_language(G, "polish", True)
+    await fill(message, "Add words", "dupa", "1")
+    bundle = await room.db.jar_bundle(G)
+    matcher = matcher_for(tuple(bundle["overrides"]), jar.languages_for(bundle["settings"]))
+    check(matcher.find("dupa") == [1], f"a word added again is in the tier it was given ({matcher.find('dupa')})")
+    check(room.said == ("Moved 1 word(s) to Mild.", True), f"and the panel says so ({room.said})")
+    before = await room.overrides()
+    await fill(message, "Add words", " , ,", "1")
+    check(
+        room.said == ("Nothing changed, because no word was typed.", False) and await room.overrides() == before,
+        f"a form with only commas in it: {room.said}",
+    )
+
+    # The channel the goal has already can be picked again, also when nothing can be posted in it.
+    muted = 34
+    room = Room(channels=[HC.channel_payload("text", muted, overwrites=[HC.overwrite(HC.GUILD, deny=1 << 11)])])
+    room.guild.get_role(HC.ADMIN_ROLE)._permissions = discord.Permissions(view_channel=True, send_messages=True).value
+    await room.db.jar_set_goal(G, "Pizza", 400, muted, False)
+    message = await room.open("goal")
+    await pick(message, "Channel to announce it in", muted)
+    check(
+        not room.said[1] and "can't send messages" in room.said[0],
+        f"the notice says nothing will be posted: {room.said}",
+    )
+
+
+async def every_word_on_a_page():
+    """The list of the server's own words shows each of them on some page, however long they are."""
+    room = Room()
+    keys = [f"{'_' * 36}{number:04d}" for number in range(130)]
+    for key in keys:
+        room.put("INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, 3, 0)", G, key)
+    await room.open("words")
+    with patch.object(SJ, "ButtonPaginator") as paginator:
+        paginator.return_value.start = AsyncMock()
+        await room.menu._view_list(SJ.YOURS)(SimpleNamespace(user=room.admin))
+    pages = [words(page) for page in paginator.call_args.args[0]]
+    missing = [key for key in keys if not any(key[-4:] in page for page in pages)]
+    check(not missing, f"{len(missing)} of {len(keys)} words are on no page")
+    check(max(map(len, pages)) <= TEXT_BUDGET, f"the longest page has {max(map(len, pages))} characters")
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -1163,6 +1300,10 @@ PARTS = (
     resets_during_an_analysis,
     rankings,
     full_pages,
+    goal_questions,
+    goal_amounts,
+    changed_elsewhere,
+    every_word_on_a_page,
 )
 
 

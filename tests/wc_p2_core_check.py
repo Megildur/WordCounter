@@ -121,6 +121,7 @@ async def test_swear_jar_goal_and_perms() -> None:
     view.settings = {"currency": "money", "unit_cents": 25, "delete_mode": False}
     view.goal = None
     view.refresh_and_edit = AsyncMock()
+    bot.db.jar_bundle = AsyncMock(return_value={"settings": view.settings, "goal": None})
 
     inter = MagicMock(spec=discord.Interaction)
     inter.response = AsyncMock()

@@ -763,7 +763,7 @@ class JarSettingsView(SectionMenu):
         if self.pending_confirmation == "end_goal":
             self._confirmation(
                 container,
-                "**End this goal?**\nIts progress is deleted.",
+                f"**End this goal?**\nThe {self._money(goal['progress'])} collected so far for {safe_name(goal['label'])} is gone.",
                 "End goal",
                 discord.ButtonStyle.danger,
                 self._end_goal,
@@ -953,7 +953,9 @@ class JarSettingsView(SectionMenu):
         if new_prices is None:
             await self._refuse(interaction, "Each price has to be a whole number of units from 1 to 1000.")
             return
-        await self._saving(self.bot.db.jar_update(self.guild.id, **new_prices))
+        # Only what was changed in the form, so a price somebody else set since it was opened stays.
+        changed = {column: price for column, price in new_prices.items() if price != self.settings[column]}
+        await self._saving(self.bot.db.jar_update(self.guild.id, **changed))
         await self.refresh_and_edit(interaction, **self._done("Tier prices saved."))
 
     def _open_words_modal(self, action: str) -> Callback:
@@ -1138,11 +1140,12 @@ class JarSettingsView(SectionMenu):
 
     async def _save_role(self, column: str, role: discord.Role | None) -> dict[str, Any]:
         """Saves a role the jar hands out, or that there is none, and returns what the next panel says about it (`_done`)."""
-        if not await self._saving(self.bot.db.jar_set_roles(self.guild.id, **{column: role.id if role else None})):
+        saved = await self._saving(self.bot.db.jar_set_roles(self.guild.id, **{column: role.id if role else None}))
+        if saved is None:
             return self._done(SAME_ROLE, WARNING_COLOR)
         text = f"{role.mention} saved." if role else "Role cleared."
         # The jar takes back only the role it hands out now.
-        before = self.guild.get_role(self.settings[column] or 0)
+        before = self.guild.get_role(saved[column] or 0)
         if before is not None and before != role:
             text += f" Members who have {before.mention} keep it until somebody takes it from them."
         return self._done(text)
@@ -1167,25 +1170,38 @@ class JarSettingsView(SectionMenu):
 
     async def _save_goal(self, interaction: discord.Interaction, values: list[str]) -> None:
         """Sets the goal typed in the form, or asks first when the running one has collected something."""
-        label, target = typed_name(values[0], GOAL_LABEL_LIMIT), parse_amount(self.settings, values[1])
-        if not label or target is None:
+        label = typed_name(values[0], GOAL_LABEL_LIMIT)
+        if not label or parse_amount(self.settings, values[1]) is None:
             await self._refuse(interaction, BAD_GOAL)
             return
-        # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
-        goal = await self.bot.db.jar_goal(self.guild.id)
-        if is_replaced(goal):
+        # Read now, because what this panel loaded can be out of date by the time its form is sent. The amount is worth what a unit is worth by then.
+        bundle = await self.bot.db.jar_bundle(self.guild.id, include_goal=True)
+        settings, goal = bundle["settings"], bundle["goal"]
+        target = parse_amount(settings, values[1])
+        if settings["currency"] != self.settings["currency"] or target is None:
+            await self._currency_changed(interaction)
+        elif is_replaced(goal):
             await self._ask_to_replace(interaction, label, target)
         else:
-            await self._set_goal(interaction, goal, label, target)
+            await self._set_goal(interaction, settings, goal, label, target)
+
+    async def _currency_changed(self, interaction: discord.Interaction) -> None:
+        """Says that an amount typed or agreed to isn't worth the same any more, so no goal was set with it."""
+        done = self._done("The jar's currency changed meanwhile, so no goal was set. Set it again.", WARNING_COLOR)
+        await self.refresh_and_edit(interaction, new_goal=None, **done)
 
     async def _replace_goal(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in the swear jar settings")
-        goal = await self.bot.db.jar_goal(self.guild.id)
-        if is_replaced(goal) and not (self.goal and self.goal["started_at"] == goal["started_at"]):
+        bundle = await self.bot.db.jar_bundle(self.guild.id, include_goal=True)
+        settings, goal = bundle["settings"], bundle["goal"]
+        label, target = self.new_goal
+        if safe_money(settings, target) != self._money(target):
+            await self._currency_changed(interaction)
+        elif is_replaced(goal) and not (self.goal and self.goal["started_at"] == goal["started_at"]):
             # The yes was to replacing another goal than the one that runs by now, so the question is asked about this one.
-            await self._ask_to_replace(interaction, *self.new_goal)
+            await self._ask_to_replace(interaction, label, target)
         else:
-            await self._set_goal(interaction, goal, *self.new_goal)
+            await self._set_goal(interaction, settings, goal, label, target)
 
     async def _ask_to_replace(self, interaction: discord.Interaction, label: str, target: int) -> None:
         await self.refresh_and_edit(
@@ -1193,12 +1209,17 @@ class JarSettingsView(SectionMenu):
         )
 
     async def _set_goal(
-        self, interaction: discord.Interaction, goal: dict[str, Any] | None, label: str, target: int
+        self,
+        interaction: discord.Interaction,
+        settings: dict[str, Any],
+        goal: dict[str, Any] | None,
+        label: str,
+        target: int,
     ) -> None:
-        """Saves a goal in place of `goal`, the one the server has. It starts from zero, even when an admin only changes one that is running, and keeps the channel and the ping of a running one as long as WordCounter can still use them. Any other goal is announced in the channel the settings are open in, or in its parent when that is a thread."""
+        """Saves a goal in place of `goal`, the one the server has, whose jar has these `settings`. It starts from zero, even when an admin only changes one that is running, and keeps the channel and the ping of a running one as long as WordCounter can still use them. Any other goal is announced in the channel the settings are open in, or in its parent when that is a thread."""
         current = goal if goal and not goal["completed_at"] else None
         channel_id, ping = (current["channel_id"], bool(current["ping"])) if current else (None, False)
-        said = [f"Goal set: {safe_name(label)}, {self._money(target)}."]
+        said = [f"Goal set: {safe_name(label)}, {safe_money(settings, target)}."]
         loaded = self.guild.me is not None
         if channel_id and loaded and not can_announce(self.guild, self.guild.get_channel(channel_id)):
             channel_id = None
@@ -1234,6 +1255,9 @@ class JarSettingsView(SectionMenu):
             )
         elif not await self.bot.db.jar_update_goal(self.guild.id, channel_id=channel.id):
             done = self._done(NO_GOAL, WARNING_COLOR)
+        # The channel the goal has already can be picked again when WordCounter can't post in it.
+        elif problem := goal_problem(self.guild, {**goal, "channel_id": channel.id}):
+            done = self._done(problem, WARNING_COLOR)
         else:
             done = self._done(f"The goal is announced in {channel.mention}.")
         await self.refresh_and_edit(interaction, **done)
@@ -1254,8 +1278,15 @@ class JarSettingsView(SectionMenu):
 
     async def _end_goal(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in the swear jar settings")
-        ended = await self.bot.db.jar_end_goal(self.guild.id)
-        await self.refresh_and_edit(interaction, **self._done("Goal ended." if ended else NO_GOAL, WARNING_COLOR))
+        if self.goal and await self.bot.db.jar_end_goal(self.guild.id, self.goal["started_at"]):
+            await self.refresh_and_edit(interaction, **self._done("Goal ended.", WARNING_COLOR))
+            return
+        goal = await self.bot.db.jar_goal(self.guild.id)
+        if goal and not goal["completed_at"]:
+            # The yes was to ending another goal than the one that runs by now, so the question is asked about this one.
+            await self.refresh_and_edit(interaction, pending_confirmation="end_goal", status_banner=None)
+        else:
+            await self.refresh_and_edit(interaction, **self._done(NO_GOAL, WARNING_COLOR))
 
     async def _on_reset_user(self, interaction: discord.Interaction) -> None:
         ids = self._selected_ids(interaction)
