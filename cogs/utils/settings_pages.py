@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 from dataclasses import replace
-from typing import Any
+from typing import Any, Self
 from collections.abc import Callable, Iterable, Sequence
 
 import discord
@@ -18,11 +18,13 @@ from cogs.utils.components import (
     ManagerModal,
     acknowledge,
     can_post_in,
+    clip_text,
     code_list,
     code_span,
     control_rows,
     error_view,
     make_button,
+    short_hash,
     summarize_channels,
     summarize_roles,
     toggle_button,
@@ -153,6 +155,11 @@ class RulesPages:
     keyword_page: str = "match"
     # A channel or people mode picked before its list, waiting for the list to be saved with it.
     waiting_mode: dict[str, str] | None = None
+    # The keyword that was just added, when it was only one, which the Keywords page offers to set up until the next change.
+    just_added: str | None = None
+
+    def _next_panel(self, guild: discord.Guild | None, viewer: discord.Member | None, changes: dict[str, Any]) -> Self:
+        return super()._next_panel(guild, viewer, {"just_added": None, **changes})
 
     def breadcrumb(self) -> str:
         names = {key: label for key, label, _ in self.sections}
@@ -537,17 +544,37 @@ class RulesPages:
 
         async def on_pick(interaction: discord.Interaction) -> None:
             picked = interaction.data["values"][0]
+            await self._open_keyword(by_value.get(picked, picked))(interaction)
+
+        select.callback = on_pick
+        return discord.ui.ActionRow(select)
+
+    def keyword_shortcut(self) -> discord.ui.ActionRow | None:
+        """A button to the rule of the keyword that was just added."""
+        keyword = self.just_added
+        if keyword is None or self.rules.keyword(keyword) is None:
+            return None
+        return discord.ui.ActionRow(
+            make_button(
+                f"Set up “{clip_text(keyword, 60)}”",
+                discord.ButtonStyle.primary,
+                self._open_keyword(keyword),
+                key=f"set_up_{short_hash(keyword)}",
+            )
+        )
+
+    def _open_keyword(self, keyword: str) -> Callback:
+        async def callback(interaction: discord.Interaction) -> None:
             await self.refresh_and_edit(
                 interaction,
-                keyword_name=by_value.get(picked, picked),
+                keyword_name=keyword,
                 keyword_page="match",
                 waiting_mode=None,
                 active_tab="keyword",
                 status_banner=None,
             )
 
-        select.callback = on_pick
-        return discord.ui.ActionRow(select)
+        return callback
 
     def _populate_keyword_tab(self, container: discord.ui.Container) -> None:
         rule = self.rules.keyword(self.keyword_name or "")

@@ -1044,6 +1044,41 @@ async def nothing_counted():
     )
 
 
+async def rule_of_a_new_keyword():
+    """After one keyword is added, a button opens its rule. It goes with the next change, and adding several, or one that is there already, shows none."""
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, [f"word {number:02d}" for number in range(30)])
+    menu = await on_page(db, "keywords")
+
+    async def add(text):
+        form = AddKeywordModal(menu)
+        form.keywords_input._value = text
+        sent = interaction()
+        sent.guild_id = GUILD_ID
+        await form.handle_submit(sent)
+
+    await add("zz last")
+    check(shown_button(menu, "Set up “zz last”") is not None, "adding one keyword offers its rule")
+    await press(menu, "Next keywords")
+    check(shown_button(menu, "Set up") is None, "the next change takes the button away")
+    for several in ("one more, and another", "zz last"):
+        await add(several)
+        check(shown_button(menu, "Set up") is None, f"adding “{several}” shows no such button")
+    await add("n" * 200)
+    count = count_components(menu.children[0])
+    check(shown_button(menu, "Set up “nnn") is not None and count <= 40, f"a long keyword gets one too ({count})")
+    await press(menu, "Set up")
+    check(
+        (menu.active_tab, menu.keyword_name) == ("keyword", "n" * 200) and "matching" in page_text(menu),
+        "a press opens the rule of that keyword",
+    )
+    menu = await on_page(db, "keywords")
+    await add("short lived")
+    await db.remove_keywords(GUILD_ID, ["short lived"])
+    await press(menu, "Set up")
+    check("isn't tracked any more" in page_text(menu), "a keyword removed meanwhile is said to be gone")
+
+
 async def one_round_trip():
     """Opening the menu, and every redraw after a change, reads all of the server's settings in one round trip."""
     trips = []
@@ -1243,6 +1278,7 @@ async def main():
     await long_keyword_lists()
     await paged_channel_lists()
     await nothing_counted()
+    await rule_of_a_new_keyword()
     await one_round_trip()
     await presses_too_late()
     await alerts_and_summaries()

@@ -111,7 +111,9 @@ class AddKeywordModal(ManagerModal, title="Add keywords"):
         if left_out := change.left_out():
             lines.append(left_out)
         await self.menu_view.refresh_and_edit(
-            interaction, status_banner=("\n".join(lines), SUCCESS_COLOR if change.added else WARNING_COLOR)
+            interaction,
+            just_added=change.added[0] if len(change.added) == 1 else None,
+            status_banner=("\n".join(lines), SUCCESS_COLOR if change.added else WARNING_COLOR),
         )
 
 
@@ -419,7 +421,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             )
             return
 
-        for row in (self.keyword_remover(), self.keyword_picker(), self.keyword_pages()):
+        for row in (self.keyword_shortcut(), self.keyword_remover(), self.keyword_picker(), self.keyword_pages()):
             if row is not None:
                 container.add_item(row)
 
