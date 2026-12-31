@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
-from cogs.utils import member_lookup, resets, resilience, stored_data  # noqa: E402
+from cogs.utils import member_lookup, mysql, resets, resilience, stored_data  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils.sql_batch import errors  # noqa: E402
 from multidict import MultiDict  # noqa: E402
@@ -723,6 +723,77 @@ async def partial_saves():
         said == "goal_updated" and w.rows(goal) == [(CHANNEL, 0)],
         f"a goal form without a channel leaves the goal's own ({said}, {w.rows(goal)})",
     )
+
+
+@contextlib.contextmanager
+def lost_answer(*, saved, then=None):
+    """The next commit's answer is lost: MySQL carried it out (`saved`) or didn't. `then` is what the statement after it runs into, if anything."""
+    real_commit, execute = SqliteSession.commit, SqliteSession.execute
+    lost = []
+
+    async def commit(self):
+        if lost:
+            return await real_commit(self)
+        lost.append(True)
+        if saved:
+            await real_commit(self)
+        else:
+            self.conn.rollback()
+        raise mysql.LostCommit(2013, "Lost connection to MySQL server during query")
+
+    async def failing(self, sql, args=()):
+        if lost and then is not None:
+            raise then
+        return await execute(self, sql, args)
+
+    with patch.object(SqliteSession, "commit", commit), patch.object(SqliteSession, "execute", failing):
+        yield lost
+
+
+async def lost_answers():
+    """A fine whose commit got no answer is looked up: a saved one is answered like any other, once, and one that wasn't saved, or that nobody can look up, isn't."""
+    down = errors.OperationalError(2003, "Can't connect to MySQL server")
+    everything = "SELECT balance, fines FROM jar_members", "SELECT swears, amount FROM jar_fines"
+    for name, saved, then, answered in (
+        ("saved", True, None, True),
+        ("not saved", False, None, False),
+        ("saved, but the database stays away", True, down, False),
+    ):
+        w = await world()
+        clean = w.role(70)
+        alice = w.person(ALICE, clean)
+        await w.db.jar_set_goal(G, "Pizza", 4, CHANNEL, False)
+        w.jar.invalidate(G)
+        await w.jar.state(G)
+        swear = w.message(1)
+        swear.author = alice
+        with patch.object(w.jar, "_announce_goal", AsyncMock()) as announced:
+            with lost_answer(saved=saved, then=then) as lost, contextlib.suppress(errors.OperationalError):
+                await w.jar.on_message(swear)
+            seen = (swear.add_reaction.await_count, alice.remove_roles.await_count, announced.await_count)
+            check(lost and seen == (int(answered),) * 3, f"{name}: reaction, role taken, goal announced {seen}")
+            fined = len(w.jar.recent[G, ALICE])
+            check(fined == int(answered), f"{name}: and counted for the spam rule {fined} time(s)")
+            stored = [w.rows(sql) for sql in everything]
+            check(stored == ([[(-4, 4)], [(1, 4)]] if saved else [[], []]), f"{name}: the database has {stored}")
+            if then is None:
+                again = w.message(1)
+                again.author = alice
+                await w.jar.on_message(again)
+                stored = [w.rows(sql) for sql in everything]
+                check(stored == [[(-4, 4)], [(1, 4)]], f"{name}: looking at it again charges it once in all ({stored})")
+
+    # An edit whose words cost no more is counted without a fine, and so is one whose answer was lost.
+    w = await world()
+    counts = {"day": TODAY, "on_saved": (called := []).append}
+    await w.db.jar_record_fine(G, ALICE, CHANNEL, 5, swears=1, amount=4, **counts)
+    with lost_answer(saved=True):
+        member, reached, added, _ = await w.db.jar_record_fine(G, ALICE, CHANNEL, 5, swears=3, amount=3, **counts)
+    check(
+        member["balance"] == -4 and reached is None and added == 0 and len(called) == 1,
+        f"more swears for less money are counted and not charged ({member}, {added}, {len(called)})",
+    )
+    check(w.rows("SELECT count FROM swears_users") == [(3,)], "each of them once")
 
 
 async def the_notice():
@@ -1462,6 +1533,7 @@ PARTS = (
     the_switch,
     the_pass_and_the_switch_take_turns,
     partial_saves,
+    lost_answers,
     the_notice,
     word_changes,
     swears_around_midnight,

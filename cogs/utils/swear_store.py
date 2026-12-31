@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from cogs.utils import list_history, sql_batch
 from cogs.utils.list_history import ListHistory
-from cogs.utils.mysql import TABLE_OPTIONS, now_snowflake
+from cogs.utils.mysql import TABLE_OPTIONS, LostCommit, now_snowflake
 from cogs.utils.swear_words import TIER_NAMES
 
 if TYPE_CHECKING:
@@ -227,6 +227,20 @@ def member_from(outcomes: Sequence[Any]) -> dict[str, Any]:
 
 # The member's row as jar_record_fine returns it, in the order its queries select it.
 MEMBER_ROW = ("balance", "streak", "best_streak", "fines", "spam_until")
+
+# What a message was fined for so far.
+FINE_RECORD = "SELECT swears, amount, units FROM jar_fines WHERE message_id = ?"
+
+
+class FineWrite(NamedTuple):
+    """What `_write_fine` wrote. `record` is the message's row after it, as FINE_RECORD reads it, and the rest is what `jar_record_fine` returns."""
+
+    record: tuple[int, int, int | None]
+    member: dict[str, Any]
+    reached: dict[str, Any] | None = None
+    amount: int = 0
+    spam: bool = False
+
 
 # These add to the stored count and take no placeholders in the update part, so the same text works with execute and executemany.
 SWEAR_CHANNEL_UPSERT = """INSERT INTO swears_channels (guild_id, channel_id, user_id, count) VALUES (?, ?, ?, ?)
@@ -572,120 +586,164 @@ class SwearJarQueries:
         `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` and changes nothing, and `on_saved(now)` is called once the fine is committed, so a fine that couldn't be saved never counts toward the spam rule. All of it runs while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. The flush lock is held too, because the fine writes the swear counts and a jar day row, so a data deletion or reset that holds it never has a fine land between its count and its delete.
 
         `day` is the UTC day the fine belongs to. A fine that waited for those locks behind a reset, a deletion or the jar being turned off must not bring the rows back: `may_save()` is asked once the locks are held, and nothing is written for a server whose jar isn't on. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when the message has no new swears and owes nothing new, or nothing may be saved. An edit to more swears that cost no more together is counted without a fine: it returns the member's row with a `delta_amount` of 0, calls neither `on_fine` nor `on_saved`, and leaves the streak alone.
+
+        When the answer to the commit was lost, the message's row says whether the fine was saved: a saved one is returned like any other, and one that wasn't raises the error, as does a database that can't be asked.
         """
-        # Everything below is one transaction and uses execute rather than _write, so the update parts can take placeholders of their own.
-        member = (guild_id, user_id)
         await self.ensure_connected()
-        async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
+        async with self._guild_lock(guild_id), self._flush_lock:
             if may_save is not None and not may_save():
                 return None, None, 0, False
             now = time.time()
-            fine_out, jar_out = await self.db.run_many(
-                [
-                    ("SELECT swears, amount, units FROM jar_fines WHERE message_id = ?", (message_id,)),
-                    ("SELECT enabled, processed_day FROM jar_settings WHERE guild_id = ?", (guild_id,)),
-                ]
-            )
-            enabled, processed = jar_out.rows[0] if jar_out.rows else (0, 0)
-            if not enabled:
-                return None, None, 0, False
-            existing = fine_out.rows[0] if fine_out.rows else None
-            prev_swears, prev_amount = (existing[0], existing[1]) if existing else (0, 0)
-            # `amount` is what was charged, doubled during a spam penalty, so an edit is measured against the fine before doubling (`units`). A row from before that column has only `amount`.
-            prev_units = existing[2] if existing and existing[2] is not None else prev_amount
-            delta_swears = max(0, swears - prev_swears)
-            raw_delta = max(0, amount - prev_units)
-            swear_counts: list[tuple[str, Sequence[Any]]] = (
-                [
-                    (SWEAR_CHANNEL_UPSERT, (guild_id, channel_id, user_id, delta_swears)),
-                    (SWEAR_USER_UPSERT, (*member, delta_swears)),
-                ]
-                if delta_swears
-                else []
-            )
-            if raw_delta <= 0:
-                if not swear_counts:
-                    return None, None, 0, False
-                # The edit swapped a dear word for more cheaper ones: they count as swears, and nothing is charged for them.
-                *_, member_out = await self.db.run_many(
-                    [
-                        ("UPDATE jar_fines SET swears = ? WHERE message_id = ?", (swears, message_id)),
-                        *swear_counts,
-                        (
-                            "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
-                            member,
-                        ),
-                    ]
-                )
-                await self.db.commit()
-                return dict(zip(MEMBER_ROW, member_out.rows[0], strict=True)), None, 0, False
-            spam, spam_until = on_fine(now) if on_fine is not None else (False, 0.0)
-            delta_amount = raw_delta * (spam_multiplier if spam else 1)
-            total_swears = prev_swears + delta_swears
-            total_amount = prev_amount + delta_amount
-            statements: list[tuple[str, Sequence[Any]]] = [
-                # On an edit only swears, amount and units change. fined_at keeps the time of the first fine, which the weekly totals use.
-                (
-                    """INSERT INTO jar_fines (message_id, guild_id, user_id, channel_id, swears, amount, units, fined_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON DUPLICATE KEY UPDATE swears = VALUES(swears), amount = VALUES(amount), units = VALUES(units)""",
-                    (message_id, guild_id, user_id, channel_id, total_swears, total_amount, amount, now),
-                ),
-                # A new member starts at minus the fine and an existing one loses it. Either way the streak is over (best_streak stays) and spam_until only moves forward. While an earlier day still waits for its pay, as in the minutes after midnight, the row keeps the streak for that pay, which ends it (see STREAK_ENDED).
-                (
-                    f"""INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak, fines, spam_until)
-                    VALUES (?, ?, ?, 0, 0, ?, ?)
-                    ON DUPLICATE KEY UPDATE balance = balance - ?,{" streak = 0," if day <= processed + 1 else ""}
-                    fines = fines + ?, spam_until = GREATEST(spam_until, VALUES(spam_until))""",
-                    (*member, -delta_amount, delta_amount, spam_until, delta_amount, delta_amount),
-                ),
-                # Marks the day as fined so it isn't paid back, and leaves its message count alone.
-                (
-                    """INSERT INTO jar_days (guild_id, user_id, day, messages, fined) VALUES (?, ?, ?, 0, 1)
-                    ON DUPLICATE KEY UPDATE fined = 1""",
-                    (*member, day),
-                ),
+            fine = None
+            try:
+                async with self.db_session:
+                    fine = await self._write_fine(
+                        (guild_id, user_id),
+                        channel_id,
+                        message_id,
+                        swears=swears,
+                        amount=amount,
+                        day=day,
+                        now=now,
+                        spam_multiplier=spam_multiplier,
+                        on_fine=on_fine,
+                    )
+                    if fine is None:
+                        return None, None, 0, False
+                    await self.db.commit()
+            except LostCommit:
+                # The locks are still held, so the message's row is as this fine left it, or as it was before.
+                if fine is None or await self._fine_record(message_id) != fine.record:
+                    raise
+            if fine.amount and on_saved is not None:
+                on_saved(now)
+        return fine.member, fine.reached, fine.amount, fine.spam
+
+    async def _fine_record(self, message_id: int) -> tuple[int, int, int | None] | None:
+        """What a message was fined for by now, as `FineWrite.record`, or None when it wasn't."""
+        async with self.db_session:
+            cursor = await self.db.execute(FINE_RECORD, (message_id,))
+            rows = await cursor.fetchall()
+        return tuple(rows[0]) if rows else None
+
+    async def _write_fine(
+        self,
+        member: tuple[int, int],
+        channel_id: int,
+        message_id: int,
+        *,
+        swears: int,
+        amount: int,
+        day: int,
+        now: float,
+        spam_multiplier: int,
+        on_fine: Callable[[float], tuple[bool, float]] | None,
+    ) -> FineWrite | None:
+        """The reads and writes of `jar_record_fine` for a (guild_id, user_id), in the caller's open block, which commits them. Returns None when there is nothing to write."""
+        # The writes use execute rather than _write, so the update parts can take placeholders of their own.
+        guild_id, user_id = member
+        fine_out, jar_out = await self.db.run_many(
+            [
+                (FINE_RECORD, (message_id,)),
+                ("SELECT enabled, processed_day FROM jar_settings WHERE guild_id = ?", (guild_id,)),
             ]
-            # Empty when an edit only raised the price, for example by swapping a mild word for a pricier one.
-            statements += swear_counts
-            statements.append(
-                (
-                    "UPDATE jar_settings SET lifetime_fines = lifetime_fines + ? WHERE guild_id = ?",
-                    (delta_amount, guild_id),
-                )
+        )
+        enabled, processed = jar_out.rows[0] if jar_out.rows else (0, 0)
+        if not enabled:
+            return None
+        existing = fine_out.rows[0] if fine_out.rows else None
+        prev_swears, prev_amount, saved_units = existing or (0, 0, None)
+        # `amount` is what was charged, doubled during a spam penalty, so an edit is measured against the fine before doubling (`units`). A row from before that column has only `amount`.
+        prev_units = prev_amount if saved_units is None else saved_units
+        delta_swears = max(0, swears - prev_swears)
+        raw_delta = max(0, amount - prev_units)
+        swear_counts: list[tuple[str, Sequence[Any]]] = (
+            [
+                (SWEAR_CHANNEL_UPSERT, (guild_id, channel_id, user_id, delta_swears)),
+                (SWEAR_USER_UPSERT, (*member, delta_swears)),
+            ]
+            if delta_swears
+            else []
+        )
+        if raw_delta <= 0:
+            if not swear_counts:
+                return None
+            # The edit swapped a dear word for more cheaper ones: they count as swears, and nothing is charged for them.
+            *_, member_out = await self.db.run_many(
+                [
+                    ("UPDATE jar_fines SET swears = ? WHERE message_id = ?", (swears, message_id)),
+                    *swear_counts,
+                    (
+                        "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
+                        member,
+                    ),
+                ]
             )
-            goal_update_index = len(statements)
-            # MySQL applies SET assignments from left to right, so completed_at has to come before progress to be compared with the old progress. Only an open goal is touched.
-            statements.append(
-                (
-                    """UPDATE jar_goals SET completed_at = CASE WHEN progress + ? >= target THEN ? ELSE NULL END,
+            row = dict(zip(MEMBER_ROW, member_out.rows[0], strict=True))
+            return FineWrite((swears, prev_amount, saved_units), row)
+        spam, spam_until = on_fine(now) if on_fine is not None else (False, 0.0)
+        delta_amount = raw_delta * (spam_multiplier if spam else 1)
+        record = (prev_swears + delta_swears, prev_amount + delta_amount, amount)
+        statements: list[tuple[str, Sequence[Any]]] = [
+            # On an edit only swears, amount and units change. fined_at keeps the time of the first fine, which the weekly totals use.
+            (
+                """INSERT INTO jar_fines (message_id, guild_id, user_id, channel_id, swears, amount, units, fined_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE swears = VALUES(swears), amount = VALUES(amount), units = VALUES(units)""",
+                (message_id, guild_id, user_id, channel_id, *record, now),
+            ),
+            # A new member starts at minus the fine and an existing one loses it. Either way the streak is over (best_streak stays) and spam_until only moves forward. While an earlier day still waits for its pay, as in the minutes after midnight, the row keeps the streak for that pay, which ends it (see STREAK_ENDED).
+            (
+                f"""INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak, fines, spam_until)
+                VALUES (?, ?, ?, 0, 0, ?, ?)
+                ON DUPLICATE KEY UPDATE balance = balance - ?,{" streak = 0," if day <= processed + 1 else ""}
+                fines = fines + ?, spam_until = GREATEST(spam_until, VALUES(spam_until))""",
+                (*member, -delta_amount, delta_amount, spam_until, delta_amount, delta_amount),
+            ),
+            # Marks the day as fined so it isn't paid back, and leaves its message count alone.
+            (
+                """INSERT INTO jar_days (guild_id, user_id, day, messages, fined) VALUES (?, ?, ?, 0, 1)
+                ON DUPLICATE KEY UPDATE fined = 1""",
+                (*member, day),
+            ),
+        ]
+        # Empty when an edit only raised the price, for example by swapping a mild word for a pricier one.
+        statements += swear_counts
+        statements.append(
+            (
+                "UPDATE jar_settings SET lifetime_fines = lifetime_fines + ? WHERE guild_id = ?",
+                (delta_amount, guild_id),
+            )
+        )
+        goal_update_index = len(statements)
+        # MySQL applies SET assignments from left to right, so completed_at has to come before progress to be compared with the old progress. Only an open goal is touched.
+        statements.append(
+            (
+                """UPDATE jar_goals SET completed_at = CASE WHEN progress + ? >= target THEN ? ELSE NULL END,
                 progress = progress + ?
                 WHERE guild_id = ? AND completed_at IS NULL""",
-                    (delta_amount, now, delta_amount, guild_id),
-                )
+                (delta_amount, now, delta_amount, guild_id),
             )
-            goal_select_index = len(statements)
-            statements.append(goal_statement(guild_id))
-            member_select_index = len(statements)
-            statements.append(
-                (
-                    "SELECT balance, 0, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
-                    member,
-                )
+        )
+        goal_select_index = len(statements)
+        statements.append(goal_statement(guild_id))
+        member_select_index = len(statements)
+        statements.append(
+            (
+                "SELECT balance, 0, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
+                member,
             )
-            outcomes = await self.db.run_many(statements)
-            reached = None
-            # The connection uses the FOUND_ROWS flag, so rowcount counts matched rows and is non-zero whenever a goal was open.
-            if outcomes[goal_update_index].rowcount:
-                reached = goal_from(outcomes[goal_select_index].rows)
-                # `completed_at` is non-None iff this very update reached `target` (checking `is None` avoids float/DOUBLE rounding mismatches).
-                if reached and reached["completed_at"] is None:
-                    reached = None
-            row = outcomes[member_select_index].rows[0]
-            await self.db.commit()
-            if on_saved is not None:
-                on_saved(now)
-        return dict(zip(MEMBER_ROW, row, strict=True)), reached, delta_amount, spam
+        )
+        outcomes = await self.db.run_many(statements)
+        reached = None
+        # The connection uses the FOUND_ROWS flag, so rowcount counts matched rows and is non-zero whenever a goal was open.
+        if outcomes[goal_update_index].rowcount:
+            reached = goal_from(outcomes[goal_select_index].rows)
+            # `completed_at` is non-None iff this very update reached `target` (checking `is None` avoids float/DOUBLE rounding mismatches).
+            if reached and reached["completed_at"] is None:
+                reached = None
+        row = dict(zip(MEMBER_ROW, outcomes[member_select_index].rows[0], strict=True))
+        return FineWrite(record, row, reached, delta_amount, spam)
 
     async def jar_add_day_messages(self, counts: Mapping[tuple[int, int, int], int]) -> None:
         """Adds message counts, {(guild_id, user_id, day): messages}, to jar_days. A new row starts unfined, and an existing row keeps its fined flag.
