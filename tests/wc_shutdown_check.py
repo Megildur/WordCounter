@@ -249,7 +249,8 @@ class FakeGuild:
         self.id = guild_id
         self.unavailable = False
         self.afk_channel = None
-        channel = types.SimpleNamespace(id=guild_id * 10, members=[object()] * members)
+        channel = types.SimpleNamespace(id=guild_id * 10)
+        channel.members = [types.SimpleNamespace(voice=types.SimpleNamespace(channel=channel)) for _ in range(members)]
         self.voice_channels = [channel] if members else []
         self.stage_channels = []
 

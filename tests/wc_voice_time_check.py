@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from hidden_channels import channel_payload, member_payload, role_payload, server  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import voice as V  # noqa: E402
 from cogs.utils import database as D  # noqa: E402
@@ -170,13 +171,102 @@ class FakeDb:
 
 
 def fake_member(uid, bot=False, mute=False, deaf=False):
-    state = types.SimpleNamespace(self_mute=mute, mute=False, self_deaf=deaf, deaf=False)
+    state = types.SimpleNamespace(self_mute=mute, mute=False, self_deaf=deaf, deaf=False, suppress=False, channel=None)
     return types.SimpleNamespace(id=uid, bot=bot, roles=[], voice=state)
 
 
+class FakeChannel:
+    """A voice channel whose members' voice states point at it, as discord.py's do."""
+
+    def __init__(self, cid, members):
+        self.id = cid
+        self.members = members
+
+    @property
+    def members(self):
+        return self._members
+
+    @members.setter
+    def members(self, members):
+        self._members = members
+        for member in members:
+            member.voice.channel = self
+
+
 def fake_guild(channels, afk=None):
-    voice = [types.SimpleNamespace(id=cid, members=members) for cid, members in channels.items()]
+    voice = [FakeChannel(cid, members) for cid, members in channels.items()]
     return types.SimpleNamespace(id=1, unavailable=False, voice_channels=voice, stage_channels=[], afk_channel=afk)
+
+
+def voice_payload(user_id, channel_id, **flags):
+    """What Discord sends for someone in a voice or stage channel."""
+    off = dict.fromkeys(("self_mute", "self_deaf", "self_stream", "self_video", "mute", "deaf", "suppress"), False)
+    return {"user_id": str(user_id), "channel_id": str(channel_id), "session_id": "s", **off, **flags}
+
+
+def real_server(kind="voice", users=(100, 101)):
+    """A bot with a database that counts everything, its VoiceTime cog, and discord.py's own server with one voice or stage channel (10)."""
+    client, state, guild = server(
+        [channel_payload(kind, 10)], members=[member_payload(uid, name=f"Member {uid}") for uid in users]
+    )
+    db = FakeDb(rules())
+    bot = types.SimpleNamespace(
+        db=db, blacklisted=set(), guilds=[guild], get_guild=client.get_guild, get_cog=lambda name: None
+    )
+    return state, guild, db, V.VoiceTime(bot)
+
+
+async def outage_ghost_checks():
+    """Someone who leaves voice while Discord has the server in an outage, on discord.py's own objects: their old voice state stays in its cache, and the channel goes on listing them."""
+    for left, alone in (((), False), ((101,), False), ((101,), True)):
+        state, guild, db, cog = real_server()
+        db.settings = rules(voice_count_alone=alone)
+        for uid in (100, 101):
+            guild._update_voice_state(voice_payload(uid, 10), 10)
+        await cog.on_guild_available(guild)
+        both = set(cog.ledger.open_in(guild.id))
+        guild.unavailable = True
+        await cog.on_guild_unavailable(guild)
+        back = {
+            "id": str(guild.id),
+            "name": "Server",
+            "owner_id": "1",
+            "unavailable": False,
+            "roles": [role_payload(guild.id, 0)],
+            "members": [member_payload(uid, name=f"Member {uid}") for uid in (100, 101)],
+            "channels": [channel_payload("voice", 10)],
+            "voice_states": [voice_payload(uid, 10) for uid in left],
+        }
+        same = state._get_create_guild(back)
+        listed = {member.id for member in guild.voice_channels[0].members}
+        await cog.on_guild_available(guild)
+        want = set(left) if alone else set()
+        check(
+            both == {100, 101} and same is guild and listed == {100, 101} and set(cog.ledger.open_in(guild.id)) == want,
+            f"after an outage only who is still in voice counts, and who left is no company ({len(left)} still there, alone counts: {alone}; discord.py lists {listed}, {cog.ledger.open_in(guild.id)} count)",
+        )
+        db.fail = True
+        cog.ledger.settle(guild.id, 10, {100, 101}, 0.0)
+        await cog.settle(guild)
+        check(
+            100 not in cog.ledger.open_in(guild.id),
+            "nor does who left go on counting while the server's rules can't be read",
+        )
+
+
+async def stage_checks():
+    """A stage's audience, which Discord mutes with `suppress` alone, on discord.py's own objects."""
+    for muted_count in (True, False):
+        _, guild, db, cog = real_server("stage", (100, 101, 102))
+        db.settings = rules(voice_count_muted=muted_count)
+        for uid, suppress in ((100, False), (101, True), (102, True)):
+            guild._update_voice_state(voice_payload(uid, 10, suppress=suppress), 10)
+        await cog.on_guild_available(guild)
+        want = {100, 101, 102} if muted_count else {100}
+        check(
+            set(cog.ledger.open_in(guild.id)) == want,
+            f"a stage's audience counts as muted (muted members count: {muted_count}, {set(cog.ledger.open_in(guild.id))} count)",
+        )
 
 
 async def cog_checks():
@@ -469,6 +559,8 @@ async def main():
     ledger_checks()
     pieces_checks()
     await cog_checks()
+    await outage_ghost_checks()
+    await stage_checks()
     plan_checks()
     await clear_checks()
     await overall_checks()

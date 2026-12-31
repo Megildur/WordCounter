@@ -242,7 +242,7 @@ SETTINGS: tuple[Setting, ...] = (
         "bool",
         True,
         "Muted members",
-        "Time counts while someone is muted, by themselves or by staff, as long as they can still hear the call.",
+        "Time counts while someone is muted, by themselves or by staff, as long as they can still hear the call. A stage's audience counts as muted.",
         "voice",
         counting=False,
     ),

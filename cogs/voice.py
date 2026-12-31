@@ -25,9 +25,15 @@ def listener(member: discord.Member) -> Listener:
         member.id,
         frozenset(role.id for role in member.roles),
         member.bot,
-        bool(state and (state.self_mute or state.mute)),
+        # Discord mutes a stage's audience with `suppress` alone.
+        bool(state and (state.self_mute or state.mute or state.suppress)),
         bool(state and (state.self_deaf or state.deaf)),
     )
+
+
+def people_in(channel: discord.VoiceChannel | discord.StageChannel) -> list[discord.Member]:
+    """Who is in a voice or stage channel now. `channel.members` also lists those who left it during an outage: the server comes back with new channel objects, and discord.py never takes out the voice state that still points at the old one."""
+    return [member for member in channel.members if member.voice is not None and member.voice.channel is channel]
 
 
 class VoiceTime(commands.Cog):
@@ -64,7 +70,7 @@ class VoiceTime(commands.Cog):
         blocked = self.bot.blacklisted
         rooms: dict[int, set[int]] = {}
         for channel in (*guild.voice_channels, *guild.stage_channels):
-            members = channel.members
+            members = people_in(channel)
             if not members:
                 continue
             place = place_of(guild, channel, watched, ignored)
@@ -93,7 +99,7 @@ class VoiceTime(commands.Cog):
             present = {
                 (channel.id, member.id)
                 for channel in (*guild.voice_channels, *guild.stage_channels)
-                for member in channel.members
+                for member in people_in(channel)
             }
             rooms = {}
             for user_id, channel_id in self.ledger.open_in(guild.id).items():
@@ -163,7 +169,7 @@ class VoiceTime(commands.Cog):
         for guild_id in hidden - here:
             self._offsets.pop(guild_id, None)
         for guild in guilds:
-            if guild.id in busy or any(channel.members for channel in (*guild.voice_channels, *guild.stage_channels)):
+            if guild.id in busy or any(map(people_in, (*guild.voice_channels, *guild.stage_channels))):
                 await self.settle(guild)
 
     @tasks.loop(seconds=CHECKPOINT_SECONDS)
