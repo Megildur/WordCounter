@@ -406,6 +406,16 @@ def clip_text(text: str, limit: int) -> str:
     return kept + ending if kept else "…"
 
 
+def fitting(items: Sequence[str], room: int, sep: str = ", ") -> list[str]:
+    """The first of `items` that fit in `room` characters with `sep` between them, and always one. A list that is cut between two items and says how many are left out reads better than one `fit_container_text` cuts, and leaves the lines under it alone."""
+    used = 0
+    for number, item in enumerate(items):
+        used += len(item) + (len(sep) if number else 0)
+        if number and used > room:
+            return list(items[:number])
+    return list(items)
+
+
 def summarize_channels(
     guild: discord.Guild,
     channel_ids: Iterable[int],
@@ -415,13 +425,16 @@ def summarize_channels(
     sep: str,
     empty: str,
     prefix: str = "",
+    room: int = TEXT_BUDGET,
 ) -> str:
-    """The first `limit` channels and categories in text, named for `viewer` (format_channel_or_category), then how many more there are."""
+    """The first `limit` channels and categories in text, named for `viewer` (format_channel_or_category), or as many of them as fit in `room` characters, then how many more there are."""
     sorted_ids = sorted(channel_ids)
     if not sorted_ids:
         return empty
-    shown = [f"{prefix}{format_channel_or_category(guild, cid, viewer)}" for cid in sorted_ids[:limit]]
-    remaining = len(sorted_ids) - limit
+    shown = fitting(
+        [f"{prefix}{format_channel_or_category(guild, cid, viewer)}" for cid in sorted_ids[:limit]], room, sep
+    )
+    remaining = len(sorted_ids) - len(shown)
     if remaining > 0:
         shown.append(f"{prefix}and {remaining} more")
     return sep.join(shown)

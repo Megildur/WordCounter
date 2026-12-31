@@ -22,6 +22,7 @@ from cogs.utils.components import (
     NEUTRAL_COLOR,
     SERVER_ONLY_MESSAGE,
     SUCCESS_COLOR,
+    TEXT_BUDGET,
     WARNING_COLOR,
     Callback,
     ManagerModal,
@@ -33,7 +34,7 @@ from cogs.utils.components import (
     error_view,
     explain_private,
     find_channel,
-    format_channel_or_category,
+    fitting,
     make_button,
     manager_check_error,
     member_names,
@@ -109,6 +110,7 @@ from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES, parse_keywords
 from cogs.utils.swear_filter import (
     DEFAULT_KEYS,
     MAX_FINED_PER_MESSAGE,
+    WORD_LIMIT,
     SwearMatcher,
     fine_for,
     languages_for,
@@ -142,6 +144,10 @@ MAX_ROLE_FAILURES = 3
 # The most (server, member, day) message counts kept in memory while they can't be saved (the database is down). Past it the oldest day's counts are dropped first, with a warning, so a long outage can't take the bot's memory.
 MAX_DAY_COUNTS = 50_000
 WORDS_PER_PAGE = 60
+# How many characters of the settings page one list takes: each of the three on the Words tab, each of the two on the Channels tab, and one in the notice at the top. Together with the text around them they stay under TEXT_BUDGET, so the page is never cut in the middle of them.
+WORDS_ROOM = 600
+EXCEPTIONS_ROOM = 1000
+NOTICE_ROOM = 400
 # Offload swear matching to a worker thread when a message is long enough to tie up the event loop.
 OFFLOAD_LENGTH = 1000
 
@@ -222,11 +228,11 @@ def past_its_record(message: discord.Message) -> bool:
     return time.time() - message.created_at.timestamp() >= FINE_HISTORY_DAYS * DAY_SECONDS
 
 
-def word_list(words: Sequence[str], limit: int = 25) -> str:
-    shown = ", ".join(discord.utils.escape_markdown(word) for word in words[:limit])
-    if len(words) > limit:
-        shown += f" and {len(words) - limit} more"
-    return shown or "None"
+def word_list(words: Sequence[str], limit: int = 25, room: int = TEXT_BUDGET) -> str:
+    """The first `limit` words as typed, or as many of them as fit in `room` characters, then how many more there are."""
+    shown = fitting([safe_name(word) for word in words[:limit]], room)
+    more = len(words) - len(shown)
+    return (", ".join(shown) + (f" and {more} more" if more else "")) or "None"
 
 
 def wallet_fields(settings: dict[str, Any], data: dict[str, Any]) -> list[tuple[str, str]]:
@@ -485,9 +491,9 @@ class JarSettingsView(SectionMenu):
             )
         container.add_item(
             discord.ui.TextDisplay(
-                f"**Your words ({len(custom)}):** {word_list(custom)}\n"
-                f"**Removed from the default list ({len(removed)}):** {word_list(removed)}\n"
-                f"**Moved to another tier ({len(moved)}):** {word_list(moved)}"
+                f"**Your words ({len(custom)}):** {word_list(custom, room=WORDS_ROOM)}\n"
+                f"**Removed from the default list ({len(removed)}):** {word_list(removed, room=WORDS_ROOM)}\n"
+                f"**Moved to another tier ({len(moved)}):** {word_list(moved, room=WORDS_ROOM)}"
             )
         )
         if self.pending_confirmation == "restore_words":
@@ -526,7 +532,9 @@ class JarSettingsView(SectionMenu):
         includes, excludes = self._rule_ids("include"), self._rule_ids("exclude")
 
         def listed(ids: list[int]) -> str:
-            return summarize_channels(self.guild, ids, self.viewer, limit=40, sep=", ", empty="None")
+            return summarize_channels(
+                self.guild, ids, self.viewer, limit=40, sep=", ", empty="None", room=EXCEPTIONS_ROOM
+            )
 
         container.add_item(
             discord.ui.TextDisplay(
@@ -875,7 +883,9 @@ class JarSettingsView(SectionMenu):
         if not changed:
             said.append("Nothing changed." if edit.skipped else "Nothing changed, because the list says so already.")
         if edit.skipped:
-            said.append(f"Skipped ({reason}): {word_list(edit.skipped, 10)}")
+            # What was typed can be one long word.
+            skipped = [f"{word[:WORD_LIMIT]}…" if len(word) > WORD_LIMIT else word for word in edit.skipped]
+            said.append(f"Skipped ({reason}): {word_list(skipped, 10, NOTICE_ROOM)}")
         return self._done(" ".join(said), SUCCESS_COLOR if changed else WARNING_COLOR)
 
     async def _restore_words(self, interaction: discord.Interaction) -> None:
@@ -934,7 +944,9 @@ class JarSettingsView(SectionMenu):
             await interaction.response.defer()
             ids = self._selected_ids(interaction)
             await self._saving(self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule))
-            listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in ids)
+            listed = summarize_channels(
+                self.guild, ids, interaction.user, limit=PAGE_SIZE, sep=", ", empty="nothing", room=NOTICE_ROOM
+            )
             done = self._done(
                 {
                     "include": f"Also listening in {listed}.",

@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import discord  # noqa: E402
 import hidden_channels as HC  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
-from cogs.utils import mysql  # noqa: E402
+from cogs.utils import jar, mysql  # noqa: E402
 from live_message import Message, controls, words  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
@@ -658,6 +658,55 @@ async def role_health():
     check(missing not in await tab(None, None), "and not when WordCounter has it")
 
 
+async def long_lists():
+    """What people typed shows as typed, and a list too long for its tab ends in how many more there are, with every line under it still there."""
+    room = Room()
+    for typed, wrong in (
+        ("@everyone", "@everyone"),
+        ("[**bold**](https://phish.example)", "**bold**"),
+        ("[**bold**](https://phish.example)", "](https://"),
+        ("<@&401>", " <@&401>"),
+    ):
+        message = await room.open("words")
+        await fill(message, "Remove words", typed)
+        check(wrong not in room.said[0], f"skipped {typed!r} doesn't format the notice ({room.said[0]!r})")
+
+    for number in range(40):
+        key = f"{'pogyeetzing' * 3}{chr(97 + number // 26)}{chr(97 + number % 26)}"
+        room.put("INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, 3, 0)", G, key)
+    for number, (key, tier) in enumerate(sorted(jar.DEFAULT_TIERS.items())):
+        room.put(
+            "INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)",
+            G,
+            key,
+            tier % 3 + 1,
+            number % 2,
+        )
+    message = await room.open("words")
+    await fill(message, "Remove words", ", ".join(["*" * 990, *("(~_~)" * 20 + str(n) for n in range(9))]))
+    shown = words(message.on_screen)
+    check(len(room.said[0]) <= 500, f"the notice about long skipped words has {len(room.said[0])} characters")
+    lines = [line for line in shown.splitlines() if line.startswith(("**Your words", "**Removed from", "**Moved to"))]
+    check(len(lines) == 3, f"the Words tab keeps its three lists ({len(lines)})")
+    check(all(line.endswith(" more") for line in lines), f"and each says how many more there are ({lines})")
+
+    long_names = [
+        HC.channel_payload("category", 5000 + number, name=f"{number:02d}{'_*' * 48}"[:97]) for number in range(80)
+    ]
+    room = Room(channels=long_names)
+    await room.db.jar_set_channel_rule(G, list(range(5000, 5040)), "include")
+    await room.db.jar_set_channel_rule(G, list(range(5040, 5080)), "exclude")
+    message = await room.open("channels")
+    await pick(message, "Never listen here", *range(5040, 5050))
+    shown = words(message.on_screen)
+    check(
+        room.said[1] and len(room.said[0]) <= 700, f"the notice about ten categories has {len(room.said[0])} characters"
+    )
+    for text in ("Also listens in (40)", "Never listens in (40)", "Age-restricted channels:"):
+        check(text in shown, f"the Channels tab with 80 long names still says {text!r}")
+    check(shown.count(" more\n") == 2, "and how many more each list has")
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -674,6 +723,7 @@ PARTS = (
     the_resets,
     roles,
     role_health,
+    long_lists,
 )
 
 
