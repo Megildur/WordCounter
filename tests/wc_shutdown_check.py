@@ -261,6 +261,10 @@ class VoiceDb:
         self.delay = delay
         self.queued = []
 
+    async def voice_servers(self, guild_ids):
+        self.reads += 1
+        return set(guild_ids)
+
     async def get_guild_tracking_config(self, guild_id):
         self.reads += 1
         if self.delay:
@@ -289,8 +293,8 @@ async def voice_ready_and_unload():
     bot.guilds.append(FakeGuild(7))
     await cog.on_ready()
     check(
-        db.reads == 2,
-        f"it settles only the server with people in voice and the one with an open stretch ({db.reads} reads)",
+        db.reads == 3,
+        f"it asks once which servers with people in voice count it, and settles only that one and the one with an open stretch ({db.reads} reads)",
     )
     check(cog.ledger.open_in(7) == {}, "the server whose member left during the gap has their stretch closed")
 
@@ -317,7 +321,7 @@ async def voice_ready_and_unload():
     cog2.ledger.close_all = close_all
     await cog2.cog_load()
     await asyncio.sleep(0.05)
-    check(slow.reads == 1, "the checkpoint is mid-run, waiting on the database")
+    check(slow.reads == 2, "the checkpoint is mid-run, waiting on the database")
     task = cog2.checkpoint.get_task()
     await cog2.cog_unload()
     check(

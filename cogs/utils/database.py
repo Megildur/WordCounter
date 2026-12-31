@@ -17,7 +17,7 @@ from dataclasses import replace
 from collections import OrderedDict, defaultdict
 from functools import cache
 from typing import Any
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 import logging
 from asyncmy import errors as asyncmy_errors
 
@@ -2441,6 +2441,18 @@ class WordCounterDatabase(
             stale,
             "a server's counting rules",
         )
+
+    async def voice_servers(self, guild_ids: Collection[int]) -> set[int]:
+        """Which of these servers count voice time: it is on there and at least one channel counts. One round trip for all of them, so the voice time cog reads the rules of those alone."""
+        if not guild_ids:
+            return set()
+        await self.ensure_connected()
+        async with self.db_session:
+            cursor = await self.db.execute(
+                f"SELECT guild_id FROM guild_settings WHERE guild_id IN ({', '.join('?' * len(guild_ids))}) AND name = 'track_voice' AND value = '1' AND guild_id IN (SELECT guild_id FROM channels)",
+                tuple(guild_ids),
+            )
+            return {int(guild_id) for (guild_id,) in await cursor.fetchall()}
 
     @staticmethod
     def _settings_statements(guild_id: int) -> list[tuple[str, tuple[Any, ...]]]:

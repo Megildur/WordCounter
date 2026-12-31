@@ -87,17 +87,17 @@ def counted_checks():
 
 def ledger_checks():
     led = Ledger()
-    check(led.settle(1, 10, {100, 101}, 1000.0) == [] and len(led) == 2, "joining opens a stretch for each member")
-    credits = led.settle(1, 20, {100}, 1060.0)
+    check(
+        led.settle_guild(1, {10: {100, 101}}, 1000.0) == [] and len(led) == 2, "joining opens a stretch for each member"
+    )
+    credits = led.settle_guild(1, {10: {101}, 20: {100}}, 1060.0)
     check(
         [(c.user_id, c.channel_id, c.started, c.ended) for c in credits] == [(100, 10, 1000.0, 1060.0)]
-        and led.channel_of(1, 100) == 20,
+        and led.open_in(1) == {101: 10, 100: 20},
         "a move closes the old channel's stretch once and opens one in the new channel",
     )
-    credits = led.settle(1, 10, {101}, 1070.0)
-    check(
-        credits == [] and led.channel_of(1, 101) == 10, "settling the old channel after the move credits nothing twice"
-    )
+    credits = led.settle_guild(1, {20: {100}, 10: {101}}, 1070.0)
+    check(credits == [] and led.open_in(1) == {101: 10, 100: 20}, "settling again credits nothing twice")
     credits = led.checkpoint(1300.0)
     check(
         sorted((c.user_id, c.started, c.ended) for c in credits) == [(100, 1060.0, 1300.0), (101, 1000.0, 1300.0)]
@@ -109,18 +109,21 @@ def ledger_checks():
         [(c.user_id, c.channel_id) for c in credits] == [(101, 10)] and led.open_in(1) == {100: 20},
         "settling a whole server closes the stretches in channels it no longer lists",
     )
-    led.settle(2, 30, {100, 102}, 1400.0)
-    check(led.forget(100) == 2 and len(led) == 1, "forgetting a user drops their stretches in every server, uncredited")
-    led.settle(2, 31, {103}, 1400.0)
+    led.settle_guild(2, {30: {100, 102}}, 1400.0)
+    check(
+        led.guilds() == {1, 2} and led.forget(100) == 2 and led.guilds() == {2} and len(led) == 1,
+        "forgetting a user drops their stretches in every server, uncredited",
+    )
+    led.settle_guild(2, {30: {102}, 31: {103}}, 1400.0)
     check(
         led.forget_where(2, channel_id=31) == 1 and led.open_in(2) == {102: 30},
         "forget_where drops only the stretches in the channel a reset clears",
     )
     check(led.forget_where(2, user_id=102) == 1 and len(led) == 0, "forget_where drops one member's stretch")
-    led.settle(3, 40, {1, 2}, 0.0)
+    led.settle_guild(3, {40: {1, 2}}, 0.0)
     check(led.forget(3) == 2 and len(led) == 0, "forgetting a server drops all its stretches")
-    led.settle(4, 50, {1}, 10.0)
-    led.settle(5, 60, {2}, 10.0)
+    led.settle_guild(4, {50: {1}}, 10.0)
+    led.settle_guild(5, {60: {2}}, 10.0)
     check(
         len(led.close_guild(4, 20.0)) == 1 and list(led.guilds()) == [5], "leaving a server closes only its stretches"
     )
@@ -168,13 +171,24 @@ class FakeDb:
     def __init__(self, settings, watched=frozenset({1}), fail=False):
         self.settings, self.watched, self.fail = settings, set(watched), fail
         self.queued = []
+        # What was read, in order.
+        self.asked = []
 
-    async def get_guild_tracking_config(self, guild_id):
+    def ask(self, what):
+        self.asked.append(what)
         if self.fail:
             raise RuntimeError("database down")
+
+    async def voice_servers(self, guild_ids):
+        self.ask("servers")
+        return set(guild_ids) if self.watched and self.settings.track_voice else set()
+
+    async def get_guild_tracking_config(self, guild_id):
+        self.ask("channels")
         return self.watched, set()
 
     async def get_rules(self, guild_id):
+        self.ask("rules")
         return types.SimpleNamespace(settings=self.settings)
 
     async def queue_activity(self, guild_id, user_id, channel_id, year, month, **kw):
@@ -184,6 +198,10 @@ class FakeDb:
 def fake_member(uid, bot=False, mute=False, deaf=False):
     state = types.SimpleNamespace(self_mute=mute, mute=False, self_deaf=deaf, deaf=False, suppress=False, channel=None)
     return types.SimpleNamespace(id=uid, bot=bot, roles=[], voice=state)
+
+
+# The voice state of someone who isn't in voice.
+OUT = fake_member(0).voice
 
 
 class FakeChannel:
@@ -277,6 +295,100 @@ async def clock_checks():
     )
 
 
+def many_servers(count, settings, watched=frozenset({1})):
+    """A cog over `count` servers with two people in voice in each."""
+    guilds = []
+    for guild_id in range(1, count + 1):
+        guilds.append(fake_guild({10: [fake_member(100), fake_member(101)]}))
+        guilds[-1].id = guild_id
+    db = FakeDb(settings, watched)
+    bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=guilds, get_cog=lambda name: None)
+    bot.get_guild = lambda guild_id: next((g for g in bot.guilds if g.id == guild_id), None)
+    return bot, db, V.VoiceTime(bot)
+
+
+async def read_checks():
+    """How much is read from the database, 90 ms away, and for which voice changes."""
+    clock = [stamp(2026, 12, 10, 12, 0)]
+    with running(clock):
+        for what, settings, watched in (("voice time", GuildRules(), {1}), ("tracking", rules(), set())):
+            bot, db, cog = many_servers(20, settings, watched)
+            await cog.checkpoint.coro(cog)
+            check(
+                len(db.asked) == 1,
+                f"a checkpoint over 20 servers with {what} off asks once for all of them ({len(db.asked)} reads)",
+            )
+            db.asked.clear()
+            await cog.settle(bot.guilds[0])
+            check(
+                db.asked.count("rules") == (what == "voice time"),
+                f"a voice change in a server with {what} off reads no more than it needs ({db.asked})",
+            )
+            check(not cog._offsets, f"and keeps nothing in memory for it ({cog._offsets})")
+        bot, db, cog = many_servers(3, rules())
+        await cog.on_ready()
+        check(
+            sorted(cog.ledger.guilds()) == [1, 2, 3] and set(cog._offsets) == {1, 2, 3},
+            f"every server that counts voice time is settled ({sorted(cog.ledger.guilds())})",
+        )
+        db.settings = GuildRules()
+        clock[0] += 60
+        db.queued.clear()
+        await cog.checkpoint.coro(cog)
+        check(
+            len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 360,
+            f"one that turned it off meanwhile has its stretches closed ({len(cog.ledger)} open)",
+        )
+        bot.guilds = bot.guilds[:1]
+        for guild in bot.guilds:
+            guild.voice_channels[0].members = []
+        await cog.on_ready()
+        check(set(cog._offsets) <= {1}, f"a server that left while nobody was in voice is forgotten ({cog._offsets})")
+
+        state, guild, db, cog = real_server(users=(100, 101, 9))
+        robot = guild.get_member(9)
+        robot._user.bot = True
+
+        async def sent(uid, **flags):
+            """How many times the database is asked when discord.py takes this voice state in and hands it to the cog."""
+            payload = voice_payload(uid, 10, **flags)
+            member, before, after = guild._update_voice_state(payload, 10)
+            db.asked.clear()
+            await cog.on_voice_state_update(member or guild.get_member(uid), before, after)
+            return len(db.asked)
+
+        joined = [await sent(100), await sent(101)]
+        check(all(joined) and len(cog.ledger) == 2, f"joining a call is settled ({joined} reads)")
+        for what, uid, flags in (
+            ("starts to stream", 100, {"self_stream": True}),
+            ("turns the camera on", 100, {"self_stream": True, "self_video": True}),
+            ("stops both", 100, {}),
+            ("asks to speak on a stage", 101, {"request_to_speak_timestamp": "2026-12-10T12:00:00+00:00"}),
+            ("is a bot that joins", 9, {}),
+            ("is a bot that is muted", 9, {"mute": True}),
+        ):
+            asked = await sent(uid, **flags)
+            check(asked == 0, f"a member who {what} changes nobody's voice time, so nothing is read ({asked} reads)")
+        for flag in ("self_mute", "mute", "self_deaf", "deaf", "suppress"):
+            changes = [await sent(100, **{flag: True}), await sent(100)]
+            check(all(changes), f"a change of {flag} is settled, both ways ({changes} reads)")
+
+
+async def voice_servers_checks():
+    db, conn = make_db()
+    conn.executemany("INSERT INTO channels (guild_id, channel_id) VALUES (?, ?)", [(1, 1), (1, 5), (2, 7), (4, 1)])
+    conn.executemany(
+        "INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)",
+        [(1, "track_voice", "1"), (2, "track_voice", "0"), (3, "track_voice", "1"), (4, "track_voice", "1")],
+    )
+    conn.commit()
+    found = [await db.voice_servers(asked) for asked in ((1, 2, 3, 9), (), (4,))]
+    check(
+        found == [{1}, set(), {4}],
+        f"the servers that count voice time have it on and count at least one channel ({found})",
+    )
+
+
 async def unload_checks():
     """The cog is reloaded while voice events, a new session or a server coming back still read a server's rules: those readers belong to the old cog, and go on after it is gone."""
     for what, count, start in (
@@ -355,7 +467,7 @@ async def outage_ghost_checks():
             f"after an outage only who is still in voice counts, and who left is no company ({len(left)} still there, alone counts: {alone}; discord.py lists {listed}, {cog.ledger.open_in(guild.id)} count)",
         )
         db.fail = True
-        cog.ledger.settle(guild.id, 10, {100, 101}, 0.0)
+        cog.ledger.settle_guild(guild.id, {10: {100, 101}}, 0.0)
         await cog.settle(guild)
         check(
             100 not in cog.ledger.open_in(guild.id),
@@ -390,11 +502,11 @@ async def cog_checks():
         member.guild = guild
     clock = [stamp(2026, 12, 10, 12, 0)]
     with running(clock):
-        await cog.on_voice_state_update(ann, None, None)
+        await cog.on_voice_state_update(ann, OUT, ann.voice)
         check(set(cog.ledger.open_in(1)) == {100, 101}, "a voice event opens a stretch for each person, not the bot")
         clock[0] += 125
         guild.voice_channels[0].members = [ann, robo]
-        await cog.on_voice_state_update(bob, None, None)
+        await cog.on_voice_state_update(bob, bob.voice, OUT)
         check(
             sorted(db.queued) == [(1, 100, 10, 20261210, 125), (1, 101, 10, 20261210, 125)],
             "when one of two leaves, both stretches close (the other is alone) and each is queued as voice seconds",
@@ -425,7 +537,7 @@ async def cog_checks():
         db.queued.clear()
         bot.blacklisted.add(1)
         guild.voice_channels[0].members = []
-        await cog.on_voice_state_update(ann, None, None)
+        await cog.on_voice_state_update(ann, ann.voice, OUT)
         check(db.queued == [] and len(cog.ledger) == 0, "a banned server's stretches are dropped, not saved")
         bot.blacklisted.clear()
         # However a ban finds a stretch open, nothing of it is saved: at a checkpoint, once the server is out of sight, as it removes WordCounter, at the unload, and for a banned member.
@@ -747,6 +859,8 @@ async def main():
     pieces_checks()
     await cog_checks()
     await clock_checks()
+    await read_checks()
+    await voice_servers_checks()
     await unload_checks()
     await outage_ghost_checks()
     await stage_checks()

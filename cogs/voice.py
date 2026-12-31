@@ -1,6 +1,6 @@
 """Voice time: how long members spend in the server's voice and stage channels, counted in seconds beside the message counts.
 
-It counts only where the server turned **Voice time** on in /settings (`track_voice`, off by default) and only in channels the server counts, never the AFK channel, never bots, and never the roles and members the server doesn't count; the voice settings decide whether muted, deafened or lone members count (cogs/utils/voice_time.py has the rules and the open stretches). Every voice change in a server settles that server's channels; a stretch is queued with `bot.db.queue_activity(voice=...)` when it closes and every CHECKPOINT_SECONDS while it runs, so leaderboards stay close to live and a crash loses at most that much. After each new gateway session every server's channels are read again, since events may have been missed. While a server's rules can't be read nobody new starts counting, but a member who left or moved stops at the next settle; a server that becomes unavailable has its stretches closed at once, and they start again when it comes back; one WordCounter was removed from while it wasn't connected has its stretches closed as the new session begins. At shutdown every open stretch is queued before the database writes what is waiting and closes (main.py unloads the cogs first). The time WordCounter is offline isn't counted. Only how long someone was in which channel is kept, never audio or anything said.
+It counts only where the server turned **Voice time** on in /settings (`track_voice`, off by default) and only in channels the server counts, never the AFK channel, never bots, and never the roles and members the server doesn't count; the voice settings decide whether muted, deafened or lone members count (cogs/utils/voice_time.py has the rules and the open stretches). Each time someone joins, leaves, moves, or is muted or deafened, that server's channels are settled; a stretch is queued with `bot.db.queue_activity(voice=...)` when it closes and every CHECKPOINT_SECONDS while it runs, so leaderboards stay close to live and a crash loses at most that much. After each new gateway session, and at every checkpoint, the servers that count voice time are settled again, since events may have been missed. While a server's rules can't be read nobody new starts counting, but a member who left or moved stops at the next settle; a server that becomes unavailable has its stretches closed at once, and they start again when it comes back; one WordCounter was removed from while it wasn't connected has its stretches closed as the new session begins. At shutdown every open stretch is queued before the database writes what is waiting and closes (main.py unloads the cogs first). The time WordCounter is offline isn't counted. Only how long someone was in which channel is kept, never audio or anything said.
 """
 
 from __future__ import annotations
@@ -25,6 +25,11 @@ clock = time.monotonic
 READ_TRIES = 3
 
 
+def place_and_sound(state: discord.VoiceState) -> tuple[int, bool, bool, bool, bool, bool]:
+    """What of a voice state decides whether its member counts, to compare two states by. The channel goes in as the object it is: after an outage a channel has a new one, which equals the old."""
+    return id(state.channel), state.self_mute, state.mute, state.suppress, state.self_deaf, state.deaf
+
+
 def listener(member: discord.Member) -> Listener:
     state = member.voice
     return Listener(
@@ -46,7 +51,7 @@ class VoiceTime(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.ledger = Ledger()
-        # Each server's last known time zone, so a stretch is still saved under the right day while the rules can't be read.
+        # The last known time zone of each server that counts voice time, so a stretch is still saved under the right day while the rules can't be read.
         self._offsets: dict[int, int] = {}
         # Moves on with every deletion and reset, so a settle that was reading a server's rules then knows they may be from before it.
         self._changes = 0
@@ -78,13 +83,15 @@ class VoiceTime(commands.Cog):
         """{channel: who counts there now} for each voice and stage channel with someone in it, or None when the server's rules can't be read."""
         try:
             watched, ignored = await self.bot.db.get_guild_tracking_config(guild.id)
+            if not watched:
+                return {}
             settings = (await self.bot.db.get_rules(guild.id)).settings
         except Exception as error:
             log.warning("Couldn't read the counting rules for voice time: %s", error)
             return None
-        self._offsets[guild.id] = settings.utc_offset
-        if not watched or not settings.track_voice:
+        if not settings.track_voice:
             return {}
+        self._offsets[guild.id] = settings.utc_offset
         afk = guild.afk_channel.id if guild.afk_channel else None
         blocked = self.bot.blacklisted
         rooms: dict[int, set[int]] = {}
@@ -171,11 +178,13 @@ class VoiceTime(commands.Cog):
     async def on_voice_state_update(
         self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
     ) -> None:
-        await self.settle(member.guild)
+        # A bot never counts and is no company, and Discord sends this for a stream or a camera too, which changes nobody's time.
+        if not member.bot and place_and_sound(before) != place_and_sound(after):
+            await self.settle(member.guild)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        # A new gateway session: voice changes during the gap weren't sent, so every server is read again.
+        # A new gateway session: voice changes during the gap weren't sent.
         await self._settle_all()
 
     @commands.Cog.listener()
@@ -193,7 +202,7 @@ class VoiceTime(commands.Cog):
         self._offsets.pop(guild.id, None)
 
     async def _settle_all(self) -> None:
-        """Settles every server, and first closes the stretches of each one that can't be seen: those in an outage, and those WordCounter is no longer in. One that removed it while the gateway was down is only missing from the new session's servers, with no on_guild_remove, so nothing else would ever close its stretches. A server with nobody in voice and no open stretch has nothing to settle and costs no database read: at start-up that is almost every server."""
+        """Settles every server, and first closes the stretches of each one that can't be seen: those in an outage, and those WordCounter is no longer in. One that removed it while the gateway was down is only missing from the new session's servers, with no on_guild_remove, so nothing else would ever close its stretches. Voice time is off in most servers, so one read says which of those with people in voice count it, and only they and the servers with an open stretch are settled."""
         guilds = list(self.bot.guilds)
         busy = self.ledger.guilds()
         here = {guild.id for guild in guilds}
@@ -201,11 +210,28 @@ class VoiceTime(commands.Cog):
         # All closed before the first await, so a server that comes back meanwhile keeps the stretches it starts again.
         now = clock()
         await self._save([credit for guild_id in hidden for credit in self.ledger.close_guild(guild_id, now)])
-        for guild_id in hidden - here:
+        for guild_id in set(self._offsets) - here:
             self._offsets.pop(guild_id, None)
+        due = busy | await self._counting(
+            [
+                guild.id
+                for guild in guilds
+                if guild.id not in busy and any(map(people_in, (*guild.voice_channels, *guild.stage_channels)))
+            ]
+        )
         for guild in guilds:
-            if guild.id in busy or any(map(people_in, (*guild.voice_channels, *guild.stage_channels))):
+            if guild.id in due:
                 await self.settle(guild)
+
+    async def _counting(self, guild_ids: list[int]) -> set[int]:
+        """Which of these servers count voice time, or none of them when that can't be read: nobody new starts then."""
+        if not guild_ids:
+            return set()
+        try:
+            return await self.bot.db.voice_servers(guild_ids)
+        except Exception as error:
+            log.warning("Couldn't read which servers count voice time: %s", error)
+            return set()
 
     @tasks.loop(seconds=CHECKPOINT_SECONDS)
     @resilience.keep_running
