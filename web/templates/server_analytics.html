@@ -60,8 +60,9 @@
   {% if not hours_read %}
     {{ an.unread() }}
   {% else %}
-    <p class="form-hint">{% if peak %}Most messages came between {{ peak }} ({{ zone }}). {% endif %}Hours are counted from new messages only, so past messages added by /analyze_chat aren't here. They don't record whose messages they were, so a day in a channel is left out when someone the server doesn't count wrote in it.</p>
-    {{ an.columns(hours_chart, "Messages by hour of the day", "No hours were counted in these days.", "Hour") }}
+    <p class="form-hint">{% if peak %}Most messages came between {{ peak }} ({{ zone }}). {% endif %}So that nobody can read when one person is around, a channel's hours are here only for the days when at least {{ hours_people }} people wrote in it, and they can add up to far fewer messages than the totals above. A quiet channel or a small server may have none.</p>
+    <p class="form-hint">Hours are counted from new messages only, so past messages added by /analyze_chat aren't here. They don't record whose messages they were, so a day in a channel is also left out when someone the server doesn't count wrote in it.</p>
+    {{ an.columns(hours_chart, "Messages by hour of the day", "There are no hours to show: no channel had messages from at least " ~ hours_people ~ " people in one day.", "Hour") }}
   {% endif %}
 </section>
 {% endif %}

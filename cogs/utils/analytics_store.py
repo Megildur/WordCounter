@@ -18,6 +18,8 @@ from cogs.utils.lookup import SHARING_SERVERS
 
 # How many days the tables here are kept, as the Privacy Policy says, and the longest time frame the pages offer.
 ANALYTICS_KEEP_DAYS = 90
+# How many people must have written in a channel on one day before its hours are shown, as the page and the Privacy Policy say. With fewer, the busiest hours would come down to when one of them is awake.
+HOURS_PEOPLE = 5
 # What a row of the two event tables counts.
 COMMAND = "command"
 GUILD_JOIN = "guild_join"
@@ -170,19 +172,20 @@ class AnalyticsQueries:
         ]
 
     async def analytics_hours(
-        self, guild_id: int, first: int, last: int, left_out: Collection[int] = ()
+        self, guild_id: int, first: int, last: int, left_out: Collection[int] = (), bots: Collection[int] = ()
     ) -> list[tuple[int, int, int]]:
-        """Messages as (channel, hour, total). The hours don't say whose messages they are, so every day of a channel that a member in `left_out` has counts for is left out whole."""
-        skip, params = "", ()
-        if left_out:
-            skip = (
-                " AND NOT EXISTS (SELECT 1 FROM daily_counts WHERE daily_counts.guild_id = hourly_counts.guild_id AND daily_counts.channel_id = hourly_counts.channel_id "
-                f"AND daily_counts.day = hourly_counts.day AND daily_counts.metric = 'messages' AND daily_counts.user_id IN ({_marks(left_out)}))"
-            )
-            params = tuple(left_out)
+        """Messages as (channel, hour, total), from the days of a channel in which at least HOURS_PEOPLE people wrote; `bots` aren't people. The hours don't say whose messages they are, so every day of a channel that a member in `left_out` has counts for is left out whole.
+
+        The number goes for each day of each channel, not for the whole time frame, because that is the piece the answer grows and shrinks by: whoever compares two answers, say before and after leaving out one member, sees at least that many people's messages added together in the difference."""
+        person = f"count > 0 AND user_id NOT IN ({_marks(bots)})" if bots else "count > 0"
+        skip = f" AND SUM(CASE WHEN user_id IN ({_marks(left_out)}) THEN 1 ELSE 0 END) = 0" if left_out else ""
         rows = await self._analytics_rows(
-            f"SELECT channel_id, hour, SUM(count) FROM hourly_counts WHERE guild_id = ? AND day BETWEEN ? AND ?{skip} GROUP BY channel_id, hour",
-            (guild_id, first, last, *params),
+            "SELECT hours.channel_id, hours.hour, SUM(hours.count) FROM hourly_counts AS hours JOIN "
+            "(SELECT channel_id, day FROM daily_counts WHERE guild_id = ? AND day BETWEEN ? AND ? AND metric = 'messages' GROUP BY channel_id, day "
+            f"HAVING COUNT(DISTINCT CASE WHEN {person} THEN user_id END) >= ?{skip}) AS shared "
+            "ON shared.channel_id = hours.channel_id AND shared.day = hours.day "
+            "WHERE hours.guild_id = ? AND hours.day BETWEEN ? AND ? GROUP BY hours.channel_id, hours.hour",
+            (guild_id, first, last, *bots, HOURS_PEOPLE, *left_out, guild_id, first, last),
         )
         return [(int(channel), int(hour), int(total)) for channel, hour, total in rows]
 

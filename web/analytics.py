@@ -23,7 +23,7 @@ from aiohttp import web
 from discord.ext import tasks
 
 from cogs.utils import people, resilience
-from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
+from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, HOURS_PEOPLE, WEB
 from cogs.utils.components import author_of, place_of
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.rules import Author, GuildRules, Place, ServerRules, format_utc_offset
@@ -208,8 +208,10 @@ async def ask_for_members(guild: discord.Guild) -> None:
     await asyncio.wait_for(asyncio.shield(_member_lists[guild.id][2]), MEMBER_LIST_SECONDS)
 
 
-async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, user_ids: Iterable[int]) -> list[int]:
-    """Which of these members the server doesn't count now: the ones it left out by name or by role, bots unless it counts them, and anyone banned from WordCounter. Roles and bots are known only from the member list, so when that isn't complete Discord is asked for it first, and if it doesn't come the page answers 503 instead of showing someone who was left out. Someone who has left the server is a bot only if the bot still knows their account; a webhook can't be told from them, which the page says."""
+async def left_out_members(
+    bot: Any, guild: discord.Guild, rules: ServerRules, user_ids: Iterable[int]
+) -> tuple[list[int], list[int]]:
+    """Which of these members the server doesn't count now, and which of the others are bots. It doesn't count the ones it left out by name or by role, bots unless it counts them, and anyone banned from WordCounter. Roles and bots are known only from the member list, so when that isn't complete Discord is asked for it first, and if it doesn't come the page answers 503 instead of showing someone who was left out. Someone who has left the server is a bot only if the bot still knows their account; a webhook can't be told from them, which the page says."""
     user_ids = list(user_ids)
     settings = rules.settings
     by_list = (
@@ -227,7 +229,7 @@ async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, u
             # A new gateway session replaced the server while its list was coming, so what came may be a part of it. `guild.chunked` can't tell: it compares the list with Discord's own count, which can be off for good, and a page that waited for the two to match might never open.
             log.warning("A server was loaded again while its member list was coming, so its analytics weren't shown")
             raise TryAgain(text=MEMBERS_UNKNOWN)
-    left_out = []
+    left_out, bots = [], []
     for user_id in user_ids:
         member = guild.get_member(user_id)
         known = member if member is not None else bot.get_user(user_id)
@@ -239,7 +241,9 @@ async def left_out_members(bot: Any, guild: discord.Guild, rules: ServerRules, u
             or (author.bot and not settings.count_bots)
         ):
             left_out.append(user_id)
-    return sorted(left_out)
+        elif author.bot:
+            bots.append(user_id)
+    return sorted(left_out), sorted(bots)
 
 
 def shown_place(
@@ -311,7 +315,7 @@ async def server_analytics(request: web.Request) -> web.Response:
     on = metrics_on(settings)
 
     members = await needed(db.analytics_members(guild.id, first, last), "who a server's counts belong to")
-    left_out = await left_out_members(bot, guild, rules, members)
+    left_out, bots = await left_out_members(bot, guild, rules, members)
     activity = await needed(db.analytics_activity(guild.id, first, last, left_out), "a server's daily counts")
 
     sight: dict[int, bool] = {}
@@ -353,7 +357,7 @@ async def server_analytics(request: web.Request) -> web.Response:
 
     async def hours() -> list[int]:
         totals = [0] * 24
-        for channel_id, hour, count in await db.analytics_hours(guild.id, first, last, left_out):
+        for channel_id, hour, count in await db.analytics_hours(guild.id, first, last, left_out, bots):
             if counted(channel_id) and 0 <= hour < 24:
                 totals[hour] += count
         return totals
@@ -426,6 +430,7 @@ async def server_analytics(request: web.Request) -> web.Response:
         has_keywords=bool(rules.keywords),
         top_keywords=None if top_keywords is None else ranking(top_keywords),
         hours_read=by_hour is not None,
+        hours_people=HOURS_PEOPLE,
         hours_chart=chart([f"{hour:02d}:00" for hour in range(24)], [("Messages", by_hour or [0] * 24)]),
         peak=None if peak is None else f"{peak:02d}:00 to {(peak + 1) % 24:02d}:00",
         commands_read=commands is not None,

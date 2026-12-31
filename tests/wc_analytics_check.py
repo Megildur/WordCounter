@@ -1382,6 +1382,79 @@ async def hidden_channel_checks() -> None:
         )
 
 
+def by_hour(html: str) -> dict[str, int]:
+    """The busiest hours' table, without the empty hours."""
+    found = re.findall(r'<th scope="row">(\d\d:00)</th><td class="num">([\d,]+)</td>', section(html, "an-hours"))
+    return {hour: int(count.replace(",", "")) for hour, count in found if count != "0"}
+
+
+async def small_group_checks() -> None:
+    """The busiest hours never come down to a few people: no view, and no comparison of two views, says when one of them writes."""
+    world = World()
+    db = world.db
+    world.guild.channels.append(Channel(105, "nook"))
+    alice = 43
+    async with server_page(world) as get:
+        await say(db, alice, 101, n=4, hour=2)
+        await say(db, alice, 101, n=6, hour=3)
+        await say(db, 42, 101, n=5, hour=14, back=1)
+        _, html = await get()
+        check(
+            by_hour(html) == {} and "03:00 to 04:00" not in html, f"one person's hours aren't shown ({by_hour(html)})"
+        )
+        check(column_total(section(html, "an-messages")) == 15, "their messages are still in the daily totals")
+        part = section(html, "an-hours")
+        check(
+            "at least 5 people wrote" in part and "at least 5 people in one day" in part,
+            "and the page says that small groups are left out, and why there is nothing to show",
+        )
+
+        # 4 people on one day, and others on another day or in another channel.
+        for uid in (70, 71, 72):
+            await say(db, uid, 101, n=1, hour=10)
+        await say(db, 73, 101, n=1, hour=10, back=2)
+        await say(db, 74, 102, n=1, hour=10)
+        _, html = await get()
+        check(by_hour(html) == {}, f"people of different days or channels don't make a group ({by_hour(html)})")
+        # Voice time, a message that was deleted again and a bot don't make someone the fifth.
+        await db.queue_activity(GID, 73, 101, NOW.year, NOW.month, day=TODAY, voice=60)
+        await say(db, 74, 101, n=1, hour=10)
+        await say(db, 74, 101, n=-1, hour=10)
+        world.setting("count_bots", "1")
+        await say(db, 45, 101, n=1, hour=10)
+        _, html = await get()
+        check(by_hour(html) == {}, f"nor do a bot or someone with no message there ({by_hour(html)})")
+        check(column_total(section(html, "an-messages")) == 21, "the bot's message is in the totals")
+        await say(db, 75, 101, n=1, hour=10)
+        _, html = await get()
+        check(
+            by_hour(html) == {"02:00": 4, "03:00": 6, "10:00": 5},
+            f"a fifth person's message brings up that channel's day ({by_hour(html)})",
+        )
+
+        # Leaving someone out and looking again, to subtract the two.
+        await say(db, alice, 105, n=30, hour=23)
+        _, before = await get()
+        world.run("INSERT INTO count_ignored_users VALUES (1, ?)", alice)
+        _, after = await get()
+        world.run("DELETE FROM count_ignored_users")
+        check(
+            "23:00" not in by_hour(before) and by_hour(after) == {},
+            f"leaving out a member takes a whole group's day away, never theirs alone ({by_hour(before)}, {by_hour(after)})",
+        )
+        world.setting("count_bots", "0")
+        _, html = await get()
+        check(by_hour(html) == {}, "a day a bot wrote in goes whole while bots aren't counted")
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(A.__file__)))
+    with open(os.path.join(os.path.dirname(root), "web", "templates", "privacy.html"), encoding="utf-8") as page:
+        policy = page.read()
+    check(
+        policy.count(f"at least {A.HOURS_PEOPLE} people") == 2,
+        "the Privacy Policy gives the same number, where the hours are listed and where the page is described",
+    )
+
+
 async def owner_page_checks() -> None:
     world = World()
     db = world.db
@@ -1626,7 +1699,10 @@ async def main() -> None:
     await store_checks()
     chart_checks()
     await hidden_channel_checks()
-    await server_page_checks()
+    await small_group_checks()
+    # Its servers have two or three people in them.
+    with mock.patch.object(A, "HOURS_PEOPLE", 1):
+        await server_page_checks()
     await owner_page_checks()
 
 
