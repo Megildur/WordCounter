@@ -17,7 +17,7 @@ from aiohttp import web
 from cogs.utils import components, lookup, member_lookup, resets
 from cogs.utils.config import guild_invite_url
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
-from cogs.utils.rules import KEYWORDS_PER_SERVER, folded
+from cogs.utils.rules import KEYWORDS_PER_SERVER, folded, whole_number
 from cogs.utils.voice_time import with_voice_months
 from cogs.utils.server_settings import (
     ANALYSIS_SAVED_MESSAGE,
@@ -65,11 +65,6 @@ REQUESTS = RateLimit(90, 30.0)
 LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
 # What a list of counts calls the channels its reader or WordCounter can't see, added up.
 HIDDEN_CHANNELS = "Hidden channels"
-
-
-def whole_number(value: Any) -> int | None:
-    """Returns the ID or page number in a query or form value as an int, or None when it isn't one. IDs fit in 63 bits, the size of the database's BIGINT."""
-    return auth._whole(value, 2**63)
 
 
 def page_url(path: str, anchor: str = "", **query: Any) -> str:

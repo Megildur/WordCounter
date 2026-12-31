@@ -1107,13 +1107,25 @@ def stored_text(value: Any) -> str:
     return str(value)
 
 
-def stored_number(raw: Any) -> int | None:
-    """The whole number a stored value holds, or None when it isn't one that fits a BIGINT and isn't negative."""
-    text = str(raw).strip()
-    if not (text.isascii() and text.isdigit() and len(text) <= 19):
+def whole_number(value: Any, limit: int = 2**63) -> int | None:
+    """Returns `value` as an int from 0 up to `limit` - 1, when it is an int or a string of ASCII digits, otherwise None. The limit it has by itself is that of IDs and of the database's BIGINT.
+
+    It reads IDs, page numbers and stored values from outside the bot. A bool, a float (which can be infinity or not a number), a minus sign, and digits like the Arabic ones or a superscript two are all refused. The length is checked first, because int() refuses thousands of digits.
+    """
+    if isinstance(value, bool):
         return None
-    number = int(text)
-    return number if number < 2**63 else None
+    if isinstance(value, str):
+        if not (value.isascii() and value.isdigit()) or len(value) > 20:
+            return None
+        value = int(value)
+    if not isinstance(value, int) or not 0 <= value < limit:
+        return None
+    return value
+
+
+def stored_number(raw: Any) -> int | None:
+    """The whole number a stored value holds, or None when it isn't one (see whole_number)."""
+    return whole_number(str(raw).strip())
 
 
 # What each KeywordRule field with fixed choices can be, and the numbers with a range.

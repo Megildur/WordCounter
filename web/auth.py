@@ -25,6 +25,7 @@ from cogs.utils.config import (
     SITE_URL,
 )
 from cogs.utils.http import get_session, json_answer
+from cogs.utils.rules import whole_number
 
 log = logging.getLogger("web.auth")
 
@@ -147,19 +148,6 @@ def sign_session(user: User, session_id: str) -> str:
     return f"{payload}.{_sign(payload, purpose='session-key')}"
 
 
-def _whole(value: Any, limit: int) -> int | None:
-    """Returns `value` as an int from 0 up to `limit` - 1, when it is an int or a string of ASCII digits, otherwise None. A bool, a float (which can be infinity or not a number), a minus sign or digits like the Arabic ones are all refused, because Discord sends none of them and int() on some of them raises."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, str):
-        if not (value.isascii() and value.isdigit()) or len(value) > 20:
-            return None
-        value = int(value)
-    if not isinstance(value, int) or not 0 <= value < limit:
-        return None
-    return value
-
-
 def _signed_contents(token: str | None) -> User | None:
     """The contents of a cookie this website signed (primary or previous rotation key) for a user with a session id, whatever its age; None for anything else."""
     if not token or "." not in token or not secret_keys():
@@ -172,7 +160,7 @@ def _signed_contents(token: str | None) -> User | None:
         data = json.loads(base64.urlsafe_b64decode(payload.encode()))
     except ValueError:
         return None
-    if not isinstance(data, dict) or not _whole(data.get("id"), 2**63):
+    if not isinstance(data, dict) or not whole_number(data.get("id")):
         return None
     session_id = data.get("sid")
     if not isinstance(session_id, str) or not 16 <= len(session_id) <= 64:
@@ -286,7 +274,7 @@ def check_state(
     cookie_nonce = cookie_value.split(".", 1)[0]
     if not sent_nonce or not cookie_nonce or not _same(sent_nonce, cookie_nonce) or retry not in ("0", "1"):
         return None
-    issued = _whole(issued_raw, 2**63)
+    issued = whole_number(issued_raw)
     if issued is None:
         return None
     current = time.time() if now is None else now
@@ -325,7 +313,7 @@ def login_url(client_id: int, state: str, prompt: str = "none", code_challenge: 
 
 
 def avatar_url(raw: dict[str, Any]) -> str:
-    user_id = _whole(raw.get("id"), 2**63)
+    user_id = whole_number(raw.get("id"))
     avatar = raw.get("avatar")
     if user_id and isinstance(avatar, str) and ICON_HASH.fullmatch(avatar):
         return f"https://cdn.discordapp.com/avatars/{user_id}/{avatar}.{'gif' if avatar.startswith('a_') else 'png'}?size=128"
@@ -342,9 +330,9 @@ def managed_servers(raw: Any) -> list[dict[str, Any]] | None:
     for entry in raw:
         if not isinstance(entry, dict):
             continue
-        guild_id = _whole(entry.get("id"), 2**63)
+        guild_id = whole_number(entry.get("id"))
         # Discord sends permissions as a string of digits. A missing value counts as none, and a value that is there but isn't a whole number skips the entry.
-        permissions = 0 if entry.get("permissions") in (None, "") else _whole(entry.get("permissions"), 2**64)
+        permissions = 0 if entry.get("permissions") in (None, "") else whole_number(entry.get("permissions"), 2**64)
         if not guild_id or permissions is None:
             continue
         if not (entry.get("owner") is True or permissions & (MANAGE_GUILD | ADMINISTRATOR)):
@@ -429,7 +417,7 @@ async def fetch_login(
     raw = await _ask_discord("GET", "/users/@me", MAX_ANSWER_BYTES, headers=headers)
     if raw is None:
         return None, None
-    user_id = _whole(raw.get("id"), 2**63) if isinstance(raw, dict) else None
+    user_id = whole_number(raw.get("id")) if isinstance(raw, dict) else None
     if not user_id:
         log.warning("Discord /users/@me returned an invalid user id")
         return None, None
