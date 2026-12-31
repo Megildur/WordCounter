@@ -19,7 +19,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 from cogs.counter_cmds import SECTIONS, SettingsMenuView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import settings_pages as P  # noqa: E402
-from cogs.utils.components import TEXT_BUDGET  # noqa: E402
+from cogs.utils.components import TEXT_BUDGET, family_tracked  # noqa: E402
 
 FAILS = []
 GUILD_ID = 999
@@ -633,6 +633,120 @@ async def everyone_role():
     check("<@&111>" in text and "10 more" in text, "Who & where names the ignored roles, and counts the ones past ten")
 
 
+async def press(menu, starts, values=None, kind=discord.ui.Button):
+    """Presses a control, and fails a check when the page doesn't have it. Returns the interaction."""
+    pressed = interaction(values)
+    try:
+        control = find(menu, kind, starts)
+    except LookupError:
+        check(False, f"the {menu.active_tab} page has “{starts}”")
+    else:
+        await control.callback(pressed)
+    return pressed
+
+
+async def tracking_lists():
+    """The ignore list belongs to whole server mode and the tracked list to the other one, whatever was changed elsewhere while a page was open."""
+    db, _ = make_db()
+
+    async def config():
+        return await db.get_guild_tracking_config(GUILD_ID)
+
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_ignored_channels(GUILD_ID, [50, 51])
+    await db.switch_to_specific_mode(GUILD_ID)
+    menu = await on_page(db, "channels")
+    await press(menu, "Add channels", [50], discord.ui.ChannelSelect)
+    await db.add_ignored_channels(GUILD_ID, [50])
+    lists = await config()
+    check(
+        family_tracked({50}, *lists), f"a channel shown as tracked is counted, though it was ignored before ({lists})"
+    )
+    check(family_tracked({52, 50}, {50}, {52}), "a left-over ignored entry changes nothing while channels are picked")
+    check(not family_tracked({52}, {1}, {52}), "and is left out again when the whole server is tracked")
+    check(not family_tracked({52}, set(), set()), "with tracking off nothing is counted")
+    await press(menu, "Switch to whole server")
+    check("51" not in str((await config())[0]) and (await config())[1] == {51}, "what was ignored before is kept")
+    check(menu.pending_confirmation == "whole_server", "switching to the whole server asks first")
+    question = "\n".join(text_of(item) for item in menu.children)
+    check("ignore list" in question, "and the question says that the old ignore list is used again")
+    await press(menu, "Switch")
+    check("1 on the ignore list" in menu.status_banner[0], f"as the answer does ({menu.status_banner[0]})")
+
+    for first, then in (("specific", "whole"), ("whole", "specific")):
+
+        async def go(mode):
+            await (db.enable_whole_server if mode == "whole" else db.switch_to_specific_mode)(GUILD_ID)
+
+        async def opened(first=first, go=go):
+            await db.disable_server_tracking(GUILD_ID)
+            await go("whole")
+            await db.add_ignored_channels(GUILD_ID, [60, 61])
+            if first == "specific":
+                await go("specific")
+                await db.add_watched_channels(GUILD_ID, [70, 71])
+            return await on_page(db, "channels")
+
+        on_it = 60 if first == "whole" else 70
+        for what, control, values, kind in (
+            ("adding a channel", "Add channels", [80], discord.ui.ChannelSelect),
+            ("taking one off", "Remove from", [on_it], discord.ui.Select),
+        ):
+            menu = await opened()
+            await go(then)
+            before = await config()
+            await press(menu, control, values, kind)
+            check(
+                await config() == before and menu.status_banner[1] == P.WARNING_COLOR,
+                f"{what} on a page of {first} mode, after a change to {then} mode, changes nothing and says so ({before}, {await config()})",
+            )
+            check("mode was changed" in menu.status_banner[0], f"with the reason ({menu.status_banner[0]})")
+
+        menu = await opened()
+        before = await config()
+        await press(menu, "Clear list")
+        check(
+            await config() == before and menu.pending_confirmation == "clear_channels",
+            f"clearing the list of {first} mode asks first",
+        )
+        await press(menu, "Cancel")
+        check(await config() == before and menu.pending_confirmation is None, "and Cancel keeps it")
+        await press(menu, "Clear list")
+        await go(then)
+        changed = await config()
+        await press(menu, "Clear")
+        check(await config() == changed, f"an answer that comes after a change to {then} mode clears nothing")
+        menu = await opened()
+        await press(menu, "Clear list")
+        await press(menu, "Clear")
+        check(
+            not (await config())[1 if first == "whole" else 0], f"and the list of {first} mode is cleared after a yes"
+        )
+        said = "nothing is counted" if first == "specific" else "Every channel is counted"
+        check(said in menu.status_banner[0], f"with what that means ({menu.status_banner[0]})")
+
+    await db.enable_whole_server(GUILD_ID)
+    await db._write([("INSERT INTO channels (guild_id, channel_id) VALUES (?, ?)", [(GUILD_ID, 90)])])
+    await db.switch_to_specific_mode(GUILD_ID)
+    check(not (await config())[0], "a channel nobody could see beside the whole server doesn't come back")
+    await db.add_watched_channels(GUILD_ID, [91])
+    await db.switch_to_specific_mode(GUILD_ID)
+    check((await config())[0] == {91}, "and switching to picked channels twice keeps the ones picked")
+
+    await db.add_keywords(GUILD_ID, ["alpha", "beta"])
+    menu = await on_page(db, "keywords")
+    await press(menu, "Remove all")
+    kept = await db.get_keywords(GUILD_ID)
+    check(
+        len(kept) == 2 and menu.pending_confirmation == "clear_keywords", f"removing every keyword asks first ({kept})"
+    )
+    await press(menu, "Cancel")
+    check(len(await db.get_keywords(GUILD_ID)) == 2, "and Cancel keeps them")
+    await press(menu, "Remove all")
+    await press(menu, "Remove them")
+    check(await db.get_keywords(GUILD_ID) == [], "and a yes removes them")
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -643,6 +757,7 @@ async def main():
     await keyword_list_changed_elsewhere(db)
     await pressed_before_the_redraw()
     await everyone_role()
+    await tracking_lists()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

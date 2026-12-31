@@ -914,8 +914,12 @@ async def settings_action(request: web.Request) -> web.Response:
     # No change without a valid CSRF token, and every outcome redirects with a `?msg=` code, so refreshing the page never repeats the action.
     if csrf_ok:
         result = "bad_action"
-        watched, _ = await db.get_guild_tracking_config(guild.id)
-        whole = 1 in watched
+        # The list the form was drawn for: the ignore list in whole server mode, the watch list otherwise. The database refuses a change to the one that isn't in use any more. A form that doesn't say goes by the mode there is now.
+        on_list = form.get("list")
+        if on_list in ("ignored", "tracked"):
+            ignoring = on_list == "ignored"
+        else:
+            ignoring = 1 in (await db.get_guild_tracking_config(guild.id))[0]
         if action == "mode" and form.get("mode") in ("whole", "specific"):
             await (
                 db.enable_whole_server(guild.id)
@@ -924,16 +928,17 @@ async def settings_action(request: web.Request) -> web.Response:
             )
             result = "mode_saved"
         elif action == "add_channels":
-            # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
             picked = (valid_channel(guild, viewer, value, True) for value in form.getall("channel", []))
             ids = [cid for cid in picked if cid]
             if ids:
-                await (db.add_ignored_channels(guild.id, ids) if whole else db.add_watched_channels(guild.id, ids))
-            result = "channels_saved" if ids else "nothing_selected"
+                add = db.add_ignored_channels if ignoring else db.add_watched_channels
+                result = "channels_saved" if await add(guild.id, ids) else "mode_changed"
+            else:
+                result = "nothing_selected"
         elif action == "remove_channel" and whole_number(form.get("channel")):
-            ids = [whole_number(form.get("channel"))]
-            await (db.remove_ignored_channels(guild.id, ids) if whole else db.remove_watched_channels(guild.id, ids))
-            result = "channels_saved"
+            remove = db.remove_ignored_channels if ignoring else db.remove_watched_channels
+            saved = await remove(guild.id, [whole_number(form.get("channel"))])
+            result = "channels_saved" if saved else "mode_changed"
         elif action == "keywords":
             raw_keywords = str(form.get("keywords", ""))
             if len(raw_keywords) > 16000:

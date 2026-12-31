@@ -333,8 +333,8 @@ async def server_analytics(request: web.Request) -> web.Response:
     for day, channel_id, metric, count in activity:
         if metric == "voice":
             # Voice time has its own switch, so it only needs the channel itself to be counted, not its chat. A deleted one may have been in a category that is left out.
-            gone = guild.get_channel(channel_id) is None
-            tracked = place_of(guild, channel_id, watched, ignored).tracked and not (gone and ignored)
+            unsure = 1 in watched and ignored and guild.get_channel(channel_id) is None
+            tracked = place_of(guild, channel_id, watched, ignored).tracked and not unsure
         else:
             tracked = counted(channel_id)
         if metric in on and tracked:

@@ -10,6 +10,8 @@ from cogs.utils.rules import folded
 ANALYSIS_BUSY_MESSAGE = "An analysis is running in this server. Try again once it finishes."
 # An interrupted one never finishes by waiting: it goes on when WordCounter starts again, or when the same command is run again.
 ANALYSIS_SAVED_MESSAGE = "An interrupted analysis is saved in this server. Run the same /analyze_chat command again to finish it, then try again."
+# For a change to the tracked or the ignored channels that comes from a page drawn before somebody switched the mode.
+MODE_CHANGED = "The tracking mode was changed since this page was opened, so nothing was saved. This is the list that is in use now."
 
 # The choices of "Reset everything" in Discord and on the dashboard: what to reset (the stats and settings, the swear jar) and what to tell the person afterwards.
 WIPES = {

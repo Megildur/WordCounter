@@ -64,6 +64,7 @@
           <form method="post" class="inline-form">
             {{ ui.csrf_field() }}
             <input type="hidden" name="action" value="remove_channel">
+            <input type="hidden" name="list" value="{{ "ignored" if mode == "whole" else "tracked" }}">
             <input type="hidden" name="channel" value="{{ item.id }}">
             <button type="submit" class="btn btn--sm btn--quiet">Remove<span class="sr-only"> {{ item.label }}</span></button>
           </form>
@@ -78,6 +79,7 @@
     <form method="post" class="form">
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="add_channels">
+      <input type="hidden" name="list" value="{{ "ignored" if mode == "whole" else "tracked" }}">
       {{ ui.checklist("channel", add_groups, "Ignore channels or categories" if mode == "whole" else "Track channels or categories", hint="Tick as many as you like.") }}
       <div class="form-actions"><button type="submit" class="btn btn--primary">{% if mode == "whole" %}Ignore{% else %}Track{% endif %}</button></div>
     </form>

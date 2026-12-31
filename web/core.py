@@ -36,7 +36,7 @@ from cogs.utils.config import (
     invite_url,
 )
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
-from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, WIPES
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
 from cogs.utils.voice_time import duration
 from web import auth, link_preview
 from web.pictures import cdn_picture
@@ -120,6 +120,7 @@ MESSAGES = {
     "mode_saved": ("success", "Tracking mode saved."),
     "tracking_off": ("success", "Tracking is off. Existing stats stay."),
     "channels_saved": ("success", "Channel list saved."),
+    "mode_changed": ("error", MODE_CHANGED),
     "keywords_saved": ("success", "Keyword list saved."),
     "keywords_merged": (
         "success",

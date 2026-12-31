@@ -1386,13 +1386,27 @@ class WordCounterDatabase(
             sync_lists=True,
         )
 
+    async def _change_list(self, guild_id: int, statements: Statements, *, whole: bool, picked: bool = True) -> bool:
+        """Changes a server's channel lists while it is in whole server mode (`whole`) or isn't. The ignore list belongs to that mode and the picked channels to the other one. Returns False, with nothing changed, when the server is in the other mode by now, because the page the change comes from was drawn before somebody switched it. Pass picked=False when the statements leave the `channels` table alone, so its tracking period isn't looked at."""
+        if not any(rows for _, rows in statements):
+            return True
+        async with self._guild_lock(guild_id):
+            watched, _ = await self.get_guild_tracking_config(guild_id)
+            if (1 in watched) is not whole:
+                return False
+            await self._write(
+                statements,
+                sync_tracking_for=guild_id if picked else None,
+                kept_guild=guild_id,
+                lock_held=True,
+                sync_lists=True,
+            )
+            return True
+
     async def switch_to_specific_mode(self, guild_id: int) -> None:
-        await self._write(
-            [("DELETE FROM channels WHERE guild_id = ? AND channel_id = 1", [(guild_id,)])],
-            sync_tracking_for=guild_id,
-            kept_guild=guild_id,
-            sync_lists=True,
-        )
+        """Ends whole server mode, so nothing is counted until channels are picked. The ignore list is kept for the next time the whole server is tracked. A server with picked channels keeps them."""
+        # Every row goes, not only the whole server's: a channel beside it isn't on any page, so nobody expects it to be counted now.
+        await self._change_list(guild_id, [("DELETE FROM channels WHERE guild_id = ?", [(guild_id,)])], whole=True)
 
     async def disable_server_tracking(self, guild_id: int) -> None:
         await self._write(
@@ -1405,68 +1419,52 @@ class WordCounterDatabase(
             sync_lists=True,
         )
 
-    async def add_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
-        if not channel_ids:
-            return
-        await self._write(
+    # Each of the six below returns whether the list was changed: False means that the server is in the other mode by now (`_change_list`).
+
+    async def add_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> bool:
+        """Adds to the picked channels, and takes the same ones off the ignore list, so tracking the whole server later doesn't leave them out."""
+        rows = [(guild_id, cid) for cid in channel_ids]
+        return await self._change_list(
+            guild_id,
             [
-                (
-                    "INSERT IGNORE INTO channels (guild_id, channel_id) VALUES (?, ?)",
-                    [(guild_id, cid) for cid in channel_ids],
-                ),
+                ("INSERT IGNORE INTO channels (guild_id, channel_id) VALUES (?, ?)", rows),
+                ("DELETE FROM `ignore` WHERE guild_id = ? AND channel_id = ?", rows),
             ],
-            sync_tracking_for=guild_id,
-            kept_guild=guild_id,
-            sync_lists=True,
+            whole=False,
         )
 
-    async def remove_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
-        await self._write(
-            [("DELETE FROM channels WHERE guild_id = ? AND channel_id = ?", [(guild_id, cid) for cid in channel_ids])],
-            sync_tracking_for=guild_id,
-            kept_guild=guild_id,
-            sync_lists=True,
+    async def remove_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> bool:
+        rows = [(guild_id, cid) for cid in channel_ids]
+        return await self._change_list(
+            guild_id, [("DELETE FROM channels WHERE guild_id = ? AND channel_id = ?", rows)], whole=False
         )
 
-    async def clear_watched_channels(self, guild_id: int) -> None:
-        await self._write(
-            [("DELETE FROM channels WHERE guild_id = ? AND channel_id != 1", [(guild_id,)])],
-            sync_tracking_for=guild_id,
-            kept_guild=guild_id,
-            sync_lists=True,
+    async def clear_watched_channels(self, guild_id: int) -> bool:
+        return await self._change_list(
+            guild_id, [("DELETE FROM channels WHERE guild_id = ?", [(guild_id,)])], whole=False
         )
 
-    async def add_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
-        await self._write(
-            [
-                (
-                    "INSERT IGNORE INTO `ignore` (guild_id, channel_id) VALUES (?, ?)",
-                    [(guild_id, cid) for cid in channel_ids],
-                )
-            ],
-            kept_guild=guild_id,
-            sync_lists=True,
+    async def add_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> bool:
+        rows = [(guild_id, cid) for cid in channel_ids]
+        return await self._change_list(
+            guild_id,
+            [("INSERT IGNORE INTO `ignore` (guild_id, channel_id) VALUES (?, ?)", rows)],
+            whole=True,
+            picked=False,
         )
 
-    async def remove_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> None:
-        if not channel_ids:
-            return
-        await self._write(
-            [
-                (
-                    "DELETE FROM `ignore` WHERE guild_id = ? AND channel_id = ?",
-                    [(guild_id, cid) for cid in channel_ids],
-                ),
-            ],
-            kept_guild=guild_id,
-            sync_lists=True,
+    async def remove_ignored_channels(self, guild_id: int, channel_ids: Sequence[int]) -> bool:
+        rows = [(guild_id, cid) for cid in channel_ids]
+        return await self._change_list(
+            guild_id,
+            [("DELETE FROM `ignore` WHERE guild_id = ? AND channel_id = ?", rows)],
+            whole=True,
+            picked=False,
         )
 
-    async def clear_ignored_channels(self, guild_id: int) -> None:
-        await self._write(
-            [("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])],
-            kept_guild=guild_id,
-            sync_lists=True,
+    async def clear_ignored_channels(self, guild_id: int) -> bool:
+        return await self._change_list(
+            guild_id, [("DELETE FROM `ignore` WHERE guild_id = ?", [(guild_id,)])], whole=True, picked=False
         )
 
     @staticmethod

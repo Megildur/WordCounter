@@ -268,6 +268,31 @@ async def main() -> None:
             body["ok"] is False and "expired" in body["message"] and (await rules()).settings.track_words,
             "no CSRF token, no change, and the script is told why",
         )
+        # A channel form sent from a page drawn in the other mode changes no list, and says so.
+        for page_list, change, add in (
+            ("ignored", db.switch_to_specific_mode, db.add_watched_channels),
+            ("tracked", db.enable_whole_server, db.add_ignored_channels),
+        ):
+            await db.disable_server_tracking(GID)
+            await change(GID)
+            await add(GID, [101])
+            lists = await db.get_guild_tracking_config(GID)
+            # The channel to remove is on the other list by now, so a form that is taken for that one would change it.
+            for action, channel in (("add_channels", "102"), ("remove_channel", "101")):
+                answer = await post(
+                    "/dashboard/1/settings", {"action": action, "list": page_list, "channel": channel}, as_json=False
+                )
+                there, now = answer.headers.get("Location", ""), await db.get_guild_tracking_config(GID)
+                check(
+                    "msg=mode_changed" in there and now == lists,
+                    f"{action} on the {page_list} list, after the mode was changed, saves nothing and says so ({there}: {now})",
+                )
+        shown_list = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
+        check(
+            shown_list.count('name="list" value="ignored"') >= 2 and 'name="list" value="tracked"' not in shown_list,
+            "the page's channel forms say which list they show",
+        )
+        await db.disable_server_tracking(GID)
         header_token = await client.post(
             "/dashboard/1/rules/counted",
             data=[(n, "1") for n in bools("counted")] + [("min_word_length", "1")],

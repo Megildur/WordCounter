@@ -951,7 +951,7 @@ def check_channel_with_config(
 ) -> tuple[bool, int]:
     """Returns (is it tracked, the effective channel id the counts are stored under).
 
-    Nothing is tracked while the watch list is empty. The ignore list beats the watch list. Channel id 1 in the watch list stands for the whole server.
+    Nothing is tracked while the watch list is empty. Channel id 1 in the watch list stands for the whole server, and only then does the ignore list leave channels out: with picked channels it isn't shown on any page, so what is still on it changes nothing.
     """
     effective_id, related = channel_family(guild, channel_or_id, thread_parent_map)
     return family_tracked(related, watched_ids, ignored_ids), effective_id
@@ -959,9 +959,9 @@ def check_channel_with_config(
 
 def family_tracked(related: set[int], watched_ids: set[int], ignored_ids: set[int]) -> bool:
     """Whether the watch and ignore lists count a channel, by the related ids `channel_family` gives for it (the rules are `check_channel_with_config`'s)."""
-    if not watched_ids or related & ignored_ids:
-        return False
-    return 1 in watched_ids or bool(related & watched_ids)
+    if 1 in watched_ids:
+        return not related & ignored_ids
+    return bool(related & watched_ids)
 
 
 def place_of(

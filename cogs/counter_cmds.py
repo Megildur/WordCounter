@@ -40,11 +40,12 @@ from cogs.utils.components import (
     summarize_channels,
 )
 from cogs.utils import cards, lookup, resets
-from cogs.utils.menus import SectionMenu
+from cogs.utils.menus import Banner, SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
 from cogs.utils.settings_pages import RulesPages
 from cogs.utils.server_settings import (
     LEADERBOARDS,
+    MODE_CHANGED,
     TRACKABLE_CHANNEL_TYPES,
     WIPES,
     parse_keywords,
@@ -279,9 +280,14 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     def _whole_server_question(self, container: discord.ui.Container) -> None:
+        still_ignored = (
+            f" Your ignore list from before is used again, with {len(self.ignored_ids)} on it."
+            if self.ignored_ids
+            else ""
+        )
         self._confirmation(
             container,
-            "**Switch to whole server?**\nThis replaces your list of specific channels with server-wide tracking.",
+            f"**Switch to whole server?**\nThis replaces your list of specific channels with server-wide tracking.{still_ignored}",
             "Switch",
             discord.ButtonStyle.success,
             self._confirm_whole_server,
@@ -314,6 +320,17 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
         if self.pending_confirmation == "whole_server":
             self._whole_server_question(container)
+            return
+        if self.pending_confirmation == "clear_channels" and active_list:
+            self._confirmation(
+                container,
+                "**Clear the ignore list?**\nEvery channel is counted again from then on."
+                if self.is_whole_server
+                else "**Clear the tracked list?**\nThat turns tracking off, so nothing is counted until you pick channels again. Existing stats stay.",
+                "Clear the list",
+                discord.ButtonStyle.danger,
+                self._clear_all_channels,
+            )
             return
 
         channel_select = discord.ui.ChannelSelect(
@@ -350,7 +367,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 make_button(
                     "Clear list",
                     discord.ButtonStyle.danger,
-                    self._clear_all_channels,
+                    self._prompt("clear_channels"),
                     disabled=not active_list,
                     key="clear_ignored" if self.is_whole_server else "clear_tracked",
                 ),
@@ -371,6 +388,16 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 f"**Tracked ({len(self.keywords)}):**\n{listed}{note}"
             )
         )
+
+        if self.pending_confirmation == "clear_keywords" and self.keywords:
+            self._confirmation(
+                container,
+                f"**Remove all {len(self.keywords)} keyword(s)?**\nTheir rules and alerts go too, and nothing counts them from then on. It can't be undone.",
+                "Remove them",
+                discord.ButtonStyle.danger,
+                self._clear_all_keywords,
+            )
+            return
 
         if self.keywords:
             # The same page of keywords as the rule picker (25 at a time). A label or value is cut at 100 characters, so a longer keyword is left out here: its cut-off value would match nothing when removed. Edit list and Remove all handle those.
@@ -396,7 +423,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
                     "Edit list", discord.ButtonStyle.primary, self._open_bulk_keyword_modal, disabled=too_long_for_modal
                 ),
                 make_button(
-                    "Remove all", discord.ButtonStyle.danger, self._clear_all_keywords, disabled=not self.keywords
+                    "Remove all",
+                    discord.ButtonStyle.danger,
+                    self._prompt("clear_keywords"),
+                    disabled=not self.keywords,
                 ),
             )
         )
@@ -512,15 +542,17 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await acknowledge(interaction, "a press on Switch to whole server")
         await self.bot.db.enable_whole_server(self.guild.id)
         self._invalidate_jar()
+        # Read again by the redraw, which then finds it kept.
+        _, ignored = await self.bot.db.get_guild_tracking_config(self.guild.id)
+        but = f", except the {len(ignored)} on the ignore list" if ignored else ""
         await self.refresh_and_edit(
             interaction,
             pending_confirmation=None,
-            status_banner=("Whole server mode is on. Every channel is counted now.", SUCCESS_COLOR),
+            status_banner=(f"Whole server mode is on. Every channel is counted now{but}.", SUCCESS_COLOR),
         )
 
     async def _switch_to_specific_mode(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        # This only removes the whole-server row, so with no channels picked yet nothing is counted until some are added.
         await self.bot.db.switch_to_specific_mode(self.guild.id)
         self._invalidate_jar()
         await self.refresh_and_edit(
@@ -541,38 +573,42 @@ class SettingsMenuView(RulesPages, SectionMenu):
         listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
         if self.is_whole_server:
-            await self.bot.db.add_ignored_channels(self.guild.id, selected)
+            saved = await self.bot.db.add_ignored_channels(self.guild.id, selected)
             done = f"Now ignoring: {listed}"
         else:
-            await self.bot.db.add_watched_channels(self.guild.id, selected)
+            saved = await self.bot.db.add_watched_channels(self.guild.id, selected)
             done = f"Now tracking: {listed}"
+        await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
+
+    async def _list_changed(self, interaction: discord.Interaction, saved: bool, done: Banner) -> None:
+        """Redraws after a change to the tracked or the ignored channels. `saved` is False when the mode was switched elsewhere since this page was drawn, so the change was for a list that isn't in use now."""
         self._invalidate_jar()
         # A change to the list drops a question about it that was still on its way to the screen.
-        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(done, SUCCESS_COLOR))
+        await self.refresh_and_edit(
+            interaction, pending_confirmation=None, status_banner=done if saved else (MODE_CHANGED, WARNING_COLOR)
+        )
 
     async def _on_channels_removed(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         selected = self._selected_ids(interaction)
         listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         if self.is_whole_server:
-            await self.bot.db.remove_ignored_channels(self.guild.id, selected)
+            saved = await self.bot.db.remove_ignored_channels(self.guild.id, selected)
             done = f"No longer ignoring: {listed}"
         else:
-            await self.bot.db.remove_watched_channels(self.guild.id, selected)
+            saved = await self.bot.db.remove_watched_channels(self.guild.id, selected)
             done = f"No longer tracking: {listed}"
-        self._invalidate_jar()
-        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(done, SUCCESS_COLOR))
+        await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
 
     async def _clear_all_channels(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         if self.is_whole_server:
-            await self.bot.db.clear_ignored_channels(self.guild.id)
-            banner = ("Ignore list cleared.", SUCCESS_COLOR)
+            saved = await self.bot.db.clear_ignored_channels(self.guild.id)
+            banner = ("Ignore list cleared. Every channel is counted now.", SUCCESS_COLOR)
         else:
-            await self.bot.db.clear_watched_channels(self.guild.id)
-            banner = ("Tracked list cleared.", WARNING_COLOR)
-        self._invalidate_jar()
-        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
+            saved = await self.bot.db.clear_watched_channels(self.guild.id)
+            banner = ("Tracked list cleared, so nothing is counted now.", WARNING_COLOR)
+        await self._list_changed(interaction, saved, banner)
 
     async def _open_add_keyword_modal(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(AddKeywordModal(self))
@@ -594,7 +630,9 @@ class SettingsMenuView(RulesPages, SectionMenu):
     async def _clear_all_keywords(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         await self.bot.db.clear_keywords(self.guild.id)
-        await self.refresh_and_edit(interaction, status_banner=("All keywords removed.", WARNING_COLOR))
+        await self.refresh_and_edit(
+            interaction, pending_confirmation=None, status_banner=("All keywords removed.", WARNING_COLOR)
+        )
 
     async def _on_reset_user_selected(self, interaction: discord.Interaction) -> None:
         selected = self._selected_ids(interaction)

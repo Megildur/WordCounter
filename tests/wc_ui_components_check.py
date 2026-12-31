@@ -150,7 +150,8 @@ QUESTIONS = {
     },
     SettingsMenuView: {
         "overview": ("whole_server", "disable_server"),
-        "channels": ("whole_server",),
+        "channels": ("whole_server", "clear_channels"),
+        "keywords": ("clear_keywords",),
         "presets": ("preset:silent",),
         "reset": ("wipe_server", "scoped_reset", "reanalysis"),
     },
@@ -174,6 +175,7 @@ def numbered(view):
 async def every_page(state):
     db, _ = make_db()
     await db.add_keywords(GUILD_ID, [f"keyword number {n}" for n in range(40)])
+    await db.add_watched_channels(GUILD_ID, [21])
     await db.jar_set_goal(GUILD_ID, "Pizza", 10, None, False)
     await db.jar_set_language(GUILD_ID, "polish", True)
     for menu in (await jar_menu(db), await settings_menu(db)):
@@ -195,6 +197,8 @@ async def question_buttons(state):
     """The button that asks and the button that answers never share an ID, or the second click of a double click would answer."""
     db, _ = make_db()
     await db.jar_set_goal(GUILD_ID, "Pizza", 10, None, False)
+    await db.add_keywords(GUILD_ID, ["gg"])
+    await db.add_watched_channels(GUILD_ID, [21])
     for menu in (await jar_menu(db), await settings_menu(db)):
         plain, shared = {}, []
         async for name in pages(menu):
@@ -320,11 +324,18 @@ async def forms_during_a_redraw(state):
     check("Removed 1 word(s)." in words(message.on_screen), "and the page says it was removed")
 
 
+async def ignored_before(db, channels):
+    """Leaves an ignore list from an earlier time in whole server mode, with nothing tracked now."""
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_ignored_channels(GUILD_ID, channels)
+    await db.switch_to_specific_mode(GUILD_ID)
+
+
 async def the_list_on_the_screen(state):
-    """“Clear list” clears the list the person sees, also while the page for the other mode is on its way."""
+    """“Clear list” asks about the list the person sees once the page for the other mode, which was on its way, is up. Only a yes to that clears it, and never the other list."""
     for whole_server in (False, True):
         db, _ = make_db()
-        await db.add_ignored_channels(GUILD_ID, [11, 12])
+        await ignored_before(db, [11, 12])
         if whole_server:
             await db.enable_whole_server(GUILD_ID)
         else:
@@ -341,13 +352,21 @@ async def the_list_on_the_screen(state):
         message.gate.set()
         await clear.done()
         watched, ignored = await db.get_guild_tracking_config(GUILD_ID)
-        if whole_server:
-            check(ignored == set(), f"“Clear list” right after “{switch}” clears the ignore list that is shown")
-        else:
-            check(ignored == {11, 12}, f"“Clear list” right after “{switch}” keeps the ignore list ({ignored})")
-            check(watched == set(), f"and clears the tracked list that is shown ({watched})")
-            check(WHOLE_SERVER_QUESTION not in words(message.on_screen), "and no question is left about an empty list")
+        still = set() if whole_server else {21, 22}
+        check(
+            (watched, ignored) == (still, {11, 12}),
+            f"“Clear list” right after “{switch}” clears nothing yet ({ignored})",
+        )
         check(not clear.told, "and gets no notice")
+        asked = words(message.on_screen)
+        check(WHOLE_SERVER_QUESTION not in asked and "Clear the ignore list?" not in asked, "it is the last one asked")
+        check(
+            ("Clear the tracked list?" in asked) is not whole_server, "about the list that is shown, unless it is empty"
+        )
+        if not whole_server:
+            await message.press("Clear the list").done()
+            lists = await db.get_guild_tracking_config(GUILD_ID)
+            check(lists == (set(), {11, 12}), f"and a yes clears that one and keeps the ignore list ({lists})")
 
 
 WHOLE_SERVER_QUESTION = "Switch to whole server?"
@@ -361,7 +380,7 @@ async def asking_before_whole_server(state):
 
         async def opened(message_id, channels=(), added_since=()):
             db, _ = make_db()
-            await db.add_ignored_channels(GUILD_ID, [11])
+            await ignored_before(db, [11])
             if channels:
                 await db.add_watched_channels(GUILD_ID, sorted(channels))
             menu = await settings_menu(db)
