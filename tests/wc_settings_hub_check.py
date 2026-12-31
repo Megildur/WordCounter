@@ -747,6 +747,64 @@ async def tracking_lists():
     check(await db.get_keywords(GUILD_ID) == [], "and a yes removes them")
 
 
+async def switching_modes():
+    """A keyword's mode that needs a list waits for one, never takes over the list of the opposite mode, and is forgotten when the person leaves the page or takes it back."""
+    for was, to in (("exclude", "only"), ("only", "exclude")):
+        db, _ = make_db()
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        now = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        await db.save_keyword_rule(GUILD_ID, R.replace(now, channel_mode=was, channels=frozenset({7000})))
+
+        async def saved(db=db):
+            rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+            return rule.channel_mode, set(rule.channels)
+
+        saves = []
+        save_keyword_rule = db.save_keyword_rule
+
+        async def counted(*args, saves=saves, save=save_keyword_rule, **kwargs):
+            saves.append(args)
+            return await save(*args, **kwargs)
+
+        db.save_keyword_rule = counted
+        menu = await on_page(db, "keyword", keyword_name="bruh", keyword_page="channels")
+        await press(menu, "Where it is counted", [to], discord.ui.Select)
+        check(await saved() == (was, {7000}), f"{was} to {to} isn't saved with the {was} list ({await saved()})")
+        picker = find(menu, discord.ui.ChannelSelect, "Channels and categories")
+        check(
+            menu.waiting_mode == {"channel_mode": to} and not picker.default_values,
+            f"it waits for new channels, with nothing picked yet ({menu.waiting_mode}, {picker.default_values})",
+        )
+        page = "\n".join(text_of(item) for item in menu.children)
+        check("7000" not in page and "not saved yet" in page, "and the page doesn't show the old ones as picked for it")
+        await press(menu, "Where it is counted", [was], discord.ui.Select)
+        check(
+            menu.waiting_mode is None and not saves and menu.status_banner is None,
+            f"picking {was} again takes it back without saving ({menu.waiting_mode}, {len(saves)} saves)",
+        )
+        for leave, values, kind in (
+            ("Back to keywords", None, discord.ui.Button),
+            ("Go to a section", ["who"], discord.ui.Select),
+        ):
+            menu = await on_page(db, "keyword", keyword_name="bruh", keyword_page="channels")
+            await press(menu, "Where it is counted", [to], discord.ui.Select)
+            await press(menu, leave, values, kind)
+            check(menu.waiting_mode is None, f"“{leave}” forgets a mode that was waiting ({menu.waiting_mode})")
+        menu = await on_page(db, "keyword", keyword_name="bruh", keyword_page="channels")
+        await press(menu, "Where it is counted", [to], discord.ui.Select)
+        await press(menu, "Channels and categories", [7001], discord.ui.ChannelSelect)
+        check(await saved() == (to, {7001}), f"{to} is saved with the channels picked for it alone ({await saved()})")
+        await press(menu, "Channels and categories", [], discord.ui.ChannelSelect)
+        check(
+            await saved() == (to, {7001}) and menu.status_banner[1] == P.WARNING_COLOR,
+            f"and taking its last channel off is refused ({await saved()})",
+        )
+        saves.clear()
+        menu = await on_page(db, "keyword", keyword_name="bruh", keyword_page="match")
+        await press(menu, "How it matches", ["word"], discord.ui.Select)
+        check(not saves, "picking what is already saved saves nothing")
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -758,6 +816,7 @@ async def main():
     await pressed_before_the_redraw()
     await everyone_role()
     await tracking_lists()
+    await switching_modes()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

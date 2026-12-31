@@ -75,8 +75,17 @@ KEYWORD_PAGES = {"match": "Matching", "channels": "Channels", "people": "People"
 PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
 
 
+# For each of a keyword's modes that go by a list, the two that mean the opposite with the same list.
+OPPOSITE_MODES = {"channel_mode": {"only", "exclude"}, "people_mode": {"only", "ignore"}}
+
+
 def on_off(value: bool) -> str:
     return "On" if value else "Off"
+
+
+def _turned_around(rule: KeywordRule, field: str, mode: str) -> bool:
+    """Whether `mode` means the opposite of the rule's own, so that the channels or members it leaves out would become the only ones it counts. Its list is never carried over then."""
+    return {getattr(rule, field), mode} == OPPOSITE_MODES.get(field)
 
 
 class TextModal(ManagerModal):
@@ -148,6 +157,14 @@ class RulesPages:
         if self.active_tab == "keyword":
             return "Back to keywords", "keywords"
         return super().way_back()
+
+    def _goto(self, tab: str) -> Callback:
+        async def callback(interaction: discord.Interaction) -> None:
+            await self.refresh_and_edit(
+                interaction, active_tab=tab, pending_confirmation=None, waiting_mode=None, status_banner=None
+            )
+
+        return callback
 
     def _setting_lines(self, names: Iterable[str]) -> str:
         settings = self.rules.settings
@@ -535,6 +552,11 @@ class RulesPages:
 
         return callback
 
+    def _mode_shown(self, rule: KeywordRule, field: str) -> tuple[str, str]:
+        """The mode a keyword's page shows, and what to add to its name while it waits for its list."""
+        mode = (self.waiting_mode or {}).get(field, getattr(rule, field))
+        return mode, "" if mode == getattr(rule, field) else " (not saved yet, pick below)"
+
     def _mode_select(
         self,
         placeholder: str,
@@ -554,13 +576,17 @@ class RulesPages:
 
         async def on_pick(interaction: discord.Interaction) -> None:
             value = interaction.data["values"][0]
+            if value == getattr(rule, field):
+                # Already saved, so this only takes back a mode that was waiting for its list.
+                await self.refresh_and_edit(interaction, waiting_mode=None, status_banner=None)
+                return
             lists = {"channel_mode": rule.channels, "people_mode": rule.roles | rule.users}
-            switching_people = field == "people_mode" and {rule.people_mode, value} == {"only", "ignore"}
-            if switching_people or (value in needs_list and not lists.get(field)):
-                # Saved together with the first pick below, since the rule isn't valid without one; switching between "only" and "ignore" clears the previous list so left-out members aren't flipped into targets.
+            opposite = _turned_around(rule, field, value)
+            if opposite or (value in needs_list and not lists.get(field)):
+                # Saved together with the first pick below, since the rule isn't valid without one.
                 hint = (
-                    "Switching modes clears the previous list. Now pick below who this applies to, and it is saved with this choice."
-                    if switching_people
+                    "Switching to the opposite clears the previous list. Now pick below who or where this applies to, and it is saved with this choice."
+                    if opposite
                     else "Now pick below who or where, and it is saved with this choice."
                 )
                 await self.refresh_and_edit(
@@ -604,11 +630,12 @@ class RulesPages:
         return callback
 
     def _keyword_channels(self, container: discord.ui.Container, rule: KeywordRule) -> None:
-        mode = (self.waiting_mode or {}).get("channel_mode", rule.channel_mode)
-        listed = ", ".join(f"<#{cid}>" for cid in sorted(rule.channels)) or "none picked"
+        mode, waiting = self._mode_shown(rule, "channel_mode")
+        channels = frozenset() if _turned_around(rule, "channel_mode", mode) else rule.channels
+        listed = ", ".join(f"<#{cid}>" for cid in sorted(channels)) or "none picked"
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: channels\n**Counted** · {CHANNEL_MODES[mode]}\n**Picked** · {listed}\n"
+                f"### {code_span(rule.keyword)}: channels\n**Counted** · {CHANNEL_MODES[mode]}{waiting}\n**Picked** · {listed}\n"
                 "-# “Every channel” and “Only the channels picked” count the keyword even where the server counts nothing else, as long as tracking is on."
             )
         )
@@ -623,7 +650,7 @@ class RulesPages:
                 channel_types=PICKABLE_CHANNELS,
                 min_values=0,
                 max_values=25,
-                default_values=[discord.Object(id=c) for c in sorted(rule.channels)[:25]],
+                default_values=[discord.Object(id=c) for c in sorted(channels)[:25]],
             )
 
             async def on_pick(interaction: discord.Interaction) -> None:
@@ -634,13 +661,13 @@ class RulesPages:
             container.add_item(discord.ui.ActionRow(picker))
 
     def _keyword_people(self, container: discord.ui.Container, rule: KeywordRule) -> None:
-        mode = (self.waiting_mode or {}).get("people_mode", rule.people_mode)
-        switching = {rule.people_mode, mode} == {"only", "ignore"}
+        mode, waiting = self._mode_shown(rule, "people_mode")
+        switching = _turned_around(rule, "people_mode", mode)
         shown_roles = frozenset() if switching else rule.roles
         shown_users = frozenset() if switching else rule.users
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Roles** · {summarize_roles(self.guild, shown_roles)}\n**Members** · {len(shown_users)}\n"
+                f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}{waiting}\n**Roles** · {summarize_roles(self.guild, shown_roles)}\n**Members** · {len(shown_users)}\n"
                 "-# Members the server ignores are never counted, whatever this says. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off its list."
             )
         )
