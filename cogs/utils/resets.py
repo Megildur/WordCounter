@@ -79,21 +79,24 @@ async def allow_reanalysis(bot: Any, guild_id: int, *, user_id: int | None = Non
 
 
 async def reset_jar_member(bot: Any, guild_id: int, user_id: int) -> str | None:
-    """Deletes one member's jar: balance, streaks, fines and swear counts. Refused while an analysis is running, or one that counts swears is saved."""
+    """Deletes one member's jar: balance, streaks, fines and swear counts, and takes the clean streak role from them. Refused while an analysis is running, or one that counts swears is saved."""
     if user_id is None:
         raise ValueError("a member's jar reset needs the member; reset_jar_all resets everyone's")
     jar = bot.get_cog("SwearJar")
-    return await _reset(
+    refused = await _reset(
         bot,
         guild_id,
         lambda before: bot.db.jar_reset_members(guild_id, user_id, before=before),
         lambda: jar.forget_member(guild_id, user_id) if jar is not None else None,
         lambda: jar.invalidate(guild_id) if jar is not None else None,
     )
+    if refused is None and jar is not None:
+        await jar.take_clean_role(guild_id, user_id)
+    return refused
 
 
 async def reset_jar_all(bot: Any, guild_id: int) -> str | None:
-    """Deletes every member's jar and starts the goal and the fines total over; the jar's settings stay. Refused as `reset_jar_member` is."""
+    """Deletes every member's jar and starts the goal and the fines total over; the jar's settings stay, and whoever has the clean streak role keeps it until they swear. Refused as `reset_jar_member` is."""
     jar = bot.get_cog("SwearJar")
     return await _reset(
         bot,

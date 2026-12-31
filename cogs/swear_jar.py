@@ -26,6 +26,7 @@ from cogs.utils.components import (
     Callback,
     ManagerModal,
     can_attach,
+    can_post_in,
     channel_option_label,
     create_v2_container,
     create_v2_view,
@@ -35,6 +36,7 @@ from cogs.utils.components import (
     make_button,
     manager_check_error,
     member_names,
+    own_permissions,
     private_followup,
     rank_prefix,
     safe_name,
@@ -92,7 +94,7 @@ from cogs.utils.jar import (
     week_start,
     word_changes,
 )
-from cogs.utils import background, blacklist, cards, resets, resilience
+from cogs.utils import background, blacklist, cards, member_lookup, resets, resilience
 from cogs.utils.database import MAX_KEPT_GUILDS
 from cogs.utils.menus import PAGE_SIZE, SectionMenu
 from cogs.utils.rules import on_off
@@ -125,6 +127,11 @@ FORGET_SECONDS = 60.0
 UNLOAD_SAVE_SECONDS = 1.5
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0
+# How long a server whose part of the daily pass fails by itself waits before its next try, doubled at each failure in a row up to the longest.
+FIRST_DAILY_WAIT = 600.0
+MAX_DAILY_WAIT = 21_600.0
+# How many role changes in a row may fail because Discord can't be reached before the rest are left.
+MAX_ROLE_FAILURES = 3
 # The most (server, member, day) message counts kept in memory while they can't be saved (the database is down). Past it the oldest day's counts are dropped first, with a warning, so a long outage can't take the bot's memory.
 MAX_DAY_COUNTS = 50_000
 WORDS_PER_PAGE = 60
@@ -180,6 +187,18 @@ class MessageWork:
     guild_id: int
     user_id: int
     dropped: bool = False
+
+
+@dataclass(eq=False)
+class PayDay:
+    """The server the daily pay is at, and who lost their streak since it began there: anyone fined, reset, deleted or banned meanwhile doesn't get the clean streak role the pay worked out for them. `dropped` is set when it's the whole server's data that went."""
+
+    guild_id: int
+    lost: set[int] = field(default_factory=set)
+    dropped: bool = False
+
+    def lost_by(self, user_id: int) -> bool:
+        return self.dropped or user_id in self.lost
 
 
 def role_mention(role_id: int | None, empty: str) -> str:
@@ -653,7 +672,7 @@ class JarSettingsView(SectionMenu):
         member = f"<@{self.reset_user_id}>" if self.reset_user_id else "Nobody picked"
         container.add_item(
             discord.ui.TextDisplay(
-                f"### Resets\nResetting deletes swear counts, fines, wallets and streaks. Settings, words and the goal stay. Past swears aren't counted again after a reset.\n\n**Member:** {member}"
+                f"### Resets\nResetting deletes swear counts, fines, wallets and streaks. Settings, words and the goal stay. Past swears aren't counted again after a reset. A member whose jar is reset loses the clean streak role; after a reset of the whole jar everyone keeps it until they swear.\n\n**Member:** {member}"
             )
         )
         if self.pending_confirmation == "reset_member":
@@ -1060,6 +1079,12 @@ class SwearJar(commands.Cog):
         self._pruned_day = 0
         # Servers an earlier daily pass ended at (the keys, the latest at the end), which the next one takes last.
         self._daily_last: dict[int, None] = {}
+        # Servers whose own part of the daily pass failed for a reason that isn't an outage, and when each is tried again.
+        self._daily_waits = resilience.GuildBackoff(FIRST_DAILY_WAIT, MAX_DAILY_WAIT)
+        # The server the daily pass is paying right now.
+        self._payday: PayDay | None = None
+        # (guild_id, user_id, role_id) of the roles given since the daily pass began, because a member's own `roles` show a new one only once Discord's event has come.
+        self._given: set[tuple[int, int, int]] = set()
         # The Swear Jar message menu is added to the command tree here and removed again in cog_unload.
         self.fine_menu = app_commands.ContextMenu(
             name="Swear Jar",
@@ -1095,7 +1120,7 @@ class SwearJar(commands.Cog):
     async def on_ready(self) -> None:
         # A new gateway session says nothing about the servers that removed WordCounter while it was away: they are only missing from its list.
         here = {guild.id for guild in self.bot.guilds}
-        kept = {*self.states, *self._building, *self._daily_last}
+        kept = {*self.states, *self._building, *self._daily_last, *self._daily_waits.waits}
         kept.update(guild_id for store in (self.recent, self.spam_until) for guild_id, _ in store)
         self._leave(kept - here)
 
@@ -1111,8 +1136,9 @@ class SwearJar(commands.Cog):
                 del store[key]
 
     def invalidate(self, guild_id: int) -> None:
-        """Drops a server's cached state so the next message rebuilds it from the database. Called after settings change, including from the dashboard."""
+        """Drops a server's cached state so the next message rebuilds it from the database, and has a daily pass that keeps failing there tried again. Called after settings change, including from the dashboard."""
         self.states.pop(guild_id, None)
+        self._daily_waits.clear(guild_id)
         # A build that began before the change mustn't be kept or shared: the next message starts a new one.
         self._building.pop(guild_id, None)
 
@@ -1122,6 +1148,10 @@ class SwearJar(commands.Cog):
         for work in self._working:
             if target_id in (work.guild_id, work.user_id):
                 work.dropped = True
+        if self._payday is not None:
+            self._payday.lost.add(target_id)
+            self._payday.dropped |= self._payday.guild_id == target_id
+        self._given = {given for given in self._given if target_id not in given[:2]}
         for store in (self.recent, self.spam_until, self.day_counts):
             for key in [key for key in store if target_id in key]:
                 del store[key]
@@ -1138,11 +1168,30 @@ class SwearJar(commands.Cog):
         for work in self._working:
             if (work.guild_id, work.user_id) == pair:
                 work.dropped = True
+        self._lose_streak(guild_id, user_id)
         self.recent.pop(pair, None)
         self.spam_until.pop(pair, None)
         for key in [k for k in self.day_counts if k[0] == guild_id and k[1] == user_id]:
             del self.day_counts[key]
         self._forgotten_pairs[pair] = time.monotonic() + FORGET_SECONDS
+
+    def _lose_streak(self, guild_id: int, user_id: int) -> None:
+        """Tells a daily pay under way in the server that this member's streak is over."""
+        if self._payday is not None and self._payday.guild_id == guild_id:
+            self._payday.lost.add(user_id)
+
+    async def take_clean_role(self, guild_id: int, user_id: int) -> None:
+        """Takes the clean streak role from a member whose jar was reset (resets.py). The reset is done either way, so a failure is only logged."""
+        guild = self.bot.get_guild(guild_id)
+        if guild is None:
+            return
+        try:
+            role_id = (await self.state(guild_id)).settings["clean_role_id"]
+            member = await member_lookup.find_member(guild, user_id) if role_id else None
+            if member is not None:
+                await self._set_role(guild, role_id, remove=[member])
+        except Exception as error:
+            log.warning("Couldn't take the clean streak role after a jar reset in guild %s", guild_id, exc_info=error)
 
     def _is_forgotten(self, guild_id: int, user_id: int) -> bool:
         now = time.monotonic()
@@ -1323,6 +1372,13 @@ class SwearJar(commands.Cog):
         if not amount or not may_save():
             return
         key = (message.guild.id, message.author.id)
+
+        def saved(now: float) -> None:
+            self._lose_streak(*key)
+            # A reset that began while the fine was being saved deletes it right after, so it isn't remembered for the spam rule either.
+            if not work.dropped:
+                self._register_fine(key, now)
+
         # Prior-fine dedup and delta calculation run under the server's database lock, so concurrent edits can't double-charge.
         member, reached, added_amount, spam = await self.bot.db.jar_record_fine(
             message.guild.id,
@@ -1335,8 +1391,7 @@ class SwearJar(commands.Cog):
             spam_multiplier=SPAM_MULTIPLIER,
             may_save=may_save,
             on_fine=lambda now: self._spam_rule(key, now),
-            # A reset that began while the fine was being saved deletes it right after, so it isn't remembered for the spam rule either.
-            on_saved=lambda now: None if work.dropped else self._register_fine(key, now),
+            on_saved=saved,
         )
         if member is None or added_amount <= 0:
             return
@@ -1356,11 +1411,16 @@ class SwearJar(commands.Cog):
         return True
 
     async def _remove(self, message: discord.Message, description: str) -> bool:
-        """Deletes a message and posts a short notice. Returns False if the message couldn't be deleted."""
+        """Deletes a message and posts a short notice. Returns False if the message couldn't be deleted. What WordCounter lacks a permission for isn't asked of Discord, which counts refused requests against the whole bot."""
+        me = message.guild.me
+        if not own_permissions(message.channel, me).manage_messages:
+            return False
         try:
             await message.delete()
         except DISCORD_REST_ERRORS:
             return False
+        if not can_post_in(message.channel, me):
+            return True
         # The notice names the author but pings nobody, and deletes itself after NOTICE_SECONDS.
         notice = create_v2_view("Message removed", description, color=WARNING_COLOR)
         with contextlib.suppress(DISCORD_REST_ERRORS):
@@ -1381,6 +1441,9 @@ class SwearJar(commands.Cog):
             if await self._remove(message, description):
                 return
         # The reply when delete mode is off, and the fallback when the message couldn't be deleted: a reaction, a different one during the spam penalty.
+        have = own_permissions(message.channel, message.guild.me)
+        if not (have.add_reactions and have.read_message_history):
+            return
         with contextlib.suppress(DISCORD_REST_ERRORS):
             await message.add_reaction(SPAM_EMOJI if spam else JAR_EMOJI)
 
@@ -1391,19 +1454,45 @@ class SwearJar(commands.Cog):
         *,
         add: Sequence[discord.Member] = (),
         remove: Sequence[discord.Member] = (),
-    ) -> None:
-        """Gives `add` the role and takes it from `remove`. Does nothing if the role is gone or isn't the jar's to touch (see left_alone), never gives one with staff permissions, and ignores Discord errors."""
+        lost_by: Callable[[int], bool] = lambda _: False,
+    ) -> Exception | None:
+        """Gives `add` the role and takes it from `remove`. Does nothing if the role is gone or isn't the jar's to touch (see left_alone), and never gives one with staff permissions. `lost_by(user_id)` is asked right before and right after one is given, and says whether the member may no longer have it.
+
+        One member's error doesn't keep the change from the others, but a missing permission does, which each of them would run into, and so do MAX_ROLE_FAILURES outages in a row. Returns the first error that means Discord couldn't be reached, so a caller that needs every change made can try again.
+        """
         role = guild.get_role(role_id or 0)
         if role is None or left_alone(guild, role):
-            return
-        for member in () if staff_powers(role) else add:
-            if role not in member.roles:
-                with contextlib.suppress(DISCORD_REST_ERRORS):
+            return None
+        changes = [(member, True) for member in (() if staff_powers(role) else add) if role not in member.roles]
+        changes += [
+            (member, False)
+            for member in remove
+            if role in member.roles or (guild.id, member.id, role.id) in self._given
+        ]
+        outage: Exception | None = None
+        outages = 0
+        for member, give in changes:
+            given = (guild.id, member.id, role.id)
+            try:
+                if give:
+                    if lost_by(member.id):
+                        continue
+                    self._given.add(given)
                     await member.add_roles(role, reason="Swear jar")
-        for member in remove:
-            if role in member.roles:
-                with contextlib.suppress(DISCORD_REST_ERRORS):
+                if not give or lost_by(member.id):
+                    self._given.discard(given)
                     await member.remove_roles(role, reason="Swear jar")
+            except discord.Forbidden:
+                break
+            except DISCORD_REST_ERRORS as error:
+                if resilience.is_transient_error(error):
+                    outage = outage or error
+                    outages += 1
+                    if outages >= MAX_ROLE_FAILURES:
+                        break
+                continue
+            outages = 0
+        return outage
 
     async def _announce_goal(self, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any]) -> None:
         """Posts the goal reached message in the goal's channel. It stays quiet if there is no channel or the bot can't send in it."""
@@ -1486,9 +1575,10 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again at the next pass; old jar_fines rows are pruned all the same. An outage concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
+        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again after a wait that grows with each failure (`_daily_waits`); old jar_fines rows are pruned all the same. An outage of the database or of Discord concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
         """
         db = self.bot.db
+        self._given.clear()
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
         await self._flush_days()
         week = week_index(today)
@@ -1504,14 +1594,18 @@ class SwearJar(commands.Cog):
         await self._run_daily_each(last, today, week)
 
     async def _run_daily_each(self, guild_ids: Iterable[int], today: int, week: int) -> None:
-        """`run_daily` for these servers, one after another, without the banned ones. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
+        """`run_daily` for these servers, one after another, without the banned ones and those that wait after a failure. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
         for guild_id in guild_ids:
             guild = self.bot.get_guild(guild_id)
-            # A ban deletes a server's rows, but one that broke off partway can leave some.
-            if guild is None or guild_id in self.bot.blacklisted:
+            # A server in a Discord outage, or one that isn't fully loaded, has no roles and members to go by. It is paid once it's back.
+            if guild is None or guild.unavailable or guild.me is None or not self._daily_waits.due(guild_id):
                 continue
+            # A ban deletes a server's rows, but one that broke off partway can leave some.
+            if guild_id in self.bot.blacklisted:
+                continue
+            self._payday = PayDay(guild_id)
             try:
-                await self._run_daily_for(guild, today, week)
+                await self._run_daily_for(guild, today, week, self._payday)
             except Exception as error:
                 if resilience.is_transient_error(error):
                     # At the end, also when it was there already, so the servers kept here don't hold each other up either.
@@ -1519,39 +1613,55 @@ class SwearJar(commands.Cog):
                     self._daily_last[guild_id] = None
                     raise
                 log.exception("Swear jar daily pass failed in guild %s", guild_id)
+                self._daily_waits.fail(guild_id)
+            else:
+                self._daily_waits.clear(guild_id)
+            finally:
+                self._payday = None
             self._daily_last.pop(guild_id, None)
 
-    async def _run_daily_for(self, guild: discord.Guild, today: int, week: int) -> None:
-        """One server's part of `run_daily`: its finished days, then the Potty Mouth role. It stops as soon as the server's jar is off, which it may be since the pass began."""
+    async def _run_daily_for(self, guild: discord.Guild, today: int, week: int, payday: PayDay) -> None:
+        """One server's part of `run_daily`: its finished days, then the clean streak and the Potty Mouth role. It stops as soon as the server's jar is off, which it may be since the pass began."""
         db = self.bot.db
         settings = await db.jar_settings(guild.id)
         if not settings["enabled"]:
             return
+        streaks: dict[int, int] = {}
         # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days.
         for day in range(max(settings["processed_day"] + 1, today - DAY_HISTORY_DAYS), today):
             credited = await db.jar_credit_day(guild.id, day, ACTIVE_DAY_MESSAGES, credit_for)
             if credited is None:
                 return
-            # Anyone credited with a streak of CLEAN_ROLE_STREAK days or more gets the clean streak role, unless they're banned from WordCounter.
-            clean = [
-                guild.get_member(uid)
-                for uid, streak in credited
-                if streak >= CLEAN_ROLE_STREAK and uid not in self.bot.blacklisted
-            ]
-            await self._set_role(guild, settings["clean_role_id"], add=[member for member in clean if member])
+            streaks.update(credited)
+        # Whoever is at a streak of CLEAN_ROLE_STREAK days or more after the last of them gets the clean streak role, unless they're banned from WordCounter. One that Discord doesn't take now is tried again after the member's next clean day.
+        clean = [
+            guild.get_member(uid)
+            for uid, streak in streaks.items()
+            if streak >= CLEAN_ROLE_STREAK and uid not in self.bot.blacklisted
+        ]
+        outage = await self._set_role(
+            guild, settings["clean_role_id"], add=[member for member in clean if member], lost_by=payday.lost_by
+        )
+        if outage is not None:
+            raise outage
         if settings["rotated_week"] < week:
             await self._rotate_potty_role(guild, settings, today)
             # Saved even when no role is set, so each new week is only looked at once.
             await db.jar_mark_week(guild.id, week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
-        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role)."""
+        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role). Raises when Discord couldn't be reached for any of it, so the week isn't marked as done and is tried again."""
         role = guild.get_role(settings["potty_role_id"] or 0)
         if role is None or left_alone(guild, role):
             return
         start = week_start(today)
         winner_id = await self.bot.db.jar_top_fined(guild.id, start - 7 * DAY_SECONDS, start)
-        winner = guild.get_member(winner_id) if winner_id and winner_id not in self.bot.blacklisted else None
+        # Asked of Discord when the member list doesn't have them, which can be incomplete.
+        winner = (
+            await member_lookup.find_member(guild, winner_id)
+            if winner_id and winner_id not in self.bot.blacklisted
+            else None
+        )
         remove = [member for member in role.members if winner is None or member.id != winner.id]
         if len(remove) > POTTY_ROLE_MAX_HOLDERS:
             log.warning(
@@ -1562,12 +1672,9 @@ class SwearJar(commands.Cog):
                 POTTY_ROLE_MAX_HOLDERS,
             )
             return
-        await self._set_role(
-            guild,
-            role.id,
-            add=[winner] if winner else [],
-            remove=remove,
-        )
+        outage = await self._set_role(guild, role.id, add=[winner] if winner else [], remove=remove)
+        if outage is not None:
+            raise outage
 
     async def _enabled_settings(
         self, interaction: discord.Interaction, deferred: bool | None = None

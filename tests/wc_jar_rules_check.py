@@ -7,7 +7,6 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
-import functools
 import os
 import re
 import sys
@@ -498,9 +497,8 @@ async def test_handing_out_roles() -> None:
             id=GUILD, name="Server", icon=None, me=bot, owner_id=7, get_role={5: role}.get, get_member={2: winner}.get
         )
         db = SimpleNamespace(jar_top_fined=mock.AsyncMock(return_value=2))
-        cog = SimpleNamespace(bot=SimpleNamespace(db=db, blacklisted=set()))
-        cog._set_role = functools.partial(swear_jar.SwearJar._set_role, cog)
-        await swear_jar.SwearJar._rotate_potty_role(cog, guild, {"potty_role_id": 5}, 20_818)
+        cog = swear_jar.SwearJar(SimpleNamespace(tree=mock.MagicMock(), db=db, blacklisted=set()))
+        await cog._rotate_potty_role(guild, {"potty_role_id": 5}, 20_818)
         same(
             (winner.add_roles.await_count, holder.remove_roles.await_count),
             (int(gives), int(takes)),

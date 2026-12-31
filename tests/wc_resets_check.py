@@ -182,10 +182,17 @@ class Cogs:
             "AnalyzeChat": types.SimpleNamespace(running_guilds=set(running)),
             "VoiceTime": types.SimpleNamespace(forget_where=self.note("voice")),
             "SwearJar": types.SimpleNamespace(
-                forget=self.note("jar"), forget_member=self.note("jar member"), invalidate=self.note("jar refresh")
+                forget=self.note("jar"),
+                forget_member=self.note("jar member"),
+                invalidate=self.note("jar refresh"),
+                take_clean_role=self.take_clean_role,
             ),
             "ServerBanner": types.SimpleNamespace(refresh_soon=self.note("banner")),
         }
+        self.roles_taken = []
+
+    async def take_clean_role(self, guild_id, user_id):
+        self.roles_taken.append((guild_id, user_id, len(held(self.conn))))
 
     def get_cog(self, name):
         return self.cogs.get(name)
@@ -433,6 +440,11 @@ async def forgets():
                 and moments == ["before"] * len(firsts) + ["after"] * len(seconds)
                 and lost is (raised is not None),
                 f"{name}{', the answer to its commit lost' if lost else ''}: forgets before and after, then refreshes ({bot.asked})",
+            )
+            role_goes = [(GUILD, 7, 1)] if name == "reset_jar_member" and not lost else []
+            check(
+                bot.roles_taken == role_goes,
+                f"{name}: the clean streak role goes only with one member's jar, once it is deleted ({bot.roles_taken})",
             )
     db, conn = one_member()
     bot = Cogs(db, conn)

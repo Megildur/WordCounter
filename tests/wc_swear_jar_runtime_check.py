@@ -15,15 +15,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import aiohttp  # noqa: E402
 import discord  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
-from cogs.utils import resets, stored_data  # noqa: E402
+from cogs.utils import resets, resilience, stored_data  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils.sql_batch import errors  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 FAILS = []
-G, H, ALICE, BOB, CHANNEL = 10, 11, 20, 21, 30
+G, H, ALICE, BOB, CAROL, CHANNEL = 10, 11, 20, 21, 22, 30
 DAY = 86400
 # The day the checks take as today, and noon of it.
 TODAY = 20_000
@@ -127,6 +128,7 @@ class World:
         author = MagicMock(spec=discord.Member, id=author, bot=False, roles=[], mention=f"<@{author}>")
         sent = MagicMock(spec=discord.Message, id=message_id, content=text, guild=self.guild, author=author)
         sent.channel = MagicMock(spec=discord.TextChannel, id=CHANNEL)
+        sent.channel.permissions_for.return_value = discord.Permissions.all()
         sent.created_at = datetime.datetime.fromtimestamp(self.clock.now if at is None else at, datetime.UTC)
         sent.is_system.return_value = False
         return sent
@@ -537,6 +539,203 @@ async def cached_state():
     )
 
 
+def refusal(kind, status):
+    return kind(SimpleNamespace(status=status, reason="refused"), "refused")
+
+
+def clean_for(w, user_id, *, days=1):
+    """Leaves a member one clean day short of the clean streak role for the oldest of the `days` unpaid days."""
+    w.has(user_id, streak=SJ.CLEAN_ROLE_STREAK - 1, best=SJ.CLEAN_ROLE_STREAK - 1)
+    for day in range(TODAY - days, TODAY):
+        w.day(user_id, day, 9)
+
+
+async def roles():
+    """The two roles: given and taken once, never to someone who lost the streak meanwhile, and a week Discord didn't take is tried again."""
+    w = await world()
+    w.behind(days=4)
+    w.role(6)
+    alice = w.person(ALICE)
+    clean_for(w, ALICE, days=4)
+    await w.jar.run_daily(TODAY)
+    check(alice.add_roles.await_count == 1, f"four days caught up give the role once ({alice.add_roles.await_count})")
+
+    # The new role shows in the member's own roles only once Discord's event has come.
+    swears = [w.message(1), w.message(2)]
+    for swear in swears:
+        await w.jar.on_message(swear)
+    taken = [swear.author.remove_roles.await_count for swear in swears]
+    check(taken == [1, 0], f"a swear before Discord's event for the new role still takes it, once ({taken})")
+
+    for name, lose in (
+        ("a swear", lambda w: w.jar.on_message(w.message(1))),
+        ("a reset", lambda w: resets.reset_jar_member(w.bot, G, ALICE)),
+        ("a whole-jar reset", lambda w: resets.reset_jar_all(w.bot, G)),
+        ("a deletion", lambda w: stored_data.delete(w.bot, ALICE, "user")),
+    ):
+        for moment in ("before", "during"):
+            w = await world()
+            w.behind(days=1)
+            role = w.role(6)
+            alice, bob = w.person(ALICE), w.person(BOB)
+            clean_for(w, ALICE)
+            clean_for(w, BOB)
+            real = w.db.jar_credit_day
+
+            async def paid_then_lost(*args, w=w, lose=lose, real=real):
+                paid = await real(*args)
+                await lose(w)
+                return paid
+
+            async def lost_as_it_is_given(*_, w=w, lose=lose, **__):
+                await lose(w)
+
+            if moment == "before":
+                w.db.jar_credit_day = paid_then_lost
+            else:
+                alice.add_roles.side_effect = lost_as_it_is_given
+            await w.jar.run_daily(TODAY)
+            if moment == "before":
+                ok = not alice.add_roles.called
+            else:
+                ok = alice.remove_roles.await_args_list and alice.remove_roles.await_args.args == (role,)
+            check(ok, f"{name} {moment} the clean streak role is given leaves the member without it")
+            check(
+                name == "a whole-jar reset" or bob.add_roles.await_count == 1,
+                f"and another member still gets theirs ({name}, {moment})",
+            )
+
+    w = await world()
+    role = w.role(6)
+    alice = w.person(ALICE, role)
+    w.has(ALICE, streak=20, best=20)
+    await resets.reset_jar_member(w.bot, G, ALICE)
+    check(alice.remove_roles.await_count == 1, "a member whose jar is reset loses the clean streak role")
+    alice.remove_roles.side_effect = refusal(discord.Forbidden, 403)
+    said = await resets.reset_jar_member(w.bot, G, ALICE)
+    with patch.object(w.db, "jar_bundle", AsyncMock(side_effect=errors.OperationalError(2013, "lost"))):
+        said = said or await resets.reset_jar_member(w.bot, G, ALICE)
+    check(said is None, f"a role that can't be taken doesn't call the reset failed ({said!r})")
+
+    # The week's Potty Mouth.
+    outage = refusal(discord.DiscordServerError, 503)
+    for name, error, again in (
+        ("503", outage, True),
+        ("a dropped connection", aiohttp.ServerDisconnectedError(), True),
+        ("a missing permission", refusal(discord.Forbidden, 403), False),
+    ):
+        w = await world()
+        w.behind(days=0, week=True)
+        bob, carol = w.person(BOB), w.person(CAROL)
+        role = w.role(7, potty=True, holders=[bob, carol])
+        bob.roles = carol.roles = [role]
+        alice = w.person(ALICE)
+        w.put(
+            "INSERT INTO jar_fines (guild_id, message_id, user_id, channel_id, amount, swears, fined_at) VALUES (?, 1, ?, 1, 4, 1, ?)",
+            G,
+            ALICE,
+            SJ.week_start(TODAY) - DAY,
+        )
+        alice.add_roles.side_effect = bob.remove_roles.side_effect = carol.remove_roles.side_effect = error
+        raised = None
+        try:
+            await w.jar.run_daily(TODAY)
+        except Exception as caught:
+            raised = caught
+        week = w.rows("SELECT rotated_week FROM jar_settings")[0][0]
+        asked = sum(p.add_roles.await_count + p.remove_roles.await_count for p in (alice, bob, carol))
+        check(
+            (raised is error, week == SJ.week_index(TODAY)) == (again, not again),
+            f"Potty Mouth and {name}: the week is {'tried again' if again else 'done'} ({raised!r}, {week})",
+        )
+        check(asked == (3 if again else 1), f"and Discord is asked {asked} times")
+        if again:
+            alice.add_roles.side_effect = bob.remove_roles.side_effect = carol.remove_roles.side_effect = None
+            await w.jar.run_daily(TODAY)
+            check(
+                alice.add_roles.await_count == 2
+                and w.rows("SELECT rotated_week FROM jar_settings")[0][0] == SJ.week_index(TODAY),
+                "and the next pass moves the role",
+            )
+
+    # The member list doesn't have the winner.
+    w = await world()
+    w.behind(days=0, week=True)
+    role = w.role(7, potty=True)
+    w.put(
+        "INSERT INTO jar_fines (guild_id, message_id, user_id, channel_id, amount, swears, fined_at) VALUES (?, 1, ?, 1, 4, 1, ?)",
+        G,
+        ALICE,
+        SJ.week_start(TODAY) - DAY,
+    )
+    alice = MagicMock(spec=discord.Member, id=ALICE, roles=[])
+    w.guild.fetch_member = AsyncMock(return_value=alice)
+    await w.jar.run_daily(TODAY)
+    check(alice.add_roles.await_count == 1, "a winner missing from the member list is asked of Discord")
+
+    # A server in an outage has no roles or members to go by, and one that isn't loaded has no WordCounter in it.
+    for name, change in (("in an outage", {"unavailable": True}), ("not loaded yet", {"me": None})):
+        w = await world()
+        w.behind(days=1, week=True)
+        w.guild.configure_mock(**change)
+        await w.jar.run_daily(TODAY)
+        left = w.rows("SELECT processed_day, rotated_week FROM jar_settings")
+        check(left == [(TODAY - 2, SJ.week_index(TODAY) - 1)], f"a server {name} is left for later ({left})")
+
+    # A server that fails by itself waits longer each time and doesn't hold the others up.
+    w = await world()
+    w.bot.guilds.append(w.server(H))
+    await w.turn_on(H)
+    tried = []
+
+    async def broken(guild_id):
+        tried.append(guild_id)
+        if guild_id == G:
+            raise ValueError("this server's own fault")
+        return {**S.JAR_DEFAULTS, "enabled": 1, "processed_day": TODAY - 1, "rotated_week": SJ.week_index(TODAY)}
+
+    now = [0.0]
+    with patch.object(resilience, "clock", lambda: now[0]), patch.object(w.db, "jar_settings", broken):
+        for _ in range(24):
+            await w.jar._run_daily_each([G, H], TODAY, SJ.week_index(TODAY))
+            now[0] += 600
+        by_then = tried.count(G)
+        w.jar.invalidate(G)
+        await w.jar._run_daily_each([G, H], TODAY, SJ.week_index(TODAY))
+    check(
+        by_then == 5 and tried.count(H) == 25,
+        f"a server that keeps failing is tried {by_then} times in four hours and the other every time",
+    )
+    check(tried.count(G) == 6, "and at once after its settings change")
+
+
+async def asks_only_what_it_may():
+    """A missing permission is seen before Discord is asked: refused requests count against the whole bot."""
+    everything = discord.Permissions.all()
+    for lacks, deletes, deleted, noticed, reacted in (
+        ((), True, 1, 1, 0),
+        (("manage_messages",), True, 0, 0, 1),
+        (("send_messages",), True, 1, 0, 0),
+        (("manage_messages", "add_reactions"), True, 0, 0, 0),
+        (("add_reactions",), False, 0, 0, 0),
+        (("read_message_history",), False, 0, 0, 0),
+        (("view_channel",), True, 0, 0, 0),
+        ((), False, 0, 0, 1),
+    ):
+        w = await world()
+        await w.db.jar_update(G, delete_mode=int(deletes))
+        message = w.message(1)
+        have = discord.Permissions(everything.value)
+        have.update(**dict.fromkeys(lacks, False))
+        message.channel.permissions_for.return_value = have
+        await w.jar.on_message(message)
+        got = (message.delete.await_count, message.channel.send.await_count, message.add_reaction.await_count)
+        check(
+            got == (deleted, noticed, reacted) and w.member() == (-4, 0, 0),
+            f"{'delete' if deletes else 'react'} mode without {', '.join(lacks) or 'anything missing'}: {got} deletes, notices and reactions, and the fine is saved",
+        )
+
+
 async def main():
     logging.disable(logging.CRITICAL)
     with (
@@ -559,6 +758,8 @@ PARTS = (
     daily_pay_against_the_rest,
     swears_around_midnight,
     cached_state,
+    roles,
+    asks_only_what_it_may,
 )
 
 asyncio.run(main())

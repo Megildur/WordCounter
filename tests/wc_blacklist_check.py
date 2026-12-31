@@ -686,23 +686,26 @@ async def the_jars_daily_pass():
     potty.members = [members[CAROL]]
 
     def guild(guild_id):
-        return SimpleNamespace(id=guild_id, get_role={1: clean, 2: potty}.get, get_member=members.get)
+        return SimpleNamespace(
+            id=guild_id, unavailable=False, me=object(), get_role={1: clean, 2: potty}.get, get_member=members.get
+        )
 
     async def jar_settings(guild_id):
         passed.append(guild_id)
         return {"enabled": 1, "processed_day": 98, "rotated_week": 0, "clean_role_id": 1, "potty_role_id": 2}
 
-    cog = J.SwearJar.__new__(J.SwearJar)
-    cog._daily_last = {}
-    cog.bot = SimpleNamespace(
-        blacklisted={G, ALICE},
-        get_guild={G: guild(G), G2: guild(G2)}.get,
-        db=SimpleNamespace(
-            jar_settings=jar_settings,
-            jar_credit_day=AsyncMock(return_value=[(ALICE, 1000), (BOB, 1000)]),
-            jar_top_fined=AsyncMock(return_value=ALICE),
-            jar_mark_week=AsyncMock(),
-        ),
+    cog = J.SwearJar(
+        SimpleNamespace(
+            tree=MagicMock(),
+            blacklisted={G, ALICE},
+            get_guild={G: guild(G), G2: guild(G2)}.get,
+            db=SimpleNamespace(
+                jar_settings=jar_settings,
+                jar_credit_day=AsyncMock(return_value=[(ALICE, 1000), (BOB, 1000)]),
+                jar_top_fined=AsyncMock(return_value=ALICE),
+                jar_mark_week=AsyncMock(),
+            ),
+        )
     )
     with patch.object(J, "left_alone", lambda *_: False), patch.object(J, "staff_powers", lambda *_: []):
         await cog._run_daily_each([G, G2], 100, J.week_index(100))

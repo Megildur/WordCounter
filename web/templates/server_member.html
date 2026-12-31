@@ -54,7 +54,7 @@
 {% if jar %}
 <section class="panel panel--danger" aria-labelledby="reset-jar-title">
   <h3 id="reset-jar-title">Reset their swear jar</h3>
-  <p>Deletes this member's swear counts, fines, wallet and streak. Past swears aren't counted again.</p>
+  <p>Deletes this member's swear counts, fines, wallet and streak, and takes the clean streak role from them. Past swears aren't counted again.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="reset_jar">

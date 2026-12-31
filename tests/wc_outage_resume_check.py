@@ -9,7 +9,6 @@ Run from the WordCounter repo root:
 import asyncio
 import os
 import sys
-from collections import defaultdict
 from types import SimpleNamespace
 from unittest import mock
 
@@ -139,13 +138,13 @@ async def crawl_outages():
 
 
 def jar():
-    cog = J.SwearJar.__new__(J.SwearJar)
-    cog.states, cog._building = {1: object(), 2: object()}, {}
-    cog.day_counts = defaultdict(int)
-    cog._forgotten, cog._forgotten_pairs = {}, {}
-    cog.recent, cog.spam_until = defaultdict(list), {}
-    cog.last_daily, cog._pruned_day, cog._daily_last = float("-inf"), 0, {}
+    cog = J.SwearJar(SimpleNamespace(tree=mock.MagicMock()))
+    cog.states = {1: object(), 2: object()}
     return cog
+
+
+def jar_server(guild_id):
+    return SimpleNamespace(id=guild_id, unavailable=False, me=object(), get_role=lambda role_id: None)
 
 
 async def day_counts_bounded():
@@ -210,8 +209,7 @@ async def daily_pass():
         async def jar_prune_fines(self):
             pruned.append(1)
 
-    guilds = {1: SimpleNamespace(id=1, get_role=lambda r: None), 2: SimpleNamespace(id=2, get_role=lambda r: None)}
-    cog.bot = SimpleNamespace(db=Db(), blacklisted=set(), get_guild=guilds.get)
+    cog.bot = SimpleNamespace(db=Db(), blacklisted=set(), get_guild=jar_server)
     with mock.patch.object(J.log, "exception"):
         await cog.run_daily(100)
     check(
@@ -284,7 +282,7 @@ async def daily_pass_outage():
     cog.bot = SimpleNamespace(
         db=Db(),
         blacklisted=set(),
-        get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None),
+        get_guild=jar_server,
     )
     with (
         mock.patch.object(J.log, "exception") as logged,
@@ -358,7 +356,7 @@ async def daily_pass_stuck_server():
     cog.bot = SimpleNamespace(
         db=Db(),
         blacklisted=set(),
-        get_guild=lambda guild_id: SimpleNamespace(id=guild_id, get_role=lambda role_id: None),
+        get_guild=jar_server,
     )
 
     async def passes(count):
@@ -398,6 +396,7 @@ async def roles_without_discord():
 
         error = aiohttp.ServerDisconnectedError() if user_id == 1 else TimeoutError() if user_id == 2 else None
         return SimpleNamespace(
+            id=user_id,
             roles=roles,
             add_roles=lambda *_args, **_kwargs: change(given, error),
             remove_roles=lambda *_args, **_kwargs: change(taken, error),

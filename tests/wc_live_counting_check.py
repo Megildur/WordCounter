@@ -1842,11 +1842,11 @@ async def jar_answers():
     for error in (TimeoutError(), aiohttp.ClientConnectionError(), refusal(discord.Forbidden, 403)):
         told = f"{type(error).__name__}"
         jar = SJ.SwearJar.__new__(SJ.SwearJar)
-        sent = SimpleNamespace(add_reaction=mock.AsyncMock(side_effect=error))
         channel = mock.Mock(spec=discord.TextChannel)
         channel.permissions_for.return_value = discord.Permissions.all()
         channel.send = mock.AsyncMock(side_effect=error)
         guild = SimpleNamespace(me=me, get_channel=lambda _, channel=channel: channel)
+        sent = SimpleNamespace(guild=guild, channel=channel, add_reaction=mock.AsyncMock(side_effect=error))
         for what, step in (
             ("reaction", lambda: jar._answer(sent, settings, 5, 5, False)),
             ("goal message", lambda: jar._announce_goal(guild, settings, goal)),

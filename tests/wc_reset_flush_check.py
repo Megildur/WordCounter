@@ -86,7 +86,12 @@ class Store(S.SwearJarQueries):
 async def race(slow_connect, member):
     store = Store(slow_connect)
     cogs = {}
-    bot = types.SimpleNamespace(db=store, tree=types.SimpleNamespace(add_command=lambda c: None), get_cog=cogs.get)
+    bot = types.SimpleNamespace(
+        db=store,
+        tree=types.SimpleNamespace(add_command=lambda c: None),
+        get_cog=cogs.get,
+        get_guild=lambda guild_id: None,
+    )
     jar = cogs["SwearJar"] = SJ.SwearJar(bot)
     jar.day_counts[(10, 20, 500)] = 5
     jar.day_counts[(10, 21, 500)] = 3

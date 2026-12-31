@@ -341,7 +341,7 @@
 
 <section class="panel panel--danger" aria-labelledby="jar-reset-title">
   <h3 id="jar-reset-title">Reset the whole jar</h3>
-  <p>Deletes every member's swear counts, fines, wallet and streak, and starts the goal again from zero. Settings and words stay. To reset one member, open them from Members.</p>
+  <p>Deletes every member's swear counts, fines, wallet and streak, and starts the goal again from zero. Settings and words stay, and members keep the clean streak role until they swear. To reset one member, open them from Members.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="jar_reset">

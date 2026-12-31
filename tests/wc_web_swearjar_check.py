@@ -246,6 +246,7 @@ async def main() -> None:
         invalidate=mock.MagicMock(),
         forget=mock.MagicMock(),
         forget_member=mock.MagicMock(),
+        take_clean_role=mock.AsyncMock(),
     )
 
     bot = types.SimpleNamespace(
