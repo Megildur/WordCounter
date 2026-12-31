@@ -12,6 +12,7 @@ from cogs.utils.jar import (
     AMOUNT_LENGTH,
     GOAL_LABEL_LIMIT,
     OWN_WORDS_LIMIT,
+    SAME_ROLE,
     SPAM_NOTE,
     WORDS_LENGTH,
     WORD_TABS,
@@ -34,6 +35,7 @@ from cogs.utils.jar import (
     prices,
     removed_words,
     role_problem,
+    saved_role_problem,
     tab_counts,
     tab_name,
     typed_name,
@@ -45,6 +47,7 @@ from cogs.utils.jar import (
 from cogs.utils.rules import whole_number
 from cogs.utils.server_settings import analysis_state, parse_keywords
 from cogs.utils.swear_filter import DEFAULT_KEYS, Override, languages_for
+from cogs.utils.swear_store import ROLE_COLUMNS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from web.core import done, render
 from web.dashboard import (
@@ -65,7 +68,6 @@ routes = web.RouteTableDef()
 WORD_ACTIONS = {"words_add": "add", "words_move": "tier", "words_drop": "remove", "words_back": "back"}
 WORD_RESULTS = {"add": "words_saved", "tier": "words_moved", "remove": "words_dropped", "back": "words_back"}
 RULE_ACTIONS = {"rule_include": "include", "rule_exclude": "exclude"}
-ROLE_COLUMNS = ("potty_role_id", "clean_role_id")
 
 
 def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) -> dict[str, Any]:
@@ -111,21 +113,19 @@ def role_options(
 
 
 def current_role_info(
-    guild: discord.Guild,
-    role_id: int | None,
-    member: discord.Member | None = None,
-    *,
-    single_holder: bool = False,
+    guild: discord.Guild, settings: dict[str, Any], column: str, member: discord.Member | None = None
 ) -> dict[str, Any] | None:
-    """Describes an already-configured role so the UI can display and preserve it even when it is currently absent from `role_options`."""
+    """Describes the role saved in `column` (of `ROLE_COLUMNS`) so the UI can display and preserve it even when it is currently absent from `role_options`, which `assignable` says."""
+    role_id = settings[column]
     if not role_id:
         return None
     role = guild.get_role(role_id)
-    problem = role_problem(guild, role, member, single_holder=single_holder)
+    problem = saved_role_problem(guild, settings, column, member)
     label = f"@{role.name}" if role is not None else f"Deleted role ({role_id})"
     if problem and role is not None:
         problem = problem.replace(role.mention, label)
-    return {"id": role_id, "label": label, "problem": problem, "assignable": problem is None}
+    # A role that is only in both places is still on the list to pick from.
+    return {"id": role_id, "label": label, "problem": problem, "assignable": problem in (None, SAME_ROLE)}
 
 
 def goal_channels(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -172,8 +172,8 @@ async def swearjar(request: web.Request) -> web.Response:
         add_groups=channel_groups(guild, member, include_categories=True, exclude=tuple(rules)),
         potty_roles=role_options(guild, member, single_holder=True),
         clean_roles=role_options(guild, member),
-        potty_current=current_role_info(guild, settings["potty_role_id"], member, single_holder=True),
-        clean_current=current_role_info(guild, settings["clean_role_id"], member),
+        potty_current=current_role_info(guild, settings, "potty_role_id", member),
+        clean_current=current_role_info(guild, settings, "clean_role_id", member),
         goal=goal_view(settings, goal),
         goal_channels=goal_channels(guild, member, goal),
         can_delete=bool(me and me.guild_permissions.manage_messages),
@@ -243,8 +243,8 @@ async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, membe
         ):
             return "role_problem"
         updates[column] = role_id
-    if updates:
-        await db.jar_update(guild.id, **updates)
+    if updates and not await db.jar_set_roles(guild.id, **updates):
+        return "same_role"
     return "roles_saved"
 
 

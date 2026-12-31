@@ -517,10 +517,13 @@ async def test_handing_out_roles() -> None:
         )
         db = SimpleNamespace(jar_top_fined=mock.AsyncMock(return_value=2))
         cog = swear_jar.SwearJar(SimpleNamespace(tree=mock.MagicMock(), db=db, blacklisted=set()))
-        await cog._rotate_potty_role(guild, {"potty_role_id": 5}, 20_818)
+        moved = winner.add_roles, holder.remove_roles
+        await cog._rotate_potty_role(guild, {"potty_role_id": 5, "clean_role_id": 5}, 20_818)
+        same([move.await_count for move in moved], [0, 0], f"{name}: not moved while it's the clean streak role too")
+        await cog._rotate_potty_role(guild, {"potty_role_id": 5, "clean_role_id": 6}, 20_818)
         same(
-            (winner.add_roles.await_count, holder.remove_roles.await_count),
-            (int(gives), int(takes)),
+            [move.await_count for move in moved],
+            [int(gives), int(takes)],
             f"{name}: given on Monday, and taken from last week's holder",
         )
         menu = settings_menu(FakeDatabase(), guild)

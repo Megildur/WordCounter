@@ -35,7 +35,7 @@ from cogs.utils.config import (
     TRUSTED_PROXY_CIDRS,
     invite_url,
 )
-from cogs.utils.jar import BAD_GOAL, NO_GOAL, WORDS_FULL
+from cogs.utils.jar import BAD_GOAL, NO_GOAL, SAME_ROLE, WORDS_FULL
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
 from cogs.utils.voice_time import duration
@@ -192,6 +192,7 @@ MESSAGES = {
     "words_restored": ("success", "The default word list is back."),
     "rules_saved": ("success", "Swear jar channels saved."),
     "roles_saved": ("success", "Roles saved."),
+    "same_role": ("error", SAME_ROLE),
     "role_problem": (
         "error",
         "WordCounter can't give that role out. It needs Manage Roles, the role must be below both WordCounter's and your highest role without moderator permissions, and Potty Mouth must be a dedicated role.",

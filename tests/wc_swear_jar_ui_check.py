@@ -566,6 +566,98 @@ async def the_resets():
     )
 
 
+async def roles():
+    """One role is never both the Potty Mouth and the clean streak role, wherever it is set, and the panel says who keeps a role that the jar doesn't hand out any more."""
+    other = 407
+    room = Room(roles=[HC.role_payload(other, 1, name="Other")])
+    potty, clean = "Pick the Potty Mouth role", "Pick the clean streak role"
+
+    async def saved():
+        settings = await room.settings()
+        return settings["potty_role_id"], settings["clean_role_id"]
+
+    message = await room.open("roles")
+    await pick(message, potty, POTTY)
+    check(room.said == (f"<@&{POTTY}> saved.", True), f"a first role is saved ({room.said})")
+    await pick(message, clean, POTTY)
+    check(await saved() == (POTTY, None), f"the same role isn't taken for both ({await saved()})")
+    check(room.said == ("Potty Mouth and the clean streak need two different roles.", False), f"and why ({room.said})")
+    await pick(message, clean, CLEAN)
+    # Two people pick at once, from panels that show no such clash.
+    room.put("UPDATE jar_settings SET potty_role_id = NULL, clean_role_id = NULL")
+    first, second = (
+        await room.db.jar_set_roles(G, potty_role_id=CLEAN),
+        await room.db.jar_set_roles(G, clean_role_id=CLEAN),
+    )
+    check((first, second, await saved()) == (True, False, (CLEAN, None)), "the database refuses the second one")
+    check(
+        await room.db.jar_set_roles(G, potty_role_id=POTTY, clean_role_id=CLEAN) and await saved() == (POTTY, CLEAN),
+        "two roles that change places with one save are saved",
+    )
+
+    message = await room.open("roles")
+    await pick(message, potty, CLEAN)
+    check(await saved() == (POTTY, CLEAN), "a role of the other place is refused")
+    for name, act in (
+        ("cleared", lambda: click(message, "Clear Potty Mouth role")),
+        ("taken off", lambda: pick(message, potty)),
+        ("replaced", lambda: pick(message, potty, other)),
+    ):
+        room.put("UPDATE jar_settings SET potty_role_id = ?", POTTY)
+        message = await room.open("roles")
+        await act()
+        check(
+            f"Members who have <@&{POTTY}> keep it until" in room.said[0] and room.said[1],
+            f"a role that is {name}: the panel says who keeps it ({room.said[0]})",
+        )
+
+
+async def role_health():
+    """The Roles tab says what keeps a saved role from being handed out."""
+    crowded, mod, above = 404, 405, 406
+    room = Room(
+        roles=[
+            HC.role_payload(crowded, 1, name="Crowded"),
+            HC.role_payload(mod, 1, discord.Permissions(ban_members=True).value, name="Mod"),
+            HC.role_payload(above, 60, name="Above"),
+        ],
+        members=[HC.member_payload(1000 + n, crowded) for n in range(11)],
+    )
+
+    async def tab(potty_id, clean_id, where=room):
+        where.put(
+            "REPLACE INTO jar_settings (guild_id, potty_role_id, clean_role_id) VALUES (?, ?, ?)", G, potty_id, clean_id
+        )
+        return words((await where.open("roles")).on_screen)
+
+    for name, ids, texts in (
+        ("fine roles", (POTTY, CLEAN), []),
+        ("a deleted role", (999, CLEAN), ["no longer exists"]),
+        ("a role above WordCounter's", (POTTY, above), ["Move WordCounter's role above"]),
+        ("a moderators' role", (POTTY, mod), ["has moderator permissions"]),
+        ("a role many have", (crowded, CLEAN), ["held by too many members"]),
+        ("many having the clean streak role", (POTTY, crowded), []),
+        ("one role in both places", (POTTY, POTTY), ["need two different roles"]),
+    ):
+        shown = await tab(*ids)
+        every = (
+            "no longer exists",
+            "Move WordCounter's role above",
+            "has moderator permissions",
+            "held by too many members",
+            "need two different roles",
+        )
+        found = [text for text in every if text in shown]
+        check(found == texts, f"{name}: the tab says {found}")
+
+    powerless = Room(permissions=0)
+    missing = "WordCounter doesn't have the Manage Roles permission"
+    check(missing in await tab(None, None, powerless), "a missing permission is named before any role is picked")
+    shown = await tab(POTTY, None, powerless)
+    check(missing not in shown and shown.count("Manage Roles permission") == 1, "and once when a role is picked")
+    check(missing not in await tab(None, None), "and not when WordCounter has it")
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -580,6 +672,8 @@ PARTS = (
     word_edits,
     goals,
     the_resets,
+    roles,
+    role_health,
 )
 
 

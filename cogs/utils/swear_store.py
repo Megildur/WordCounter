@@ -45,6 +45,8 @@ JAR_DEFAULTS: dict[str, Any] = {
     "lifetime_fines": 0,
 }
 LANGUAGE_SETTING_COLUMNS = ("english", "polish")
+# The roles the jar hands out: the week's Potty Mouth and the clean streak.
+ROLE_COLUMNS = ("potty_role_id", "clean_role_id")
 
 
 class DueJar(NamedTuple):
@@ -290,6 +292,28 @@ class SwearJarQueries:
             await self.db.execute(
                 f"INSERT INTO jar_settings (guild_id, {column}) VALUES (?, ?) ON DUPLICATE KEY UPDATE {column} = VALUES({column})",
                 (guild_id, int(enabled)),
+            )
+            await self.db.commit()
+        return True
+
+    async def jar_set_roles(self, guild_id: int, **roles: int | None) -> bool:
+        """Saves the roles the jar hands out (`ROLE_COLUMNS`, None for no role). One that isn't passed stays as it is. Returns False, with nothing changed, when one role would be both of them, because each of the two is taken from people who should keep the other."""
+        unknown = set(roles) - set(ROLE_COLUMNS)
+        if unknown:
+            raise ValueError(f"unknown swear jar roles: {', '.join(sorted(unknown))}")
+        await self.ensure_connected()
+        async with self._guild_lock(guild_id), self.db_session:
+            cursor = await self.db.execute(
+                f"SELECT {', '.join(ROLE_COLUMNS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)
+            )
+            saved = dict(zip(ROLE_COLUMNS, await cursor.fetchone() or (None, None), strict=True))
+            potty, clean = (saved | roles).values()
+            if potty and potty == clean:
+                return False
+            await self.db.execute(
+                """INSERT INTO jar_settings (guild_id, potty_role_id, clean_role_id) VALUES (?, ?, ?)
+                ON DUPLICATE KEY UPDATE potty_role_id = VALUES(potty_role_id), clean_role_id = VALUES(clean_role_id)""",
+                (guild_id, potty, clean),
             )
             await self.db.commit()
         return True

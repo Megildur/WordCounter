@@ -66,6 +66,7 @@ AMOUNT_LIMIT = 10_000_000
 AMOUNT_LENGTH = 18
 BAD_GOAL = "Give the goal a name and an amount above zero, like 50 or 1,000."
 NO_GOAL = "Nothing changed, because no goal is running any more."
+SAME_ROLE = "Potty Mouth and the clean streak need two different roles."
 
 JAR_OFF_MESSAGE = (
     "The swear jar is off in this server. Someone with Manage Server can turn it on in `/swearjar settings`."
@@ -556,3 +557,19 @@ def role_problem(
             f"{role.mention} is held by too many members to use as the Potty Mouth role. Pick a dedicated role instead."
         )
     return None
+
+
+def same_roles(settings: Mapping[str, Any]) -> bool:
+    """Returns True if one role is both the Potty Mouth and the clean streak role, which nothing saves any more but a server can still have. The Potty Mouth role doesn't move then, because that would take the clean streak from everyone who earned it."""
+    return bool(settings["potty_role_id"]) and settings["potty_role_id"] == settings["clean_role_id"]
+
+
+def saved_role_problem(
+    guild: discord.Guild, settings: Mapping[str, Any], column: str, member: discord.Member | None = None
+) -> str | None:
+    """Returns why the role that is saved in `column` isn't handed out as it should be (or why `member` couldn't pick it), or None when it is fine or there is none."""
+    if not settings[column]:
+        return None
+    role = guild.get_role(settings[column])
+    problem = role_problem(guild, role, member, single_holder=column == "potty_role_id")
+    return problem or (SAME_ROLE if same_roles(settings) else None)

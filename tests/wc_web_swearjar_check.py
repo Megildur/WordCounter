@@ -197,7 +197,7 @@ async def main() -> None:
     }
 
     sessions = {}
-    jar_update = mock.AsyncMock()
+    jar_set_roles = mock.AsyncMock()
     jar_update_goal = mock.AsyncMock()
     jar_set_goal = mock.AsyncMock()
 
@@ -226,7 +226,7 @@ async def main() -> None:
             }
         ),
         jar_goal=mock.AsyncMock(side_effect=lambda gid: dict(state["goal"]) if state["goal"] else None),
-        jar_update=jar_update,
+        jar_set_roles=jar_set_roles,
         jar_update_goal=jar_update_goal,
         jar_set_goal=jar_set_goal,
         jar_reset_members=jar_reset_members,
@@ -318,7 +318,7 @@ async def main() -> None:
             )
 
             # 2. POST roles with keep + clean_role_id preserves potty_role_id
-            jar_update.reset_mock()
+            jar_set_roles.reset_mock()
             resp = await client.post(
                 "/dashboard/1/swearjar",
                 cookies=cookies,
@@ -336,12 +336,12 @@ async def main() -> None:
                 f"roles keep redirects with lang=pl&msg=roles_saved (got {resp.headers.get('Location')})",
             )
             check(
-                jar_update.await_count == 1 and jar_update.await_args.kwargs == {"clean_role_id": clean_role.id},
-                f"jar_update preserves potty_role_id on keep (got {jar_update.await_args})",
+                jar_set_roles.await_count == 1 and jar_set_roles.await_args.kwargs == {"clean_role_id": clean_role.id},
+                f"jar_set_roles preserves potty_role_id on keep (got {jar_set_roles.await_args})",
             )
 
             # 3. POST roles omitting potty_role_id also preserves it
-            jar_update.reset_mock()
+            jar_set_roles.reset_mock()
             resp = await client.post(
                 "/dashboard/1/swearjar",
                 cookies=cookies,
@@ -349,12 +349,12 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                jar_update.await_count == 1 and "potty_role_id" not in jar_update.await_args.kwargs,
+                jar_set_roles.await_count == 1 and "potty_role_id" not in jar_set_roles.await_args.kwargs,
                 "Missing potty_role_id preserves existing role",
             )
 
             # 4. POST roles with explicit empty string clears potty_role_id
-            jar_update.reset_mock()
+            jar_set_roles.reset_mock()
             resp = await client.post(
                 "/dashboard/1/swearjar",
                 cookies=cookies,
@@ -362,9 +362,27 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                jar_update.await_count == 1 and jar_update.await_args.kwargs == {"potty_role_id": None},
+                jar_set_roles.await_count == 1 and jar_set_roles.await_args.kwargs == {"potty_role_id": None},
                 "Explicit empty potty_role_id clears role",
             )
+
+            # One role in both places is refused, and shown as the problem it is when it was saved before that.
+            jar_set_roles.return_value = False
+            resp = await client.post(
+                "/dashboard/1/swearjar",
+                cookies=cookies,
+                data={"csrf": csrf, "action": "roles", "potty_role_id": str(clean_role.id)},
+                allow_redirects=False,
+            )
+            jar_set_roles.return_value = True
+            check("msg=same_role" in resp.headers.get("Location", ""), f"one role isn't taken twice ({resp.headers})")
+            both = {"potty_role_id": clean_role.id, "clean_role_id": clean_role.id}
+            for column in both:
+                info = swearjar.current_role_info(guild, both, column)
+                check(
+                    info["assignable"] and "two different roles" in (info["problem"] or ""),
+                    f"{column}: a role in both places is a problem, and can still be picked ({info})",
+                )
 
             # 5. POST goal_update updates channel & ping without calling jar_set_goal
             jar_update_goal.reset_mock()

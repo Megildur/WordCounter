@@ -56,6 +56,7 @@ from cogs.utils.jar import (
     NO_GOAL,
     POTTY_ROLE_MAX_HOLDERS,
     REPEAT_BONUS_EVERY,
+    SAME_ROLE,
     SPAM_LIMIT,
     SPAM_MULTIPLIER,
     SPAM_NOTE,
@@ -88,6 +89,8 @@ from cogs.utils.jar import (
     prices,
     removed_words,
     role_problem,
+    same_roles,
+    saved_role_problem,
     shown_word,
     staff_powers,
     tab_name,
@@ -111,7 +114,7 @@ from cogs.utils.swear_filter import (
     languages_for,
     matcher_for,
 )
-from cogs.utils.swear_store import DAY_HISTORY_DAYS, FINE_HISTORY_DAYS, DueJar
+from cogs.utils.swear_store import DAY_HISTORY_DAYS, FINE_HISTORY_DAYS, ROLE_COLUMNS, DueJar
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.stored_data import Kind
@@ -575,10 +578,14 @@ class JarSettingsView(SectionMenu):
         s = self.settings
         # A role that was fine when it was picked can have been given a permission since, or be one WordCounter no longer gives out.
         problems = {
-            column: f"{problem}\n"
-            for column in ("potty_role_id", "clean_role_id")
-            if s[column] and (problem := role_problem(self.guild, self.guild.get_role(s[column])))
+            column: f"{problem}\n" for column in ROLE_COLUMNS if (problem := saved_role_problem(self.guild, s, column))
         }
+        me = self.guild.me
+        needs = (
+            "WordCounter needs Manage Roles"
+            if problems or me is None or me.guild_permissions.manage_roles
+            else "WordCounter doesn't have the Manage Roles permission, so it can't hand out any role yet"
+        )
         container.add_item(
             discord.ui.TextDisplay(
                 "### Roles\n"
@@ -586,7 +593,7 @@ class JarSettingsView(SectionMenu):
                 "-# Goes to the member fined the most each week. It moves every Monday (UTC).\n"
                 f"**Clean streak:** {role_mention(s['clean_role_id'], 'Not set')}\n{problems.get('clean_role_id', '')}"
                 f"-# Given at a {CLEAN_ROLE_STREAK}-day clean streak and taken away when they swear.\n\n"
-                "WordCounter needs Manage Roles, and roles must be below both WordCounter's and your highest role with no moderator permissions. Pinging everyone, muting in voice and seeing the audit log count as some, unless @everyone has them too."
+                f"{needs}. The two roles have to be different ones, below both WordCounter's and your highest role and with no moderator permissions. Pinging everyone, muting in voice and seeing the audit log count as some, unless @everyone has them too."
             )
         )
         for name, column in (("Potty Mouth", "potty_role_id"), ("clean streak", "clean_role_id")):
@@ -953,16 +960,11 @@ class JarSettingsView(SectionMenu):
             await interaction.response.defer()
             ids = self._selected_ids(interaction)
             if not ids:
-                await self._saving(self.bot.db.jar_update(self.guild.id, **{column: None}))
-                done = self._done("Role cleared.")
+                done = await self._save_role(column, None)
             else:
                 role = self.guild.get_role(ids[0])
                 problem = role_problem(self.guild, role, interaction.user, single_holder=(column == "potty_role_id"))
-                if problem:
-                    done = self._done(problem, WARNING_COLOR)
-                else:
-                    await self._saving(self.bot.db.jar_update(self.guild.id, **{column: role.id}))
-                    done = self._done(f"{role.mention} saved.")
+                done = self._done(problem, WARNING_COLOR) if problem else await self._save_role(column, role)
             await self.refresh_and_edit(interaction, **done)
 
         return callback
@@ -970,10 +972,20 @@ class JarSettingsView(SectionMenu):
     def _clear_role(self, column: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
-            await self._saving(self.bot.db.jar_update(self.guild.id, **{column: None}))
-            await self.refresh_and_edit(interaction, **self._done("Role cleared."))
+            await self.refresh_and_edit(interaction, **await self._save_role(column, None))
 
         return callback
+
+    async def _save_role(self, column: str, role: discord.Role | None) -> dict[str, Any]:
+        """Saves a role the jar hands out, or that there is none, and returns what the next panel says about it (`_done`)."""
+        if not await self._saving(self.bot.db.jar_set_roles(self.guild.id, **{column: role.id if role else None})):
+            return self._done(SAME_ROLE, WARNING_COLOR)
+        text = f"{role.mention} saved." if role else "Role cleared."
+        # The jar takes back only the role it hands out now.
+        before = self.guild.get_role(self.settings[column] or 0)
+        if before is not None and before != role:
+            text += f" Members who have {before.mention} keep it until somebody takes it from them."
+        return self._done(text)
 
     async def _open_goal_modal(self, interaction: discord.Interaction) -> None:
         goal = self.goal if self.goal and not self.goal["completed_at"] else None
@@ -1742,9 +1754,9 @@ class SwearJar(commands.Cog):
             await db.jar_mark_week(guild.id, week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
-        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role). Raises when Discord couldn't be reached for any of it, so the week isn't marked as done and is tried again."""
+        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role), and one that is the clean streak role too stays where it is (`same_roles`). Raises when Discord couldn't be reached for any of it, so the week isn't marked as done and is tried again."""
         role = guild.get_role(settings["potty_role_id"] or 0)
-        if role is None or left_alone(guild, role):
+        if role is None or same_roles(settings) or left_alone(guild, role):
             return
         start = week_start(today)
         winner_id = await self.bot.db.jar_top_fined(guild.id, start - 7 * DAY_SECONDS, start)
