@@ -792,7 +792,9 @@ async def count_get(request: web.Request) -> web.Response:
     if result is not None and not result.refused:
         found = result.rows
         if result.query.view == "members" and not settings.include_left:
-            found = [(key, amount) for key, amount in found if guild.get_member(key) is not None]
+            found = lookup.still_here(guild, found)
+            if len(found) < len(result.rows):
+                result.note = f"{result.note} {lookup.LEFT_UNRANKED}".strip()
         elif result.query.view == "channels":
             hidden = sum(amount for key, amount in found if is_unseen(guild, key, viewer))
             found = [(key, amount) for key, amount in found if not is_unseen(guild, key, viewer)]

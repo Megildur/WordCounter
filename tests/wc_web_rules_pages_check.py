@@ -833,6 +833,15 @@ async def main() -> None:
         )
         page = await (await client.get("/dashboard/1/count?member=ghost", headers=boss_h)).text()
         check("find that member" in page, "an unknown member is explained")
+        conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 987, 'bruh', 5)", (GID,))
+        for include_left in (True, False):
+            await db.save_settings(GID, {"include_left": include_left})
+            page = await client.get("/dashboard/1/count?what=kw:bruh&view=members&timeframe=all", headers=boss_h)
+            text = unescape(await page.text())
+            check(
+                (lookup.LEFT_UNRANKED in text) != include_left,
+                f"a ranking without the members who left says so, and only then ({include_left})",
+            )
 
         # A channel in the address that can't be used is named as gone, and never passes for "every channel" without a word.
         gone_line = "isn't in this server any more"

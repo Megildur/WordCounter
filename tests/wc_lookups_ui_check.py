@@ -419,12 +419,55 @@ async def in_step():
     check("3/3" in labels(asked) and "Nobody" not in shown(asked), f"Next stops at the last page ({labels(asked)})")
 
 
+async def who_it_is_about():
+    """WC-C11-06: a /count answer says whose numbers it shows, names the members who left, and says who isn't in its ranking."""
+    world = World()
+    await world.track("bruh", show_global=True)
+    await world.said(ADA, LOBBY, 20)
+    await world.said(CYD, LOBBY, 400)
+    ada = world.guild.get_member(ADA)
+    asked = await world.count(member=ada, scope="global")
+    check("420" in asked.text and "<@1>" not in asked.text, f"a global total isn't one member's ({asked.text!r})")
+    await asked.press("Whole server")
+    check("# 20\nwords in the whole server by <@1>" in shown(asked), "their total here is")
+    await asked.press("Global")
+    check("<@1>" not in shown(asked), f"and Global leaves their name out again ({shown(asked)!r})")
+    gone = types.SimpleNamespace(id=700, mention="<@700>", display_name="Old *friend*")
+    asked = await world.count(member=gone)
+    check(
+        "Old \\*friend\\*" in asked.text and "<@700>" not in asked.text, f"someone who left has a name ({asked.text!r})"
+    )
+
+    for person in range(100, 114):
+        await world.said(person, LOBBY, person)
+    asked = await world.count(show="members")
+    text = shown(asked)
+    check("Gone 113 (left)" in text and "<@113>" not in text, f"members who left are listed by name ({text!r})")
+    check(f"<@{CYD}>" in text, "and the ones who are here by mention")
+    await asked.press("Next")
+    check("Gone 101 (left)" in shown(asked) and "<@101>" not in shown(asked), "on every page")
+    check("aren't ranked" not in shown(asked), "with nothing said about who isn't there, since everybody is")
+    await world.track(include_left=False)
+    asked = await world.count(show="members")
+    check(
+        "Gone" not in asked.text and "aren't ranked" in asked.text and "1,911" in asked.text,
+        f"a server that hides them is told that the total has them ({asked.text!r})",
+    )
+    await asked.pick("Show", "total")
+    check("aren't ranked" not in shown(asked), "but not where nothing is ranked")
+    with mock.patch.object(C.lookup, "RANK_LIMIT", 5):
+        await asked.pick("Show", "members")
+        check("Only the first 5 members are ranked." in shown(asked), f"a cut ranking says so ({shown(asked)!r})")
+        board = await world.leaderboard()
+        check("Only the first 5 members are ranked." in board.text, "as /leaderboard does")
+
+
 async def main():
     discord_shims.install_channel_obfuscation_shim()
     with ExitStack() as pictures:
         pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
         pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
-        for part in (private_channels, bypasses, raw_text, in_step):
+        for part in (private_channels, bypasses, raw_text, in_step, who_it_is_about):
             try:
                 await asyncio.wait_for(part(), 30)
             except Exception:

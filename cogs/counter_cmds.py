@@ -827,18 +827,14 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             if swears and self.window.kind != "all":
                 notes.append("Swears are counted all time only.")
             notes.append(result.note)
-            if len(entries) >= lookup.RANK_LIMIT:
-                notes.append(f"Only the first {lookup.RANK_LIMIT:,} members are ranked.")
+            notes.append(lookup.cut_note(entries))
             size = 10
         if not self.include_left:
             if category == "keywords":
-                entries = [
-                    (keyword, [(uid, n) for uid, n in users if self.guild.get_member(uid) is not None])
-                    for keyword, users in entries
-                ]
+                entries = [(keyword, lookup.still_here(self.guild, users)) for keyword, users in entries]
                 entries = [(keyword, users) for keyword, users in entries if users]
             else:
-                entries = [(uid, n) for uid, n in entries if self.guild.get_member(uid) is not None]
+                entries = lookup.still_here(self.guild, entries)
         return {
             "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
             "entry_count": len(entries),

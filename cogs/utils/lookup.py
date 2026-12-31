@@ -58,6 +58,8 @@ OVERALL_LABEL = "Overall"
 # Under a line that adds up the channels a list doesn't name: for an answer everybody can read, and for one only the person who asked sees.
 OTHERS_PUBLIC = "Deleted channels and ones not everyone in this server can see."
 OTHERS_PRIVATE = "Deleted channels and ones you can't see."
+# Under a ranking of members with a total above it, in a server that hides the ones who left (`include_left`).
+LEFT_UNRANKED = "Members who left the server aren't ranked, but the total has their counts."
 # On the answer for a category that `expand_channels` left channels out of.
 LEFT_OUT_PUBLIC = "Channels in this category that not everyone in this server can see aren't counted here. Set `private` to count the ones you can see."
 LEFT_OUT_PRIVATE = "Channels in this category that you or WordCounter can't see aren't counted here."
@@ -511,6 +513,16 @@ async def _run_global(db: Any, query: Query, win: Window) -> Result:
         result.total = total
     result.note = " ".join(notes)
     return result
+
+
+def cut_note(ranked: Sequence[Any]) -> str:
+    """What to say under a ranking of members as it was read, when it may go on past the RANK_LIMIT that are read."""
+    return f"Only the first {RANK_LIMIT:,} members are ranked." if len(ranked) >= RANK_LIMIT else ""
+
+
+def still_here(guild: Any, ranked: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """A ranking of members without the ones who left the server."""
+    return [(user_id, count) for user_id, count in ranked if guild.get_member(user_id) is not None]
 
 
 def all_folded(keywords: Iterable[str]) -> set[str]:

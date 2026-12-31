@@ -17,6 +17,7 @@ from cogs.utils import lookup
 from cogs.utils.components import (
     explain_private,
     BRAND_COLOR,
+    FORMER_MEMBER,
     SERVER_ONLY_MESSAGE,
     SUCCESS_COLOR,
     TRACKING_OFF_MESSAGE,
@@ -32,6 +33,7 @@ from cogs.utils.components import (
     make_button,
     manager_check_error,
     member_can_see,
+    member_names,
     pagination_row,
     place_of,
     posted_by_discord,
@@ -127,6 +129,8 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
         self.member_label, self.extra_note, self.include_left = member_label, extra_note, include_left
         self.result: lookup.Result | None = None
         self.page = 0
+        # The names of the listed members who left the server, whose mentions Discord can't show.
+        self.names: dict[int, str] = {}
 
     async def read(self, query: lookup.Query, **moved: Any) -> dict[str, Any]:
         """What the card shows for `query`, read now. `moved` holds what else changes with it: another place's label, note and picked channel."""
@@ -135,8 +139,13 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
             channel_ids, left_out = self.channels_now(query.channel_ids)
             query = replace(query, channel_ids=channel_ids)
         result = await lookup.run(self.bot.db, query)
-        if not self.include_left and query.view == "members":
-            result.rows = [(uid, amount) for uid, amount in result.rows if self.guild.get_member(uid) is not None]
+        if query.view == "members":
+            notes = [result.note, lookup.cut_note(result.rows)]
+            if not self.include_left:
+                staying = lookup.still_here(self.guild, result.rows)
+                notes.append(lookup.LEFT_UNRANKED if len(staying) < len(result.rows) else "")
+                result.rows = staying
+            result.note = " ".join(note for note in notes if note)
         return {"query": query, "result": result, "left_out": left_out, "page": 0, **moved}
 
     async def load(self) -> None:
@@ -144,8 +153,16 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
         await self.draw()
 
     async def draw(self) -> dict[str, Any]:
+        if self.query.view == "members":
+            left = [uid for uid, _ in self._on_page(self.result.rows) if self.guild.get_member(uid) is None]
+            self.names |= await member_names(self.bot, self.guild, left)
         self.build()
         return {}
+
+    def _on_page(self, rows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """The rows of the page shown. A page past either end becomes the first or last one."""
+        self.page = min(max(self.page, 0), max(1, -(-len(rows) // PER_PAGE)) - 1)
+        return rows[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]
 
     def _seen_channels(self) -> tuple[list[tuple[int, int]], int]:
         """Splits a list of channels into the ones the readers can see now and what the others add up to."""
@@ -162,11 +179,10 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
 
     def _rows_text(self, rows: list[tuple[int, int]], others: int) -> str:
         lines = []
-        on_page = rows[self.page * PER_PAGE : (self.page + 1) * PER_PAGE]
-        for rank, (key, amount) in enumerate(on_page, start=self.page * PER_PAGE + 1):
+        for rank, (key, amount) in enumerate(self._on_page(rows), start=self.page * PER_PAGE + 1):
             if self.query.view == "members":
                 member = self.guild.get_member(key)
-                who = member.mention if member is not None else f"<@{key}> (left)"
+                who = member.mention if member is not None else f"{self.names.get(key, FORMER_MEMBER)} (left)"
             else:
                 who = f"<#{key}>"
             lines.append(f"{rank_prefix(rank)} {who}: **{lookup.number(self.query.metric, amount)}**")
@@ -180,7 +196,6 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
         result, query = self.result, self.query
         rows, others = self._seen_channels() if query.view == "channels" else (result.rows, 0)
         pages = max(1, -(-len(rows) // PER_PAGE)) if query.view != "total" else 1
-        self.page = min(max(self.page, 0), pages - 1)
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         what = code_span(query.keyword) if query.keyword is not None else lookup.metric_label(query.metric)
         title = f"### {what} · {result.window.label}"
@@ -190,7 +205,7 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
             )
         else:
             where = f"in {self.place_label}"
-        who = f" by {self.member_label}" if self.member_label else ""
+        who = f" by {self.member_label}" if self.member_label and query.scope != "global" else ""
         if result.refused:
             body = result.refused
         else:
@@ -668,7 +683,7 @@ class Count(commands.Cog):
         name="count",
         description="Count a word, keyword or stat for a channel, a member or the whole server",
         extras={
-            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels, and one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
+            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. A ranking of members names the first 1,000, with the ones who left by name unless the server hides them. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels, and one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
         },
     )
     @app_commands.describe(
@@ -736,6 +751,11 @@ class Count(commands.Cog):
         place_note = ""
         if isinstance(channel, discord.Thread):
             place_note = "Threads count under their channel, so this is the whole channel."
+        member_label = ""
+        if member is not None:
+            # Discord shows the mention of somebody outside the server as an unknown user.
+            here = guild.get_member(member.id) is not None
+            member_label = member.mention if here else safe_name(member.display_name)
         query = lookup.Query(
             guild.id,
             metric,
@@ -756,7 +776,7 @@ class Count(commands.Cog):
             place_label=place_label,
             here_id=effective_channel(guild, interaction.channel),
             show_global=rules.settings.show_global,
-            member_label=member.mention if member else "",
+            member_label=member_label,
             extra_note=why or "",
             place_note=place_note,
             include_left=rules.settings.include_left,
