@@ -1,5 +1,6 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Leaderboard, {{ guild.name }}, WordCounter{% endblock %}
 
 {% block server_content %}
 <div class="toolbar">
@@ -38,7 +39,7 @@
   {% else %}
     <div class="empty">
       <p class="empty__title">No keywords to show.</p>
-      <p>Only the keywords in Settings show here, once someone uses one. A keyword you add is counted from then on.</p>
+      <p>Only the keywords on the <a class="link" href="/dashboard/{{ guild.id }}/keywords">Keywords</a> page show here, once someone uses one. A keyword you add is counted from then on.</p>
     </div>
   {% endfor %}
 {% elif rows %}
@@ -57,13 +58,7 @@
       </tbody>
     </table>
   </div>
-  <div class="pager">
-    <span>{{ ui.counted(total, "member") }} &middot; page {{ page }} of {{ pages }}</span>
-    <span class="form-actions">
-      {% if page > 1 %}<a class="btn btn--sm btn--ghost" href="{{ leaderboard_url(guild.id, metric, channel_id, page - 1) }}">Previous</a>{% endif %}
-      {% if page < pages %}<a class="btn btn--sm btn--ghost" href="{{ leaderboard_url(guild.id, metric, channel_id, page + 1) }}">Next</a>{% endif %}
-    </span>
-  </div>
+  {{ ui.pager(total, page, pages, leaderboard_url(guild.id, metric, channel_id, page - 1) if page > 1, leaderboard_url(guild.id, metric, channel_id, page + 1) if page < pages, {"metric": metric, "channel": channel_id}) }}
   {% if rank_limit %}<p class="form-hint">Only the first {{ rank_limit|num }} members are ranked.</p>{% endif %}
 {% else %}
   <div class="empty">

@@ -109,6 +109,13 @@ async def signed_out_forms() -> None:
             if route.method == "POST" and (route.resource.canonical or "").startswith("/dashboard/{guild_id}")
         ]
         check(len(routes) > 5, f"the forms' addresses are found ({len(routes)})")
+        pages = {route.resource.canonical for route in s.client.app.router.routes() if route.method == "GET"}
+        apart = {
+            route.resource.canonical
+            for route in routes
+            if route.resource.canonical in pages and not any(other.method == "GET" for other in route.resource)
+        }
+        check(not apart, f"a page and its forms are one address to aiohttp ({apart})")
         for route in routes:
             path = route.resource.canonical.replace("{guild_id}", "1").replace("{member_id}", "42")
             if "{" in path:
@@ -280,6 +287,7 @@ async def outages() -> None:
             "/members",
             "/members/42",
             "/settings",
+            "/resets",
             "/swearjar",
             "/keywords",
             "/count?what=words",
@@ -337,7 +345,8 @@ async def round_trips() -> None:
         s.bot.conn.commit()
         await s.db.replace_keywords(GUILD, ["zebra", "Apple", "mango"], [])
         pages = [f"/leaderboard?metric={metric}&channel={ONE}" for metric in ("words", "voice", "overall", "keywords")]
-        for path in ("", "/members", f"/members/{MANAGER}", "/settings", *pages):
+        asked = {"/settings": 0}
+        for path in ("", "/members", f"/members/{MANAGER}", "/settings", "/resets", *pages):
             # Every message asks for the lists the server is counted by, so they are in memory already.
             await s.db.get_guild_tracking_config(GUILD)
             await s.db.get_keywords(GUILD)
@@ -345,15 +354,15 @@ async def round_trips() -> None:
             with database_blocks() as entered:
                 status, page = await s.get(path)
             check(
-                status == 200 and len(entered) == 1,
-                f"{path or 'the first page'} asks the database once ({status}, {len(entered)})",
+                status == 200 and len(entered) == asked.get(path, 1),
+                f"{path or 'the first page'} asks the database once, or not at all ({status}, {len(entered)})",
             )
             if path in pages:
                 check("2,234" in page and "60" in page, f"{path} has the channel's months, summed over its members")
         s.db.forget_kept()
         with database_blocks() as entered:
             status, page = await s.get("/settings")
-        check(status == 200 and len(entered) == 2, f"/settings with nothing in memory asks twice ({len(entered)})")
+        check(status == 200 and len(entered) == 1, f"/settings with nothing in memory asks once ({len(entered)})")
         check("Apple, mango, zebra" in page, "and lists the keywords in order")
 
         s.bot.conn.execute(
@@ -361,7 +370,7 @@ async def round_trips() -> None:
             (GUILD,),
         )
         s.bot.conn.commit()
-        for path in ("/settings", f"/members/{MANAGER}"):
+        for path in ("/resets", f"/members/{MANAGER}"):
             _, page = await s.get(path)
             check("An interrupted analysis is saved" in page, f"{path} says why its resets are off")
 
@@ -384,6 +393,140 @@ async def member_list() -> None:
                 shown == whole[at * 25 : at * 25 + 25],
                 f"page {number} of the members is its part of the list by name ({len(shown)}, {shown[:3]})",
             )
+        s.bot.conn.executemany(
+            "INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, ?)",
+            [(GUILD, uid, uid) for uid in range(500, 565)],
+        )
+        s.bot.conn.commit()
+        for path, kept in (
+            ("/members?page=2", set()),
+            ("/members?q=m0&page=2", {("q", "m0")}),
+            ("/leaderboard?metric=words&page=2", {("metric", "words")}),
+        ):
+            _, page = await s.get(path)
+            jump = next((form for form in forms(page) if 'name="page"' in form), "")
+            hidden = set(re.findall(r'<input type="hidden" name="(\w+)" value="([^"]*)">', jump))
+            check(
+                'method="get"' in jump and 'max="3"' in jump and 'value="2"' in jump and hidden == kept,
+                f"{path} has a field to go to any page, which keeps what is shown ({hidden})",
+            )
+        _, page = await s.get("/members?q=zoe")
+        check(not any('name="page"' in form for form in forms(page)), "a list of one page has none")
+
+
+def forms(page: str) -> list[str]:
+    return re.findall(r"<form.*?</form>", page, re.S)
+
+
+def action_form(page: str, action: str) -> str:
+    return next((form for form in forms(page) if f'name="action" value="{action}"' in form), "")
+
+
+async def shell() -> None:
+    async with site() as s:
+        name = s.bot.get_guild(GUILD).name
+        await s.db.add_watched_channels(GUILD, [ONE])
+        for path, title, current in (
+            ("", "Your stats", "Your stats"),
+            ("/leaderboard", "Leaderboard", "Leaderboard"),
+            ("/members", "Members", "Members"),
+            (f"/members/{MANAGER}", None, "Members"),
+            ("/settings", "Tracking &amp; channels", "Tracking &amp; channels"),
+            ("/resets", "Data &amp; resets", "Data &amp; resets"),
+        ):
+            status, page = await s.get(path)
+            title = title or dashboard.person(s.bot.get_guild(GUILD), MANAGER)["name"]
+            check(
+                status == 200 and f"<title>{title}, {name}, WordCounter</title>" in page,
+                f"{path or 'the first page'} has a title of its own ({status}, {re.findall('<title>.*?</title>', page)})",
+            )
+            marked = re.findall(r'<a [^>]*aria-current="page"[^>]*>([^<]+)</a>', page.split('id="side-nav"')[-1])
+            check(marked == [current], f"and its place in the menu is marked ({marked})")
+            crumbs = re.search(r'<nav class="eyebrow" aria-label="Breadcrumb">.*?</nav>', page, re.S)
+            crumbs = crumbs.group(0) if crumbs else ""
+            check(
+                (f'href="/dashboard/{GUILD}"' in crumbs) == bool(path)
+                and (f'href="/dashboard/{GUILD}/members"' in crumbs) == path.startswith("/members/"),
+                f"and the path above its title leads back ({re.findall('href=.([^ >]+).>', crumbs)})",
+            )
+        _, page = await s.get("/members")
+        check(re.search(r"<h2[^>]*>Members</h2>", page) is not None, "the members page has a heading")
+        _, page = await s.get("/members?former=1")
+        check(re.search(r"<h2[^>]*>Former members</h2>", page) is not None, "and so has the list of former members")
+        _, page = await s.get("/leaderboard?metric=keywords")
+        check(
+            f'href="/dashboard/{GUILD}/keywords"' in page.split('class="empty"')[1],
+            "an empty keyword leaderboard leads to the keywords",
+        )
+
+        # What is typed in one form of the settings page has to outlive a save of another one, which the script does for the forms that have a name.
+        _, page = await s.get("/settings")
+        for action, tracked in (("mode", "mode"), ("add_channels", "tracked channels"), ("keywords", "keywords")):
+            check(
+                f'data-track="{tracked}"' in action_form(page, action),
+                f"changes to the {action} form are kept track of",
+            )
+        check(
+            re.search(r'name="seen" [^>]*data-as-typed="keywords"', action_form(page, "keywords")) is not None,
+            "the list the keywords were typed over goes with them",
+        )
+        check(
+            f'href="/dashboard/{GUILD}/keywords"' in page.split('id="keywords-title"')[1],
+            "the keywords lead to their rules",
+        )
+
+        # Everything that deletes is on a page of its own, where no unsaved-changes bar may send it.
+        _, resets = await s.get("/resets")
+        _, member = await s.get(f"/members/{MANAGER}")
+        deleting = ("reset_channel", "reanalyze_all", "tracking_off", "reset_server")
+        check(
+            all(action_form(resets, action) and not action_form(page, action) for action in deleting),
+            "the resets are on their own page",
+        )
+        check("data-track" not in resets + member, "and the unsaved-changes bar never sends one")
+        for shown, action, first in (
+            (resets, "reset_channel", "Pick a channel"),
+            (member, "reset_member", "Every channel"),
+        ):
+            form = action_form(shown, action)
+            check(
+                re.search(
+                    rf'<select [^>]*name="channel".*?<option value="">{first}</option>.*?value="{ONE}"', form, re.S
+                )
+                is not None,
+                f"{action} picks its channel in a menu of the form",
+            )
+            check(
+                "<select" in form
+                and ("required" in form.split("<select")[1].split(">")[0]) == (action == "reset_channel"),
+                "which has to be used only where nothing else is meant",
+            )
+        wipe = action_form(resets, "reset_server")
+        check(
+            wipe.count("<button") == 1
+            and set(re.findall(r'type="radio" name="what" value="(\w+)" required', wipe)) == {"stats", "jar", "both"},
+            "what a reset of everything deletes is picked before its one button, so Enter can't pick it",
+        )
+
+        for path in ("/resets", "/settings"):
+            for fields in (
+                {"action": "reset_channel", "channel": str(ONE)},
+                {"action": "reanalyze_all"},
+                {"action": "tracking_off"},
+                {"action": "reset_server", "what": "stats"},
+            ):
+                sent, said = await s.script(path, **fields)
+                check(
+                    sent == 422 and said["location"] == f"/dashboard/{GUILD}/resets",
+                    f"{fields['action']} sent to {path} without its yes changes nothing and shows the resets ({sent}, {said['location']})",
+                )
+        sent, said = await s.script("/resets", action="reset_channel", channel=str(ONE), confirm="yes")
+        check(
+            sent == 200 and said["location"] == f"/dashboard/{GUILD}/resets",
+            f"one that worked does too ({sent}, {said})",
+        )
+        sent, said = await s.script("/settings", action="keywords", keywords="cat", seen="")
+        check(said["location"] == f"/dashboard/{GUILD}/settings", f"a setting stays on the settings page ({said})")
 
 
 async def main() -> None:
@@ -395,6 +538,7 @@ async def main() -> None:
         outages,
         round_trips,
         member_list,
+        shell,
     ):
         print(f"-- {part.__name__}")
         await part()

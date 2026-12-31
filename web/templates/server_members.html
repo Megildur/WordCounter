@@ -1,7 +1,11 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
 
+{% block title %}{% if showing_former %}Former members{% else %}Members{% endif %}, {{ guild.name }}, WordCounter{% endblock %}
+
 {% block server_content %}
+<h2 class="subhead display">{% if showing_former %}Former members{% else %}Members{% endif %}</h2>
+
 <form method="get" class="search" role="search">
   {% if showing_former %}<input type="hidden" name="former" value="1">{% endif %}
   <label class="form-label" for="member-search">{% if showing_former %}Find a former member with stats{% else %}Find a member{% endif %}</label>
@@ -31,13 +35,7 @@
       </tbody>
     </table>
   </div>
-  <div class="pager">
-    <span>{{ ui.counted(total, "member") }} &middot; page {{ page }} of {{ pages }}</span>
-    <span class="form-actions">
-      {% if prev_url %}<a class="btn btn--sm btn--ghost" href="{{ prev_url }}">Previous</a>{% endif %}
-      {% if next_url %}<a class="btn btn--sm btn--ghost" href="{{ next_url }}">Next</a>{% endif %}
-    </span>
-  </div>
+  {{ ui.pager(total, page, pages, prev_url, next_url, {"q": query, "former": "1" if showing_former else None}) }}
 {% else %}
   <div class="empty">
     <p class="empty__title">{% if query %}No members match "{{ query }}".{% else %}No members found.{% endif %}</p>

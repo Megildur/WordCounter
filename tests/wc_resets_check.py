@@ -277,8 +277,7 @@ def reset_buttons(page: str) -> dict[str, bool]:
             continue
         action = action[1]
         for button in re.findall(r"<button[^>]*btn--danger-solid[^>]*>", form):
-            what = re.search(r'name="what" value="(\w+)"', button)
-            found[f"{action} {what[1]}" if what else action] = "disabled" not in button
+            found[action] = "disabled" not in button
     return found
 
 
@@ -286,7 +285,7 @@ async def website():
     """The dashboard's pages switch off the resets an analysis would refuse and no others, say whether it is running or saved, and a form sent anyway gets the same answer."""
     counts_resets = {"reset_member", "reanalyze_member", "reset_channel", "reanalyze_all"}
     jar_resets = {"reset_jar", "jar_reset"}
-    others = {"tracking_off", "reset_server stats", "reset_server jar", "reset_server both"}
+    others = {"tracking_off", "reset_server"}
     for running, kind in ((False, None), *((False, kind) for kind in KINDS), (True, "server")):
         bot = live_site.live_bot(
             live_site.guild_payload(
@@ -314,7 +313,7 @@ async def website():
         async with TestClient(TestServer(wc_web.create_app(bot))) as client:
             headers, csrf = live_site.sign_in(bot, 42)
             seen = {}
-            for path in ("settings", "members/8", "swearjar"):
+            for path in ("resets", "members/8", "swearjar"):
                 page = await (await client.get(f"/dashboard/{GUILD}/{path}", headers=headers)).text()
                 buttons = {k: v for k, v in reset_buttons(page).items() if k in counts_resets | jar_resets | others}
                 seen |= buttons

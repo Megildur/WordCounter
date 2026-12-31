@@ -9,13 +9,13 @@
 {% block robots %}<meta name="robots" content="noindex">{% endblock %}
 
 {% set server_links = [("stats", "", "Your stats")] + ([("leaderboard", "/leaderboard", "Leaderboard"), ("members", "/members", "Members"), ("count", "/count", "Count lookup"), ("analytics", "/analytics", "Analytics")] if can_manage else []) %}
-{% set settings_links = [("settings", "/settings", "Tracking & channels"), ("counted", "/rules/counted", "What's counted"), ("keywords", "/keywords", "Keywords"), ("who", "/rules/who", "Who & where"), ("voice", "/rules/voice", "Voice time"), ("display", "/rules/display", "Replies & display"), ("presets", "/presets", "Quick setups"), ("swearjar", "/swearjar", "Swear jar"), ("banner", "/banner", "Server banner"), ("resets", "/settings#resets", "Data & resets")] %}
+{% set settings_links = [("settings", "/settings", "Tracking & channels"), ("counted", "/rules/counted", "What's counted"), ("keywords", "/keywords", "Keywords"), ("who", "/rules/who", "Who & where"), ("voice", "/rules/voice", "Voice time"), ("display", "/rules/display", "Replies & display"), ("presets", "/presets", "Quick setups"), ("swearjar", "/swearjar", "Swear jar"), ("banner", "/banner", "Server banner"), ("resets", "/resets", "Data & resets")] %}
 {% set current_label = (server_links + settings_links)|selectattr(0, "equalto", tab)|map(attribute=2)|first|default("Menu") %}
 
 {% block content %}
 <div class="page">
   <div class="wrap">
-    <p class="eyebrow"><a class="link" href="/dashboard">Dashboard</a> / {{ guild.name }}</p>
+    <nav class="eyebrow" aria-label="Breadcrumb"><a class="link" href="/dashboard">Dashboard</a> / {% if tab == "stats" %}{{ guild.name }}{% else %}<a class="link" href="/dashboard/{{ guild.id }}">{{ guild.name }}</a>{% endif %}{% block crumbs %}{% endblock %}</nav>
     <header class="guild-head">
       {{ ui.server_icon(guild, 64, animated=True) }}
       <div class="guild-head__who">

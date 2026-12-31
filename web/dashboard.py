@@ -69,14 +69,16 @@ KEYWORDS_LENGTH = 16_000
 # Every dashboard page reads the database, whose few pooled connections everything shares, so a signed-in person gets 90 requests per 30 seconds, much more than clicking around needs.
 REQUESTS = RateLimit(90, 30.0)
 LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
+# The forms of the "Data & resets" page.
+RESET_ACTIONS = ("reset_channel", "reanalyze_all", "tracking_off", "reset_server")
 # What a list of counts calls the channels its reader or WordCounter can't see, added up.
 HIDDEN_CHANNELS = "Hidden channels"
 
 
-def page_url(path: str, anchor: str = "", **query: Any) -> str:
-    """Builds a URL from a path, a query string that leaves out empty values, and an optional #anchor."""
+def page_url(path: str, **query: Any) -> str:
+    """Builds a URL from a path and a query string that leaves out empty values."""
     filled = {key: value for key, value in query.items() if value not in (None, "")}
-    return path + (f"?{urlencode(filled)}" if filled else "") + (f"#{anchor}" if anchor else "")
+    return path + (f"?{urlencode(filled)}" if filled else "")
 
 
 def leaderboard_url(guild_id: int, metric: str, channel_id: int | None = None, page: int | None = None) -> str:
@@ -340,7 +342,6 @@ def channel_menu(
             (option["label"] for group in groups for option in group["options"] if option["id"] == selected),
             empty_label,
         ),
-        "selected": selected,
         "groups": [
             {"label": None, "options": [{"label": empty_label, "url": link(None), "selected": selected is None}]}
         ]
@@ -803,13 +804,7 @@ async def member_page(request: web.Request) -> web.Response:
         jar=jar,
         in_jar=in_jar,
         analysis=analysis,
-        reset_menu=channel_menu(
-            channel_groups(guild, viewer, include_categories=False),
-            valid_channel(guild, viewer, request.query.get("channel"), include_categories=False),
-            lambda cid: page_url(f"/dashboard/{guild.id}/members/{member_id}", "reset-member", channel=cid),
-            "Every channel",
-        ),
-        channel_gone=channel_gone(guild, viewer, request.query.get("channel"), include_categories=False),
+        reset_groups=channel_groups(guild, viewer, include_categories=False),
         **guild_context(guild, can_manage, "members"),
     )
 
@@ -835,7 +830,7 @@ async def member_action(request: web.Request) -> web.Response:
     if not csrf_ok:
         result = "expired_form"
     elif action == "reset_member":
-        # The form leaves the channel out for "Every channel". One that was picked and can't be used (deleted since the page loaded, or hidden from this manager, say) must not become None, which resets the member in the whole server.
+        # "Every channel" sends an empty channel. One that was picked and can't be used (deleted since the page loaded, or hidden from this manager, say) must not become None, which resets the member in the whole server.
         picked = form.get("channel")
         reset_channel = valid_channel(guild, viewer, picked, include_categories=False)
         if picked and reset_channel is None:
@@ -884,9 +879,7 @@ async def settings_page(
 ) -> web.Response:
     """The "Tracking & channels" page. One that comes back because the keywords had a problem holds what was typed (`typed` is the form)."""
     bot = request.app["bot"]
-    (watched, ignored), analysis = await asyncio.gather(
-        bot.db.get_guild_tracking_config(guild.id), analysis_state(bot, guild.id)
-    )
+    watched, ignored = await bot.db.get_guild_tracking_config(guild.id)
     # Reading the tracking settings reads the rules too, when neither is kept.
     rules = await bot.db.get_rules(guild.id)
     # The same rule as /settings: no channel rows means tracking is off, and channel id 1 means the whole server.
@@ -904,20 +897,12 @@ async def settings_page(
         mode=mode,
         listed=[{"id": cid, "label": channel_label(guild, cid, viewer)} for cid in listed],
         add_groups=channel_groups(guild, viewer, include_categories=True, exclude=listed),
-        reset_menu=channel_menu(
-            channel_groups(guild, viewer, include_categories=False),
-            valid_channel(guild, viewer, request.query.get("reset_channel"), include_categories=False),
-            lambda cid: page_url(f"/dashboard/{guild.id}/settings", "reset-channel", reset_channel=cid),
-            "Pick a channel",
-        ),
-        channel_gone=channel_gone(guild, viewer, request.query.get("reset_channel"), include_categories=False),
         keywords=saved if typed is None else typed.get("keywords", ""),
         # What the form was first opened with stays, so somebody else's changes are still told apart from this person's.
         keywords_seen=saved if typed is None else typed.get("seen", saved),
         has_keywords=bool(rules.keywords),
         keywords_length=KEYWORDS_LENGTH,
         keywords_per_server=KEYWORDS_PER_SERVER,
-        analysis=analysis,
         update_notice=rules.settings.update_notice,
         **guild_context(guild, True, "settings"),
     )
@@ -959,6 +944,7 @@ async def change_channels(
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
 async def settings_action(request: web.Request) -> web.Response:
+    """What the forms of the "Tracking & channels" page and of the "Data & resets" page do. Each answer leads to the page its form is on, whichever of the two addresses it was sent to."""
     guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
@@ -1041,4 +1027,30 @@ async def settings_action(request: web.Request) -> web.Response:
                 )
             else:
                 result = "bad_reset"
-    return done(request, guild.id, "settings", result)
+    return done(request, guild.id, "resets" if action in RESET_ACTIONS else "settings", result)
+
+
+# A page's GET and POST stand next to each other: aiohttp keeps the two as one address only then, which is how `_csrf_fallback_path` knows that a form's address is a page.
+@routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/resets")
+async def resets_page(request: web.Request) -> web.Response:
+    guild, viewer, can_manage = await member_access(request)
+    if not can_manage:
+        return manager_only(request)
+    bot = request.app["bot"]
+    (watched, _), analysis = await asyncio.gather(
+        bot.db.get_guild_tracking_config(guild.id), analysis_state(bot, guild.id)
+    )
+    return render(
+        request,
+        "server_resets.html",
+        "dashboard",
+        tracking=bool(watched),
+        reset_groups=channel_groups(guild, viewer, include_categories=False),
+        analysis=analysis,
+        **guild_context(guild, True, "resets"),
+    )
+
+
+@routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/resets")
+async def resets_action(request: web.Request) -> web.Response:
+    return await settings_action(request)

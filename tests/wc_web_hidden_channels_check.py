@@ -198,8 +198,6 @@ LOOKUPS = (
             "leaderboard?metric=keywords&channel",
             "count?view=channels&channel",
             "count?view=members&channel",
-            "settings?reset_channel",
-            f"members/{WRITER}?channel",
         )
         for channel in (STAFF_AREA, LOUNGE, VAULT, SAFE)
     ),
@@ -244,7 +242,7 @@ async def lists(site: Site) -> None:
             check(str(DESK) in offered or path == "/swearjar", f"{path} offers the channels {who} can see")
         _, text = await site.get("/analytics", user)
         check("Hidden channels" in text and "Hidden channel " not in text, f"{who} reads one row for the hidden ones")
-    _, text = await site.get("/settings", MANAGER)
+    _, text = await site.get("/resets", MANAGER)
     check("A category you can't see" in text, "a menu says a channel is in a category the person can't see")
 
 
@@ -279,8 +277,6 @@ async def refused(site: Site) -> None:
         for target in targets:
             for page, missing in (
                 (f"/leaderboard?channel={target}", "/leaderboard?channel=999"),
-                (f"/settings?reset_channel={target}", "/settings?reset_channel=999"),
-                (f"/members/{WRITER}?channel={target}", f"/members/{WRITER}?channel=999"),
                 (f"/count?channel={target}&view=members", "/count?channel=999&view=members"),
             ):
                 (status, text), (gone_status, gone) = await site.get(page, user), await site.get(missing, user)

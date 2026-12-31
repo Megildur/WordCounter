@@ -1,5 +1,6 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Your stats, {{ guild.name }}, WordCounter{% endblock %}
 
 {% block server_content %}
 {% if not tracking %}

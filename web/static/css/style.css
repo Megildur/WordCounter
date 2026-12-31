@@ -1050,6 +1050,8 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 .table .muted { color: var(--text-3); }
 
 .pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-3); margin-top: var(--s-4); font-size: 0.875rem; color: var(--text-3); }
+.pager__jump { display: flex; align-items: center; gap: var(--s-2); }
+.pager__jump .input { width: 5rem; }
 
 .months { border-top: 1px solid var(--line); }
 .month { border-bottom: 1px solid var(--line); }

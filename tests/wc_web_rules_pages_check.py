@@ -747,7 +747,7 @@ async def main() -> None:
         unconfirmed = await post("/dashboard/1/settings", {"action": "reanalyze_all"})
         check((await unconfirmed.json())["ok"] is False, "a reset without its box ticked is refused in JSON")
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
-        check('id="resets"' in page and "Tracking mode" in page, "the tracking page and its resets are still there")
+        check("Tracking mode" in page and "Tracked keywords" in page, "the tracking page is still there")
 
         # The one-time update note: shown on the settings page while the server has it, hidden by a manager for /settings too.
         check("WordCounter has changed a lot" not in page, "no update note for a server that doesn't have one")
@@ -758,7 +758,7 @@ async def main() -> None:
         page = await (await client.get("/dashboard/1/settings", headers=boss_h)).text()
         check(
             "WordCounter has changed a lot" in page
-            and 'href="#resets"' in page
+            and page.count('href="/dashboard/1/resets"') == 2
             and "/analyze_chat whole_server" in page,
             "the update note shows, pointing to the re-analysis",
         )
@@ -844,23 +844,13 @@ async def main() -> None:
 
         # A channel in the address that can't be used is named as gone, and never passes for "every channel" without a word.
         gone_line = "isn't in this server any more"
-        reset_form = re.compile(r'<section id="reset-(?:member|channel)".*?</section>', re.DOTALL)
         for picked, what in (("987654321", "deleted"), ("general", "malformed"), ("200", "category")):
-            for path, name in (("members/43?channel=", "Every channel"), ("settings?reset_channel=", "Pick a channel")):
-                page = await client.get(f"/dashboard/1/{path}{picked}", headers=boss_h)
-                form = unescape(reset_form.search(await page.text()).group(0))
-                check(
-                    page.status == 200 and gone_line in form and name in form and 'name="channel"' not in form,
-                    f"{path}: a {what} channel is said to be gone beside the form it was picked for, which is back at “{name}” ({page.status})",
-                )
             page = await client.get(f"/dashboard/1/leaderboard?channel={picked}", headers=boss_h)
             text = await page.text()
             check(
                 page.status == 200 and gone_line in text and " in the whole server</h2>" in text,
                 f"the leaderboard of a {what} channel says it shows the whole server instead ({page.status})",
             )
-        page = await (await client.get("/dashboard/1/members/43?channel=987654321", headers=boss_h)).text()
-        check("Pleb" in page and "Manage this member" in page, "the member's whole page is still there")
         for picked in ("987654321", "general"):
             page = await (await client.get(f"/dashboard/1/count?channel={picked}", headers=boss_h)).text()
             check(
@@ -869,11 +859,6 @@ async def main() -> None:
             )
         calm()
         for path in (
-            "members/43",
-            "members/43?channel=",
-            "members/43?channel=101",
-            "settings",
-            "settings?reset_channel=101",
             "leaderboard",
             "leaderboard?channel=101",
             "count?channel=",

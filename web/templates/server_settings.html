@@ -1,5 +1,6 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Tracking &amp; channels, {{ guild.name }}, WordCounter{% endblock %}
 
 {% block server_content %}
 {% if update_notice %}
@@ -7,7 +8,7 @@
     <h2 id="update-title">WordCounter has changed a lot</h2>
     <p>This update adds counting rules (what's counted, how words are counted, whose messages and where), keyword rules with alerts, quick setups, a time zone, command channels, and counts for Today and the last 7 and 30 days. Each has its own page in the menu.</p>
     <p>Your tracked channels, keywords, counts and swear jar carried over, and everything counts the way it did until you change a setting. You don't have to do anything.</p>
-    <p><strong>Optional, for the fullest numbers:</strong> use <a href="#resets">Re-analyze everyone</a> below, then run <code>/analyze_chat whole_server</code> in Discord. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone.</p>
+    <p><strong>Optional, for the fullest numbers:</strong> use <a href="/dashboard/{{ guild.id }}/resets">Re-analyze everyone</a> on the Data &amp; resets page, then run <code>/analyze_chat whole_server</code> in Discord. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone.</p>
     <form method="post" class="form">
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="dismiss_update_notice">
@@ -15,8 +16,6 @@
     </form>
   </section>
 {% endif %}
-{% if analysis.refuses_counts %}{{ ui.analysis_notice(analysis) }}{% endif %}
-
 <section class="panel" aria-labelledby="mode-title">
   <h2 id="mode-title">Tracking mode</h2>
   {% if mode == "off" %}
@@ -28,7 +27,7 @@
       <div class="form-actions"><button type="submit" class="btn btn--primary">Track the whole server</button></div>
     </form>
   {% else %}
-    <form method="post" class="form">
+    <form method="post" class="form" data-track="mode">
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="mode">
       <fieldset class="choices">
@@ -80,7 +79,7 @@
   {% endif %}
 
   {% if add_groups %}
-    <form method="post" class="form">
+    <form method="post" class="form" data-track="{{ "ignored" if mode == "whole" else "tracked" }} channels">
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="add_channels">
       <input type="hidden" name="list" value="{{ "ignored" if mode == "whole" else "tracked" }}">
@@ -92,11 +91,11 @@
 
 <section class="panel" aria-labelledby="keywords-title">
   <h2 id="keywords-title">Keywords</h2>
-  <p>A keyword is counted every time someone says it in a tracked channel. Keywords only count from when you add them, so set them before running <code>/analyze_chat</code>.</p>
-  <form method="post" class="form">
+  <p>A keyword is counted every time someone says it in a tracked channel. Keywords only count from when you add them, so set them before running <code>/analyze_chat</code>. How each one is matched, where, for whom and its alerts are on the <a class="link" href="/dashboard/{{ guild.id }}/keywords">Keywords</a> page.</p>
+  <form method="post" class="form" data-track="keywords">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="keywords">
-    <input type="hidden" name="seen" value="{{ keywords_seen }}">
+    <input type="hidden" name="seen" value="{{ keywords_seen }}" data-as-typed="keywords">
     <div class="form-row{% if errors.keywords %} has-error{% endif %}" data-field="keywords">
       <label for="keywords">Tracked keywords</label>
       <textarea class="input" id="keywords" name="keywords" maxlength="{{ keywords_length }}" spellcheck="false" aria-describedby="keywords-hint err-keywords"{% if errors.keywords %} aria-invalid="true"{% endif %}>{{ keywords }}</textarea>
@@ -105,63 +104,6 @@
     </div>
     {% if has_keywords %}{{ ui.confirm("keywords-confirm", "Remove every keyword. Only needed to save an empty list.", needed=False) }}{% endif %}
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save keywords</button></div>
-  </form>
-</section>
-
-<h2 id="resets" class="subhead display section-gap">Data and resets</h2>
-
-<section id="reset-channel" class="panel panel--danger" aria-labelledby="reset-channel-title">
-  <h3 id="reset-channel-title">Reset a channel</h3>
-  <p>Deletes every member's counts and monthly history in one channel. To reset one member, open them from Members.</p>
-  {% if channel_gone %}{{ ui.gone_channel("Pick another one.") }}{% endif %}
-  <form method="post" class="form">
-    {{ ui.csrf_field() }}
-    <input type="hidden" name="action" value="reset_channel">
-    {{ ui.dropdown("Channel", reset_menu, field="channel") }}
-    {{ ui.confirm("reset-channel-confirm", "I understand this deletes everyone's counts in that channel.") }}
-    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Reset channel</button></div>
-  </form>
-</section>
-
-<section class="panel panel--danger" aria-labelledby="reanalyze-all-title">
-  <h3 id="reanalyze-all-title">Re-analyze everyone</h3>
-  <p>Clears every member's counts (settings, keywords and voice time stay) so <code>/analyze_chat whole_server</code> can rebuild the full history without counting anything twice. The busiest hours on the Analytics page start again from new messages.</p>
-  <form method="post" class="form">
-    {{ ui.csrf_field() }}
-    <input type="hidden" name="action" value="reanalyze_all">
-    {{ ui.confirm("reanalyze-all-confirm", "I understand every member's counts are cleared until the analysis runs.") }}
-    <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.refuses_counts %}disabled{% endif %}>Clear and allow re-analysis</button></div>
-  </form>
-</section>
-
-{% if mode != "off" %}
-  <section class="panel panel--danger" aria-labelledby="off-title">
-    <h3 id="off-title">Turn off tracking</h3>
-    <p>New messages stop being counted and your channel lists are cleared. Existing stats stay.</p>
-    <form method="post" class="form">
-      {{ ui.csrf_field() }}
-      <input type="hidden" name="action" value="tracking_off">
-      {{ ui.confirm("off-confirm", "Turn off tracking in this server.") }}
-      <div class="form-actions"><button type="submit" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Turn off tracking</button></div>
-    </form>
-  </section>
-{% endif %}
-
-<section class="panel panel--danger" aria-labelledby="wipe-title">
-  <h3 id="wipe-title">Reset everything</h3>
-  <p>Choose what to delete. It can't be undone.</p>
-  <p><strong>Stats and settings:</strong> every member's counts, who has been analyzed, the tracked and ignored channels and the keyword list. The swear jar stays.</p>
-  <p><strong>Swear jar:</strong> its settings, word list, channel rules, goal, balances, fines and swear counts. Stats and tracking stay.</p>
-  <p><strong>Both:</strong> everything above.</p>
-  <form method="post" class="form">
-    {{ ui.csrf_field() }}
-    <input type="hidden" name="action" value="reset_server">
-    {{ ui.confirm("wipe-confirm", "I understand the one I pick deletes that data for this server for good.") }}
-    <div class="form-actions">
-      <button type="submit" name="what" value="stats" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset stats and settings</button>
-      <button type="submit" name="what" value="jar" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset swear jar</button>
-      <button type="submit" name="what" value="both" class="btn btn--danger-solid" {% if analysis.running %}disabled{% endif %}>Reset both</button>
-    </div>
   </form>
 </section>
 {% endblock %}
