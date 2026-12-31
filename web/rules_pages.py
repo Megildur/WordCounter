@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import fields, replace
 from typing import Any
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from urllib.parse import quote, urlencode
 
 import discord
@@ -22,6 +22,8 @@ from cogs.utils.rules import (
     ALERT_MODES,
     ALERT_STEP_RANGE,
     CHANNEL_MODES,
+    EVERYONE_IGNORED,
+    EVERYONE_PICKED,
     GROUPS,
     KEPT_FIELDS,
     KEYWORDS_PER_SERVER,
@@ -93,6 +95,10 @@ UTC_OFFSETS = tuple(range(SETTING_BY_NAME["utc_offset"].low, SETTING_BY_NAME["ut
 COUNT_ROWS = 50
 ALERT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.voice)
 MENTION = re.compile(r"^<@!?(\d{15,20})>$")
+# The least number taken for a typed user ID: 15 digits without zeros in front, less than any ID Discord has given out.
+FIRST_ID = 10**14
+# The most characters of members or new keywords a form takes at once.
+TYPED_LENGTH = 2000
 
 
 def seen_text(saved: GuildRules | KeywordRule, names: Iterable[str]) -> str:
@@ -188,26 +194,46 @@ def setting_fields(
     return fields
 
 
-def find_people(guild: discord.Guild, text: str) -> tuple[list[int], list[str]]:
-    """Reads members typed as user IDs, mentions or usernames, separated by commas, spaces or new lines. Returns (their ids, what couldn't be found). An ID is taken as it is, so someone who has left can still be listed."""
-    found: list[int] = []
-    unknown: list[str] = []
-    for token in re.split(r"[,\s]+", text or ""):
-        token = token.strip()
-        if not token:
-            continue
+def typed_people(text: str) -> list[str]:
+    """What was typed for each member, separated by commas, spaces or new lines, each once."""
+    return list(dict.fromkeys(token for token in re.split(r"[,\s]+", text) if token))
+
+
+def members_named(guild: discord.Guild, names: Iterable[str]) -> dict[str, int]:
+    """The IDs of the members with these names, by name: a username (a bot's can have its tag, `name#1234`) before a nickname or display name, which anybody can set to somebody else's username. All are looked up in one pass, because `Guild.get_member_named` goes through every member for each name while the whole bot waits."""
+    wanted = {name for name in names if name}
+    if not wanted:
+        return {}
+    usernames: dict[str, int] = {}
+    shown_names: dict[str, int] = {}
+    for member in guild.members:
+        for name in (member.name, str(member)):
+            if name in wanted:
+                usernames.setdefault(name, member.id)
+        for name in (member.nick, member.global_name):
+            if name in wanted:
+                shown_names.setdefault(name, member.id)
+    return shown_names | usernames
+
+
+def find_people(guild: discord.Guild, typed: Iterable[str]) -> tuple[list[int], list[str]]:
+    """Reads members typed as user IDs, mentions or names. Returns (their ids, what couldn't be found). An ID is taken as it is, so someone who has left can still be listed; `people_options` never says whose it is."""
+    ids: dict[str, int | None] = {}
+    for token in typed:
         mention = MENTION.match(token)
         digits = mention.group(1) if mention else token
-        # whole_number, not str.isdigit: a digit like a superscript two would make int() fail, and a 20-digit number doesn't fit the database's BIGINT, so either was a server error.
+        # whole_number, not str.isdigit: a digit like a superscript two would make int() fail, and a 20-digit number doesn't fit the database's BIGINT.
         number = whole_number(digits) if 15 <= len(digits) <= 20 else None
-        if number is not None:
-            found.append(number)
-            continue
-        member = guild.get_member_named(token.lstrip("@"))
-        if member is None:
+        ids[token] = number if number is not None and number >= FIRST_ID else None
+    names = members_named(guild, [token.lstrip("@") for token, number in ids.items() if number is None])
+    found: list[int] = []
+    unknown: list[str] = []
+    for token, number in ids.items():
+        user_id = number or names.get(token.lstrip("@"))
+        if user_id is None:
             unknown.append(token[:40])
         else:
-            found.append(member.id)
+            found.append(user_id)
     return list(dict.fromkeys(found)), unknown
 
 
@@ -257,30 +283,53 @@ def channel_options(
     return groups
 
 
-def picked_roles(guild: discord.Guild, form, field: str, errors: dict[str, str]) -> list[int]:
-    ids = [whole_number(value) for value in form.getall(field, [])]
-    roles = [role_id for role_id in ids if role_id and guild.get_role(role_id) is not None]
-    if len(roles) != len(ids):
+def ticked(form, field: str) -> list[int | None]:
+    """The IDs ticked in a list, each once, with None for a value that can't be an ID."""
+    return list(dict.fromkeys(whole_number(value) or None for value in form.getall(field, [])))
+
+
+def most_picked(known: Collection[int]) -> int:
+    """How many entries a list may have: one that is longer already may stay so and get shorter, as `rules.with_lists` says."""
+    return max(MAX_RULE_TARGETS, len(known))
+
+
+def picked_roles(
+    guild: discord.Guild, form, field: str, errors: dict[str, str], known: Collection[int], everyone: str
+) -> list[int]:
+    """The roles ticked, each checked to be in this server. One already saved (`known`) that has since been deleted may stay ticked, so saving doesn't fail over it. `everyone` says why @everyone can't be added."""
+    ids = ticked(form, field)
+    roles = [role_id for role_id in ids if role_id and (role_id in known or guild.get_role(role_id) is not None)]
+    if guild.id in roles and guild.id not in known:
+        errors[field] = everyone
+    elif len(roles) != len(ids):
         errors[field] = "One of those roles isn't in the server any more. Refresh the page and pick again."
-    elif len(roles) > MAX_RULE_TARGETS:
+    elif len(roles) > most_picked(known):
         errors[field] = f"Pick at most {MAX_RULE_TARGETS} roles."
     return roles
 
 
-def picked_people(guild: discord.Guild, form, kept_field: str, added_field: str, errors: dict[str, str]) -> list[int]:
-    kept = (
-        [user_id for user_id in (whole_number(value) for value in form.getall(kept_field, [])) if user_id]
-        if kept_field
-        else []
-    )
-    added, unknown = find_people(guild, str(form.get(added_field, ""))[:2000])
+def picked_people(
+    guild: discord.Guild, form, kept_field: str, added_field: str, errors: dict[str, str], known: Collection[int]
+) -> list[int]:
+    """The members left ticked in `kept_field` ("" for none) with the ones typed in `added_field`. What is typed is only looked up when it isn't more than can be picked."""
+    kept = [user_id for user_id in ticked(form, kept_field) if user_id] if kept_field else []
+    text = str(form.get(added_field, ""))
+    typed = typed_people(text)
+    too_many = f"Pick at most {MAX_RULE_TARGETS} members."
+    if len(text) > TYPED_LENGTH:
+        errors[added_field] = f"That's over {TYPED_LENGTH:,} characters. Add them in a few goes."
+        return kept
+    if len(typed) > MAX_RULE_TARGETS:
+        errors[added_field] = too_many
+        return kept
+    added, unknown = find_people(guild, typed)
     people = list(dict.fromkeys([*kept, *added]))
     if unknown:
         errors[added_field] = (
             f"Couldn't find {', '.join(unknown[:5])}. Use their user ID, a mention or their exact username."
         )
-    elif len(people) > MAX_RULE_TARGETS:
-        errors[added_field] = f"Pick at most {MAX_RULE_TARGETS} members."
+    elif len(people) > most_picked(known):
+        errors[added_field] = too_many
     return people
 
 
@@ -291,17 +340,16 @@ def picked_channels(
     field: str,
     include_categories: bool,
     errors: dict[str, str],
-    known: Iterable[int] = (),
+    known: Collection[int],
 ) -> list[int]:
     """The channels ticked, each checked to be in this server and seen by `member`. One already saved that has since been deleted, or that they can't see, may stay ticked (`known`, the list as it is saved now), so saving doesn't fail over it."""
-    allowed = set(known)
-    ids = [whole_number(value) for value in form.getall(field, [])]
-    channels = [cid for cid in ids if cid and (valid_channel(guild, member, cid, include_categories) or cid in allowed)]
+    ids = ticked(form, field)
+    channels = [cid for cid in ids if cid and (valid_channel(guild, member, cid, include_categories) or cid in known)]
     if len(channels) != len(ids):
         errors[field] = (
             "One of those channels isn't in the server any more, or you or WordCounter can't see it. Refresh the page and pick again."
         )
-    elif len(channels) > MAX_RULE_TARGETS:
+    elif len(channels) > most_picked(known):
         errors[field] = f"Pick at most {MAX_RULE_TARGETS} channels."
     return channels
 
@@ -387,8 +435,12 @@ async def rules_post(request: web.Request) -> web.Response:
         changes = {name: value for name, value in changes.items() if value != getattr(opened, name)}
     saved_lists: dict[str, list[int]] = {}
     if "ignored_roles" in lists:
-        saved_lists["ignored_roles"] = picked_roles(guild, form, "ignored_role", errors)
-        saved_lists["ignored_users"] = picked_people(guild, form, "ignored_user", "add_users", errors)
+        saved_lists["ignored_roles"] = picked_roles(
+            guild, form, "ignored_role", errors, rules.settings.ignored_roles, EVERYONE_IGNORED
+        )
+        saved_lists["ignored_users"] = picked_people(
+            guild, form, "ignored_user", "add_users", errors, rules.settings.ignored_users
+        )
     if "command_channels" in lists:
         saved_lists["command_channels"] = picked_channels(
             guild, member, form, "command_channel", False, errors, known=rules.settings.command_channels
@@ -581,7 +633,7 @@ async def keywords_post(request: web.Request) -> web.Response:
         return done(request, guild.id, "keywords", "bad_action")
     # The form is read against the rule it was opened with; save_keyword_rule puts what was changed on it over the rule as it is saved now.
     opened = seen_in(form, current, RULE_FIELDS)
-    saved_channels = current.channels
+    kept = current
     current = opened or current
     errors: dict[str, str] = {}
     step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
@@ -598,19 +650,19 @@ async def keywords_post(request: web.Request) -> web.Response:
         rule_users = frozenset()
     elif switching_people and "people_fresh" not in form:
         # Switching between "only" and "ignore" drops the old mode's pre-ticked members and roles so a left-out member can't silently become a tracking target; only newly added members or newly ticked roles count.
-        rule_roles = frozenset(picked_roles(guild, form, "role", errors)) - current.roles
-        rule_users = frozenset(picked_people(guild, form, "", "add_users", errors))
+        rule_roles = frozenset(picked_roles(guild, form, "role", errors, kept.roles, EVERYONE_PICKED)) - current.roles
+        rule_users = frozenset(picked_people(guild, form, "", "add_users", errors, kept.users))
     else:
         # With people_fresh the old ticks were cleared at the switch (by the script, or on the page that came back), so every tick was made after it and is kept; save_keyword_rule still refuses a member moved straight from left out to counted.
-        rule_roles = frozenset(picked_roles(guild, form, "role", errors))
-        rule_users = frozenset(picked_people(guild, form, "user", "add_users", errors))
+        rule_roles = frozenset(picked_roles(guild, form, "role", errors, kept.roles, EVERYONE_PICKED))
+        rule_users = frozenset(picked_people(guild, form, "user", "add_users", errors, kept.users))
     rule = replace(
         current,
         match_mode=str(form.get("match_mode", "")),
         case_sensitive="case_sensitive" in form,
         once_per_message="once_per_message" in form,
         channel_mode=str(form.get("channel_mode", "")),
-        channels=frozenset(picked_channels(guild, member, form, "channel", True, errors, known=saved_channels)),
+        channels=frozenset(picked_channels(guild, member, form, "channel", True, errors, known=kept.channels)),
         people_mode=people_mode,
         roles=rule_roles,
         users=rule_users,
@@ -724,7 +776,7 @@ async def count_get(request: web.Request) -> web.Response:
     form = {
         "what": query.get("what") if query.get("what") in known else "words",
         "channel": valid_channel(guild, viewer, query.get("channel"), include_categories=True),
-        "member": str(query.get("member", ""))[:100],
+        "member": str(query.get("member", ""))[:100].strip(),
         "timeframe": query.get("timeframe") if query.get("timeframe") in TIMEFRAMES else settings.default_timeframe,
         "start": str(query.get("from", ""))[:10],
         "end": str(query.get("to", ""))[:10],
@@ -740,8 +792,9 @@ async def count_get(request: web.Request) -> web.Response:
             "message": "That channel isn't in this server any more, or you or WordCounter can't see it, so nothing was looked up. Pick another one.",
         }
     elif form["member"]:
-        people, unknown = find_people(guild, form["member"])
-        if unknown or len(people) != 1:
+        # One member, so the whole text is what was typed for them: a display name can have spaces.
+        people, unknown = find_people(guild, [form["member"]])
+        if unknown:
             notice = {
                 "type": "error",
                 "message": "Couldn't find that member. Use their user ID, a mention or their exact username.",

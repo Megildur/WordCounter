@@ -48,6 +48,8 @@ def member(uid: int, manage: bool, name: str):
     return types.SimpleNamespace(
         id=uid,
         name=name,
+        nick=None,
+        global_name=None,
         display_name=name.title(),
         bot=False,
         roles=[],
@@ -95,9 +97,6 @@ class Guild:
 
     async def fetch_member(self, uid):
         raise discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
-
-    def get_member_named(self, name):
-        return next((m for m in self.members if m.name == name), None)
 
     def get_channel(self, cid):
         return next((c for c in self.channels if c.id == cid), None)
@@ -682,7 +681,7 @@ async def main() -> None:
         everyone = await post("/dashboard/1/rules/who", [*sent, ("ignored_role", str(GID))])
         check(
             "@everyone" not in page
-            and "@everyone" in (await everyone.json())["message"]
+            and "@everyone" in (await everyone.json())["errors"].get("ignored_role", "")
             and not (await rules()).settings.ignored_roles,
             f"@everyone isn't offered as an ignored role, and a form that names it is refused ({await everyone.json()})",
         )
