@@ -45,7 +45,7 @@ from cogs.utils.components import (
     send_ephemeral,
     short_hash,
 )
-from cogs.utils.counting import NOTHING
+from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN
 from cogs.utils.redraw import RedrawnView
 from cogs.utils.rules import (
@@ -549,7 +549,7 @@ class TrackWordView(RedrawnView):
 
 
 def showing_everything(rules: ServerRules) -> ServerRules:
-    """The server's rules with every kind of count on and nobody and nothing left out (ignored roles and members, command prefixes, bots), so Message Stats shows what a message holds even when it isn't counted; its status line says why it isn't. How words are counted stays the server's."""
+    """The server's rules with every kind of count on, every keyword counted everywhere and for everyone, and nobody and nothing left out (ignored roles and members, command prefixes, bots), so Message Stats can show what a message holds besides what it counted for. How words and keywords are matched stays the server's."""
     every_count = {setting.name: True for setting in SETTINGS if setting.group == "counted"}
     settings = replace(
         rules.settings,
@@ -560,7 +560,28 @@ def showing_everything(rules: ServerRules) -> ServerRules:
         ignored_roles=frozenset(),
         ignored_users=frozenset(),
     )
-    return ServerRules(settings, rules.keywords)
+    keywords = tuple(replace(rule, channel_mode="everywhere", people_mode="everyone") for rule in rules.keywords)
+    return ServerRules(settings, keywords)
+
+
+def amounts(stats: MessageStats) -> list[tuple[int, str]]:
+    """How many words, attachments and emojis these are, each with its number written out."""
+    counted = ((stats.words, "word"), (stats.attachments, "attachment"), (stats.emojis, "emoji"))
+    return [(number, f"**{number:,}** {noun}{'' if number == 1 else 's'}") for number, noun in counted]
+
+
+def not_counted(held: MessageStats, counted: MessageStats) -> str:
+    """What is in a message that the server didn't count, in one line, or "" when it counted everything."""
+    rest = MessageStats(
+        words=held.words - counted.words,
+        attachments=held.attachments - counted.attachments,
+        emojis=held.emojis - counted.emojis,
+        keywords={keyword: hits for keyword, hits in held.keywords.items() if keyword not in counted.keywords},
+    )
+    parts = [text for number, text in amounts(rest) if number > 0]
+    if rest.keywords:
+        parts.append(code_list(sorted(rest.keywords), 500))
+    return ", ".join(parts)
 
 
 class Menus:
@@ -572,7 +593,7 @@ class Menus:
             name="Message Stats",
             callback=self.message_stats_callback,
             extras={
-                "details": "Right-click a message, then Apps > Message Stats, to see how many words it has, what it holds by the server's rules (words as the server counts them, attachments, emojis and the tracked keywords in it), and whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or nothing in it that the server counts). A forwarded message counts as one message; the words and files in it aren't counted again for whoever forwards it."
+                "details": "Right-click a message, then Apps > Message Stats, to see how many words it has, whether it adds to the server's stats or why not (a bot, an ignored channel, role or member, a command prefix, or nothing in it that the server counts), and what it counts for: its words as the server counts them, its attachments and emojis, and the tracked keywords in it. What is in it but isn't counted here is listed apart. A forwarded message counts as one message; the words and files in it aren't counted again for whoever forwards it."
             },
         )
         self.track_word = app_commands.ContextMenu(
@@ -608,27 +629,25 @@ class Menus:
         watched, ignored = await bot.db.get_guild_tracking_config(interaction.guild.id)
         place = place_of(interaction.guild, message.channel, watched, ignored)
         author = author_of(message.author, message.webhook_id is not None)
-        # What the message holds by the server's rules, as if it were counted, then whether it is. Its plain word count (every word between spaces) is shown too, as Message Word Count showed it.
-        shown = (
-            showing_everything(rules).measure(
-                message.content,
-                len(message.attachments),
-                len(message.stickers),
-                Place(place.channel_id, place.related, "text", True, True),
-                Author(author.user_id, author.role_ids),
-            )
-            or NOTHING
-        )
-        written = len((message.content or "").split())
+        files, stickers = len(message.attachments), len(message.stickers)
         bot_user = getattr(bot, "user", None)
         if posted_by_discord(message):
             reason = "System messages aren't counted."
         elif bot_user is not None and message.author.id == bot_user.id:
             reason = "WordCounter never counts its own messages."
         else:
-            reason = not_counted_reason(
-                rules, author, message.content, place, len(message.attachments), len(message.stickers)
-            )
+            reason = not_counted_reason(rules, author, message.content, place, files, stickers)
+        # What the message holds, whoever wrote it wherever, and, when it was counted, what the server's rules made of it. Its plain word count (every word between spaces) is shown too, as Message Word Count showed it.
+        anywhere = Place(place.channel_id, place.related, "text", True, True)
+        anyone = Author(author.user_id, author.role_ids)
+        held = showing_everything(rules).measure(message.content, files, stickers, anywhere, anyone) or NOTHING
+        if reason:
+            heading, shown = "What's in this message", held
+        else:
+            heading = "By this server's rules"
+            shown = rules.measure(message.content, files, stickers, place, author) or NOTHING
+        rest = not_counted(held, shown)
+        written = len((message.content or "").split())
         keywords = (
             "\n".join(f"- {code_span(keyword)}: **{hits:,}**" for keyword, hits in sorted(shown.keywords.items()))
             or "None"
@@ -641,10 +660,11 @@ class Menus:
             status = "Added to this server's stats."
         fields = [
             (
-                "By this server's rules",
-                f"**{shown.words:,}** words · **{shown.attachments:,}** attachments · **{shown.emojis:,}** emojis",
+                heading,
+                " · ".join(text for _, text in amounts(shown))
+                + (f"\n-# Also in it, but not counted here: {rest}" if rest else ""),
             ),
-            ("Tracked keywords in it", keywords),
+            ("Tracked keywords in it" if reason else "Keywords counted", keywords),
         ]
         view = create_v2_view(
             "Message stats",

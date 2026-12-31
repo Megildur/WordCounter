@@ -601,6 +601,69 @@ async def suggestions():
     check(len(stats) == 5 and time.monotonic() - began < 1.5, "a database that doesn't answer leaves the five stats")
 
 
+async def message_stats():
+    """WC-C11-09: Message Stats gives the numbers a message really added, and tells apart what is in it but isn't counted here."""
+    world = World()
+    await world.track("bruh", "yo", track_links=False, track_unicode_emojis=False, track_keywords=False)
+    menus = types.SimpleNamespace(cog=world.cog)
+
+    async def stats(content, where=LOBBY, who=ADA):
+        message = types.SimpleNamespace(
+            content=content,
+            attachments=[],
+            stickers=[],
+            channel=world.guild.get_channel(where),
+            author=world.guild.get_member(who),
+            webhook_id=None,
+            is_system=lambda: False,
+        )
+        return (await world.ask(lambda asked: C.Menus.message_stats_callback(menus, asked, message))).text
+
+    def says(text, *parts, without=()):
+        return all(part in text for part in parts) and not any(part in text for part in without)
+
+    said = "hello bruh https://x.com 😀"
+    text = await stats(said)
+    check(
+        says(text, "Added to this server's stats.", "By this server's rules", "**0** attachments · **0** emojis"),
+        f"a counted message shows only the numbers it added ({text!r})",
+    )
+    check(
+        says(text, "but not counted here: **1** attachment, **1** emoji, `bruh`"), "and what else is in it, set apart"
+    )
+    await world.track(track_links=True, track_unicode_emojis=True, track_keywords=True)
+    text = await stats(said)
+    check(
+        says(text, "**1** attachment · **1** emoji", "`bruh`: **1**", without=("not counted here",)),
+        f"with every count on nothing is set apart ({text!r})",
+    )
+    await world.db.save_keyword_rule(
+        GUILD, R.KeywordRule("bruh", people_mode="only", users=frozenset({CYD}), channel_mode="everywhere")
+    )
+    text = await stats("bruh yo")
+    check(
+        says(text, "`yo`: **1**", "not counted here: `bruh`", without=("`bruh`: **1**",)),
+        f"a keyword counted for somebody else isn't listed as counted ({text!r})",
+    )
+
+    await world.db.save_keyword_rule(
+        GUILD, R.KeywordRule("bruh", channel_mode="exclude", channels=frozenset({LOBBY}), people_mode="everyone")
+    )
+    await world.db.disable_server_tracking(GUILD)
+    await world.db.add_watched_channels(GUILD, [LOBBY])
+    text = await stats("well bruh", where=GAMES)
+    check(
+        says(text, "Not added", "What's in this message", "**2** words", without=("By this server's rules",)),
+        f"a message that isn't counted shows what it holds, not what it counted for ({text!r})",
+    )
+    await world.db.save_keyword_rule(GUILD, R.KeywordRule("yo", channel_mode="everywhere"))
+    text = await stats("well bruh yo", where=GAMES)
+    check(
+        says(text, "Only the keywords", "**0** words", "`yo`: **1**", "not counted here: **3** words, `bruh`"),
+        f"where only a keyword reaches, only that is counted ({text!r})",
+    )
+
+
 PARTS = (
     private_channels,
     bypasses,
@@ -610,6 +673,7 @@ PARTS = (
     track_a_word,
     update_note,
     suggestions,
+    message_stats,
 )
 
 
