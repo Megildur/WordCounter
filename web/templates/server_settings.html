@@ -39,9 +39,12 @@
         </label>
         <label class="choice">
           <input type="radio" name="mode" value="specific" {% if mode == "specific" %}checked{% endif %}>
-          <span><b>Specific channels</b>Only the channels and categories you pick are counted.</span>
+          <span><b>Specific channels</b>Only the channels and categories you pick are counted.{% if mode == "whole" %} Nothing is counted until you pick some.{% endif %}</span>
         </label>
       </fieldset>
+      {% if mode == "specific" %}
+        <div data-show-when="mode=whole">{{ ui.confirm("mode-confirm", "Track the whole server and clear my list of tracked channels.", needed=False) }}</div>
+      {% endif %}
       <div class="form-actions"><button type="submit" class="btn btn--primary">Save mode</button></div>
     </form>
   {% endif %}
@@ -66,6 +69,7 @@
             <input type="hidden" name="action" value="remove_channel">
             <input type="hidden" name="list" value="{{ "ignored" if mode == "whole" else "tracked" }}">
             <input type="hidden" name="channel" value="{{ item.id }}">
+            {% if mode == "specific" and listed|length == 1 %}{{ ui.confirm("last-channel-confirm", "Turn off tracking too: nothing else is tracked.") }}{% endif %}
             <button type="submit" class="btn btn--sm btn--quiet">Remove<span class="sr-only"> {{ item.label }}</span></button>
           </form>
         </li>
@@ -92,12 +96,14 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="keywords">
-    <input type="hidden" name="seen" value="{{ keywords|join(", ") }}">
-    <div class="form-row">
+    <input type="hidden" name="seen" value="{{ keywords_seen }}">
+    <div class="form-row{% if errors.keywords %} has-error{% endif %}" data-field="keywords">
       <label for="keywords">Tracked keywords</label>
-      <textarea class="input" id="keywords" name="keywords" maxlength="16000" spellcheck="false">{{ keywords|join(", ") }}</textarea>
-      <p class="form-hint">Separate them with commas or new lines, up to {{ keywords_per_server }} in all. Leave it empty to remove every keyword.</p>
+      <textarea class="input" id="keywords" name="keywords" maxlength="{{ keywords_length }}" spellcheck="false" aria-describedby="keywords-hint err-keywords"{% if errors.keywords %} aria-invalid="true"{% endif %}>{{ keywords }}</textarea>
+      <p class="form-hint" id="keywords-hint">Separate them with commas or new lines, up to {{ keywords_per_server }} in all. A keyword you take off loses its rule and alerts. What it counted stays, and shows again if you add it back.</p>
+      {{ ui.field_error("keywords", errors.keywords) }}
     </div>
+    {% if has_keywords %}{{ ui.confirm("keywords-confirm", "Remove every keyword. Only needed to save an empty list.", needed=False) }}{% endif %}
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save keywords</button></div>
   </form>
 </section>

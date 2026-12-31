@@ -246,7 +246,7 @@ async def kept_channels(page: Page) -> None:
     changes = (
         ("mode", {"mode": "specific"}),
         ("add_channels", {"list": "tracked", "channel": [str(OPEN)]}),
-        ("remove_channel", {"list": "tracked", "channel": str(OPEN)}),
+        ("remove_channel", {"list": "tracked", "channel": str(OPEN), "confirm": "yes"}),
         ("mode", {"mode": "whole"}),
         ("add_channels", {"list": "ignored", "channel": [str(OPEN)]}),
         ("remove_channel", {"list": "ignored", "channel": str(OPEN)}),

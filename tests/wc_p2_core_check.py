@@ -11,13 +11,11 @@ import discord
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from aiohttp.test_utils import make_mocked_request  # noqa: E402
 from cogs.analyze_chat import AnalysisCancelled, AnalyzeChat, AnalyzeConfirmView, LiveCoverage, Progress  # noqa: E402
 from cogs.counter_cmds import SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils.components import code_span  # noqa: E402
-from cogs.utils.rules import Author, KeywordChange, ServerRules  # noqa: E402
-from web.dashboard import settings_action  # noqa: E402
+from cogs.utils.rules import Author, ServerRules  # noqa: E402
 
 
 def _text_dumps(view: discord.ui.LayoutView) -> str:
@@ -32,7 +30,7 @@ def _text_dumps(view: discord.ui.LayoutView) -> str:
     return "\n".join(parts)
 
 
-async def test_keywords_budget_and_web() -> None:
+async def test_keywords_budget() -> None:
     bot = MagicMock()
     bot.db = MagicMock()
     guild = MagicMock(spec=discord.Guild)
@@ -66,38 +64,8 @@ async def test_keywords_budget_and_web() -> None:
     view.refresh_and_edit.assert_awaited_once()
     assert "over 4,000 characters" in view.refresh_and_edit.await_args.kwargs["status_banner"][0]
 
-    # Web allows > 2000 chars up to 16000 without truncating and rejects > 16000 cleanly.
-    db = MagicMock()
-    db.get_guild_tracking_config = AsyncMock(return_value=({1}, set()))
-    db.replace_keywords = AsyncMock(return_value=KeywordChange([], [], [], [], [], []))
-    app = {"bot": SimpleNamespace(db=db, blacklisted=set(), get_cog=lambda _: None)}
-
-    import web.dashboard as dash
-
-    orig_member_access = dash.member_access
-    orig_read_form = dash.read_form
-    try:
-        dash.member_access = AsyncMock(return_value=(guild, MagicMock(spec=discord.Member), True))
-        payload_3k = ", ".join(f"word{i}" for i in range(400))
-        assert len(payload_3k) > 2000
-        dash.read_form = AsyncMock(return_value=({"action": "keywords", "keywords": payload_3k}, True))
-        resp = await settings_action(make_mocked_request("POST", "/dashboard/10/settings", app=app))
-        assert resp.headers["Location"] == "/dashboard/10/settings?msg=keywords_saved"
-        saved = db.replace_keywords.await_args.args[1]
-        assert "word399" in saved
-
-        db.replace_keywords.reset_mock()
-        dash.read_form = AsyncMock(return_value=({"action": "keywords", "keywords": "a" * 16001}, True))
-        resp2 = await settings_action(make_mocked_request("POST", "/dashboard/10/settings", app=app))
-        assert resp2.headers["Location"] == "/dashboard/10/settings?msg=keywords_too_long"
-        db.replace_keywords.assert_not_awaited()
-    finally:
-        dash.member_access = orig_member_access
-        dash.read_form = orig_read_form
-
-    html = (ROOT / "web" / "templates" / "server_settings.html").read_text(encoding="utf-8")
-    assert 'maxlength="16000"' in html
-    print("PASS test_keywords_budget_and_web")
+    # The website's own limit is in wc_web_dashboard_pages_check.
+    print("PASS test_keywords_budget")
 
 
 async def test_swear_jar_goal_and_perms() -> None:
@@ -286,7 +254,7 @@ async def test_members_after_a_reconnect() -> None:
 
 
 async def main() -> None:
-    await test_keywords_budget_and_web()
+    await test_keywords_budget()
     await test_swear_jar_goal_and_perms()
     await test_analyze_chat_fixes()
     await test_members_after_a_reconnect()

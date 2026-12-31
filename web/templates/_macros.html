@@ -86,9 +86,10 @@
 </fieldset>
 {% endmacro %}
 
-{% macro confirm(id, text) %}
+{# The yes a form needs. With needed=False the browser sends the form without it too, for one that needs it only for some of what it can do. #}
+{% macro confirm(id, text, needed=True) %}
 <label class="check" for="{{ id }}">
-  <input type="checkbox" id="{{ id }}" name="confirm" value="yes" required>
+  <input type="checkbox" id="{{ id }}" name="confirm" value="yes"{% if needed %} required{% endif %}>
   <span>{{ text }}</span>
 </label>
 {% endmacro %}

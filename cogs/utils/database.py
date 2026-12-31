@@ -518,6 +518,10 @@ class AnalysisBusy(Exception):
     """A reset was refused, with nothing deleted, because an /analyze_chat run that is going on or saved for the server would write what it deletes back."""
 
 
+class NotConfirmed(Exception):
+    """A change was refused, with nothing saved, because it would clear a whole list (the tracked channels or the keywords) and the person hasn't said yes to that. It is decided under the server's lock, by what the list holds then: the page they pressed on may have shown another one."""
+
+
 class CommitOutcomeUnknown(Exception):
     """An /analyze_chat write whose COMMIT failed after it may have reached the server, so whether it was saved can't be known. It isn't an outage error (resilience.is_transient_error), so nothing writes the same counts again: a crawl stops and resumes from whatever the database holds, and a search stops and says that it can't tell."""
 
@@ -1382,25 +1386,42 @@ class WordCounterDatabase(
         watched, _ = await self.get_guild_tracking_config(guild_id)
         return bool(watched)
 
-    async def enable_whole_server(self, guild_id: int) -> None:
-        await self._write(
-            [
-                ("DELETE FROM channels WHERE guild_id = ?", [(guild_id,)]),
-                ("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", [(guild_id,)]),
-            ],
-            sync_tracking_for=guild_id,
-            kept_guild=guild_id,
-            sync_lists=True,
-        )
+    async def enable_whole_server(self, guild_id: int, *, sure: bool = True) -> None:
+        """Tracks the whole server, in place of the picked channels. With sure=False, picked channels that would be lost raise NotConfirmed instead."""
+        async with self._guild_lock(guild_id):
+            if not sure:
+                watched, _ = await self.get_guild_tracking_config(guild_id)
+                if watched and 1 not in watched:
+                    raise NotConfirmed(f"server {guild_id} has picked channels")
+            await self._write(
+                [
+                    ("DELETE FROM channels WHERE guild_id = ?", [(guild_id,)]),
+                    ("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", [(guild_id,)]),
+                ],
+                sync_tracking_for=guild_id,
+                kept_guild=guild_id,
+                lock_held=True,
+                sync_lists=True,
+            )
 
-    async def _change_list(self, guild_id: int, statements: Statements, *, whole: bool, picked: bool = True) -> bool:
-        """Changes a server's channel lists while it is in whole server mode (`whole`) or isn't. The ignore list belongs to that mode and the picked channels to the other one. Returns False, with nothing changed, when the server is in the other mode by now, because the page the change comes from was drawn before somebody switched it. Pass picked=False when the statements leave the `channels` table alone, so its tracking period isn't looked at."""
+    async def _change_list(
+        self,
+        guild_id: int,
+        statements: Statements,
+        *,
+        whole: bool,
+        picked: bool = True,
+        not_all_of: Collection[int] = (),
+    ) -> bool:
+        """Changes a server's channel lists while it is in whole server mode (`whole`) or isn't. The ignore list belongs to that mode and the picked channels to the other one. Returns False, with nothing changed, when the server is in the other mode by now, because the page the change comes from was drawn before somebody switched it. Pass picked=False when the statements leave the `channels` table alone, so its tracking period isn't looked at. With `not_all_of`, a server that tracks nothing but these raises NotConfirmed instead."""
         if not any(rows for _, rows in statements):
             return True
         async with self._guild_lock(guild_id):
             watched, _ = await self.get_guild_tracking_config(guild_id)
             if (1 in watched) is not whole:
                 return False
+            if not_all_of and watched and watched <= set(not_all_of):
+                raise NotConfirmed(f"nothing else is tracked in server {guild_id}")
             await self._write(
                 statements,
                 sync_tracking_for=guild_id if picked else None,
@@ -1440,10 +1461,14 @@ class WordCounterDatabase(
             whole=False,
         )
 
-    async def remove_watched_channels(self, guild_id: int, channel_ids: Sequence[int]) -> bool:
+    async def remove_watched_channels(self, guild_id: int, channel_ids: Sequence[int], *, sure: bool = True) -> bool:
+        """Takes these off the picked channels. Taking off the last one turns tracking off, which with sure=False raises NotConfirmed instead."""
         rows = [(guild_id, cid) for cid in channel_ids]
         return await self._change_list(
-            guild_id, [("DELETE FROM channels WHERE guild_id = ? AND channel_id = ?", rows)], whole=False
+            guild_id,
+            [("DELETE FROM channels WHERE guild_id = ? AND channel_id = ?", rows)],
+            whole=False,
+            not_all_of=() if sure else channel_ids,
         )
 
     async def clear_watched_channels(self, guild_id: int) -> bool:
@@ -2343,12 +2368,12 @@ class WordCounterDatabase(
         return await self._change_keywords(guild_id, keywords, channel_mode, replacing=False)
 
     async def replace_keywords(
-        self, guild_id: int, keywords: Sequence[str], seen: Sequence[str] | None = None
+        self, guild_id: int, keywords: Sequence[str], seen: Sequence[str] | None = None, *, sure: bool = True
     ) -> KeywordChange:
         """Makes the server's keyword list the given one: keywords no longer listed are removed with their rules, new ones are added as `add_keywords` does, and the ones already there (in any case) keep their spelling, rule and counts.
 
-        `seen` is the list the person changed, as their form showed it. What somebody else added since then stays and what they took off stays off, as `rules.merged` does for the settings' lists. Without it the list is replaced whole."""
-        return await self._change_keywords(guild_id, keywords, None, replacing=True, seen=seen)
+        `seen` is the list the person changed, as their form showed it. What somebody else added since then stays and what they took off stays off, as `rules.merged` does for the settings' lists. Without it the list is replaced whole. With sure=False, a change that would leave the server without any keyword raises NotConfirmed instead."""
+        return await self._change_keywords(guild_id, keywords, None, replacing=True, seen=seen, sure=sure)
 
     async def _change_keywords(
         self,
@@ -2358,6 +2383,7 @@ class WordCounterDatabase(
         *,
         replacing: bool,
         seen: Sequence[str] | None = None,
+        sure: bool = True,
     ) -> KeywordChange:
         """The work of add_keywords and replace_keywords. The list is read fresh and changed in one transaction under the server's `_guild_lock`, so it ends up as asked for, or as it was when anything fails. Nothing is written when nothing changes."""
         change = KeywordChange([], [], [], [], [], [])
@@ -2399,6 +2425,8 @@ class WordCounterDatabase(
             change.added.extend(spelled.get(form, keyword) for form, keyword in list(wanted.items())[:room])
             if not gone and not change.added:
                 return change
+            if not sure and len(gone) == len(listed) and not change.added:
+                raise NotConfirmed(f"that would remove every keyword of server {guild_id}")
             if gone:
                 marks = ", ".join("?" * len(gone))
                 await self.db.run_many(

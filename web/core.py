@@ -121,8 +121,29 @@ MESSAGES = {
         "You're signed out on this browser, but your other logins couldn't be ended, so they may still work. Log in again and press Log out everywhere to try once more.",
     ),
     "mode_saved": ("success", "Tracking mode saved."),
+    "mode_specific": (
+        "success",
+        "Only the channels you pick are counted now. None are picked yet, so nothing is counted until you track some below.",
+    ),
+    "confirm_whole": (
+        "error",
+        "Tracking the whole server replaces your list of tracked channels, so nothing was changed. Tick the box under Tracking mode to do it.",
+    ),
     "tracking_off": ("success", "Tracking is off. Existing stats stay."),
     "channels_saved": ("success", "Channel list saved."),
+    "channels_saved_some": (
+        "success",
+        "Channel list saved, without the ones that aren't in this server any more or that you or WordCounter can't see.",
+    ),
+    "channels_unusable": (
+        "error",
+        "Nothing was changed: what you picked isn't in this server any more, or you or WordCounter can't see it.",
+    ),
+    "channel_unlisted": ("error", "That channel wasn't on the list any more, so nothing was changed."),
+    "confirm_last_channel": (
+        "error",
+        "Nothing else is tracked, so removing that turns tracking off. Nothing was changed: tick the box next to it to do it.",
+    ),
     "mode_changed": ("error", MODE_CHANGED),
     "keywords_saved": ("success", "Keyword list saved."),
     "keywords_merged": (
@@ -133,7 +154,10 @@ MESSAGES = {
         "success",
         f"Keyword list saved, without the keywords that are over {KEYWORD_LIMIT} characters or past the {KEYWORDS_PER_SERVER} a server can have.",
     ),
-    "keywords_too_long": ("error", "That keyword list is over 16,000 characters. Trim it a little and save again."),
+    "confirm_no_keywords": (
+        "error",
+        "That removes every keyword with its rules and alerts, so nothing was saved. Tick the box under the list to do it.",
+    ),
     "counting_saved": ("success", "Settings saved."),
     "banner_saved": ("success", "Banner settings saved. A change shows on the banner within a minute or two."),
     # For a banner that is off or that Discord won't take yet. The page says which.

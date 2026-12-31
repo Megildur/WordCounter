@@ -16,6 +16,7 @@ import discord
 from aiohttp import web
 from cogs.utils import components, lookup, member_lookup, resets
 from cogs.utils.config import guild_invite_url
+from cogs.utils.database import NotConfirmed
 from cogs.utils.jar import SPAM_NOTE, days_to_clear, money, unit_label, utc_day, week_start
 from cogs.utils.rules import KEYWORDS_PER_SERVER, folded, whole_number
 from cogs.utils.voice_time import with_voice_months
@@ -43,8 +44,10 @@ from web.core import (
     limit_all,
     limit_write,
     post_form,
+    problem,
     render,
     sent_from_other_site,
+    wants_json,
 )
 
 routes = web.RouteTableDef()
@@ -60,6 +63,8 @@ OWNER_LOOKUP_SECONDS = 1.0
 
 PAGE_SIZE = 25
 KEYWORD_TOP = 10
+# The most characters of a whole keyword list the settings page takes at once.
+KEYWORDS_LENGTH = 16_000
 # Every dashboard page reads the database, whose few pooled connections everything shares, so a signed-in person gets 90 requests per 30 seconds, much more than clicking around needs.
 REQUESTS = RateLimit(90, 30.0)
 LISTABLE_TYPES = (*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category)
@@ -463,12 +468,15 @@ def refresh_jar(request: web.Request, guild_id: int) -> None:
 async def save_jar[T](
     request: web.Request, guild_id: int, change: Awaitable[T], changed: Callable[[T], bool] = lambda _: True
 ) -> T:
-    """Awaits a change to what the swear jar goes by and calls `refresh_jar`, also when the change ended in an error, because one whose answer was lost may have been saved. `changed` tells from what the change returned whether anything was saved: a refusal leaves the state that is kept in memory alone."""
+    """Awaits a change to what the swear jar goes by and calls `refresh_jar`, also when the change ended in an error, because one whose answer was lost may have been saved. `changed` tells from what the change returned whether anything was saved: a refusal, a NotConfirmed one too, leaves the state that is kept in memory alone."""
     saved = True
     try:
         outcome = await change
         saved = changed(outcome)
         return outcome
+    except NotConfirmed:
+        saved = False
+        raise
     finally:
         if saved:
             refresh_jar(request, guild_id)
@@ -862,6 +870,20 @@ async def settings(request: web.Request) -> web.Response:
     guild, viewer, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
+    return await settings_page(request, guild, viewer)
+
+
+async def settings_page(
+    request: web.Request,
+    guild: discord.Guild,
+    viewer: discord.Member,
+    *,
+    typed: Any = None,
+    errors: dict[str, str] | None = None,
+    notice: dict[str, str] | None = None,
+    status: int = 200,
+) -> web.Response:
+    """The "Tracking & channels" page. One that comes back because the keywords had a problem holds what was typed (`typed` is the form)."""
     bot = request.app["bot"]
     watched, ignored = await bot.db.get_guild_tracking_config(guild.id)
     # The same rule as /settings: no channel rows means tracking is off, and channel id 1 means the whole server.
@@ -869,10 +891,15 @@ async def settings(request: web.Request) -> web.Response:
     # The list shown is the ignore list in whole server mode, and the watch list otherwise.
     listed = tuple(sorted(ignored) if mode == "whole" else sorted(cid for cid in watched if cid != 1))
     analysis = await analysis_state(bot, guild.id)
+    keywords = await bot.db.get_keywords(guild.id)
+    saved = ", ".join(keywords)
     return render(
         request,
         "server_settings.html",
         "dashboard",
+        status=status,
+        notice=notice,
+        errors=errors or {},
         mode=mode,
         listed=[{"id": cid, "label": channel_label(guild, cid, viewer)} for cid in listed],
         add_groups=channel_groups(guild, viewer, include_categories=True, exclude=listed),
@@ -883,12 +910,50 @@ async def settings(request: web.Request) -> web.Response:
             "Pick a channel",
         ),
         channel_gone=channel_gone(guild, viewer, request.query.get("reset_channel"), include_categories=False),
-        keywords=await bot.db.get_keywords(guild.id),
+        keywords=saved if typed is None else typed.get("keywords", ""),
+        # What the form was first opened with stays, so somebody else's changes are still told apart from this person's.
+        keywords_seen=saved if typed is None else typed.get("seen", saved),
+        has_keywords=bool(keywords),
+        keywords_length=KEYWORDS_LENGTH,
         keywords_per_server=KEYWORDS_PER_SERVER,
         analysis=analysis,
         update_notice=(await bot.db.get_rules(guild.id)).settings.update_notice,
-        **guild_context(guild, can_manage, "settings"),
+        **guild_context(guild, True, "settings"),
     )
+
+
+async def change_channels(
+    request: web.Request, guild: discord.Guild, viewer: discord.Member, form, adding: bool, sure: bool
+) -> str:
+    """Adds the ticked channels to the list a form was drawn for, or takes one off it, and returns the `?msg=` code. That list is the ignore list in whole server mode and the picked channels otherwise; the database refuses a change to the one that isn't in use any more. A form that doesn't say goes by the mode there is now."""
+    db = request.app["bot"].db
+    watched, ignored = await db.get_guild_tracking_config(guild.id)
+    on_list = form.get("list")
+    ignoring = on_list == "ignored" if on_list in ("ignored", "tracked") else 1 in watched
+    if adding:
+        picked = [valid_channel(guild, viewer, value, True) for value in form.getall("channel", [])]
+        ids = list(dict.fromkeys(cid for cid in picked if cid))
+        if not ids:
+            return "channels_unusable" if picked else "nothing_selected"
+        add = db.add_ignored_channels if ignoring else db.add_watched_channels
+        if not await save_jar(request, guild.id, add(guild.id, ids), bool):
+            return "mode_changed"
+        return "channels_saved" if all(picked) else "channels_saved_some"
+    channel_id = whole_number(form.get("channel"))
+    if not channel_id:
+        return "bad_action"
+    if ignoring:
+        change = db.remove_ignored_channels(guild.id, [channel_id])
+    else:
+        change = db.remove_watched_channels(guild.id, [channel_id], sure=sure)
+    try:
+        if not await save_jar(request, guild.id, change, bool):
+            return "mode_changed"
+    except NotConfirmed:
+        return "confirm_last_channel"
+    if channel_id not in (ignored if ignoring else watched):
+        return "channel_unlisted"
+    return "tracking_off" if not ignoring and watched == {channel_id} else "channels_saved"
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
@@ -904,39 +969,43 @@ async def settings_action(request: web.Request) -> web.Response:
     # No change without a valid CSRF token, and every outcome redirects with a `?msg=` code, so refreshing the page never repeats the action.
     if csrf_ok:
         result = "bad_action"
-        # The list the form was drawn for: the ignore list in whole server mode, the watch list otherwise. The database refuses a change to the one that isn't in use any more. A form that doesn't say goes by the mode there is now.
-        on_list = form.get("list")
-        if on_list in ("ignored", "tracked"):
-            ignoring = on_list == "ignored"
-        else:
-            ignoring = 1 in (await db.get_guild_tracking_config(guild.id))[0]
-        if action == "mode" and form.get("mode") in ("whole", "specific"):
-            switch = db.enable_whole_server if form.get("mode") == "whole" else db.switch_to_specific_mode
-            await save_jar(request, guild.id, switch(guild.id))
-            result = "mode_saved"
-        elif action == "add_channels":
-            picked = (valid_channel(guild, viewer, value, True) for value in form.getall("channel", []))
-            ids = list(dict.fromkeys(cid for cid in picked if cid))
-            if ids:
-                add = db.add_ignored_channels if ignoring else db.add_watched_channels
-                saved = await save_jar(request, guild.id, add(guild.id, ids), bool)
-                result = "channels_saved" if saved else "mode_changed"
-            else:
-                result = "nothing_selected"
-        elif action == "remove_channel" and whole_number(form.get("channel")):
-            remove = db.remove_ignored_channels if ignoring else db.remove_watched_channels
-            saved = await save_jar(request, guild.id, remove(guild.id, [whole_number(form.get("channel"))]), bool)
-            result = "channels_saved" if saved else "mode_changed"
+        # A yes that is only needed when the change clears a whole list, which the database looks at under the server's lock.
+        sure = form.get("confirm") == "yes"
+        if action == "mode" and form.get("mode") == "whole":
+            try:
+                await save_jar(request, guild.id, db.enable_whole_server(guild.id, sure=sure))
+                result = "mode_saved"
+            except NotConfirmed:
+                result = "confirm_whole"
+        elif action == "mode" and form.get("mode") == "specific":
+            await save_jar(request, guild.id, db.switch_to_specific_mode(guild.id))
+            watched, _ = await db.get_guild_tracking_config(guild.id)
+            result = "mode_saved" if watched else "mode_specific"
+        elif action in ("add_channels", "remove_channel"):
+            result = await change_channels(request, guild, viewer, form, action == "add_channels", sure)
         elif action == "keywords":
-            raw_keywords = str(form.get("keywords", ""))
-            if len(raw_keywords) > 16000:
-                result = "keywords_too_long"
-            else:
-                # The list the form was opened with. It comes from the browser, so it only tells this person's changes from somebody else's.
-                seen = form.get("seen")
+            # A browser sends every line break of a text box as two characters and counts it as one.
+            raw_keywords = str(form.get("keywords", "")).replace("\r\n", "\n")
+            if len(raw_keywords) > KEYWORDS_LENGTH:
+                errors = {
+                    "keywords": f"That keyword list is over {KEYWORDS_LENGTH:,} characters. Trim it a little and save again."
+                }
+                if wants_json(request):
+                    return problem(request, errors, None)
+                notice = {"type": "error", "message": errors["keywords"]}
+                return await settings_page(request, guild, viewer, typed=form, errors=errors, notice=notice, status=400)
+            # The list the form was opened with. It comes from the browser, so it only tells this person's changes from somebody else's.
+            seen = form.get("seen")
+            try:
                 change = await db.replace_keywords(
-                    guild.id, parse_keywords(raw_keywords), None if seen is None else parse_keywords(str(seen))
+                    guild.id,
+                    parse_keywords(raw_keywords),
+                    None if seen is None else parse_keywords(str(seen)),
+                    sure=sure,
                 )
+            except NotConfirmed:
+                result = "confirm_no_keywords"
+            else:
                 if change.left_out():
                     result = "keywords_saved_some"
                 else:
