@@ -527,6 +527,14 @@ async def the_resets():
                 room.said[1] and room.shown.reset_user_id is None and shown() == [], "and nobody is picked afterwards"
             )
 
+    fined()
+    message = await room.open("reset", pending_confirmation="reset_member")
+    await click(message, "Reset member")
+    check(
+        owing() == {ALICE, BOB} and room.said == ("Pick a member first.", False),
+        f"a yes with nobody picked resets nobody ({room.said}, {owing()})",
+    )
+
     # A reset that never got to the database leaves the counts that wait in memory.
     fined()
     room.jar.day_counts[(G, ALICE, 1)] = 7
