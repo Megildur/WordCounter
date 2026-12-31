@@ -59,9 +59,12 @@ def all_items(item):
 
 
 def find(menu, kind, starts):
+    """A control by the words on it, or by the name of the setting whose line it stands beside."""
     for top in menu.children:
         for item in all_items(top):
             label = getattr(item, "label", None) or getattr(item, "placeholder", None) or ""
+            if isinstance(item, discord.ui.Section):
+                item, label = item.accessory, text_of(item).partition(":**")[0].removeprefix("**")
             if isinstance(item, kind) and label.startswith(starts):
                 return item
     raise LookupError(starts)
@@ -173,15 +176,15 @@ async def handlers(db):
     async def rules():
         return await db.get_rules(GUILD_ID)
 
-    await render(menu, "counted", banner=False)
-    await find(menu, discord.ui.Button, "Words: On").callback(interaction())
+    await render(menu, "words", banner=False)
+    await find(menu, discord.ui.Button, "Skip links").callback(interaction())
     check(
-        (await rules()).settings.track_words is False and menu.status_banner[0] == "Words is off.",
+        (await rules()).settings.words_skip_links is True and menu.status_banner[0] == "Skip links is on.",
         "a toggle saves and says so",
     )
     check(
-        find(menu, discord.ui.Button, "Words: Off").style == discord.ButtonStyle.secondary,
-        "the redrawn toggle shows Off",
+        find(menu, discord.ui.Button, "Skip links").label == "Turn off" and "**Skip links:** On\n" in page_text(menu),
+        "the redrawn line says On, with a way to turn it off",
     )
 
     menu.active_tab = "words"
@@ -255,7 +258,7 @@ async def handlers(db):
         menu.active_tab == "keyword" and menu.description() == "Settings › Keywords › `gg` › Matching",
         "picking a keyword opens its page with a breadcrumb",
     )
-    await find(menu, discord.ui.Button, "Exact case: Off").callback(interaction())
+    await find(menu, discord.ui.Button, "Exact case").callback(interaction())
     check((await rules()).keyword("gg").case_sensitive, "exact case saves")
     await find(menu, discord.ui.Select, "How it matches").callback(interaction(["contains"]))
     check((await rules()).keyword("gg").match_mode == "contains", "the match mode saves")
@@ -265,7 +268,7 @@ async def handlers(db):
         await db.save_keyword_rule(GUILD_ID, R.replace(shown, alert_mode="every")) is None,
         "the website saves an alert change while the menu is open",
     )
-    await find(menu, discord.ui.Button, "Once per message: Off").callback(interaction())
+    await find(menu, discord.ui.Button, "Once per message").callback(interaction())
     gg = (await rules()).keyword("gg")
     check(
         gg.once_per_message and gg.alert_mode == "every",
@@ -1110,6 +1113,61 @@ async def short_overview():
     check(count <= 24, f"the overview is short ({count} components)")
 
 
+async def setting_lines():
+    """Each setting is on a line of its own beside its button, and the two pages with too many for that have one menu, ticked for what is on. A change there saves only what was ticked or unticked."""
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    for page, names in (("words", P.PAGE_SETTINGS["words"]), ("voice", P.PAGE_SETTINGS["voice"])):
+        menu = await on_page(db, page)
+        settings = (await db.get_rules(GUILD_ID)).settings
+        for name in names:
+            setting, on = R.SETTING_BY_NAME[name], getattr(settings, name)
+            control = find(menu, discord.ui.Button, setting.label)
+            check(
+                (control.label, control.style)
+                == (("Turn off", discord.ButtonStyle.secondary) if on else ("Turn on", discord.ButtonStyle.success)),
+                f"{setting.label} has its button beside it ({control.label})",
+            )
+    menu = await on_page(db, "display")
+    check(find(menu, discord.ui.Button, "Time zone").label == "Change…", "the time zone has its button beside it")
+
+    async def settings():
+        return (await db.get_rules(GUILD_ID)).settings
+
+    for page, starts in (("counted", "What to count"), ("who", "Which messages count")):
+        names = set(P.PAGE_SETTINGS[page])
+        menu = await on_page(db, page)
+        select = shown_select(menu, starts)
+        if select is None:
+            check(False, f"the {page} page has one menu for its settings")
+            continue
+        now = await settings()
+        ticked = {option.value for option in select.options if option.default}
+        check(
+            {option.value for option in select.options} == names
+            and ticked == {name for name in names if getattr(now, name)},
+            f"the {page} page has one menu for its {len(names)} settings, ticked for those that are on",
+        )
+        check(all(option.description for option in select.options), "and each says what it does")
+        first, second = sorted(ticked)[:2]
+        await db.save_settings(GUILD_ID, {first: False})
+        await press(menu, starts, ticked - {second}, discord.ui.Select)
+        now = await settings()
+        check(not getattr(now, second), f"unticking {second} turns it off")
+        check(not getattr(now, first), f"and {first}, turned off elsewhere meanwhile, stays off")
+        label = R.SETTING_BY_NAME[second].label
+        check(menu.status_banner[0] == f"{label} is off.", f"the answer names what changed ({menu.status_banner[0]})")
+        await press(menu, starts, [first, second], discord.ui.Select)
+        now, said = await settings(), menu.status_banner[0]
+        check({name for name in names if getattr(now, name)} == {first, second}, "several change in one press")
+        check("Turned on: " in said and "Turned off: " in said, f"and the answer lists both ways ({said})")
+        await press(menu, starts, [first, second], discord.ui.Select)
+        check(menu.status_banner is None, "the same picks again change nothing")
+        await press(menu, starts, [], discord.ui.Select)
+        now = await settings()
+        check(not any(getattr(now, name) for name in names), "everything can be turned off at once")
+
+
 async def one_round_trip():
     """Opening the menu, and every redraw after a change, reads all of the server's settings in one round trip."""
     trips = []
@@ -1153,7 +1211,8 @@ async def presses_too_late():
         ("channels", {"watched": True}, [("Clear list",), ("Clear the list",)]),
         ("keywords", {}, [("Remove keywords", ["bruh"], select)]),
         ("keywords", {}, [("Remove all",), ("Remove them",)]),
-        ("counted", {}, [("Words: On",)]),
+        ("counted", {}, [("What to count", ["track_messages"], select)]),
+        ("words", {}, [("Skip links",)]),
         ("presets", {}, [("Keyword tracker",), ("Use it",)]),
         ("keyword", kept, [("Exact case",)]),
         ("reset", {"selected_reset_user_id": 42}, [("Reset all counts",), ("Reset all counts",)]),
@@ -1253,9 +1312,9 @@ async def alerts_and_summaries():
         f"a number out of range in the database still opens a form Discord takes ({form.step.default}, {form.cooldown.default})",
     )
     _, page = await alerts(alert_step=5, alert_cooldown=5, alert_reaction="[free](https://bad.example)")
-    check("**Reaction** · none" in page, "a stored reaction that is no emoji shows as none, never as a link")
+    check("**Reaction:** none" in page, "a stored reaction that is no emoji shows as none, never as a link")
     _, page = await alerts(alert_reaction="🎉")
-    check("**Reaction** · 🎉" in page, "and an emoji as itself")
+    check("**Reaction:** 🎉" in page, "and an emoji as itself")
     for cid, mode, warns in ((700, "every", True), (701, "every", False), (702, "every", True), (700, "off", False)):
         _, page = await alerts(alert_channel_id=cid, alert_mode=mode)
         check(("can't post" in page) == warns, f"alerts {mode} in {cid}: the page warns only when they can't be sent")
@@ -1311,6 +1370,7 @@ async def main():
     await nothing_counted()
     await rule_of_a_new_keyword()
     await short_overview()
+    await setting_lines()
     await one_round_trip()
     await presses_too_late()
     await alerts_and_summaries()

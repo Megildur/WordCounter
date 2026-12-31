@@ -258,20 +258,23 @@ async def double_clicks(state):
 async def switches_say_what_they_do(state):
     db, _ = make_db()
     menu = await settings_menu(db)
-    menu.active_tab = "counted"
+    menu.active_tab = "words"
     message = put_up(state, menu, 603)
-    name = next(label for label, _, _ in message.drawn if label and label.endswith(": On"))
-    press_id = message.id_of(name)
-    await message.press(custom_id=press_id).done()
-    off = name.replace(": On", ": Off")
-    check(off in [label for label, _, _ in message.drawn], f"a click on “{name}” turns it off")
-    await message.press(custom_id=press_id).done()
-    check(
-        off in [label for label, _, _ in message.drawn],
-        "and the second click of a double click doesn't turn it back on",
-    )
-    await message.press(off).done()
-    check(message.id_of(name) == press_id, "back on, the switch has its first ID again")
+
+    def switch():
+        """The button beside the line of "Skip links"."""
+        for item in message.on_screen.walk_children():
+            if isinstance(item, discord.ui.Section) and "Skip links" in item.children[0].content:
+                return item.accessory
+
+    turn_on = switch().custom_id
+    check(switch().label == "Turn on", "a setting that is off has a way to turn it on beside it")
+    await message.press(custom_id=turn_on).done()
+    check(switch().label == "Turn off", "a click on it turns the setting on")
+    await message.press(custom_id=turn_on).done()
+    check(switch().label == "Turn off", "and the second click of a double click doesn't turn it back off")
+    await message.press(custom_id=switch().custom_id).done()
+    check(switch().custom_id == turn_on, "back off, the switch has its first ID again")
 
 
 async def forms_during_a_redraw(state):

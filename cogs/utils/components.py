@@ -78,16 +78,12 @@ def make_button(
     return button
 
 
-def toggle_button(
-    on: bool, callback: Callback, *, key: str, setting: str | None = None, disabled: bool = False
-) -> discord.ui.Button:
-    """The button for an on/off setting, green while a press on it is the way on or, with `setting`, while the setting is on.
+def toggle_button(on: bool, callback: Callback, *, key: str, disabled: bool = False) -> discord.ui.Button:
+    """The button for an on/off setting, beside a line that says what the setting is: a grey "Turn off" or a green "Turn on".
 
-    Beside a line that says what the setting is, it reads "Turn off" or "Turn on". On its own, `setting` is the name it carries: "Words: On". `callback` saves the opposite of what the button showed. `key` names the setting for `SteadyIds`, and each way has an ID of its own, so a late second click on "Turn on" never presses the "Turn off" that took its place.
+    `callback` saves the opposite of what the button showed. `key` names the setting for `SteadyIds`, and each way has an ID of its own, so a late second click on "Turn on" never presses the "Turn off" that took its place.
     """
-    label = f"{setting}: {'On' if on else 'Off'}" if setting else "Turn off" if on else "Turn on"
-    green = on if setting else not on
-    style = discord.ButtonStyle.success if green else discord.ButtonStyle.secondary
+    label, style = ("Turn off", discord.ButtonStyle.secondary) if on else ("Turn on", discord.ButtonStyle.success)
     return make_button(label, style, callback, disabled=disabled, key=f"{key}_{'off' if on else 'on'}")
 
 

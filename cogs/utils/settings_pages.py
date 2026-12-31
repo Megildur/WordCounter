@@ -21,7 +21,6 @@ from cogs.utils.components import (
     clip_text,
     code_list,
     code_span,
-    control_rows,
     error_view,
     make_button,
     short_hash,
@@ -89,6 +88,23 @@ OPPOSITE_MODES = {"channel_mode": {"only", "exclude"}, "people_mode": {"only", "
 
 def on_off(value: bool) -> str:
     return "On" if value else "Off"
+
+
+def _switched(changes: dict[str, bool]) -> str:
+    """What to say once these settings were turned on or off."""
+    if len(changes) == 1:
+        ((name, on),) = changes.items()
+        return f"{SETTING_BY_NAME[name].label} is {on_off(on).lower()}."
+    return "\n".join(
+        f"Turned {on_off(on).lower()}: {', '.join(SETTING_BY_NAME[name].label for name in changes if changes[name] is on)}"
+        for on in (True, False)
+        if on in changes.values()
+    )
+
+
+def setting_line(label: str, value: str, explained: str, button: discord.ui.Button) -> discord.ui.Section:
+    """One setting on a line of its own: what it is and what it's set to, with the button that changes it beside it."""
+    return discord.ui.Section(discord.ui.TextDisplay(f"**{label}:** {value}\n-# {explained}"), accessory=button)
 
 
 def _turned_around(rule: KeywordRule, field: str, mode: str) -> bool:
@@ -180,34 +196,59 @@ class RulesPages:
 
         return callback
 
-    def _setting_lines(self, names: Iterable[str]) -> str:
-        settings = self.rules.settings
-        lines = []
-        for name in names:
-            setting = SETTING_BY_NAME[name]
-            value = getattr(settings, name)
-            shown = on_off(value) if setting.kind == "bool" else str(value)
-            lines.append(f"**{setting.label}** · {shown}\n-# {setting.help}")
-        return "\n".join(lines)
-
-    def _toggle_rows(self, names: Sequence[str]) -> list[discord.ui.ActionRow]:
-        settings = self.rules.settings
-        buttons = [
-            toggle_button(
-                getattr(settings, name),
-                self._switch(name, not getattr(settings, name)),
-                key=name,
-                setting=SETTING_BY_NAME[name].label,
+    def _add_switches(self, container: discord.ui.Container, page: str) -> None:
+        """One line for each setting of a page, with its button beside it. Each takes 3 of Discord's 40 components, so a page with more settings than about five uses `_tick_menu`."""
+        for name in PAGE_SETTINGS[page]:
+            setting, on = SETTING_BY_NAME[name], getattr(self.rules.settings, name)
+            container.add_item(
+                setting_line(
+                    setting.label, on_off(on), setting.help, toggle_button(on, self._switch(name, not on), key=name)
+                )
             )
-            for name in names
-        ]
-        return control_rows(buttons)
 
     def _switch(self, name: str, value: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await self._save(interaction, {name: value}, f"{SETTING_BY_NAME[name].label} is {on_off(value).lower()}.")
+            await self._save(interaction, {name: value}, _switched({name: value}))
 
         return callback
+
+    def _ticked(self, page: str) -> str:
+        """Which of a page's settings are on and which are off, for the text above its `_tick_menu`."""
+        now = {name: getattr(self.rules.settings, name) for name in PAGE_SETTINGS[page]}
+        return "\n".join(
+            f"**{way}:** {', '.join(SETTING_BY_NAME[name].label for name in now if now[name] is on) or 'nothing'}"
+            for way, on in (("On", True), ("Off", False))
+        )
+
+    def _tick_menu(self, page: str, placeholder: str) -> discord.ui.ActionRow:
+        """One menu with all the settings of a page, ticked while they are on. Only what was ticked or unticked is saved, so a setting that was changed elsewhere since this page was drawn stays."""
+        names = PAGE_SETTINGS[page]
+        on = {name for name in names if getattr(self.rules.settings, name)}
+        select = discord.ui.Select(
+            placeholder=placeholder,
+            min_values=0,
+            max_values=len(names),
+            options=[
+                discord.SelectOption(
+                    label=SETTING_BY_NAME[name].label,
+                    value=name,
+                    description=clip_text(SETTING_BY_NAME[name].help, 100),
+                    default=name in on,
+                )
+                for name in names
+            ],
+        )
+
+        async def on_pick(interaction: discord.Interaction) -> None:
+            picked = set(interaction.data.get("values") or ())
+            changes = {name: name in picked for name in names if (name in picked) != (name in on)}
+            if changes:
+                await self._save(interaction, changes, _switched(changes))
+            else:
+                await self.refresh_and_edit(interaction, status_banner=None)
+
+        select.callback = on_pick
+        return discord.ui.ActionRow(select)
 
     def _list_menu(self, name: str) -> list[int]:
         """The entries of a settings list that its menu shows: the first MAX_RULE_TARGETS, the most a menu can hold."""
@@ -244,21 +285,13 @@ class RulesPages:
             banner = (str(error), WARNING_COLOR)
         await self.refresh_and_edit(interaction, status_banner=banner)
 
-    def _settings_page(self, container: discord.ui.Container, page: str, intro: str) -> None:
+    def _populate_counted_tab(self, container: discord.ui.Container) -> None:
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {GROUPS.get(page, page)}\n{intro}\n\n{self._setting_lines(PAGE_SETTINGS[page])}"
+                f"### {GROUPS['counted']}\nTick what to count in the menu below. What you untick isn't counted from now on; what was already counted stays.\n\n{self._ticked('counted')}"
             )
         )
-        for row in self._toggle_rows(PAGE_SETTINGS[page]):
-            container.add_item(row)
-
-    def _populate_counted_tab(self, container: discord.ui.Container) -> None:
-        self._settings_page(
-            container,
-            "counted",
-            "Turn each kind of count on or off. Off stops counting it from now on; what was already counted stays.",
-        )
+        container.add_item(self._tick_menu("counted", "What to count"))
         if not self.rules.settings.counts_anything():
             voice = " Voice time is still counted." if self.rules.settings.track_voice else ""
             container.add_item(
@@ -268,21 +301,23 @@ class RulesPages:
             )
 
     def _populate_voice_tab(self, container: discord.ui.Container) -> None:
-        self._settings_page(
-            container,
-            "voice",
-            "Count how long members spend in voice channels: only the time, never what is said. The AFK channel, bots, and the channels, categories and roles the server doesn't track are left out.",
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"### {GROUPS['voice']}\nCount how long members spend in voice channels: only the time, never what is said. The AFK channel, bots, and the channels, categories and roles the server doesn't track are left out."
+            )
         )
+        self._add_switches(container, "voice")
 
     def _populate_words_tab(self, container: discord.ui.Container) -> None:
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {GROUPS['words']}\nA word is anything between spaces. Leave out what shouldn't count.\n\n{self._setting_lines(PAGE_SETTINGS['words'] + ('min_word_length',))}"
+                f"### {GROUPS['words']}\nA word is anything between spaces. Leave out what shouldn't count."
             )
         )
-        for row in self._toggle_rows(PAGE_SETTINGS["words"]):
-            container.add_item(row)
+        self._add_switches(container, "words")
         current = self.rules.settings.min_word_length
+        shortest = SETTING_BY_NAME["min_word_length"]
+        container.add_item(discord.ui.TextDisplay(f"**{shortest.label}:** {current}\n-# {shortest.help}"))
         select = discord.ui.Select(
             placeholder="Shortest word that counts",
             options=[
@@ -314,13 +349,12 @@ class RulesPages:
         )
         container.add_item(
             discord.ui.TextDisplay(
-                f"### Who and where\nWhich messages count at all, before any keyword rule.\n\n{self._setting_lines(PAGE_SETTINGS['who'])}\n"
-                f"**Ignored roles** · {summarize_roles(self.guild, settings.ignored_roles)}\n**Ignored members** · {len(settings.ignored_users)} · **Command prefixes** · {prefixes}\n"
+                f"### Who and where\nWhich messages count at all, before any keyword rule. Tick what counts in the first menu below.\n\n{self._ticked('who')}\n\n"
+                f"**Ignored roles:** {summarize_roles(self.guild, settings.ignored_roles)}\n**Ignored members:** {len(settings.ignored_users)}\n**Command prefixes:** {prefixes}\n"
                 f"{everyone}-# An ignored member stays ignored if they ask WordCounter to delete their data, so they aren't counted again; they can see it with `/kept_data`."
             )
         )
-        for row in self._toggle_rows(PAGE_SETTINGS["who"]):
-            container.add_item(row)
+        container.add_item(self._tick_menu("who", "Which messages count"))
         roles = discord.ui.RoleSelect(
             placeholder="Roles whose messages don't count",
             min_values=0,
@@ -368,13 +402,24 @@ class RulesPages:
         )
         container.add_item(
             discord.ui.TextDisplay(
-                f"### Replies and display\nHow lookups answer, where, and what they show. Counting isn't affected.\n\n{self._setting_lines(PAGE_SETTINGS['display'])}\n"
-                f"**Default time frame** · {TIMEFRAMES[settings.default_timeframe]} · **Time zone** · {format_utc_offset(settings.utc_offset)}\n"
-                f"**Command channels** · {places}\n-# Outside these, answers go only to the person who asked (staff are never limited). Counting still happens everywhere tracking is on."
+                f"### {GROUPS['display']}\nHow lookups answer, where, and what they show. Counting isn't affected."
             )
         )
-        for row in self._toggle_rows(PAGE_SETTINGS["display"]):
-            container.add_item(row)
+        self._add_switches(container, "display")
+        zone = SETTING_BY_NAME["utc_offset"]
+        container.add_item(
+            setting_line(
+                zone.label,
+                format_utc_offset(settings.utc_offset),
+                zone.help,
+                make_button("Change…", discord.ButtonStyle.primary, self._open_time_zone, key="time_zone"),
+            )
+        )
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"**Default time frame:** {TIMEFRAMES[settings.default_timeframe]}\n**Command channels:** {places}\n-# Outside these, answers go only to the person who asked (staff are never limited). Counting still happens everywhere tracking is on."
+            )
+        )
         timeframe = discord.ui.Select(
             placeholder="Default time frame",
             options=[
@@ -405,9 +450,6 @@ class RulesPages:
             ),
         )
         container.add_item(discord.ui.ActionRow(channels))
-        container.add_item(
-            discord.ui.ActionRow(make_button("Time zone…", discord.ButtonStyle.primary, self._open_time_zone))
-        )
 
     async def _open_time_zone(self, interaction: discord.Interaction) -> None:
         async def on_value(inner: discord.Interaction, text: str) -> None:
@@ -648,27 +690,22 @@ class RulesPages:
     def _keyword_match(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: matching\n**Match** · {MATCH_MODES[rule.match_mode]}\n-# For a language written without spaces, like Chinese, Japanese or Thai, pick “{MATCH_MODES['contains']}”.\n**Exact case** · {on_off(rule.case_sensitive)}\n-# On, it only counts when its capitals are the same as here.\n"
-                f"**Once per message** · {on_off(rule.once_per_message)}\n-# On, a message counts once however many times it says the keyword."
+                f"### {code_span(rule.keyword)}: matching\n**Match:** {MATCH_MODES[rule.match_mode]}\n-# For a language written without spaces, like Chinese, Japanese or Thai, pick “{MATCH_MODES['contains']}”."
             )
         )
         container.add_item(self._mode_select("How it matches", MATCH_MODES, rule.match_mode, "match_mode", rule))
-        container.add_item(
-            discord.ui.ActionRow(
-                toggle_button(
-                    rule.case_sensitive,
-                    self._rule_flip(rule, "case_sensitive"),
-                    key="case_sensitive",
-                    setting="Exact case",
-                ),
-                toggle_button(
-                    rule.once_per_message,
-                    self._rule_flip(rule, "once_per_message"),
-                    key="once_per_message",
-                    setting="Once per message",
-                ),
+        for label, field, explained in (
+            ("Exact case", "case_sensitive", "On, it only counts when its capitals are the same as here."),
+            (
+                "Once per message",
+                "once_per_message",
+                "On, a message counts once however many times it says the keyword.",
+            ),
+        ):
+            on = getattr(rule, field)
+            container.add_item(
+                setting_line(label, on_off(on), explained, toggle_button(on, self._rule_flip(rule, field), key=field))
             )
-        )
 
     def _rule_flip(self, rule: KeywordRule, field: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
@@ -684,7 +721,7 @@ class RulesPages:
         )
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: channels\n**Counted** · {CHANNEL_MODES[mode]}{waiting}\n**Picked** · {listed}\n"
+                f"### {code_span(rule.keyword)}: channels\n**Counted:** {CHANNEL_MODES[mode]}{waiting}\n**Picked:** {listed}\n"
                 "-# “Every channel” and “Only the channels picked” count the keyword even where the server counts nothing else, as long as tracking is on."
             )
         )
@@ -716,7 +753,7 @@ class RulesPages:
         shown_users = frozenset() if switching else rule.users
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}{waiting}\n**Roles** · {summarize_roles(self.guild, shown_roles)}\n**Members** · {len(shown_users)}\n"
+                f"### {code_span(rule.keyword)}: people\n**Counts:** {PEOPLE_MODES[mode]}{waiting}\n**Roles:** {summarize_roles(self.guild, shown_roles)}\n**Members:** {len(shown_users)}\n"
                 "-# Members the server ignores are never counted, whatever this says. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off its list."
             )
         )
@@ -768,8 +805,8 @@ class RulesPages:
                 refused = f"\n**WordCounter can't post in {where}, so these alerts aren't sent.** Give it View Channel and Send Messages there, or pick another channel below."
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: alerts\n**When said** · {ALERT_MODES[rule.alert_mode]}\n**Milestone every** · {rule.alert_step:,} · **Cooldown** · {rule.alert_cooldown:,}s\n"
-                f"**Posts in** · {where} · **Reaction** · {rule.alert_reaction or 'none'}{refused}\n-# Alerts never ping anyone."
+                f"### {code_span(rule.keyword)}: alerts\n**When said:** {ALERT_MODES[rule.alert_mode]}\n**Milestone every:** {rule.alert_step:,} · **Cooldown:** {rule.alert_cooldown:,}s\n"
+                f"**Posts in:** {where} · **Reaction:** {rule.alert_reaction or 'none'}{refused}\n-# Alerts never ping anyone."
             )
         )
         container.add_item(
