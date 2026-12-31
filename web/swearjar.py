@@ -43,6 +43,7 @@ from cogs.utils.jar import (
     word_changes,
     word_tab,
 )
+from cogs.utils.rules import whole_number
 from cogs.utils.server_settings import analysis_state, parse_keywords
 from cogs.utils.swear_filter import DEFAULT_KEYS, Override, build_entries, languages_for
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
@@ -57,7 +58,6 @@ from web.dashboard import (
     refresh_jar,
     run_reset,
     valid_channel,
-    whole_number,
 )
 
 routes = web.RouteTableDef()

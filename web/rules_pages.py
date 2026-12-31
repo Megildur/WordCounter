@@ -41,6 +41,7 @@ from cogs.utils.rules import (
     rule_badges,
     setting_value,
     validate_keyword_rule,
+    whole_number,
 )
 from cogs.utils.server_settings import parse_keywords
 from web.core import done, post_form, problem, render
@@ -55,7 +56,6 @@ from web.dashboard import (
     member_access,
     person,
     valid_channel,
-    whole_number,
 )
 
 routes = web.RouteTableDef()

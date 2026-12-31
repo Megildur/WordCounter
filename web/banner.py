@@ -11,6 +11,7 @@ from typing import Any
 
 from aiohttp import web
 
+from cogs.utils.rules import whole_number
 from cogs.utils.server_banner import (
     ACCENTS,
     BANNER_TIMEFRAMES,
@@ -26,7 +27,7 @@ from cogs.utils.server_banner import (
     title_note,
 )
 from web.core import RateLimit, done, limit_all, render
-from web.dashboard import guild_context, manager_only, member_access, read_form, require_user, whole_number
+from web.dashboard import guild_context, manager_only, member_access, read_form, require_user
 
 log = logging.getLogger(__name__)
 routes = web.RouteTableDef()
