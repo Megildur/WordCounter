@@ -7,6 +7,7 @@ from __future__ import annotations
 import discord
 from discord import app_commands
 from discord.ext import commands
+from cogs.utils import lookup
 from cogs.utils.components import (
     BRAND_COLOR,
     SERVER_ONLY_MESSAGE,
@@ -36,18 +37,20 @@ class Keyword(commands.Cog):
         name="list",
         description="View the keywords watched in the server",
         extras={
-            "details": "Lists the keywords this server counts, up to 30 a page, each with what is special about how it is counted (inside words too, exact case, once per message, every channel or only some, only some people, milestones, replies, reactions). Staff add, remove and change them in /settings, /count gives any keyword's count in any channel, and the keywords tab of /leaderboard shows who says each one most. The server can make the list private or keep it in its command channels.",
+            "details": "Lists the keywords this server counts, up to 30 a page, each with what is special about how it is counted (inside words too, exact case, once per message, every channel or only some, only some people, milestones, replies, reactions). Staff add, remove and change them in /settings, /count gives any keyword's count in any channel, and the keywords tab of /leaderboard shows who says each one most. When tracking or keywords are off in the server, the list says that none is counted. Set `private` to see it alone. The server can make the list private or keep it in its command channels.",
         },
     )
-    async def keyword_list(self, interaction: discord.Interaction) -> None:
+    @app_commands.describe(private="Only you see the list")
+    async def keyword_list(self, interaction: discord.Interaction, private: bool | None = None) -> None:
         # Also when only the server's ID is known: its private answers and command channels go by the server.
         if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
-        hidden, why = await reply_privately(self.bot, interaction)
+        hidden, why = await reply_privately(self.bot, interaction, private)
         # Deferring first keeps the database read inside Discord's 3 second window.
         await interaction.response.defer(ephemeral=hidden)
-        rules = (await self.bot.db.get_rules(interaction.guild_id)).keywords
+        server = await self.bot.db.get_rules(interaction.guild_id)
+        rules = server.keywords
         if not rules:
             await private_followup(
                 interaction,
@@ -60,11 +63,15 @@ class Keyword(commands.Cog):
             badges = rule_badges(rule)
             return f"- {code_span(rule.keyword)}" + (f" · {' · '.join(badges)}" if badges else "")
 
+        paused = await lookup.keywords_paused(self.bot.db, interaction.guild_id, server.settings)
+        heading = f"{len(rules)} keyword(s) are counted in this server:"
+        if paused:
+            heading = f"{len(rules)} keyword(s) are on the list, but {paused}, so none is counted right now:"
         pages = [
             create_v2_container(
                 title="Tracked keywords",
-                description=f"{len(rules)} keyword(s) are counted in this server:\n\n" + "\n".join(page),
-                footer="Admins can change these in /settings",
+                description=f"{heading}\n\n" + "\n".join(page),
+                footer="Members with Manage Server can change these in /settings",
                 color=BRAND_COLOR,
             )
             for page in packed(map(line, rules), KEYWORDS_PER_PAGE, PAGE_ROOM)

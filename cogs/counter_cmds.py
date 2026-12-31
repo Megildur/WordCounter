@@ -40,6 +40,7 @@ from cogs.utils.components import (
     rank_prefix,
     send_ephemeral,
     summarize_channels,
+    you,
 )
 from cogs.utils import cards, lookup, resets
 from cogs.utils.config import SITE_URL
@@ -748,7 +749,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. The numbers come from the lookups (cogs/utils/lookup.py), the same as /count gives, and are read again for every switch; only pictures are kept while the board is open. Swears are kept all time only, so their tab ignores the time frame and says so.
     """
 
-    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window", "names")
+    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window", "names", "off")
     tabs = LEADERBOARDS
     # The characters a page of the keywords tab may use for its keywords and members, which leaves the heading and footer theirs in a message.
     KEYWORDS_ROOM = 3000
@@ -763,13 +764,14 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         | discord.VoiceChannel
         | discord.StageChannel
         | discord.CategoryChannel
+        | discord.Thread
         | None = None,
         timeframe: str = "all",
         utc_offset: int = 0,
         include_left: bool = True,
         viewer: discord.Member | None = None,
     ) -> None:
-        """`viewer` is the member who alone sees the board, or None when everybody can. A category ranks the channels the readers can see when a board is read."""
+        """`viewer` is the member who alone sees the board, or None when everybody can. A category ranks the channels the readers can see when a board is read, and a thread stands for its channel."""
         super().__init__(author_id=author_id)
         self.denied_message = "Only the person who ran /leaderboard can use these buttons."
         self.bot = bot
@@ -777,13 +779,15 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         self.channel = channel
         self.is_category = isinstance(channel, discord.CategoryChannel)
         self.viewer = viewer
-        self.picked_id = channel.id if channel else None
+        self.picked_id, self.place_note = lookup.picked_channel(channel)
         self.channel_ids, self.place_label = lookup.expand_channels(guild, self.picked_id)
         self.window = lookup.window(timeframe, utc_offset)
         self.timeframe = timeframe
         self.utc_offset = utc_offset
         self.include_left = include_left
         self.note = ""
+        # On an empty board whose metric the server doesn't count, what to say about it.
+        self.off = ""
         self.entry_count = 0
         self.podium: bytes | None = None
         # The names of the first page's members, as they are written in Discord.
@@ -826,7 +830,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
                 timeframe="all" if swears else self.timeframe,
                 view="members",
                 utc_offset=self.utc_offset,
-                history_of=self.channel.id if self.history is None and self.channel and not self.is_category else None,
+                history_of=None if self.history is not None or self.is_category else self.picked_id,
             )
             result = await (lookup.overall if category == lookup.OVERALL else lookup.run)(self.bot.db, query)
             if self.history is None:
@@ -843,6 +847,9 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
                 entries = [(keyword, users) for keyword, users in entries if users]
             else:
                 entries = lookup.still_here(self.guild, entries)
+        off = ""
+        if not entries:
+            off = lookup.turned_off(category, (await self.bot.db.get_rules(self.guild.id)).settings)
         names, podium = {}, None
         if category != "keywords" and entries:
             # Names and pictures can each keep Discord busy for over a second, so they are fetched side by side.
@@ -854,10 +861,11 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         return {
             "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
             "entry_count": len(entries),
-            "note": " ".join(part for part in (*notes, left_out) if part),
+            "note": " ".join(part for part in (*notes, self.place_note, left_out) if part),
             "podium": podium,
             "window": win,
             "names": names,
+            "off": off,
         }
 
     async def _fetch_face(self, user_id: int) -> None:
@@ -888,7 +896,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         if self.active_tab == "keywords":
             description = f"Who says each keyword most in {where}"
             if not chunk:
-                description += "\n\nNo keyword use recorded yet."
+                description += f"\n\nNo keyword use recorded yet. {self.off}".rstrip()
             names = await member_names(self.bot, self.guild, [uid for _, users in chunk for uid, _ in users[:10]])
             # Ten members for each keyword, or as many as leave every keyword of the page whole.
             for most in range(10, 0, -1):
@@ -896,7 +904,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
                     (
                         code_span(keyword),
                         "\n".join(
-                            f"{rank_prefix(rank)} **{names[uid]}** · {count:,}"
+                            f"{rank_prefix(rank)} **{names[uid]}** · {count:,}{you(uid, self.author_id)}"
                             for rank, (uid, count) in enumerate(users[:most], start=1)
                         ),
                     )
@@ -910,11 +918,15 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             unnamed = [uid for uid, _ in chunk if uid not in self.names]
             names = self.names | await display_names(self.bot, self.guild, unnamed)
             lines = [
-                f"{rank_prefix(rank)} **{safe_name(names[uid])}** · {lookup.amount(self.active_tab, count)}"
+                f"{rank_prefix(rank)} **{safe_name(names[uid])}** · {lookup.amount(self.active_tab, count)}{you(uid, self.author_id)}"
                 for rank, (uid, count) in enumerate(chunk, start=start)
             ]
-            description = f"Top members in {where}\n\n" + ("\n".join(lines) or "Nothing recorded yet.")
+            nothing = f"Nothing recorded yet. {self.off}".rstrip()
+            description = f"Top members in {where}\n\n" + ("\n".join(lines) or nothing)
             footer = f"{self.entry_count} member(s)"
+            ranked = (row for page in self.pages for row in page)
+            if place := lookup.own_place(ranked, self.author_id, chunk):
+                footer += f" · {place}"
             if self.current_page == 0:
                 fields = self.history or []
 
@@ -934,7 +946,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             return container
         picture = cards.gallery(
             cards.PODIUM_FILE,
-            f"The top three for {self.active_tab} on podium blocks on Cradle Station's observation deck",
+            f"The top three for {LEADERBOARDS[self.active_tab].lower()} on podium blocks on Cradle Station's observation deck",
         )
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
 
@@ -1047,7 +1059,7 @@ class Counter_Cmds(commands.Cog):
         name="leaderboard",
         description="Leaderboards for words, messages, attachments, emojis, voice time, overall, keywords and swears",
         extras={
-            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the first ten, or a category to rank the channels in it that whoever reads the answer can see. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch (days in the server's time zone, months in UTC); swears are always all time. A board ranks the first 1,000 members. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone; one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. It works once tracking is on in /settings.",
+            "details": "Shows who leads the server: the top three on a pixel-art podium on Cradle Station's observation deck, with their pictures, then ten members a page. Buttons switch between words, messages, attachments (files, stickers and links), emojis, voice time (once the server counts it in /settings), overall (a point per message and per minute in voice), keywords and swears, and Previous and Next page through. Start on any of them with `metric`. The keywords tab shows who says each tracked keyword most. Pick a channel to rank only what was said there, with that channel's month-by-month history under the first ten, or a category to rank the channels in it that whoever reads the answer can see. A thread counts under its channel, so picking one ranks the whole channel. Your own line is marked, and your place is under a page you aren't on. Pick a time frame (today, the last 7 or 30 days, this or last month, this year) to rank only that stretch (days in the server's time zone, months in UTC); swears are always all time. A board ranks the first 1,000 members. Members who left show by name unless the server hides them. Only the person who ran it can press its buttons, and nobody is pinged. Set `private` to see it alone; one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. It works once tracking is on in /settings.",
             "bot_perms": ("Attach Files, for the podium"),
         },
     )
@@ -1069,6 +1081,7 @@ class Counter_Cmds(commands.Cog):
         | discord.VoiceChannel
         | discord.StageChannel
         | discord.CategoryChannel
+        | discord.Thread
         | None = None,
         metric: str | None = None,
         timeframe: str | None = None,

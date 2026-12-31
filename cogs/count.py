@@ -45,6 +45,7 @@ from cogs.utils.components import (
     safe_name,
     send_ephemeral,
     short_hash,
+    you,
 )
 from cogs.utils.counting import NOTHING, MessageStats
 from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN
@@ -203,7 +204,8 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
                 who = member.mention if member is not None else f"{self.names.get(key, FORMER_MEMBER)} (left)"
             else:
                 who = f"<#{key}>"
-            lines.append(f"{rank_prefix(rank)} {who}: **{lookup.number(self.query.metric, amount)}**")
+            mark = you(key, self.author_id) if self.query.view == "members" else ""
+            lines.append(f"{rank_prefix(rank)} {who}: **{lookup.number(self.query.metric, amount)}**{mark}")
         if others and (self.page + 1) * PER_PAGE >= len(rows):
             lines.append(f"Other channels: **{lookup.number(self.query.metric, others)}**")
             lines.append(f"-# {lookup.OTHERS_PRIVATE if self.viewer else lookup.OTHERS_PUBLIC}")
@@ -219,7 +221,7 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
         title = f"### {what} · {result.window.label}"
         if query.scope == "global":
             where = "across every server that shares its numbers" + (
-                f" ({result.servers:,} servers)" if result.servers else ""
+                f" ({result.servers:,} server{'' if result.servers == 1 else 's'})" if result.servers else ""
             )
         else:
             where = f"in {self.place_label}"
@@ -235,7 +237,8 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
             listed = self._rows_text(rows, others)
             container.add_item(discord.ui.TextDisplay(clip_text(f"**{heading}**\n{listed}", 1800)))
         about_place = (self.place_note, self.left_out) if query.scope == "server" else ()
-        notes = " ".join(note for note in (result.note, self.extra_note, *about_place) if note)
+        place = lookup.own_place(rows, self.author_id, self._on_page(rows)) if query.view == "members" else ""
+        notes = " ".join(note for note in (place, result.note, self.extra_note, *about_place) if note)
         footer = f"{notes} · " if notes else ""
         container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.TextDisplay(clip_text(f"-# {footer}{safe_name(self.guild.name)}", 600)))
@@ -515,7 +518,7 @@ class TrackWordView(RedrawnView):
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         container.add_item(
             discord.ui.TextDisplay(
-                "### Track a word\nPick the words to count from now on. Each starts as a whole-word keyword, any case, wherever the server counts. Change how one is counted in `/settings` › Keywords."
+                "### Track a word\nPick the words to count from now on. Each starts as a whole-word keyword, any case, counted wherever the server counts, or in every channel when it counts only keywords. Change how one is counted in `/settings` › Keywords."
             )
         )
         select = discord.ui.Select(
@@ -535,6 +538,9 @@ class TrackWordView(RedrawnView):
 
     async def _on_pick(self, interaction: discord.Interaction) -> None:
         async def picked() -> dict[str, Any]:
+            # Asked before the words are saved, so that a read that fails never answers for words that were.
+            settings = (await self.bot.db.get_rules(self.guild.id)).settings
+            paused = await lookup.keywords_paused(self.bot.db, self.guild.id, settings)
             change = await self.bot.db.add_keywords(self.guild.id, interaction.data["values"])
             parts = []
             if change.added:
@@ -543,6 +549,8 @@ class TrackWordView(RedrawnView):
                 parts.append(f"Already tracked: {code_list(change.known)}.")
             if left_out := change.left_out():
                 parts.append(left_out)
+            if paused:
+                parts.append(f"No keyword is counted right now, because {paused}. Turn it on in `/settings`.")
             return {"outcome": (" ".join(parts), WARNING_COLOR if left_out else SUCCESS_COLOR)}
 
         await self.end_with(interaction, picked)
@@ -600,7 +608,7 @@ class Menus:
             name="Track a Word",
             callback=self.track_word_callback,
             extras={
-                "details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. Only for members with Manage Server."
+                "details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. The answer says so when tracking or keywords are off in the server. Only for members with Manage Server."
             },
         )
         self.track_word.default_permissions = discord.Permissions(manage_guild=True)
@@ -732,7 +740,7 @@ class Count(commands.Cog):
         name="count",
         description="Count a word, keyword or stat for a channel, a member or the whole server",
         extras={
-            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. A ranking of members names the first 1,000, with the ones who left by name unless the server hides them. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels, and one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
+            "details": "One lookup for any number WordCounter keeps. Pick what (words, messages, attachments, emojis, voice time or one of the server's keywords, suggested as you type), and optionally a channel or category, a member, a time frame (today, the last 7 or 30 days, this or last month, this year or all time) or your own dates, and whether to show a total, the top members or the top channels. For example `/count what:bruh channel:#general` answers how many times bruh was said in #general, and nothing else. Buttons on the answer switch between the whole server and this channel, and menus change the time frame and the ranking. A category counts the channels that whoever reads the answer can see, and a ranking of channels adds the others up in one line. A ranking of members names the first 1,000, with the ones who left by name unless the server hides them, marks your own line, and says your place when you're on another page. Global numbers (every server that shares them) appear only when you pick scope Global, or as a button when the server offers them. Answers are public unless you set private, or the server makes lookups private or keeps public answers in its command channels, and one about a channel not everyone in the server can see is always private, unless it is asked for where the same people read it. Day-by-day counts go back 120 days; older time frames use whole months, counted by UTC.",
         },
     )
     @app_commands.describe(
@@ -795,22 +803,25 @@ class Count(commands.Cog):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)
             return
 
-        picked_id = channel.id if channel else None
+        picked_id, place_note = lookup.picked_channel(channel)
         channel_ids, place_label = lookup.expand_channels(guild, picked_id)
-        place_note = ""
-        if isinstance(channel, discord.Thread):
-            place_note = "Threads count under their channel, so this is the whole channel."
         member_label = ""
         if member is not None:
             # Discord shows the mention of somebody outside the server as an unknown user.
             here = guild.get_member(member.id) is not None
             member_label = member.mention if here else safe_name(member.display_name)
+            # A ranking of one member is their total, and the card's menu doesn't offer it either.
+            if show == "members":
+                show = "total"
+        # The server's own time frame is for its counts: global numbers are all time, and say so only to somebody who picked another one.
+        if timeframe is None:
+            timeframe = "all" if scope == "global" else rules.settings.default_timeframe
         query = lookup.Query(
             guild.id,
             metric,
             channel_ids,
             member.id if member else None,
-            timeframe or rules.settings.default_timeframe,
+            timeframe,
             start_day,
             end_day,
             scope or "server",

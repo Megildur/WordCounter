@@ -94,6 +94,14 @@ def rank_prefix(rank: int) -> str:
     return MEDALS.get(rank, f"**{rank}.**")
 
 
+YOU = " ← you"
+
+
+def you(user_id: int, viewer: int) -> str:
+    """The mark on the viewer's own line of a ranking."""
+    return YOU if user_id == viewer else ""
+
+
 FORMER_MEMBER = "Former member"
 NAME_TTL = 3600.0
 NAME_WAIT = 1.5

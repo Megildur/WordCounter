@@ -806,6 +806,104 @@ async def leaderboard_reads():
         )
 
 
+async def fine_print():
+    """WC-C11-12: a ranking points out the person who asked, and the texts beside the numbers say what is true."""
+
+    def row(text, name):
+        return next((line for line in text.splitlines() if name in line), "")
+
+    world = World()
+    await world.track("bruh", show_global=True, default_timeframe="7d")
+    await world.said(ADA, LOBBY, 50, keywords={"bruh": 2})
+    await world.said(CYD, LOBBY, 60, keywords={"bruh": 1})
+    for person in range(100, 114):
+        await world.said(person, LOBBY, 900 + person)
+    for name, asked in (
+        ("/leaderboard", await world.leaderboard()),
+        ("/count", await world.count(show="members")),
+    ):
+        check("← you" not in shown(asked), f"{name}: nobody else is marked")
+        check(f"<@{ADA}> is number 16." in shown(asked), f"{name} says where they are ({shown(asked)[-160:]!r})")
+        await asked.press("Next")
+        text = shown(asked)
+        marked = row(text, "Ada" if name == "/leaderboard" else f"<@{ADA}>")
+        check(
+            marked.endswith("← you") and text.count("← you") == 1 and "is number" not in text,
+            f"{name} marks their own line on its page ({marked!r})",
+        )
+    asked = await world.leaderboard(metric="keywords")
+    check(row(shown(asked), "Ada").endswith("← you"), "so does the keywords tab")
+    asked = await world.leaderboard(DEE)
+    check("is number" not in shown(asked), "somebody without a count isn't given a place")
+
+    asked = await world.count(member=world.guild.get_member(ADA), show="members")
+    check(
+        "Top members" not in asked.text and any(option.default for option in asked.menu("Show").options),
+        f"a ranking of one member is their total ({asked.text!r})",
+    )
+    asked = await world.count(scope="global")
+    check("left out" not in asked.text, f"global numbers that nothing was chosen for don't warn ({asked.text!r})")
+    check("(1 server)" in asked.text, "and count one server as one")
+    asked = await world.count(scope="global", timeframe="7d")
+    check("left out" in asked.text, "a time frame that was chosen is still said to be left out")
+
+    thread = LOBBY + 1000
+    asked = await world.leaderboard(channel=thread, timeframe="all")
+    check(
+        "Ada" not in asked.text and "Gone 113" in asked.text and "Threads count under their channel" in asked.text,
+        f"/leaderboard takes a thread as its channel ({asked.text[-200:]!r})",
+    )
+    kinds = {option.name: option.channel_types for option in Counter_Cmds.leaderboard.parameters}["channel"]
+    check(discord.ChannelType.public_thread in kinds, f"and Discord offers threads for it ({kinds})")
+    # One that was archived: Discord sends it with the command, and it isn't in the server's list.
+    gone = world.guild.get_thread(thread)
+    world.guild._remove_thread(gone)
+    for asked, number in (
+        (await world.leaderboard(channel=gone, timeframe="all"), "1,013"),
+        (await world.count(channel=gone, timeframe="all"), "14,201"),
+    ):
+        check(number in asked.text and f"<#{LOBBY}>" in asked.text, f"also an archived one ({asked.text[:120]!r})")
+
+    asked = await world.leaderboard(metric="voice")
+    check("voice time is turned off" in asked.text, f"an empty board that is turned off says so ({asked.text!r})")
+    await world.track(track_voice=True)
+    asked = await world.leaderboard(metric="voice")
+    check("Nothing recorded yet." in asked.text and "turned off" not in asked.text, "and not one that is on")
+
+    async def listed(who=ADA, **options):
+        return await world.ask(lambda asked: Keyword.keyword_list.callback(world.cog, asked, **options), who)
+
+    asked = await listed()
+    check("1 keyword(s) are counted" in asked.text and "Admins" not in asked.text, "/keyword list says who changes it")
+    check("Manage Server" in asked.text and not asked.private, f"namely who has Manage Server ({asked.text!r})")
+    check((await listed(private=True)).private, "and answers privately when asked to")
+    await world.track(track_keywords=False)
+    asked = await listed()
+    check(
+        "are counted" not in asked.text and "turned off" in asked.text, f"with keywords off it says so ({asked.text!r})"
+    )
+
+    menus = types.SimpleNamespace(cog=world.cog)
+
+    async def track_word(word):
+        message = types.SimpleNamespace(content=word)
+        asked = await world.ask(lambda asked: C.Menus.track_word_callback(menus, asked, message), BOSS)
+        opened = shown(asked)
+        await asked.pick("Words to track", word)
+        return opened, shown(asked)
+
+    opened, done = await track_word("first")
+    check("every channel when it counts only keywords" in opened, f"Track a Word says where words count ({opened!r})")
+    check("keywords are turned off" in done, f"and that keywords are off ({done!r})")
+    await world.track(track_keywords=True)
+    check("turned off" not in (await track_word("second"))[1], "and nothing of the kind while they are on")
+    await world.db.disable_server_tracking(GUILD)
+    _, done = await track_word("third")
+    check("Now tracking `third`" in done and "tracking is off" in done, f"or that tracking is ({done!r})")
+    asked = await listed()
+    check("tracking is off" in asked.text, "as /keyword list does")
+
+
 PARTS = (
     private_channels,
     bypasses,
@@ -818,6 +916,7 @@ PARTS = (
     message_stats,
     nothing_cut,
     leaderboard_reads,
+    fine_print,
 )
 
 

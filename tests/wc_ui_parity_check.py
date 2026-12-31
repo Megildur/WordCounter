@@ -195,7 +195,7 @@ async def run_checks() -> None:
 
     # 5. Channel monthly history capped at 24 and UserStatsPaginator channels capped at 20
     rows_30 = [(2026 - (i // 12), 12 - (i % 12), 100, 10, 1, 2) for i in range(30)]
-    fake_bot = SimpleNamespace(db=SimpleNamespace())
+    fake_bot = SimpleNamespace(db=SimpleNamespace(get_rules=AsyncMock(return_value=ServerRules())))
     lb = LeaderboardPaginator(fake_bot, guild, 1, SimpleNamespace(id=55, mention="<#55>"))
     nobody = lookup.Result(lookup.Query(1), lookup.Window("all"), rows=[], history=rows_30)
     with patch.object(lookup, "run", AsyncMock(return_value=nobody)) as run:

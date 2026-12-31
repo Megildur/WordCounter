@@ -25,7 +25,7 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.discord_shims import is_obfuscated_channel
-from cogs.utils.rules import TIMEFRAMES, ServerRules, folded
+from cogs.utils.rules import TIMEFRAMES, GuildRules, ServerRules, folded
 from cogs.utils.voice_time import duration
 
 # The same filter as database.SHARING_SERVERS, written out so this module doesn't import the database layer.
@@ -63,6 +63,7 @@ LEFT_UNRANKED = "Members who left the server aren't ranked, but the total has th
 # On the answer for a category that `expand_channels` left channels out of.
 LEFT_OUT_PUBLIC = "Channels in this category that not everyone in this server can see aren't counted here. Set `private` to count the ones you can see."
 LEFT_OUT_PRIVATE = "Channels in this category that you or WordCounter can't see aren't counted here."
+THREAD_NOTE = "Threads count under their channel, so this is the whole channel."
 CANT_ASK = "You or WordCounter can't see that channel, so nothing was looked up. Pick another one."
 # On an answer about a channel that not everybody who would read it can see, and for a press on a public one whose channel was closed since.
 KEPT_PRIVATE = "Answered privately: not everyone in this server can see that channel."
@@ -550,6 +551,41 @@ def still_here(guild: Any, ranked: Iterable[tuple[int, int]]) -> list[tuple[int,
     return [(user_id, count) for user_id, count in ranked if guild.get_member(user_id) is not None]
 
 
+def own_place(ranked: Iterable[tuple[int, int]], user_id: int, page: Iterable[tuple[int, int]]) -> str:
+    """Where `user_id` is in a ranking, to say under a page that doesn't list them, or "" when it does or they aren't ranked. It names them, because everybody in the channel may read it."""
+    if any(listed == user_id for listed, _ in page):
+        return ""
+    for rank, (listed, _) in enumerate(ranked, start=1):
+        if listed == user_id:
+            return f"<@{user_id}> is number {rank:,}."
+    return ""
+
+
+def turned_off(metric: str, settings: GuildRules) -> str:
+    """What to say on an empty leaderboard whose metric the server doesn't count, or "" when it does. Swears belong to the swear jar, which has its own settings."""
+    messages, voice = settings.track_messages, settings.track_voice
+    counted = {
+        "words": settings.track_words,
+        "messages": messages,
+        "attachments": settings.track_files or settings.track_stickers or settings.track_links,
+        "emojis": settings.track_unicode_emojis or settings.track_custom_emojis,
+        "voice": voice,
+        OVERALL: messages or voice,
+        "keywords": settings.track_keywords,
+    }
+    if counted.get(metric, True):
+        return ""
+    what = "messages and voice time" if metric == OVERALL else METRIC_LABELS.get(metric, metric).lower()
+    return f"Counting {what} is turned off in `/settings`."
+
+
+async def keywords_paused(db: Any, guild_id: int, settings: GuildRules) -> str:
+    """Why none of a server's keywords is counted right now, as the end of a sentence, or "" when they are."""
+    if not await db.has_tracking_enabled(guild_id):
+        return "tracking is off in this server"
+    return "" if settings.track_keywords else "keywords are turned off in this server"
+
+
 def all_folded(keywords: Iterable[str]) -> set[str]:
     """The keywords on a server's list, `folded` to ask whether one is on it in any spelling. A keyword taken off the list keeps its counts, so every answer and page asks this before it names one."""
     return {folded(keyword) for keyword in keywords}
@@ -609,6 +645,13 @@ async def keyword_leaders(
     for keyword, user_id, amount, members in outcomes[0].rows:
         rankings.setdefault(keyword, KeywordRanking(keyword, [], int(members))).rows.append((int(user_id), int(amount)))
     return KeywordBoard(list(rankings.values()), _window_note(win, outcomes[-1]))
+
+
+def picked_channel(channel: Any) -> tuple[int | None, str]:
+    """The ID to look up for the channel or category a command was given (None for none), and what to say about it on the answer. A thread stands for its channel. It is asked of the thread itself, because the server's list doesn't hold an archived one, and an ID alone would then be taken for a channel's."""
+    if isinstance(channel, discord.Thread):
+        return channel.parent_id, THREAD_NOTE
+    return (channel.id if channel is not None else None), ""
 
 
 def expand_channels(
