@@ -277,6 +277,54 @@ async def clock_checks():
     )
 
 
+async def unload_checks():
+    """The cog is reloaded while voice events, a new session or a server coming back still read a server's rules: those readers belong to the old cog, and go on after it is gone."""
+    for what, count, start in (
+        ("two voice changes", 2, lambda cog, guild: cog.settle(guild)),
+        ("a new session", 1, lambda cog, guild: cog.on_ready()),
+        ("a server that is back", 1, lambda cog, guild: cog.on_guild_available(guild)),
+    ):
+        state, guild, db, old = real_server()
+        clock = [stamp(2026, 12, 10, 12, 0)]
+        with running(clock):
+            for uid in (100, 101):
+                guild._update_voice_state(voice_payload(uid, 10), 10)
+            await old.on_guild_available(guild)
+            clock[0] += 100
+            waiting = []
+            read = db.get_guild_tracking_config
+
+            async def slow_rules(guild_id, waiting=waiting, read=read):
+                waiting.append(asyncio.Event())
+                await waiting[-1].wait()
+                return await read(guild_id)
+
+            db.get_guild_tracking_config = slow_rules
+            late = [asyncio.create_task(start(old, guild)) for _ in range(count)]
+            while len(waiting) < count:
+                await asyncio.sleep(0)
+            await old.cog_unload()
+            db.get_guild_tracking_config = read
+            new = V.VoiceTime(old.bot)
+            await new.on_guild_available(guild)
+            waiting[0].set()
+            await late[0]
+            clock[0] += 50
+            guild._update_voice_state(voice_payload(100, None), None)
+            await new.settle(guild)
+            waiting[-1].set()
+            await asyncio.gather(*late)
+            saved = sum(q[4] for q in db.queued if q[1] == 100)
+            check(
+                saved == 150 and len(old.ledger) == 0,
+                f"150 s in a call are saved once over a reload with {what} under way ({saved} s, {len(old.ledger)} open in the old cog)",
+            )
+            db.get_guild_tracking_config = mock.AsyncMock(side_effect=read)
+            await start(old, guild)
+            reads = db.get_guild_tracking_config.await_count
+            check(reads == 0 and len(old.ledger) == 0, f"and the old cog reads nothing more ({reads} reads)")
+
+
 async def outage_ghost_checks():
     """Someone who leaves voice while Discord has the server in an outage, on discord.py's own objects: their old voice state stays in its cache, and the channel goes on listing them."""
     for left, alone in (((), False), ((101,), False), ((101,), True)):
@@ -415,6 +463,7 @@ async def cog_checks():
         clock[0] += 60
         await cog.cog_unload()
         check(db.queued == [(1, 101, 10, 20261210, 60)] and len(cog.ledger) == 0, "unloading saves every open stretch")
+        cog = V.VoiceTime(bot)
         db.queued.clear()
         db.settings = GuildRules()
         guild.voice_channels[0].members = [ann, bob]
@@ -698,6 +747,7 @@ async def main():
     pieces_checks()
     await cog_checks()
     await clock_checks()
+    await unload_checks()
     await outage_ghost_checks()
     await stage_checks()
     await wiped_checks()

@@ -50,11 +50,14 @@ class VoiceTime(commands.Cog):
         self._offsets: dict[int, int] = {}
         # Moves on with every deletion and reset, so a settle that was reading a server's rules then knows they may be from before it.
         self._changes = 0
+        self._unloaded = False
 
     async def cog_load(self) -> None:
         self.checkpoint.start()
 
     async def cog_unload(self) -> None:
+        # Events still being handled outlive the unload. From here on they change nothing, or a member would count in this cog and in the one loaded after it.
+        self._unloaded = True
         # The checkpoint cut off mid-run ends first, so the stretches it was settling are in the ledger when they are all closed and queued here.
         await background.cancel_loop(self.checkpoint)
         await background.hand_over(self._save(self.ledger.close_all(clock())), "voice time")
@@ -97,7 +100,9 @@ class VoiceTime(commands.Cog):
         return rooms
 
     async def settle(self, guild: discord.Guild) -> None:
-        """Brings one server's open stretches in line with who is in its voice channels now and saves the ones that closed."""
+        """Brings one server's open stretches in line with who is in its voice channels now and saves the ones that closed. After the unload it does nothing."""
+        if self._unloaded:
+            return
         if guild.id in self.bot.blacklisted:
             self.ledger.forget_where(guild.id)
             return
@@ -106,6 +111,8 @@ class VoiceTime(commands.Cog):
         for _ in range(READ_TRIES):
             changes = self._changes
             rooms = await self._rooms(guild)
+            if self._unloaded:
+                return
             current = self.bot.get_guild(guild.id)
             if current is not guild or guild.unavailable:
                 # While the rules were read, WordCounter was removed from the server, an outage began or a new session replaced it. Its stretches were closed then, and this old view of who is in voice mustn't open them again.
