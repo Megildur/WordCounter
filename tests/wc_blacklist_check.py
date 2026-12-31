@@ -413,11 +413,11 @@ async def what_was_under_way():
     bot.blacklisted.clear()
     voice = V.VoiceTime(bot)
 
-    async def rooms(_):
+    async def read(_):
         bot.blacklisted.add(G)
-        return {CHANNEL: {BOB}}
+        return V.VoiceRules()
 
-    voice._rooms = rooms
+    voice._read, voice._rooms = read, lambda *_: {CHANNEL: {BOB}}
     await voice.settle(guild)
     check(not voice.ledger.open_in(G), "a server banned while its voice channels are read starts no voice time")
 

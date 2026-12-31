@@ -48,17 +48,15 @@ class Credit:
 
 
 def counted(settings: Any, room: Room, blocked: Container[int] = ()) -> set[int]:
-    """The members whose time counts in this room now, by the server's settings (`rules.GuildRules`). Bots never count and are never company; the AFK channel and channels the server doesn't count never count; the roles and members the server doesn't count are left out, and so are banned users (`blocked`). Someone deafened counts only when `voice_count_deafened` is on, someone muted but still hearing only when `voice_count_muted` is on, and someone with no other person in the channel only when `voice_count_alone` is on."""
+    """The members whose time counts in this room now, by the server's settings (`rules.GuildRules`). Bots and users banned from WordCounter (`blocked`) never count and are never company; the AFK channel and channels the server doesn't count never count; the roles and members the server doesn't count are left out. Someone deafened counts only when `voice_count_deafened` is on, someone muted but still hearing only when `voice_count_muted` is on, and someone with no other person in the channel only when `voice_count_alone` is on."""
     if not settings.track_voice or not room.tracked or room.afk:
         return set()
-    people = [member for member in room.members if not member.bot]
+    people = [member for member in room.members if not member.bot and member.user_id not in blocked]
     if len(people) < 2 and not settings.voice_count_alone:
         return set()
     out: set[int] = set()
     for member in people:
-        if member.user_id in blocked or member.user_id in settings.ignored_users:
-            continue
-        if member.role_ids & settings.ignored_roles:
+        if member.user_id in settings.ignored_users or member.role_ids & settings.ignored_roles:
             continue
         if member.deafened and not settings.voice_count_deafened:
             continue

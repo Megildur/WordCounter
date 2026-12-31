@@ -83,6 +83,13 @@ def counted_checks():
         "an ignored member is left out",
     )
     check(counted(rules(), Room(5, (ann, bob, cat)), blocked={2}) == {1, 3}, "a banned user is left out")
+    check(
+        counted(rules(), Room(5, (ann, bob)), blocked={2}) == set(), "and is no company: one person with them is alone"
+    )
+    check(
+        counted(rules(voice_count_alone=True), Room(5, (ann, bob)), blocked={2}) == {1},
+        "who counts when voice_count_alone is on",
+    )
 
 
 def ledger_checks():
@@ -324,11 +331,11 @@ async def read_checks():
                 db.asked.count("rules") == (what == "voice time"),
                 f"a voice change in a server with {what} off reads no more than it needs ({db.asked})",
             )
-            check(not cog._offsets, f"and keeps nothing in memory for it ({cog._offsets})")
+            check(not cog._known, f"and keeps nothing in memory for it ({set(cog._known)})")
         bot, db, cog = many_servers(3, rules())
         await cog.on_ready()
         check(
-            sorted(cog.ledger.guilds()) == [1, 2, 3] and set(cog._offsets) == {1, 2, 3},
+            sorted(cog.ledger.guilds()) == [1, 2, 3] and set(cog._known) == {1, 2, 3},
             f"every server that counts voice time is settled ({sorted(cog.ledger.guilds())})",
         )
         db.settings = GuildRules()
@@ -343,7 +350,7 @@ async def read_checks():
         for guild in bot.guilds:
             guild.voice_channels[0].members = []
         await cog.on_ready()
-        check(set(cog._offsets) <= {1}, f"a server that left while nobody was in voice is forgotten ({cog._offsets})")
+        check(set(cog._known) <= {1}, f"a server that left while nobody was in voice is forgotten ({set(cog._known)})")
 
         state, guild, db, cog = real_server(users=(100, 101, 9))
         robot = guild.get_member(9)
@@ -475,6 +482,49 @@ async def outage_ghost_checks():
         )
 
 
+async def last_rules_checks():
+    """While a server's rules can't be read, the last ones known go on deciding who counts among those who already did."""
+    for what, settings, change, want in (
+        ("nothing changes", {}, None, {100, 101, 102}),
+        ("one is deafened", {}, lambda bot, move: move(101, 10, self_deaf=True), {100, 102}),
+        (
+            "one is muted, where the muted don't count",
+            {"voice_count_muted": False},
+            lambda bot, move: move(101, 10, mute=True),
+            {100, 102},
+        ),
+        ("one is banned from WordCounter", {}, lambda bot, move: bot.blacklisted.add(101), {100, 102}),
+        ("all but one leave", {}, lambda bot, move: (move(101, None), move(102, None)), set()),
+        (
+            "all but one leave, where one alone counts",
+            {"voice_count_alone": True},
+            lambda bot, move: (move(101, None), move(102, None)),
+            {100},
+        ),
+        ("one leaves and one is banned", {}, lambda bot, move: (move(101, None), bot.blacklisted.add(102)), set()),
+        ("someone joins", {}, lambda bot, move: move(103, 10), {100, 101, 102}),
+    ):
+        _, guild, db, cog = real_server(users=(100, 101, 102, 103))
+        db.settings = rules(**settings)
+
+        def move(uid, channel_id, guild=guild, **flags):
+            guild._update_voice_state(voice_payload(uid, channel_id, **flags), channel_id)
+
+        for uid in (100, 101, 102):
+            move(uid, 10)
+        await cog.on_guild_available(guild)
+        before = set(cog.ledger.open_in(guild.id))
+        db.fail = True
+        if change is not None:
+            change(cog.bot, move)
+        await cog.settle(guild)
+        now = set(cog.ledger.open_in(guild.id))
+        check(
+            before == {100, 101, 102} and now == want,
+            f"the rules can't be read and {what}: {len(want)} go on counting ({now})",
+        )
+
+
 async def stage_checks():
     """A stage's audience, which Discord mutes with `suppress` alone, on discord.py's own objects."""
     for muted_count in (True, False):
@@ -528,8 +578,8 @@ async def cog_checks():
         clock[0] += 300
         await cog.checkpoint.coro(cog)
         check(
-            sum(q[4] for q in db.queued if q[1] == 101) == 300 and set(cog.ledger.open_in(1)) == {100},
-            "while the rules can't be read, a member who left stops counting at the next settle",
+            [sum(q[4] for q in db.queued if q[1] == uid) for uid in (100, 101)] == [300, 300] and len(cog.ledger) == 0,
+            "while the rules can't be read, a member who left stops counting at the next settle, and so does the one left alone",
         )
         db.fail = False
         guild.voice_channels[0].members = [ann, bob]
@@ -630,7 +680,7 @@ async def cog_checks():
             bot.guilds = []
             await event()
             check(
-                len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120 and 1 not in cog._offsets,
+                len(cog.ledger) == 0 and sum(q[4] for q in db.queued) == 120 and 1 not in cog._known,
                 f"{what} closes the stretches of a server WordCounter is no longer in and saves the time up to then ({len(cog.ledger)} open)",
             )
             extra = await later()
@@ -723,7 +773,7 @@ async def cog_checks():
                     f"a server that {what} while a checkpoint reads its rules{' (and fails to)' if rules_fail else ''} stays closed ({len(cog.ledger)} open, {sum(q[4] for q in db.queued)} s saved)",
                 )
                 if not bot.guilds:
-                    check(1 not in cog._offsets, "and its time zone isn't kept")
+                    check(1 not in cog._known, "and its rules aren't kept")
 
 
 async def wiped_checks():
@@ -864,6 +914,7 @@ async def main():
     await unload_checks()
     await outage_ghost_checks()
     await stage_checks()
+    await last_rules_checks()
     await wiped_checks()
     plan_checks()
     await clear_checks()
