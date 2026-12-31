@@ -1,6 +1,6 @@
 """The server banner: a 960 x 540 picture of the server's top members and totals that WordCounter keeps as the server's Discord banner, where the server turns it on with /banner or on the dashboard.
 
-Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both, and that the server's tracking is on, and otherwise marks the banner paused and sends nothing; it starts again by itself once everything is back. Every UPDATE_SECONDS the loop looks at each enabled banner whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off, longer each time, from FIRST_BACKOFF up to MAX_BACKOFF; a 429 waits RATE_LIMITED_WAIT or what Discord asks for, and a 403 also pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone, while an outage (a 5xx, a network error or a database that is away) also ends the pass, so it is counted and logged once for all of them. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar, and only what they did in channels that everyone in the server can see.
+Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both, and that the server's tracking is on, and otherwise marks the banner paused and sends nothing; it starts again by itself once everything is back. Every UPDATE_SECONDS the loop looks at each enabled banner that is paused or whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off, longer each time, from FIRST_BACKOFF up to MAX_BACKOFF; a 429 waits RATE_LIMITED_WAIT or what Discord asks for, and a 403 also pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone, while an outage (a 5xx, a network error or a database that is away) also ends the pass, so it is counted and logged once for all of them. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar, and only what they did in channels that everyone in the server can see.
 """
 
 from __future__ import annotations
@@ -254,8 +254,7 @@ class ServerBanner(commands.Cog):
         if guild.me is None:
             # A gap in the member cache, such as while a reconnect fills it: nothing says the permission was lost, so nothing is noted and the next pass looks again.
             return
-        now = time.time()
-        self._tried[guild.id] = now
+        self._tried[guild.id] = resilience.clock()
         reason = gate(guild)
         if not reason and not await self.bot.db.has_tracking_enabled(guild.id):
             reason = PAUSED_TRACKING
@@ -290,27 +289,34 @@ class ServerBanner(commands.Cog):
             self._wait(guild.id, max(RATE_LIMITED_WAIT, resilience.retry_after(error)) if limited else None)
             log.warning("Discord refused a server banner (%s); trying again later", error)
             return
-        await self.bot.db.note_banner_upload(guild.id, fingerprint, now)
+        await self.bot.db.note_banner_upload(guild.id, fingerprint, time.time())
         # Only once it is noted: a banner that went up but couldn't be noted is sent again, and that has to wait longer each time too.
         self._backoff.clear(guild.id)
 
-    def _due(self, row: Any, now: float) -> bool:
+    def _due(self, row: Any) -> bool:
         if not self._backoff.due(row.guild_id):
             return False
+        # A paused banner is looked at on every pass, so it starts again soon after what it lacked is back, and not at a refresh time that can be a day away.
+        if row.paused:
+            return True
         # A banner not looked at since the start, since its settings changed or since a refusal or an error it has waited out is due at once.
         last = self._tried.get(row.guild_id)
-        return last is None or now - last >= row.settings.refresh_minutes * 60
+        return last is None or resilience.clock() - last >= row.settings.refresh_minutes * 60
 
     @tasks.loop(seconds=UPDATE_SECONDS)
     @resilience.keep_running
     async def updates(self) -> None:
-        now = time.time()
         self._drop_old_previews()
-        for row in await self.bot.db.enabled_banners():
+        rows = await self.bot.db.enabled_banners()
+        # Nothing is kept for a server that turned its banner off or that WordCounter has left.
+        here = {row.guild_id for row in rows if self.bot.get_guild(row.guild_id) is not None}
+        self._tried = {guild_id: looked for guild_id, looked in self._tried.items() if guild_id in here}
+        self._backoff.prune(here)
+        for row in rows:
             guild = self.bot.get_guild(row.guild_id)
             if guild is None or guild.unavailable or row.guild_id in self.bot.blacklisted or row.guild_id in self._busy:
                 continue
-            if not self._due(row, now):
+            if not self._due(row):
                 continue
             self._busy.add(row.guild_id)
             try:
@@ -327,12 +333,6 @@ class ServerBanner(commands.Cog):
     @updates.before_loop
     async def _before_updates(self) -> None:
         await self.bot.wait_until_ready()
-
-    @commands.Cog.listener()
-    async def on_guild_update(self, before: discord.Guild, after: discord.Guild) -> None:
-        # Back at Level 2: the paused banner goes up on the next pass instead of at its next refresh.
-        if "BANNER" in after.features and "BANNER" not in before.features:
-            self.refresh_soon(after.id)
 
     @app_commands.command(
         name="banner",

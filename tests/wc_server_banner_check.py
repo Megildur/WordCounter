@@ -39,9 +39,14 @@ def check(cond, msg):
 
 @contextlib.contextmanager
 def at(now):
-    """Puts both clocks the banner reads at `now`: the computer's, which times the refresh, and the one the waits run on."""
+    """Puts both clocks the banner reads at `now`: the computer's, which says when one was sent, and the one that the refresh and the waits run on."""
     with mock.patch.object(SB.time, "time", lambda: now), mock.patch.object(SB.resilience, "clock", lambda: now):
         yield
+
+
+def due_at(cog, row, now):
+    with at(now):
+        return cog._due(row)
 
 
 def settings_checks():
@@ -289,7 +294,7 @@ async def update_checks():
     with mock.patch.object(SB.resilience, "clock", lambda: now - 1):
         for wall in (0.0, 4e9):
             with mock.patch.object(SB.time, "time", lambda wall=wall: wall):
-                still = not cog._due(row, wall)
+                still = not cog._due(row)
             check(still, f"setting the computer's clock to {wall:.0f} doesn't end the wait")
     refused.fail = None
     await one_pass(cog, refused, row, now)
@@ -311,7 +316,7 @@ async def update_checks():
                 await one_pass(cog, refused, row, now)
                 for later in (now + wait - 1, now + wait):
                     with at(later):
-                        around.append(cog._due(row, later))
+                        around.append(cog._due(row))
                 due.append(tuple(around))
                 now += wait
             check(
@@ -323,23 +328,85 @@ async def update_checks():
             around = []
             for later in (now + minutes * 60 - 1, now + minutes * 60):
                 with at(later):
-                    around.append(cog._due(row, later))
+                    around.append(cog._due(row))
             check(around == [False, True], f"and once it went up, at its refresh time ({around})")
     row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
     cog._backoff.clear(77)
     cog._tried[77] = 1000.0
     check(
-        not cog._due(row, 1000.0 + 29 * 60) and cog._due(row, 1000.0 + 30 * 60),
+        not due_at(cog, row, 1000.0 + 29 * 60) and due_at(cog, row, 1000.0 + 30 * 60),
         "a banner is due once its refresh time has passed",
     )
     cog.refresh_soon(77)
-    check(cog._due(row, 1001.0), "a settings change makes it due at once")
+    check(due_at(cog, row, 1001.0), "a settings change makes it due at once")
     cog._faces[(5, "k")] = b"x"
     cog._tried[77] = 1000.0
     await cog.forget_target(5, "user")
     check(
-        (5, "k") not in cog._faces and cog._due(row, 1001.0),
+        (5, "k") not in cog._faces and due_at(cog, row, 1001.0),
         "forgetting a user drops their avatars and has every banner looked at again",
+    )
+
+
+async def waiting_checks():
+    """How soon a paused banner comes back, and what is kept in memory for servers that have no banner any more."""
+    daily = B.BannerSettings(enabled=True, refresh_minutes=1440)
+
+    async def fixed(guild, settings):
+        return data(), B.Faces()
+
+    back = {}
+    for reason in (B.PAUSED_FEATURE, B.PAUSED_PERMISSION, B.PAUSED_TRACKING):
+        guild, db = Guild(), Db()
+        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+        cog.collect = fixed
+        if reason == B.PAUSED_FEATURE:
+            guild.features = []
+        guild.me.guild_permissions.manage_guild = reason != B.PAUSED_PERMISSION
+        db.tracking = reason != B.PAUSED_TRACKING
+        paused = BannerRow(77, daily, fingerprint=data().fingerprint(), paused=reason)
+        await one_pass(cog, guild, paused, 1000.0)
+        before = len(guild.edits)
+        guild.features, db.tracking = ["BANNER"], True
+        guild.me.guild_permissions.manage_guild = True
+        await one_pass(cog, guild, paused, 1060.0)
+        back[reason] = (before, len(guild.edits))
+    check(
+        back == dict.fromkeys(back, (0, 1)) and len(back) == 3,
+        f"a paused banner updated once a day comes back a minute after what it lacked is there, not a day later ({back})",
+    )
+
+    guild, db = Guild(), Db()
+    cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+    cog.collect = fixed
+    cog._tried.update({5: 900.0, 6: 900.0})
+    cog._backoff.waits.update({5: (9000.0, 1), 6: (9000.0, 2)})
+    cog._previews[5] = SB.Preview(0.0, daily, b"")
+    await one_pass(cog, guild, BannerRow(77, daily), 1000.0)
+    check(
+        set(cog._tried) == {77} and not cog._backoff.waits and not cog._previews,
+        f"nothing is kept for servers without a banner ({cog._tried}, {cog._backoff.waits})",
+    )
+    cog._backoff.waits[77] = (9000.0, 1)
+    db.on, cog.bot.get_guild = [BannerRow(77, daily)], lambda _id: None
+    with at(1060.0):
+        await SB.ServerBanner.updates.coro.__wrapped__(cog)
+    check(not cog._tried and not cog._backoff.waits, "or for ones WordCounter isn't in")
+
+    halfhourly = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
+    sent = []
+    for minute, wall in ((0, 5_000_000.0), (29, 9_000_000.0), (30, 1_000.0)):
+        with (
+            mock.patch.object(SB.time, "time", lambda wall=wall: wall),
+            mock.patch.object(SB.resilience, "clock", lambda minute=minute: 1000.0 + minute * 60),
+        ):
+            db.on, cog.bot.get_guild = [halfhourly], lambda _id: guild
+            before = len(guild.edits)
+            await SB.ServerBanner.updates.coro.__wrapped__(cog)
+            sent.append(len(guild.edits) - before)
+    check(
+        sent == [1, 0, 1],
+        f"the refresh time goes by the time that passed, whatever the computer's clock is set to ({sent})",
     )
 
 
@@ -1315,6 +1382,7 @@ async def main():
     fingerprint_checks()
     render_checks()
     await update_checks()
+    await waiting_checks()
     await updates_checks()
     await race_checks()
     await face_checks()
