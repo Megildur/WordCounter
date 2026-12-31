@@ -261,18 +261,19 @@ async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: d
     if not goal or goal.get("completed_at"):
         return "bad_goal"
     raw_channel = form.get("channel")
+    # A form without a channel leaves the goal's own as it is.
+    picked: dict[str, int] = {}
     if raw_channel not in (None, ""):
         channel = guild.get_channel(whole_number(raw_channel) or 0)
         if not goal_channel_fits(guild, member, goal, channel):
             return "bad_goal_channel"
-        channel_id = channel.id
+        picked["channel_id"] = channel.id
     else:
-        channel_id = goal.get("channel_id")
-        channel = guild.get_channel(channel_id) if channel_id else None
+        channel = guild.get_channel(goal["channel_id"]) if goal.get("channel_id") else None
     ping = form.get("ping") == "yes"
     if ping and not can_ping_everyone(guild, channel):
         return "need_mention_everyone"
-    await db.jar_update_goal(guild.id, channel_id=channel_id, ping=ping)
+    await db.jar_update_goal(guild.id, **picked, ping=ping)
     return "goal_updated"
 
 

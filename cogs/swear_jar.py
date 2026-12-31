@@ -109,7 +109,7 @@ from cogs.utils.swear_filter import (
     languages_for,
     matcher_for,
 )
-from cogs.utils.swear_store import DAY_HISTORY_DAYS, DueJar
+from cogs.utils.swear_store import DAY_HISTORY_DAYS, FINE_HISTORY_DAYS, DueJar
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.stored_data import Kind
@@ -1292,7 +1292,10 @@ class SwearJar(commands.Cog):
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # discord.py only sends this event for messages it still has cached, so edits to older messages aren't fined.
-        if after.guild is None or after.author.bot or before.content == after.content:
+        if after.guild is None or after.author.bot or after.is_system() or before.content == after.content:
+            return
+        # The record of what such an old message was fined is deleted, so an edit would be charged for all of it again.
+        if time.time() - after.created_at.timestamp() >= FINE_HISTORY_DAYS * DAY_SECONDS:
             return
         with self._working_on(after) as work:
             await self._handle_edit(after, work)
@@ -1365,7 +1368,12 @@ class SwearJar(commands.Cog):
             on_fine=lambda now: self._spam_rule(key, now),
             on_saved=saved,
         )
-        if member is None or added_amount <= 0:
+        if member is None:
+            return
+        if added_amount <= 0:
+            # An edit to more swears that cost no more: there is no fine to answer with, but delete mode still removes the message.
+            if state.settings["delete_mode"]:
+                await self._remove(message, f"{message.author.mention}'s message was removed for swearing.")
             return
         await self._answer(message, state.settings, added_amount, member["balance"], spam)
         # A fine ends the clean streak, so that role is taken away. Only a Member has roles, and the author can be a plain User.

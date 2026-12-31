@@ -488,6 +488,148 @@ async def old_days_go():
         check(left == [(ALICE, first_kept)], f"a server {name} keeps no older day counts ({left})")
 
 
+async def edits():
+    """An edit adds the swears and the price it raised, to messages whose record is still kept, and nothing else."""
+
+    async def long_on():
+        """A world whose jar was on before every message."""
+        w = await world()
+        w.put("UPDATE jar_coverage SET started = 0")
+        return w
+
+    async def edit(w, message_id, text, *, system=False, at=None):
+        after = w.message(message_id, text, at=at)
+        after.is_system.return_value = system
+        await w.jar.on_message_edit(SimpleNamespace(content="before"), after)
+        return after
+
+    def kept(w):
+        return w.rows(
+            "SELECT f.swears, f.amount, f.units, u.count, c.count, m.balance FROM jar_fines f, swears_users u, swears_channels c, jar_members m"
+        )
+
+    w = await long_on()
+    await w.jar.on_message(w.message(1, "fuck"))
+    w.clock.now += DAY
+    w.has(ALICE, balance=-4, streak=2, best=2)
+    # Three mild swears are 3 units, and the message was fined 4.
+    await edit(w, 1, "damn damn damn")
+    check(kept(w) == [(3, 4, 4, 3, 3, -4)], f"more swears that cost no more are counted without a fine ({kept(w)})")
+    check(w.member() == (-4, 2, 2), f"and leave the clean streak alone ({w.member()})")
+    check(len(w.jar.recent[(G, ALICE)]) == 1, "nor do they count toward the spam rule")
+    for text in ("damn", "damn damn damn", "fuck"):
+        await edit(w, 1, text)
+    check(kept(w) == [(3, 4, 4, 3, 3, -4)], f"taking words away and back again charges and counts nothing ({kept(w)})")
+    after = await edit(w, 1, "fuck damn damn")
+    check(kept(w) == [(3, 6, 6, 3, 3, -6)], f"a dearer edit is fined for the difference ({kept(w)})")
+    check(after.add_reaction.await_count == 1 and not after.delete.await_count, "and answered with the reaction")
+
+    await w.jar.on_message(w.message(4, "fuck"))
+    await w.db.jar_update(G, delete_mode=1)
+    w.jar.invalidate(G)
+    after = await edit(w, 4, "damn damn")
+    said = after.channel.send.await_args
+    check(
+        after.delete.await_count == 1 and said is not None and "fined" not in text_of(said.kwargs["view"]),
+        f"in delete mode a message with more swears goes, also when they cost nothing ({after.delete.await_count})",
+    )
+
+    # The fine's record goes after FINE_HISTORY_DAYS, and with it what the message was charged for.
+    for days, name in ((S.FINE_HISTORY_DAYS - 0.5, "just younger than"), (S.FINE_HISTORY_DAYS, "of")):
+        w = await long_on()
+        sent = w.clock.now
+        await w.jar.on_message(w.message(2, "fuck", at=sent))
+        w.clock.now = sent + days * DAY + 1
+        with patch.object(S, "PRUNE_BATCH", 1, create=True):
+            await w.db.jar_prune_fines()
+        left = len(w.rows("SELECT 1 FROM jar_fines"))
+        await edit(w, 2, "fuck.", at=sent)
+        check(
+            w.member()[0] == -4 and left == (days < S.FINE_HISTORY_DAYS),
+            f"an edit of a fined message {name} {S.FINE_HISTORY_DAYS} days isn't charged again ({w.member()}, {left})",
+        )
+    w = await long_on()
+    await edit(w, 3, "fuck", system=True)
+    check(not w.rows("SELECT 1 FROM jar_fines"), "a notice of Discord's own isn't fined when it changes")
+
+    w = await world()
+    for number in range(7):
+        w.put("INSERT INTO jar_fines VALUES (?, ?, ?, ?, 1, 4, ?, 4)", number, G, ALICE, CHANNEL, NOON - 31 * DAY)
+    w.put("INSERT INTO jar_fines VALUES (9, ?, ?, ?, 1, 4, ?, 4)", G, ALICE, CHANNEL, NOON)
+    statements.clear()
+    with patch.object(S, "PRUNE_BATCH", 3):
+        await w.db.jar_prune_fines()
+    left = w.rows("SELECT message_id FROM jar_fines")
+    batches = len(statements)
+    check(left == [(9,)] and batches == 3, f"old fines are deleted a batch at a time ({left}, {batches} batches)")
+
+
+async def the_switch():
+    """Turning the jar on and off keeps its coverage periods in order, and turning on one that is on changes nothing."""
+
+    def periods(w):
+        return w.rows("SELECT started, ended FROM jar_coverage ORDER BY started")
+
+    w = await world()
+    w.behind(days=1, week=True)
+    was = w.rows("SELECT enabled, processed_day, rotated_week FROM jar_settings")
+    first = periods(w)
+    await w.db.jar_set_enabled(G, True, TODAY, SJ.week_index(TODAY))
+    now = w.rows("SELECT enabled, processed_day, rotated_week FROM jar_settings")
+    check(
+        now == was and periods(w) == first,
+        f"turning on a jar that is on still leaves yesterday to be paid ({was}, {now})",
+    )
+
+    stamps = [first[0][0]]
+    with patch.object(S, "now_snowflake", lambda: stamps[0]):
+        for turn_on in (False, True, False, True):
+            await w.db.jar_set_enabled(G, turn_on, TODAY, 0)
+        same = periods(w)
+        # The clock is set back an hour.
+        stamps[0] -= 3600 * 1000 << 22
+        for turn_on in (False, True):
+            await w.db.jar_set_enabled(G, turn_on, TODAY, 0)
+    for found, name in ((same, "in the same millisecond"), (periods(w), "with a clock set back")):
+        ends = [moment for period in found for moment in period if moment is not None]
+        check(
+            ends == sorted(ends) and [end for _, end in found].count(None) == 1 and found[-1][1] is None,
+            f"switching {name} leaves periods in order, the last one open ({found})",
+        )
+    check(len(periods(w)) == 4, f"one for each time it was on ({len(periods(w))})")
+
+    # Two switches at once: the one that waits for the other is also the later one.
+    w = await world()
+    began = periods(w)[0][0]
+    taken = iter(range(began + 1000, began + 9000, 1000))
+    with patch.object(S, "now_snowflake", lambda: next(taken)):
+        async with w.db._guild_lock(G):
+            off = asyncio.create_task(w.db.jar_set_enabled(G, False, TODAY, 0))
+            await settle()
+            held = next(taken)
+        await off
+    ended = periods(w)[0][1]
+    check(ended > held, f"a switch is stamped once it has the server's lock ({ended - began}, {held - began})")
+
+
+async def partial_saves():
+    """The settings and the goal change only what is named."""
+    w = await world()
+    await w.db.jar_set_goal(G, "Pizza", 40, CHANNEL, True)
+    before = w.rows("SELECT * FROM jar_settings")
+    await w.db.jar_update(G)
+    check(w.rows("SELECT * FROM jar_settings") == before, "no settings to change are no error, and change none")
+    goal = "SELECT channel_id, ping FROM jar_goals"
+    for fields, expected in (
+        ({}, (CHANNEL, 1)),
+        ({"ping": False}, (CHANNEL, 0)),
+        ({"channel_id": CHANNEL + 1}, (CHANNEL + 1, 0)),
+        ({"channel_id": None, "ping": True}, (None, 1)),
+    ):
+        await w.db.jar_update_goal(G, **fields)
+        check(w.rows(goal) == [expected], f"a goal saved with {fields} is {expected} ({w.rows(goal)})")
+
+
 async def swears_around_midnight():
     """A swear on a day whose predecessors aren't paid yet leaves their pay as it was earned, and still ends the streak."""
     for streak, pay, name in ((6, 4, "7-day"), (29, 11, "30-day")):
@@ -1124,6 +1266,9 @@ PARTS = (
     daily_pay_against_the_rest,
     many_servers,
     old_days_go,
+    edits,
+    the_switch,
+    partial_saves,
     swears_around_midnight,
     day_counts,
     cached_state,
