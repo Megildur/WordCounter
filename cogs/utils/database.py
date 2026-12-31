@@ -1621,7 +1621,8 @@ class WordCounterDatabase(
 
     async def count_events(self, events: Iterable[Event]) -> None:
         """Counts what the analytics pages show besides messages (analytics_store.Event: commands, servers joined and left, the website's answers). They wait and are written like every other count. With ACTIVITY_FLUSH_SECONDS at 0 they are written before this returns; either way they are the database layer's from here on, so a caller never sends them again after an error, which could count them twice."""
-        self._hold([event_change(event) for event in events])
+        # An amount of 0 would be written as a subtraction, with a delete after it.
+        self._hold([event_change(event) for event in events if event[-1]])
         if config.ACTIVITY_FLUSH_SECONDS <= 0:
             await self.flush_activity()
 

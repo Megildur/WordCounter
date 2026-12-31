@@ -23,7 +23,8 @@ COMMAND = "command"
 GUILD_JOIN = "guild_join"
 GUILD_LEAVE = "guild_leave"
 WEB = "web"
-# The width of the `item` columns.
+# The widths of the `metric` and `item` columns. A longer value would make the database refuse the whole save.
+METRIC_LIMIT = 16
 ITEM_LIMIT = 100
 
 ANALYTICS_SCHEMA = (
@@ -58,9 +59,10 @@ Event = tuple[int | None, int, str, str, int]
 def event_change(event: Event) -> tuple[str, tuple[Any, ...], int]:
     """The waiting change (table, key values, amount) that counts one event."""
     guild_id, day, metric, item, amount = event
+    names = metric[:METRIC_LIMIT], item[:ITEM_LIMIT]
     if guild_id is None:
-        return "analytics_daily_global", (day, metric, item[:ITEM_LIMIT]), amount
-    return "analytics_daily_guild", (guild_id, day, metric, item[:ITEM_LIMIT]), amount
+        return "analytics_daily_global", (day, *names), amount
+    return "analytics_daily_guild", (guild_id, day, *names), amount
 
 
 def member_hours_delete(
@@ -82,6 +84,8 @@ def _marks(values: Collection[Any]) -> str:
     return ", ".join("?" * len(values))
 
 
+# Keywords stay saved while tracking or keyword counting is off in a server, but nothing counts them then.
+_KEYWORDS_COUNT = "guild_id IN (SELECT guild_id FROM channels) AND guild_id NOT IN (SELECT guild_id FROM guild_settings WHERE name = 'track_keywords' AND value = '0')"
 # What the owner's page counts servers by, as (key, the statement's FROM and WHERE). Each is asked as COUNT(DISTINCT guild_id) over the servers WordCounter is in now.
 ADOPTION: tuple[tuple[str, str], ...] = (
     ("tracking", "channels WHERE 1 = 1"),
@@ -89,9 +93,12 @@ ADOPTION: tuple[tuple[str, str], ...] = (
         "messages_off",
         "guild_settings WHERE name = 'track_messages' AND value = '0' AND guild_id IN (SELECT guild_id FROM channels)",
     ),
-    ("keywords", "keyword WHERE 1 = 1"),
-    ("alerts", "keyword WHERE alert_mode <> 'off'"),
-    ("voice", "guild_settings WHERE name = 'track_voice' AND value = '1'"),
+    ("keywords", f"keyword WHERE {_KEYWORDS_COUNT}"),
+    ("alerts", f"keyword WHERE alert_mode <> 'off' AND {_KEYWORDS_COUNT}"),
+    (
+        "voice",
+        "guild_settings WHERE name = 'track_voice' AND value = '1' AND guild_id IN (SELECT guild_id FROM channels)",
+    ),
     # A paused banner (no Level 2, or no Manage Server) is switched on but not showing, so it isn't counted as used.
     ("banner", "server_banners WHERE enabled = 1 AND paused = ''"),
     ("history", "analyzed_users WHERE 1 = 1"),
@@ -141,7 +148,6 @@ class AnalyticsQueries:
         left_out: Collection[int] = (),
     ) -> list[tuple[str, int, int | None, int]]:
         """Keyword totals as (keyword, channel, member, total) without the members in `left_out`: the keywords in `everyone` count all members alike, so their member is None and the database adds them up, and the ones in `picky` have a rule about whose messages count, so they come one row per member for the caller to check."""
-        await self.ensure_connected()
         skip = f" AND user_id NOT IN ({_marks(left_out)})" if left_out else ""
         statements = [
             (
@@ -153,6 +159,7 @@ class AnalyticsQueries:
         ]
         if not statements:
             return []
+        await self.ensure_connected()
         async with self.db_session:
             outcomes = await self.db.run_many(statements)
         return [

@@ -478,6 +478,40 @@ async def cog_checks() -> None:
     check(not cog.answers and db.waiting_counts() == 1, "unloading hands the last answers over to be saved")
 
 
+async def store_checks() -> None:
+    """What the store counts as used, and what it asks the database when there is nothing to do."""
+    db, conn = make_db()
+    settings = [(guild_id, "track_voice", "1") for guild_id in (1, 2, 3)] + [(3, "track_keywords", "0")]
+    # Server 1 counts everything, 2 has tracking off, and 3 has keywords off.
+    conn.executemany("INSERT INTO channels (guild_id, channel_id) VALUES (?, ?)", [(1, 1), (1, 5), (3, 3)])
+    conn.executemany("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, ?)", settings)
+    conn.executemany(
+        "INSERT INTO keyword (guild_id, keyword, alert_mode) VALUES (?, ?, ?)",
+        [(guild_id, word, mode) for guild_id in (1, 2, 3) for word, mode in (("a", "each"), ("b", "off"))],
+    )
+    conn.commit()
+    for guild_id, want in ((1, (1, 1, 1, 1)), (2, (0, 0, 0, 0)), (3, (1, 0, 0, 1))):
+        used = await db.analytics_adoption([guild_id])
+        found = tuple(used[key] for key in ("tracking", "keywords", "alerts", "voice"))
+        check(found == want, f"server {guild_id} uses tracking, keywords, alerts and voice time {want}: {found}")
+
+    async def nowhere():
+        raise ConnectionError("the database is still starting")
+
+    with mock.patch.object(db, "ensure_connected", nowhere):
+        try:
+            found = await db.analytics_keywords(GID, TODAY, TODAY, [], [])
+        except ConnectionError as error:
+            found = error
+    check(found == [], f"a server without keywords needs no database for them ({found!r})")
+
+    await db.count_events([(None, TODAY, A.WEB, "home page 2xx", 0), (GID, TODAY, A.COMMAND, "/count", 0)])
+    check(db.waiting_counts() == 0, f"an event that happened no times is no change ({db.waiting_counts()} waiting)")
+    long = [(guild_id, TODAY, "m" * 40, "i" * 400, 1) for guild_id in (None, GID)]
+    sizes = [tuple(len(part) for part in A.event_change(event)[1] if isinstance(part, str)) for event in long]
+    check(sizes == [(16, 100)] * 2, f"no name is longer than its column, which would refuse the whole save ({sizes})")
+
+
 async def cog_trouble_checks() -> None:
     """The cog when a read, a write or Discord fails under it, and when its server is deleted while it reads."""
     command = types.SimpleNamespace(qualified_name="count")
@@ -1483,6 +1517,7 @@ async def main() -> None:
     await deletion_checks()
     await cog_checks()
     await cog_trouble_checks()
+    await store_checks()
     chart_checks()
     await server_page_checks()
     await owner_page_checks()
