@@ -13,17 +13,20 @@ from discord import app_commands
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests" / "helpers"))
 
+from wc_sqlite_db import make_db  # noqa: E402
 import Errors  # noqa: E402
 import OwnerCommands  # noqa: E402
 from paginator import ButtonPaginator  # noqa: E402
 from cogs.utils import lookup  # noqa: E402
 from cogs.utils.menus import SectionMenu  # noqa: E402
 from cogs.counter import Counter, UserStatsPaginator  # noqa: E402
-from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator  # noqa: E402
+from cogs.counter_cmds import Counter_Cmds, LeaderboardPaginator, SettingsMenuView  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.count import Menus  # noqa: E402
 from cogs.utils.rules import GuildRules, ServerRules  # noqa: E402
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, analysis_state  # noqa: E402
 
 
 class _SampleMenu(SectionMenu):
@@ -71,6 +74,56 @@ def _fake_interaction(guild_id=123, user_id=456, done=False):
     inter.delete_original_response = AsyncMock()
     inter.edit_original_response = AsyncMock()
     return inter
+
+
+async def settings_menu(guild: SimpleNamespace) -> None:
+    """/settings labels a category as the swear jar does, shows the member and channel picked for a reset, and refuses to turn tracking off when the website does. `guild` has a category 50, "General"."""
+    db, _ = make_db()
+    running: set[int] = set()
+    analyzer = SimpleNamespace(running_guilds=running)
+    bot = SimpleNamespace(db=db, get_cog=lambda name: analyzer if name == "AnalyzeChat" else None)
+
+    async def page(tab: str, **keeps) -> SettingsMenuView:
+        view = SettingsMenuView(bot, guild, 1)
+        view.active_tab = tab
+        for name, value in keeps.items():
+            setattr(view, name, value)
+        await view.load_state()
+        view.build_ui()
+        return view
+
+    def selects(view, kind=discord.ui.Select):
+        return [item for item in view.walk_children() if isinstance(item, kind)]
+
+    for tracked in ("picked", "whole"):
+        if tracked == "whole":
+            await db.enable_whole_server(guild.id)
+            await db.add_ignored_channels(guild.id, [50])
+        else:
+            await db.add_watched_channels(guild.id, [50])
+        view = await page("channels")
+        labels = [option.label for select in selects(view) for option in select.options]
+        assert "General (category)" in labels, f"{tracked}: {labels}"
+
+    view = await page("reset", selected_reset_user_id=7, selected_reset_channel_id=8)
+    for kind, picked in ((discord.ui.UserSelect, 7), (discord.ui.ChannelSelect, 8)):
+        shown = [value.id for value in selects(view, kind)[0].default_values]
+        assert shown == [picked], f"the reset page shows {shown} in its {kind.__name__}"
+
+    # The website turns its button off while `analysis_state(...).running`, and a run that is only saved doesn't stop it.
+    for now_running, saved in ((True, None), (False, "server"), (False, None)):
+        await db.enable_whole_server(guild.id)
+        (running.add if now_running else running.discard)(guild.id)
+        with patch.object(db, "saved_analysis", AsyncMock(return_value=saved)):
+            refused = (await analysis_state(bot, guild.id)).running
+            view = await page("overview")
+            press = _fake_interaction(guild_id=guild.id, user_id=1)
+            press.guild = guild
+            await view._confirm_disable_server(press)
+        still_on = await db.has_tracking_enabled(guild.id)
+        assert still_on == refused == now_running, f"running {now_running}, saved {saved}: tracking on is {still_on}"
+        said = view.current.status_banner[0]
+        assert (said == ANALYSIS_BUSY_MESSAGE) == refused, said
 
 
 async def run_checks() -> None:
@@ -203,6 +256,7 @@ async def run_checks() -> None:
         for opt in child.options
     ]
     assert "General (category)" in select_opts, select_opts
+    await settings_menu(jar_guild)
 
     # 8. Errors.py logs MissingPermissions/CheckFailure/CommandOnCooldown at INFO without traceback, stops static ErrorDisplayView
     static_err = Errors.ErrorDisplayView("Title", "Desc", traceback_str="", author_id=1)

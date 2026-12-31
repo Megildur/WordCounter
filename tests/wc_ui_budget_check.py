@@ -1,17 +1,23 @@
-"""Verify Components V2 4,000-character budget guards on SectionMenu and Swear Jar channels."""
+"""Verify Components V2 budgets: the 4,000-character guard on SectionMenu and Swear Jar channels, and every page of /settings at its fullest against Discord's limits."""
 
 from __future__ import annotations
 import asyncio
 import pathlib
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 import discord
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests" / "helpers"))
 
+from wc_sqlite_db import make_db  # noqa: E402
+from cogs.counter_cmds import SettingsMenuView  # noqa: E402
+from cogs.utils import menus, rules  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET, fit_container_text, summarize_channels  # noqa: E402
 from cogs.utils.menus import SectionMenu  # noqa: E402
+from cogs.utils.settings_pages import KEYWORD_PAGES  # noqa: E402
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 
 
@@ -117,7 +123,88 @@ async def run_checks() -> None:
     tab_text = "\n".join(c.content for c in jar_container.children if isinstance(c, discord.ui.TextDisplay))
     assert "and 80 more" in tab_text
 
-    print("wc_ui_budget_check: 4/4 checks passed")
+    # 5. Every page of /settings at its fullest: long keywords, the update note, full lists and a long banner
+    pages = await settings_at_their_fullest(guild)
+
+    print(f"wc_ui_budget_check: 5/5 checks passed ({pages} pages of /settings)")
+
+
+async def settings_at_their_fullest(guild: SimpleNamespace) -> int:
+    """Draws each page with everything it can hold, and checks that it is within Discord's limits before `fit_container_text` has to cut anything, so no page loses its last lines. Returns how many pages were drawn."""
+    db, conn = make_db()
+    channels = [10_000_000_000_000_000 + number for number in range(120)]
+    longest = f"{'w' * 218}"
+    keywords = [f"{number:02d}{longest}" for number in range(60)]
+    await db.add_keywords(guild.id, keywords)
+    conn.execute(
+        "INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, '1')", (guild.id, rules.UPDATE_NOTICE)
+    )
+    await db.save_settings(
+        guild.id,
+        {"ignore_prefixes": "! ? . $"},
+        ignored_roles=channels[: rules.MAX_RULE_TARGETS],
+        ignored_users=channels[: rules.MAX_RULE_TARGETS],
+        command_channels=channels[: rules.MAX_RULE_TARGETS],
+    )
+    full_rule = rules.KeywordRule(
+        keywords[0],
+        channel_mode="only",
+        people_mode="only",
+        alert_mode="milestone",
+        channels=frozenset(channels[: rules.MAX_RULE_TARGETS]),
+        roles=frozenset(channels[: rules.MAX_RULE_TARGETS]),
+        users=frozenset(channels[: rules.MAX_RULE_TARGETS]),
+    )
+    assert await db.save_keyword_rule(guild.id, full_rule) is None
+    bot = SimpleNamespace(db=db, get_cog=lambda name: None)
+    drawn = [(key, None) for key, _, _ in SettingsMenuView.sections]
+    drawn += [("keyword", page) for page in KEYWORD_PAGES]
+    # What the page says after all the 25 keywords its menu offers were removed at once.
+    view = SettingsMenuView(bot, guild, 1)
+    view.active_tab = "keywords"
+    await view.load_state()
+    view.build_ui()
+    selects = [i for i in view.walk_children() if isinstance(i, discord.ui.Select)]
+    remove = next((i for i in selects if i.placeholder.startswith("Remove")), None)
+    assert remove is not None, "long keywords can't be removed from the keywords page"
+    response = SimpleNamespace(is_done=lambda: True)
+    press = SimpleNamespace(
+        response=response,
+        edit_original_response=AsyncMock(),
+        data={"values": [option.value for option in remove.options]},
+    )
+    await remove.callback(press)
+    banner = view.current.status_banner
+    assert banner[0].startswith("Removed 25"), banner
+    await db.add_keywords(guild.id, keywords)
+    await db.save_keyword_rule(guild.id, full_rule)
+    for tracked in ("whole", "picked"):
+        if tracked == "whole":
+            await db.enable_whole_server(guild.id)
+            await db.add_ignored_channels(guild.id, channels)
+        else:
+            await db.switch_to_specific_mode(guild.id)
+            await db.add_watched_channels(guild.id, channels)
+        for tab, keyword_page in drawn:
+            view = SettingsMenuView(bot, guild, 1)
+            view.active_tab, view.status_banner = tab, banner
+            if keyword_page:
+                view.keyword_name, view.keyword_page = keywords[0], keyword_page
+            await view.load_state()
+            with patch.object(menus, "fit_container_text", lambda container: None):
+                view.build_ui()
+            box = view.children[0]
+            what = f"{tab} {keyword_page or ''} ({tracked})"
+            count, text = 1 + sum(1 for _ in box.walk_children()), _total_text(box)
+            assert count <= 40, f"{what} has {count} components"
+            assert text <= TEXT_BUDGET, f"{what} has {text} characters"
+            for control in box.walk_children():
+                options = getattr(control, "options", [])
+                assert len(options) <= 25, f"{what} has a menu with {len(options)} choices"
+                assert len({option.value for option in options}) == len(options), f"{what} has a choice twice"
+                assert all(max(len(o.label), len(o.value), len(o.description or "")) <= 100 for o in options), what
+                assert len(getattr(control, "label", None) or "") <= 80, f"{what}: {control.label}"
+    return 2 * len(drawn)
 
 
 if __name__ == "__main__":

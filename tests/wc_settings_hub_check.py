@@ -1113,6 +1113,44 @@ async def short_overview():
     check(count <= 24, f"the overview is short ({count} components)")
 
 
+async def no_longer_a_manager():
+    """Who opened /settings and then lost Manage Server, or was timed out, changes nothing with it: not with a button, and not with a form that was open already."""
+    manager = discord.Permissions(manage_guild=True)
+    for what, permissions, timed_out in (
+        ("without Manage Server", discord.Permissions.none(), False),
+        ("while timed out", manager, True),
+    ):
+        db, _ = make_db()
+        await db.add_watched_channels(GUILD_ID, [31])
+        menu = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild(), 1)
+        menu.active_tab = "keywords"
+        await menu.load_state()
+        menu.build_ui()
+
+        def person(permissions, timed_out, server=menu.guild):
+            found = MagicMock(spec=discord.Member, id=1, guild=server, guild_permissions=permissions)
+            found.is_timed_out.return_value = timed_out
+            return found
+
+        state = discord.Client(intents=discord.Intents.none())._connection
+        message = Message(state, menu, user=person(manager, False))
+        opened = message.press("Add")
+        await opened.done()
+        opened.response.modal.keywords_input._value = "sneaky"
+        opened.user = person(permissions, timed_out)
+        sent = message.submit(opened)
+        await sent.done()
+        check(not await db.get_keywords(GUILD_ID) and sent.told, f"a form sent {what} saves nothing ({sent.told})")
+        pressed = message.press(values=("overview",), custom_id=message.drawn[0][2], user=person(manager, False))
+        await pressed.done()
+        pressed = message.press("Turn off tracking", user=person(permissions, timed_out))
+        await pressed.done()
+        check(
+            pressed.told and "Turn off tracking?" not in page_text(message.on_screen),
+            f"and a button pressed {what} does nothing ({pressed.told})",
+        )
+
+
 async def swear_jar_on_the_same_message():
     """“Swear jar” puts the jar's settings on the same message, with a way back to /settings, instead of leaving two menus open."""
     db, _ = make_db()
@@ -1413,6 +1451,7 @@ async def main():
     await nothing_counted()
     await rule_of_a_new_keyword()
     await short_overview()
+    await no_longer_a_manager()
     await swear_jar_on_the_same_message()
     await setting_lines()
     await one_round_trip()

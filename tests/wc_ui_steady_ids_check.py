@@ -9,9 +9,14 @@ import discord
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests" / "helpers"))
 
+from wc_sqlite_db import make_db
+from cogs.counter_cmds import SettingsMenuView
+from cogs.utils import rules
 from cogs.utils.components import BRAND_COLOR, create_v2_container, make_button
 from cogs.utils.menus import SectionMenu
+from cogs.utils.settings_pages import KEYWORD_PAGES
 from paginator import ButtonPaginator
 
 
@@ -106,6 +111,80 @@ def _custom_ids(view: discord.ui.LayoutView) -> list[str]:
     ]
 
 
+def _named(view: discord.ui.LayoutView) -> dict[str, str]:
+    """The ID of each control by the words on it. A control beside a setting's line goes by the setting's name as well, because several say "Turn on"."""
+    view.to_components()
+    found = {}
+    for item in view.walk_children():
+        if getattr(item, "custom_id", None) is None or not item.is_dispatchable():
+            continue
+        words = getattr(item, "label", None) or getattr(item, "placeholder", None)
+        if isinstance(item.parent, discord.ui.Section):
+            words = f"{item.parent.children[0].content.partition(':**')[0]}: {words}"
+        found[words] = item.custom_id
+    return found
+
+
+async def settings_menu() -> list[str]:
+    """What is wrong with the IDs of /settings: a control that does the same thing keeps its ID through a redraw, a changed setting, the update note going away and another page of a keyword, and a switch that now does the opposite gets another one."""
+    problems = []
+    db, conn = make_db()
+    await db.add_keywords(1, ["bruh"])
+    await db.add_watched_channels(1, [31])
+    conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (1, ?, '1')", (rules.UPDATE_NOTICE,))
+    guild = SimpleNamespace(
+        id=1, name="Server", icon=None, get_channel=lambda _: None, get_channel_or_thread=lambda _: None, roles=[]
+    )
+    first = SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), guild, 1)
+
+    async def show(**changes):
+        await first.refresh_and_edit(_FakeInteraction(), status_banner=None, **changes)
+        return _named(first.current)
+
+    def same(what, before, after, *, but=()):
+        for words in sorted((before.keys() & after.keys()) - set(but)):
+            if before[words] != after[words]:
+                problems.append(f"{what}: {words!r} went from {before[words]} to {after[words]}")
+
+    for tab, _, _ in SettingsMenuView.sections:
+        before = await show(active_tab=tab)
+        if len(set(before.values())) != len(before):
+            problems.append(f"{tab}: an ID stands twice in {before}")
+        after = await show()
+        if before != after:
+            problems.append(f"{tab}: a redraw changes the IDs")
+
+    with_note = await show(active_tab="overview")
+    await db.dismiss_update_notice(1)
+    without = await show()
+    if len(with_note) != len(without) + 1:
+        problems.append(f"the update note has one button ({with_note.keys() - without.keys()})")
+    same("hiding the update note", with_note, without)
+
+    switches = 0
+    for tab in ("words", "voice", "display"):
+        before = await show(active_tab=tab)
+        for words in [words for words in before if words.endswith((": Turn on", ": Turn off"))]:
+            switches += 1
+            control = next(i for i in first.current.walk_children() if getattr(i, "custom_id", "") == before[words])
+            await control.callback(_FakeInteraction())
+            after = await show()
+            setting = words.partition(":")[0]
+            turned = [name for name in after if name.startswith(f"{setting}: ")]
+            if turned == [words] or not turned or after[turned[0]] in before.values():
+                problems.append(f"{words!r} became {turned} with the ID of an older button")
+            same(f"pressing {words!r}", before, after)
+            before = after
+    if switches < 10:
+        problems.append(f"only {switches} switches were pressed")
+
+    before = await show(active_tab="keyword", keyword_name="bruh", keyword_page="match")
+    for page in KEYWORD_PAGES:
+        after = await show(keyword_page=page)
+        same(f"the keyword's {page} page", before, after)
+    return problems
+
+
 async def main() -> None:
     failures: list[str] = []
 
@@ -197,6 +276,12 @@ async def main() -> None:
             failures.append(f"ButtonPaginator 10062 fallback expected 1 message.edit, got {pag3.message.edits}")
         else:
             print("PASS ButtonPaginator.go_to falls back to message.edit on 10062")
+
+    # 7. The real /settings menu, page by page
+    for problem in await settings_menu():
+        failures.append(problem)
+    if len(failures) == 0:
+        print("PASS /settings keeps the ID of every control that still does the same thing")
 
     if failures:
         for f in failures:
