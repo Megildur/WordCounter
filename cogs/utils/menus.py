@@ -39,6 +39,8 @@ Section = tuple[str, str, str]
 Banner = tuple[str, discord.Colour]
 CANCELLED: Banner = ("Cancelled.", NEUTRAL_COLOR)
 FORM_TOO_LATE: Banner = ("That press was too late to open the form. Press the button again.", WARNING_COLOR)
+# How many entries of a longer list a page shows: as many options as Discord takes in one select.
+PAGE_SIZE = 25
 # Discord's codes for a message that was deleted, and for a press whose 3 seconds are over.
 UNKNOWN_MESSAGE = 10008
 TOO_LATE = 10062
@@ -226,6 +228,34 @@ class SectionMenu(AuthorOnlyView):
     def _selected_ids(self, interaction: discord.Interaction) -> list[int]:
         """Returns the ids picked in a channel, user or role select, taken from the raw interaction data because the select itself is out of reach of the view's callbacks."""
         return [int(value) for value in interaction.data.get("values", [])]
+
+    def _page_start(self, offset: str, total: int) -> int:
+        """The first entry on the page of a list of `total` that the menu shows, PAGE_SIZE at a time. `offset` is the attribute that keeps it. A list that got shorter shows its last page."""
+        last_page = max(0, total - 1) // PAGE_SIZE * PAGE_SIZE
+        return min(getattr(self, offset), last_page)
+
+    def _pager(self, offset: str, total: int, what: str) -> discord.ui.ActionRow | None:
+        """Previous and Next for a list that is longer than one select holds, with which of `what` ("channels", say) are shown between them, or None for a shorter one."""
+        if total <= PAGE_SIZE:
+            return None
+        start = self._page_start(offset, total)
+        end = min(start + PAGE_SIZE, total)
+
+        def move(to: int) -> Callback:
+            async def callback(interaction: discord.Interaction) -> None:
+                await self.refresh_and_edit(interaction, **{offset: to}, status_banner=None)
+
+            return callback
+
+        plain = discord.ButtonStyle.secondary
+        shown = f"{what.capitalize()} {start + 1}–{end} of {total}"
+        return discord.ui.ActionRow(
+            make_button(
+                f"Previous {what}", plain, move(start - PAGE_SIZE), disabled=start == 0, key=f"{offset}_previous"
+            ),
+            make_button(shown, plain, disabled=True, key=f"{offset}_shown"),
+            make_button(f"Next {what}", plain, move(end), disabled=end == total, key=f"{offset}_next"),
+        )
 
     async def open_form(self, interaction: discord.Interaction, form: discord.ui.Modal) -> None:
         """Opens a form. Only the first answer to a press can, within Discord's 3 seconds, so after one that came too late the menu asks for another press."""

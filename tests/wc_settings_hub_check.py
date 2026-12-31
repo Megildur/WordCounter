@@ -18,6 +18,7 @@ from live_message import Shown, http_error  # noqa: E402
 import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.counter_cmds import SECTIONS, AddKeywordModal, SettingsMenuView  # noqa: E402
+from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import settings_pages as P  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET, family_tracked  # noqa: E402
@@ -936,6 +937,58 @@ async def long_keyword_lists():
     )
 
 
+def custom_id(menu, starts):
+    button = shown_button(menu, starts)
+    return button and button.custom_id
+
+
+async def paged_channel_lists():
+    """Every channel on a list can be taken off one by one, however many there are: 25 at a time, the same ones in the text as in the menu."""
+    db, _ = make_db()
+    tracked = list(range(1001, 1061))
+    await db.add_watched_channels(GUILD_ID, tracked)
+
+    def shown(menu, starts):
+        select = shown_select(menu, starts)
+        return [int(option.value) for option in select.options] if select else []
+
+    menu = await on_page(db, "channels")
+    ids = []
+    for page in (tracked[:25], tracked[25:50], tracked[50:]):
+        text = "\n".join(text_of(item) for item in menu.children)
+        named = [cid for cid in tracked if str(cid) in text]
+        check(shown(menu, "Remove from") == page, f"the menu holds channels {page[0]} to {page[-1]}")
+        check(named == page, f"and the text lists the same ones ({len(named)} of {len(page)})")
+        check("(60, showing " in text, "with how many there are")
+        ids.append([custom_id(menu, starts) for starts in ("Previous channels", "Channels ", "Next channels")])
+        if page[-1] != tracked[-1]:
+            await press(menu, "Next channels")
+    check(None not in ids[0] and ids[0] == ids[1] == ids[2], "the page buttons keep their IDs from page to page")
+    await press(menu, "Remove from", tracked[50:], discord.ui.Select)
+    check(shown(menu, "Remove from") == tracked[25:50], "taking off the whole last page shows the one before it")
+    await press(menu, "Previous channels")
+    check(shown(menu, "Remove from") == tracked[:25], "and Previous goes back")
+    await press(menu, "Next channels")
+    await press(menu, "Remove from", tracked[25:50], discord.ui.Select)
+    check(shown_button(menu, "Next channels") is None, "a list that fits one menu has no page buttons")
+
+    await db.add_keywords(GUILD_ID, [f"word {number:02d}" for number in range(60)])
+    menu = await on_page(db, "keywords")
+    before = custom_id(menu, "Keywords 1–25")
+    await press(menu, "Next keywords")
+    check(custom_id(menu, "Keywords 26–50") == before, "the keywords' page buttons keep theirs too")
+
+    await db.jar_set_channel_rule(GUILD_ID, tracked[:40], "exclude")
+    jar = Shown(
+        JarSettingsView(SimpleNamespace(bot=SimpleNamespace(db=db), invalidate=lambda guild_id: None), guild(), 1)
+    )
+    await render(jar, "channels", banner=False)
+    await press(jar, "Next exceptions")
+    check(shown(jar, "Remove exceptions") == tracked[25:40], "the swear jar's exceptions have pages as well")
+    await press(jar, "Remove exceptions", [tracked[39]], discord.ui.Select)
+    check(tracked[39] not in await db.jar_channel_rules(GUILD_ID), "so its 40th exception can be taken off")
+
+
 async def one_round_trip():
     """Opening the menu, and every redraw after a change, reads all of the server's settings in one round trip."""
     trips = []
@@ -1112,6 +1165,13 @@ def shown_select(menu, starts):
         return None
 
 
+def shown_button(menu, starts):
+    try:
+        return find(menu, discord.ui.Button, starts)
+    except LookupError:
+        return None
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -1126,6 +1186,7 @@ async def main():
     await switching_modes()
     await resets_and_turning_off()
     await long_keyword_lists()
+    await paged_channel_lists()
     await one_round_trip()
     await presses_too_late()
     await alerts_and_summaries()

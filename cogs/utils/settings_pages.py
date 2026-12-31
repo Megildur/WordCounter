@@ -28,6 +28,7 @@ from cogs.utils.components import (
     toggle_button,
 )
 from cogs.utils.emoji import qualify_emoji
+from cogs.utils.menus import PAGE_SIZE
 from cogs.utils.rules import (
     ALERT_MODES,
     CHANNEL_MODES,
@@ -72,8 +73,6 @@ PAGE_SETTINGS: dict[str, Sequence[str]] = {
     "voice": ("track_voice", "voice_count_muted", "voice_count_deafened", "voice_count_alone"),
     "display": ("private_replies", "include_left", "show_global", "contribute_global"),
 }
-# How many keywords a select lists at once (Discord's limit for a select's options).
-KEYWORDS_PER_SELECT = 25
 # The most characters of names in the line that says what was just done.
 BANNER_LIST = 300
 # The parts of one keyword's page.
@@ -148,7 +147,7 @@ class RulesPages:
     # The defaults until `load_state` reads the server's own, so a menu drawn before its first load still shows.
     rules: ServerRules = ServerRules()
     keyword_name: str | None = None
-    # The first keyword of the page the keyword selects show (KEYWORDS_PER_SELECT at a time).
+    # The first keyword of the page the keyword selects show (PAGE_SIZE at a time).
     keyword_offset: int = 0
     keyword_page: str = "match"
     # A channel or people mode picked before its list, waiting for the list to be saved with it.
@@ -466,39 +465,13 @@ class RulesPages:
         return callback
 
     def keyword_window(self) -> tuple[int, int]:
-        """The page of keywords the selects show, as (start, end) indexes, moved back to the first page when the list got shorter."""
-        if self.keyword_offset >= len(self.rules.keywords):
-            self.keyword_offset = 0
-        return self.keyword_offset, self.keyword_offset + KEYWORDS_PER_SELECT
+        """The page of keywords the selects show, as (start, end) indexes."""
+        start = self._page_start("keyword_offset", len(self.rules.keywords))
+        return start, start + PAGE_SIZE
 
     def keyword_pages(self) -> discord.ui.ActionRow | None:
         """Previous and Next for the keyword selects, when the server has more keywords than one select holds."""
-        total = len(self.rules.keywords)
-        if total <= KEYWORDS_PER_SELECT:
-            return None
-        start, end = self.keyword_window()
-
-        def move(offset: int):
-            async def callback(interaction: discord.Interaction) -> None:
-                await self.refresh_and_edit(interaction, keyword_offset=offset, status_banner=None)
-
-            return callback
-
-        return discord.ui.ActionRow(
-            make_button(
-                "Previous keywords",
-                discord.ButtonStyle.secondary,
-                move(max(0, start - KEYWORDS_PER_SELECT)),
-                disabled=start == 0,
-            ),
-            make_button(
-                f"Keywords {start + 1}–{min(end, total)} of {total}",
-                discord.ButtonStyle.secondary,
-                move(start),
-                disabled=True,
-            ),
-            make_button("Next keywords", discord.ButtonStyle.secondary, move(end), disabled=end >= total),
-        )
+        return self._pager("keyword_offset", len(self.rules.keywords), "keywords")
 
     def _keyword_options(self, *, describe: bool = False) -> tuple[list[discord.SelectOption], dict[str, str]]:
         """The keywords on the current page as options for a select, and each option's value with the keyword it stands for. Discord allows 25 options and 100 characters a value (which must be unique), so a keyword over 100 characters gets a unique short key. With `describe` an option says what is special about its rule."""

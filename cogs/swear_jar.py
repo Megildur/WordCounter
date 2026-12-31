@@ -77,7 +77,7 @@ from cogs.utils.jar import (
     word_changes,
 )
 from cogs.utils import background, blacklist, cards, resets, resilience
-from cogs.utils.menus import SectionMenu
+from cogs.utils.menus import PAGE_SIZE, SectionMenu
 from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES, parse_keywords
 from cogs.utils.swear_filter import (
     DEFAULT_KEYS,
@@ -276,6 +276,8 @@ class JarSettingsView(SectionMenu):
         self.overrides: list[tuple[str, int, bool]] = []
         self.rules: dict[int, str] = {}
         self.goal: dict[str, Any] | None = None
+        # The first channel exception in the menu that removes them.
+        self.exception_offset = 0
         self.reset_user_id: int | None = None
 
     async def load_state(self) -> None:
@@ -484,17 +486,20 @@ class JarSettingsView(SectionMenu):
         container.add_item(discord.ui.ActionRow(include_select))
         container.add_item(discord.ui.ActionRow(exclude_select))
         if self.rules:
+            start = self._page_start("exception_offset", len(self.rules))
             options = [
                 discord.SelectOption(
                     label=channel_name(self.guild, cid, self.viewer)[:100],
                     value=str(cid),
                     description="Also listens" if self.rules[cid] == "include" else "Never listens",
                 )
-                for cid in sorted(self.rules)[:25]
+                for cid in sorted(self.rules)[start : start + PAGE_SIZE]
             ]
             remove_select = discord.ui.Select(placeholder="Remove exceptions", options=options, max_values=len(options))
             remove_select.callback = self._on_rule(None)
             container.add_item(discord.ui.ActionRow(remove_select))
+        if pages := self._pager("exception_offset", len(self.rules), "exceptions"):
+            container.add_item(pages)
         container.add_item(
             discord.ui.ActionRow(
                 make_button(

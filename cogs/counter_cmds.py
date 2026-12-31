@@ -43,7 +43,7 @@ from cogs.utils.components import (
 )
 from cogs.utils import cards, lookup, resets
 from cogs.utils.config import SITE_URL
-from cogs.utils.menus import Banner, SectionMenu
+from cogs.utils.menus import PAGE_SIZE, Banner, SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
 from cogs.utils.settings_pages import BANNER_LIST, RulesPages
 from cogs.utils.server_settings import (
@@ -59,7 +59,6 @@ from paginator import TabbedPaginator
 
 log = logging.getLogger(__name__)
 OVERVIEW_CHANNEL_LIMIT = 25
-CHANNELS_TAB_LIMIT = 40
 # The most characters of keywords on the overview, and of one keyword in the list on the Keywords page.
 OVERVIEW_KEYWORDS = 600
 KEYWORD_SHOWN = 100
@@ -173,6 +172,8 @@ class SettingsMenuView(RulesPages, SectionMenu):
         self.selected_reset_channel_id: int | None = None
         self.watched_ids: set[int] = set()
         self.ignored_ids: set[int] = set()
+        # The first channel of the page the channel list shows.
+        self.channel_offset = 0
         self.keywords: list[str] = []
 
     async def load_state(self) -> None:
@@ -321,10 +322,15 @@ class SettingsMenuView(RulesPages, SectionMenu):
             add_placeholder = "Add channels or categories to track"
             remove_placeholder = "Remove from the tracked list"
 
+        # The same page of channels as in the menu that takes them off.
+        total = len(active_list)
+        start = self._page_start("channel_offset", total)
+        page = active_list[start : start + PAGE_SIZE]
         listed = _summarize_channels(
-            self.guild, active_list, self.viewer, limit=CHANNELS_TAB_LIMIT, sep="\n", prefix="- ", empty="None yet."
+            self.guild, page, self.viewer, limit=PAGE_SIZE, sep="\n", prefix="- ", empty="None yet."
         )
-        container.add_item(discord.ui.TextDisplay(f"{header}\n\n**{list_label} ({len(active_list)}):**\n{listed}"))
+        shown = f"{total}, showing {start + 1}–{start + len(page)}" if total > len(page) else total
+        container.add_item(discord.ui.TextDisplay(f"{header}\n\n**{list_label} ({shown}):**\n{listed}"))
 
         if self.pending_confirmation == "whole_server":
             self._whole_server_question(container)
@@ -351,16 +357,17 @@ class SettingsMenuView(RulesPages, SectionMenu):
         container.add_item(discord.ui.ActionRow(channel_select))
 
         if active_list:
-            # A select holds at most 25 options, so only the first 25 can be removed one by one. Clear list covers the rest.
             options = [
                 discord.SelectOption(label=channel_name(self.guild, cid, self.viewer)[:100], value=str(cid))
-                for cid in active_list[:25]
+                for cid in page
             ]
             remove_select = discord.ui.Select(
                 placeholder=remove_placeholder, options=options, min_values=1, max_values=len(options)
             )
             remove_select.callback = self._on_channels_removed
             container.add_item(discord.ui.ActionRow(remove_select))
+        if pages := self._pager("channel_offset", total, "channels"):
+            container.add_item(pages)
 
         if self.is_whole_server:
             switch = make_button(
