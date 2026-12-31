@@ -75,6 +75,36 @@
     document.body.classList.toggle("has-savebar", !bar.hidden);
   }
 
+  // Notes where the keyboard is and returns what puts it back there. A save takes it away: the pressed button is switched off meanwhile, and the page is redrawn. It goes to where it was if that is still there, then to the control of the page that is the same as `like` was, then to the title of that one's section. Somebody who has moved on to something else meanwhile is left there.
+  function holdFocus(at = document.activeElement, like = at) {
+    const usable = (element) => element && element !== document.body && !element.disabled && element.getClientRects().length > 0;
+    const section = (element) => element.closest("section[aria-labelledby]")?.getAttribute("aria-labelledby") || "";
+    const control = (element) => {
+      const pick = ["checkbox", "radio"].includes(element.type) ? element.value : "";
+      return JSON.stringify([section(element), element.id, element.name, element.type, pick, element.tagName === "BUTTON" ? element.textContent.trim() : ""]);
+    };
+    if (!at || !like || at === document.body) return () => {};
+    const [wanted, title, tag, caret] = [control(like), section(like), like.tagName, [like.selectionStart, like.selectionEnd]];
+    return () => {
+      if (usable(document.activeElement)) return;
+      if (document.contains(at) && usable(at)) {
+        at.focus({ preventScroll: true });
+        return;
+      }
+      const here = mainArea();
+      const same = [...here.querySelectorAll(tag)].find((element) => usable(element) && control(element) === wanted);
+      if (same) {
+        same.focus({ preventScroll: true });
+        // Only a text field has a caret.
+        if (Number.isInteger(caret[0])) same.setSelectionRange(...caret);
+        return;
+      }
+      const heading = document.getElementById(title) || here;
+      if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+      heading.focus({ preventScroll: true });
+    };
+  }
+
   // One form is sent at a time, because its answer redraws the page under the others.
   function setBusy(form, on) {
     for (const button of [...form.querySelectorAll('button[type="submit"], button:not([type])'), saveButton]) {
@@ -142,6 +172,7 @@
 
   // Sends one form as the browser would, asking for JSON, then shows what happened and redraws the page in place. As one of several (`alone` off) it leaves the redraw and keeping other forms waiting to `saveAll`.
   async function send(form, submitter, alone = true) {
+    const refocus = holdFocus();
     if (alone) {
       if (sending) {
         toast(STILL_SAVING, "error");
@@ -189,7 +220,10 @@
       else refreshBar();
       return reply;
     } finally {
-      if (alone) setBusy(form, false);
+      if (alone) {
+        setBusy(form, false);
+        refocus();
+      }
     }
   }
 
@@ -268,6 +302,7 @@
       return moved;
     }
     const waiting = dirtyForms();
+    const refocus = here.contains(document.activeElement) ? holdFocus() : null;
     here.replaceChildren(...doc.querySelector("main#main").childNodes);
     document.title = doc.title;
     for (const alert of document.querySelectorAll(".alert")) {
@@ -285,6 +320,7 @@
     }
     showWhen(here);
     refreshBar();
+    refocus?.();
     const anchor = target.hash ? document.getElementById(decodeURIComponent(target.hash.slice(1))) : null;
     if (!changedPlace || !anchor) window.scrollTo({ top: scroll, behavior: "instant" });
     // The page stays where it was, unless it got so much shorter that the form's part of it is off the screen.
@@ -302,6 +338,7 @@
     // All are looked at before the first is sent, so an empty field doesn't leave half of them saved.
     if (!forms.every((form) => form.reportValidity())) return false;
     let shows = null;
+    const refocus = holdFocus(document.activeElement, forms[0]?.querySelector('button[type="submit"]'));
     for (const form of forms) setBusy(form, true);
     try {
       for (const form of forms) {
@@ -318,6 +355,7 @@
       return !leaving;
     } finally {
       for (const form of forms) setBusy(form, false);
+      refocus();
     }
   }
 
