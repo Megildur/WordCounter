@@ -734,6 +734,31 @@ async def numbers_in_words():
         ),
         f"and so does the text under it ({text!r})",
     )
+    for number, text in (
+        (999_949_999_999, "999.9B"),
+        (999_950_000_000, "1.0T"),
+        (999_999_999_999, "1.0T"),
+        (10**12, "1.0T"),
+    ):
+        check(P.short(number) == text, f"{number:,} is written {text} ({P.short(number)})")
+    alt = next(item for item in view.walk_children() if isinstance(item, discord.ui.MediaGallery)).items[0].description
+    check(
+        "1,234 servers, at least 567,890 unique users, – words counted." in alt,
+        f"the card's alt text says a floor is one ({alt!r})",
+    )
+
+    world = World()
+    world.panel()
+    room = world.room()
+    await P.StatsPanel.updates.coro(world.cog)
+    room.messages.clear()
+    await P.StatsPanel.updates.coro(world.cog)
+    pings = [options["allowed_mentions"].to_dict() for what, options in room.asked if what in ("edit", "send")]
+    check(
+        [what for what, _ in room.asked] == ["edit", "edit", "send"] and pings == [{"parse": []}] * 3,
+        f"neither an edit nor a post of the panel can ping anyone ({pings})",
+    )
+
     late = P.panel_view(dataclasses.replace(figures, started_at=None), 4600)
     text = "\n".join(item.content for item in late.walk_children() if isinstance(item, discord.ui.TextDisplay))
     check("Online for" not in text, "without a start time the line about it is left out")

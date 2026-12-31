@@ -23,6 +23,8 @@ from cogs.utils.stored_data import Kind
 
 log = logging.getLogger(__name__)
 
+NO_PINGS = discord.AllowedMentions.none()
+
 UPDATE_MINUTES = 5
 # In seconds: the first wait after a failed update, doubled each time up to MAX_BACKOFF. Two updates long, so at least one pass always leaves the panel out.
 FIRST_BACKOFF = 2 * UPDATE_MINUTES * 60
@@ -61,8 +63,9 @@ def short(number: int | None) -> str:
     """A count with thousands separators, written short from a billion up, or a dash when it isn't known."""
     if number is None:
         return "–"
-    for size, suffix in ((10**12, "T"), (10**9, "B")):
-        if number >= size:
+    # A count that one decimal would round up to 1000.0B is written as 1.0T.
+    for start, size, suffix in ((999_950_000_000, 10**12, "T"), (10**9, 10**9, "B")):
+        if number >= start:
             return f"{number / size:.1f}{suffix}"
     return f"{number:,}"
 
@@ -133,7 +136,7 @@ def panel_view(figures: Figures, updated_at: int) -> discord.ui.LayoutView:
     ]
     if figures.started_at:
         lines.append(f"**Online for:** {up_for(updated_at - figures.started_at)}, since <t:{figures.started_at}:F>")
-    description = f"WordCounter's live numbers: {short(figures.servers)} servers, {short(figures.people)} unique users, {short(figures.words)} words counted. The flip counter floats above Earth beside six lit plaques."
+    description = f"WordCounter's live numbers: {short(figures.servers)} servers, {shown_people} unique users, {short(figures.words)} words counted. The flip counter floats above Earth beside six lit plaques."
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(
         discord.ui.Container(
@@ -218,7 +221,9 @@ class StatsPanel(commands.Cog):
 
     async def _send(self, channel: discord.abc.Messageable, now: Figures, picture: bytes) -> discord.Message:
         return await channel.send(
-            view=panel_view(now, int(time.time())), file=cards.picture_file(picture, cards.BOT_STATS_FILE)
+            view=panel_view(now, int(time.time())),
+            file=cards.picture_file(picture, cards.BOT_STATS_FILE),
+            allowed_mentions=NO_PINGS,
         )
 
     async def _delete_message(self, channel: discord.abc.GuildChannel | None, message_id: int) -> None:
@@ -289,7 +294,9 @@ class StatsPanel(commands.Cog):
             self._shown.pop(guild_id, None)
             files = {"attachments": [cards.picture_file(picture, cards.BOT_STATS_FILE)]}
         try:
-            await channel.get_partial_message(message_id).edit(view=panel_view(now, int(time.time())), **files)
+            await channel.get_partial_message(message_id).edit(
+                view=panel_view(now, int(time.time())), allowed_mentions=NO_PINGS, **files
+            )
             self._shown[guild_id] = (message_id, picture)
             resilience.tracker("network").record_recovery()
             self._backoff.clear(guild_id)
