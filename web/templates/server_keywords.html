@@ -49,7 +49,7 @@
 {% if editor %}
   {% set rule = editor.rule %}
   <section id="rule" class="panel rule-editor" aria-labelledby="rule-title">
-    <p class="eyebrow">Keywords › “{{ rule.keyword }}”</p>
+    <p class="rule-editor__ways"><a class="link" href="/dashboard/{{ guild.id }}/keywords">All keywords</a> <a class="link" href="#add-keywords">Add another</a></p>
     <h3 id="rule-title">How “{{ rule.keyword }}” is counted</h3>
     <form method="post" class="form" data-track="rule of {{ rule.keyword }}" aria-labelledby="rule-title">
       {{ ui.csrf_field() }}
@@ -97,17 +97,17 @@
         <legend>Alerts</legend>
         {{ ui.radio_cards("alert_mode", editor.alert_modes, rule.alert_mode, "What happens when it's said") }}
         <div class="settings-grid">
-          <div class="form-row{% if errors.alert_step %} has-error{% endif %}" data-field="alert_step">
+          <div class="form-row{% if errors.alert_step %} has-error{% endif %}" data-field="alert_step" data-show-when="alert_mode=milestone" data-unsent>
             <label for="alert-step">Milestone every (times said)</label>
             <input class="input input--short" type="number" inputmode="numeric" id="alert-step" name="alert_step" min="{{ editor.step_range[0] }}" max="{{ editor.step_range[1] }}" value="{{ editor.alert_step }}" required aria-describedby="err-alert_step"{% if errors.alert_step %} aria-invalid="true"{% endif %}>
             {{ ui.field_error("alert_step", errors.alert_step) }}
           </div>
-          <div class="form-row{% if errors.alert_cooldown %} has-error{% endif %}" data-field="alert_cooldown">
+          <div class="form-row{% if errors.alert_cooldown %} has-error{% endif %}" data-field="alert_cooldown" data-show-when="alert_mode=every" data-unsent>
             <label for="alert-cooldown">Reply at most once every (seconds)</label>
             <input class="input input--short" type="number" inputmode="numeric" id="alert-cooldown" name="alert_cooldown" min="{{ editor.cooldown_range[0] }}" max="{{ editor.cooldown_range[1] }}" value="{{ editor.alert_cooldown }}" required aria-describedby="err-alert_cooldown"{% if errors.alert_cooldown %} aria-invalid="true"{% endif %}>
             {{ ui.field_error("alert_cooldown", errors.alert_cooldown) }}
           </div>
-          <div class="form-row{% if errors.alert_channel %} has-error{% endif %}" data-field="alert_channel">
+          <div class="form-row{% if errors.alert_channel %} has-error{% endif %}" data-field="alert_channel" data-show-when="alert_mode=milestone,every" data-unsent>
             <label for="alert-channel">Post alerts in</label>
             <select class="input input--select" id="alert-channel" name="alert_channel" aria-describedby="{% if editor.alert_problem %}alert-channel-problem {% endif %}err-alert_channel"{% if errors.alert_channel %} aria-invalid="true"{% endif %}>
               <option value="">The channel it was said in</option>
@@ -153,7 +153,8 @@
   {% if rows %}
     <div class="search" data-filter-box hidden>
       <label for="keyword-filter" class="sr-only">Filter keywords</label>
-      <input class="input" type="search" id="keyword-filter" placeholder="Filter keywords" autocomplete="off" data-filter="#keyword-list">
+      <input class="input" type="search" id="keyword-filter" placeholder="Filter keywords" autocomplete="off" data-filter="#keyword-list" aria-describedby="keyword-filter-count">
+      <p class="form-hint" id="keyword-filter-count" role="status"></p>
     </div>
     <ul class="item-list rule-list" id="keyword-list">
       {% for row in rows %}

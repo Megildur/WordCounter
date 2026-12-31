@@ -280,10 +280,13 @@
     }
   }
 
-  // Leaves only the rows of a list that hold what is typed in its filter.
+  // Leaves only the rows of a list that hold what is typed in its filter, and says how many those are.
   function filterRows(filter) {
     const words = filter.value.trim().toLowerCase();
-    for (const row of document.querySelectorAll(`${filter.dataset.filter} [data-filter-text]`)) row.hidden = !row.dataset.filterText.includes(words);
+    const rows = [...document.querySelectorAll(`${filter.dataset.filter} [data-filter-text]`)];
+    for (const row of rows) row.hidden = !row.dataset.filterText.includes(words);
+    const left = rows.filter((row) => !row.hidden).length;
+    document.getElementById(`${filter.id}-count`).textContent = !words ? "" : left ? `Showing ${left} of ${rows.length}.` : "Nothing here matches that.";
   }
 
   const onScreen = (element) => {
@@ -487,6 +490,8 @@
       for (const box of boxes) box.checked = false;
       part.dataset.turned = "1";
       part.querySelector("[data-cleared]").hidden = false;
+      // A member who was left out can't be put straight on the list of those counted, so they aren't there to be ticked.
+      if (saved === "ignore") for (const listed of part.querySelectorAll('[data-field="user"]')) listed.hidden = true;
       // Tells the server every tick sent was made after the switch, so one that is ticked again is kept rather than taken for a leftover.
       if (!part.querySelector(`input[name="${fresh}"]`)) part.insertAdjacentHTML("beforeend", `<input type="hidden" name="${fresh}" value="1" data-added>`);
     } else if (part.dataset.turned) {
@@ -498,6 +503,7 @@
   function forgetSwitch(part) {
     delete part.dataset.turned;
     part.querySelector("[data-cleared]").hidden = true;
+    for (const listed of part.querySelectorAll('[data-field="user"]')) listed.hidden = false;
     part.querySelector("[data-added]")?.remove();
   }
 

@@ -337,7 +337,9 @@ def setting_value(setting: Setting, raw: Any) -> Any:
             raise ValueError(f"{setting.label} must be a whole number.")
         number = int(digits)
         if not setting.low <= number <= setting.high:
-            raise ValueError(f"{setting.label} must be between {setting.low} and {setting.high}.")
+            # A time zone is kept in minutes, which nobody types.
+            written = format_utc_offset if setting.name == "utc_offset" else str
+            raise ValueError(f"{setting.label} must be between {written(setting.low)} and {written(setting.high)}.")
         return number
     if setting.kind == "choice":
         value = str(raw).strip()

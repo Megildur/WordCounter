@@ -63,7 +63,7 @@
 
 {% if result %}
   <section class="panel count-result" aria-labelledby="result-title" aria-live="polite">
-    <p class="eyebrow" id="result-title">{{ metric_label }} · {% if who %}{{ who }} · {% endif %}{{ place }} · {{ result.window.label }}</p>
+    <h3 id="result-title">{{ metric_label }} · {% if who %}{{ who }} · {% endif %}{{ place }} · {{ result.window.label }}</h3>
     {% if result.refused %}
       <p>{{ result.refused }}</p>
     {% else %}
@@ -75,9 +75,10 @@
       {% if rows %}
         <div class="table-wrap">
           <table class="table">
+            <caption class="sr-only">{{ metric_label }} by {% if result.query.view == "members" %}member{% else %}channel{% endif %}</caption>
             <thead><tr><th scope="col">#</th><th scope="col">{% if result.query.view == "members" %}Member{% else %}Channel{% endif %}</th><th scope="col" class="num">{{ metric_label }}</th></tr></thead>
             <tbody>
-              {% for row in rows %}<tr><td>{{ row.rank }}</td><td>{% if row.member %}{{ ui.member_cell(guild.id, row.member) }}{% else %}{{ row.label }}{% endif %}</td><td class="num">{{ row.amount }}</td></tr>{% endfor %}
+              {% for row in rows %}<tr><td>{{ row.rank }}</td><th scope="row">{% if row.member %}{{ ui.member_cell(guild.id, row.member) }}{% else %}{{ row.label }}{% endif %}</th><td class="num">{{ row.amount }}</td></tr>{% endfor %}
             </tbody>
           </table>
         </div>

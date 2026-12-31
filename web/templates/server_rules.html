@@ -8,6 +8,13 @@
   <p>{{ intro }}</p>
 </div>
 
+{% if nothing_counted %}
+  <div class="alert alert--error" role="status">
+    <span class="alert__label">Off</span>
+    <p>Everything here is off, so nothing in messages is counted, even while tracking is on.{% if voice_counted %} Voice time is still counted.{% endif %}</p>
+  </div>
+{% endif %}
+
 <form method="post" class="settings-form" data-track="rules" aria-label="{{ title }}">
   {{ ui.csrf_field() }}
   <input type="hidden" name="seen" value="{{ seen }}">
@@ -48,7 +55,7 @@
 
   <div class="form-actions save-row">
     <button type="submit" class="btn btn--primary">Save changes</button>
-    <span class="form-hint">Changes count from now on. Nothing already counted changes.</span>
+    {% if page != "display" %}<span class="form-hint">Changes count from now on. Nothing already counted changes.</span>{% endif %}
   </div>
 </form>
 {% endblock %}

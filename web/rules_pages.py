@@ -100,6 +100,7 @@ UTC_OFFSETS = tuple(range(SETTING_BY_NAME["utc_offset"].low, SETTING_BY_NAME["ut
 COUNT_ROWS = 50
 ALERT_CHANNEL_TYPES = (discord.ChannelType.text, discord.ChannelType.news, discord.ChannelType.voice)
 MENTION = re.compile(r"^<@!?(\d{15,20})>$")
+EMOJI_CODE = re.compile(r"<a?:(\w+):\d+>")
 # The least number taken for a typed user ID: 15 digits without zeros in front, less than any ID Discord has given out.
 FIRST_ID = 10**14
 # The most characters of members or new keywords a form takes at once.
@@ -393,6 +394,8 @@ def rules_page(
             {"key": group, "title": GROUPS[group], "fields": setting_fields(settings, group, typed, errors)}
             for group in groups
         ],
+        "nothing_counted": page == "counted" and not settings.counts_anything(),
+        "voice_counted": settings.track_voice,
     }
     if "ignored_roles" in lists:
         context["roles"] = roles_to_pick(guild, typed_ids("ignored_role") if typed_ids else settings.ignored_roles)
@@ -598,7 +601,8 @@ def keywords_page(
     rows = [
         {
             "keyword": item.keyword,
-            "badges": rule_badges(item),
+            # A server's own emoji is written by its name, as only Discord shows the picture for its code.
+            "badges": [EMOJI_CODE.sub(r":\1:", badge) for badge in rule_badges(item)],
             "url": keyword_url(guild.id, item.keyword),
             "selected": rule is not None and item.keyword == rule.keyword,
         }

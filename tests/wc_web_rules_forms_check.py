@@ -5,6 +5,7 @@ Run from the repo root: python tests/wc_web_rules_forms_check.py [part ...]
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import re
@@ -34,8 +35,8 @@ from live_site import (
 
 import web as wc_web  # noqa: E402
 from cogs.utils import lookup  # noqa: E402
-from cogs.utils.rules import SETTINGS  # noqa: E402
-from web import core, dashboard  # noqa: E402
+from cogs.utils.rules import SETTINGS, setting_value  # noqa: E402
+from web import core, dashboard, rules_pages  # noqa: E402
 
 FAILS = []
 MANAGER, GUILD = 42, 1
@@ -616,7 +617,67 @@ async def few_reads() -> None:
             )
 
 
+async def what_the_pages_say() -> None:
+    """The words and links of the pages, and how a result is marked up for a screen reader."""
+    emoji = "<a:pog:123456789012345678>"
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        rule = await s.rule()
+        await s.db.save_keyword_rule(GUILD, dataclasses.replace(rule, alert_reaction=emoji), base=rule)
+        page = await s.get("/keywords?keyword=bruh")
+        check(f'href="/dashboard/{GUILD}/keywords">All keywords</a>' in page, "the editor links back to the list")
+        check('href="#add-keywords">Add another</a>' in page, "and to the form for the next keyword")
+        listed = within(page, 'id="keyword-list"', "</ul>")
+        check("reacts :pog:" in listed and "123456789012345678" not in listed, "a server emoji is listed by its name")
+        check("&lt;a:pog:123456789012345678&gt;" in page, "and written in full in its field")
+        for field, modes in (
+            ("alert_step", "milestone"),
+            ("alert_cooldown", "every"),
+            ("alert_channel", "milestone,every"),
+        ):
+            wanted = f'data-field="{field}" data-show-when="alert_mode={modes}" data-unsent'
+            check(wanted in page, f"{field} shows for the alerts it is for")
+        check('id="keyword-filter-count" role="status"' in page, "the filter says what it left")
+
+        off = "Everything here is off, so nothing in messages is counted"
+        check(off not in await s.get("/rules/counted"), "nothing is said while something is counted")
+        kept = {setting.name: "1" for setting in SETTINGS if setting.group == "voice" and setting.kind == "bool"}
+        await s.script("/rules/voice", kept)
+        started = await s.settings()
+        numbers = {
+            setting.name: str(getattr(started, setting.name))
+            for setting in SETTINGS
+            if setting.group in rules_pages.PAGES["counted"][1] and setting.kind != "bool"
+        }
+        await s.script("/rules/counted", numbers)
+        page = await s.get("/rules/counted")
+        check(not (await s.settings()).counts_anything(), "everything can be switched off")
+        check(off in page and "Voice time is still counted." in page, "the page says so, and what is left")
+        await s.script("/rules/voice", {name: text for name, text in kept.items() if name != "track_voice"})
+        page = await s.get("/rules/counted")
+        check(off in page and "Voice time is still counted." not in page, "or that nothing is")
+        later = "Changes count from now on."
+        check(later in page and later not in await s.get("/rules/display"), "how it looks changes at once")
+
+        s.bot.conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, 5)", (GUILD, SAM))
+        page = await s.get("/count?what=words&view=members&timeframe=all")
+        check('<h3 id="result-title">' in page, "a result has a heading")
+        check('<caption class="sr-only">Words by member</caption>' in page, "its table says what it lists")
+        named = within(page, '<th scope="row">', "</th>")
+        check("Big Sam" in named, f"and each row goes by its name ({named[:200]})")
+    zone = next(setting for setting in SETTINGS if setting.name == "utc_offset")
+    try:
+        setting_value(zone, "9000")
+        said = ""
+    except ValueError as error:
+        said = str(error)
+    check("UTC-12 and UTC+14" in said and "720" not in said, f"a time zone's limits are said in hours ({said})")
+    macros = (core.ROOT / "templates" / "_macros.html").read_text(encoding="utf-8")
+    check(macros.count('id="err-') == 1, "a field's problem is written in one place")
+
+
 PARTS = (
+    what_the_pages_say,
     what_the_script_goes_by,
     asked_first,
     looked_up,
