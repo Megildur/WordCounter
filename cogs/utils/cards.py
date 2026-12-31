@@ -60,8 +60,9 @@ BOT_STATS_TILES_AT = (87, 23)
 BOT_STATS_TITLE = (89, 5)
 LIVE_GREEN = (34, 197, 94)
 
-# Whether the font has a glyph for a character, per (bold, character). Stops growing at 5000 entries.
-_glyphs: dict[tuple[bool, str], bool] = {}
+# Whether the font has a glyph for a character, per (bold, character), for the GLYPHS_KEPT asked about last.
+_glyphs: OrderedDict[tuple[bool, str], bool] = OrderedDict()
+GLYPHS_KEPT = 5000
 _glyph_lock = threading.Lock()
 # Control and formatting characters, half pairs and private-use ones, which nobody is meant to see. The font has marks for some, such as the joiner that holds 👩‍💻 together.
 UNSEEN = ("Cc", "Cf", "Cs", "Co")
@@ -135,8 +136,9 @@ def _has_glyph(bold: bool, char: str) -> bool:
     key = (bold, char)
     with _glyph_lock:
         cached = _glyphs.get(key)
-    if cached is not None:
-        return cached
+        if cached is not None:
+            _glyphs.move_to_end(key)
+            return cached
     if char.isspace():
         result = True
     elif unicodedata.category(char) in UNSEEN:
@@ -147,8 +149,9 @@ def _has_glyph(bold: bool, char: str) -> bool:
         # A character the font lacks is drawn as the same placeholder box that U+FFFF gets, so a glyph that matches that box counts as missing.
         result = pixels[0] != (0, 0) and pixels != _missing_glyph(bold)
     with _glyph_lock:
-        if len(_glyphs) < 5000:
-            _glyphs[key] = result
+        _glyphs[key] = result
+        while len(_glyphs) > GLYPHS_KEPT:
+            _glyphs.popitem(last=False)
     return result
 
 
@@ -169,9 +172,15 @@ def fit_font(text: str, bold: bool, start: int, minimum: int, width: int) -> tup
     face = font(bold, minimum)
     if face.getlength(text) <= width:
         return face, text
-    while text and face.getlength(text + "...") > width:
-        text = text[:-1]
-    return face, text.rstrip() + "..."
+    # The longest start that fits lies between these two, and halving finds it in a few measurements however long the text is.
+    fits, too_long = 0, len(text)
+    while too_long - fits > 1:
+        middle = (fits + too_long) // 2
+        if face.getlength(text[:middle] + "...") <= width:
+            fits = middle
+        else:
+            too_long = middle
+    return face, text[:fits].rstrip() + "..."
 
 
 # The kinds of picture that websites and Discord send. Pillow unpacks some others, icon files among them, as it opens them, before their size can be checked.
@@ -238,7 +247,8 @@ def square_picture(data: bytes | None, size: int) -> Image.Image:
 
 def png_bytes(card: Image.Image) -> bytes:
     out = io.BytesIO()
-    card.convert("RGB").save(out, "PNG", optimize=True)
+    # `optimize` packs a card five times slower to make it about 3% smaller.
+    card.convert("RGB").save(out, "PNG", compress_level=6)
     return out.getvalue()
 
 

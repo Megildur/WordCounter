@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+from unittest import mock
 
 from PIL import Image
 
@@ -60,8 +61,64 @@ def text_checks():
     )
 
 
+class Counted:
+    """A font that keeps count of how often a text is measured."""
+
+    def __init__(self, face):
+        self.face, self.measured = face, 0
+
+    def getlength(self, text):
+        self.measured += 1
+        return self.face.getlength(text)
+
+
+def speed_checks():
+    """A long name is cut without measuring it once per letter, the glyph cache goes on learning when it is full, and pictures are packed at zlib's usual level."""
+    face = Counted(cards.font(True, 14))
+    wrong = []
+    for text in ("W" * 500, "Ana Maria da Silva e Souza", "i" * 60, "WW", "Á b c d e f g h", "नमस्ते नमस्ते नमस्ते"):
+        for width in (4, 40, 90, 200):
+            with mock.patch.object(cards, "font", lambda bold, size: face):
+                _, shown = cards.fit_font(text, True, 14, 14, width)
+            cut = next((n for n in range(len(text)) if face.face.getlength(text[: n + 1] + "...") > width), len(text))
+            expected = text if face.face.getlength(text) <= width else text[:cut].rstrip() + "..."
+            if shown != expected:
+                wrong.append((text[:20], width, shown, expected))
+    check(not wrong, f"a name too wide is cut to the longest start that fits, with three dots after it ({wrong})")
+    face.measured = 0
+    with mock.patch.object(cards, "font", lambda bold, size: face):
+        cards.fit_font("W" * 500, True, 14, 14, 200)
+    check(face.measured <= 20, f"500 letters take a few measurements to cut ({face.measured})")
+
+    cards._glyphs.clear()
+    cards._glyphs.update({(True, f"filler {n}"): False for n in range(5000)})
+    cards.drawable("é")
+    check(
+        (True, "é") in cards._glyphs and len(cards._glyphs) <= 5000,
+        f"a full glyph cache still remembers a new character, and doesn't grow ({len(cards._glyphs)})",
+    )
+    cards._glyphs.clear()
+    cards.drawable("ab")
+    cards._glyphs.update({(True, f"filler {n}"): False for n in range(4998)})
+    cards.drawable("a")
+    cards.drawable("é")
+    check(
+        (True, "a") in cards._glyphs and (True, "b") not in cards._glyphs,
+        "and it drops the one that wasn't needed for longest",
+    )
+
+    card = cards.scaled("server_banner_3.png")
+    usual = io.BytesIO()
+    card.convert("RGB").save(usual, "PNG", compress_level=6)
+    check(
+        cards.png_bytes(card) == usual.getvalue(),
+        "a card is packed at the usual level, not the slowest, which gains 3%",
+    )
+
+
 def main():
     text_checks()
+    speed_checks()
     cards._glyphs.clear()
     barrier = threading.Barrier(6)
 

@@ -387,10 +387,35 @@ async def run(db: Any, query: Query) -> Result:
     if query.scope == "global":
         return await _run_global(db, query, win)
     outcomes, history, note = await _read(db, query, win, statements(query, win))
-    result = Result(query, win, total=_value(outcomes[0]), note=note, history=history)
+    return _result(query, win, outcomes, note=note, history=history)
+
+
+def _result(query: Query, win: Window, outcomes: list[Any], **beside: Any) -> Result:
+    """What the statements of a server lookup, or of an overall one, answered."""
+    if query.metric == OVERALL:
+        rows = outcomes[0].rows
+        ranked = [(int(user_id), int(points)) for user_id, points, _ in rows]
+        return Result(query, win, total=int(rows[0][2]) if rows else 0, rows=ranked, **beside)
+    result = Result(query, win, total=_value(outcomes[0]), **beside)
     if query.view in ("members", "channels"):
         result.rows = [(int(key), int(amount)) for key, amount in outcomes[1].rows]
     return result
+
+
+async def together(db: Any, queries: Sequence[Query]) -> list[Result]:
+    """Several server lookups in one round trip, for a picture that shows them side by side. One whose metric is OVERALL gives the overall ranking (see `overall`). Their results say nothing about the time frame (`note`)."""
+    asked = []
+    for query in queries:
+        win = window(query.timeframe, query.utc_offset, start=query.start, end=query.end)
+        ranks_overall = query.metric == OVERALL
+        asked.append((query, win, [overall_statement(query, win)] if ranks_overall else statements(query, win)))
+    if not asked:
+        return []
+    await db.ensure_connected()
+    await db.flush_activity()
+    async with db.db_session:
+        outcomes = iter(await db.db.run_many([statement for _, _, sql in asked for statement in sql]))
+    return [_result(query, win, [next(outcomes) for _ in sql]) for query, win, sql in asked]
 
 
 async def _read(
@@ -459,18 +484,10 @@ def overall_statement(query: Query, win: Window) -> tuple[str, tuple[Any, ...]]:
 
 async def overall(db: Any, query: Query) -> Result:
     """The overall ranking of members for a lookup's channels and time frame: messages plus whole minutes in voice. The database adds the two up for everyone before it ranks them, so each member's points agree with their two numbers, and `total` with everyone's points."""
-    query = replace(query, metric="messages", view="members")
+    query = replace(query, metric=OVERALL, view="members")
     win = window(query.timeframe, query.utc_offset, start=query.start, end=query.end)
-    (outcome,), history, note = await _read(db, query, win, [overall_statement(query, win)])
-    rows = outcome.rows
-    return Result(
-        replace(query, metric=OVERALL),
-        win,
-        total=int(rows[0][2]) if rows else 0,
-        rows=[(int(user_id), int(points)) for user_id, points, _ in rows],
-        note=note,
-        history=history,
-    )
+    outcomes, history, note = await _read(db, query, win, [overall_statement(query, win)])
+    return _result(query, win, outcomes, note=note, history=history)
 
 
 async def _read_global(db: Any, metric: str, cache_key: str, epoch: int) -> tuple[int, int]:

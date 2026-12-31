@@ -145,7 +145,7 @@ class ServerBanner(commands.Cog):
         voice_on = rules.track_voice
         channels = lookup.public_channels(guild)
 
-        def query(metric: str, view: str = "members") -> lookup.Query:
+        def query(metric: str, view: str) -> lookup.Query:
             return lookup.Query(
                 guild.id, metric, channels, timeframe=settings.timeframe, view=view, utc_offset=rules.utc_offset
             )
@@ -172,25 +172,30 @@ class ServerBanner(commands.Cog):
                     break
             return tuple(entries)
 
-        blocks: list[Block] = []
+        text = settings.text_metric
+        # Each panel's heading, what it ranks by and what its values are. Without voice time a member's points are their messages.
+        panels = []
         if settings.show_text:
-            result = await lookup.run(self.bot.db, query(settings.text_metric))
-            blocks.append(Block(TEXT_METRICS[settings.text_metric], top(result.rows, settings.text_metric)))
+            panels.append((TEXT_METRICS[text], text, text))
         if settings.show_voice and voice_on:
-            result = await lookup.run(self.bot.db, query("voice"))
-            blocks.append(Block("Voice time", top(result.rows, "voice")))
+            panels.append(("Voice time", "voice", "voice"))
         if settings.show_overall:
-            # Without voice time a member's points are their messages.
-            result = await (lookup.overall if voice_on else lookup.run)(self.bot.db, query("messages"))
-            blocks.append(Block("Overall", top(result.rows, lookup.OVERALL)))
+            panels.append(("Overall", lookup.OVERALL if voice_on else "messages", lookup.OVERALL))
+        ranked = [metric for _, metric, _ in panels]
+        totals = ([text, "voice"] if voice_on else [text]) if settings.show_counters else []
+        # A ranking brings its total along, so each metric is read once, and all of them in one round trip.
+        needed = list(dict.fromkeys(ranked + totals))
+        results = await lookup.together(
+            self.bot.db, [query(metric, "members" if metric in ranked else "total") for metric in needed]
+        )
+        found = dict(zip(needed, results))
+        blocks = [Block(heading, top(found[metric].rows, shown_as)) for heading, metric, shown_as in panels]
         counters: list[tuple[str, str]] = []
         if settings.show_counters:
             counters.append(("Members", f"{people.guild_counts(guild).humans:,}"))
-            text_total = await lookup.run(self.bot.db, query(settings.text_metric, "total"))
-            counters.append((TEXT_METRICS[settings.text_metric], f"{text_total.total:,}"))
+            counters.append((TEXT_METRICS[text], f"{found[text].total:,}"))
             if voice_on:
-                voice_total = await lookup.run(self.bot.db, query("voice", "total"))
-                counters.append(("Voice time", duration(voice_total.total)))
+                counters.append(("Voice time", duration(found["voice"].total)))
         ids = list(members)
         pictures = await asyncio.gather(*(self._face(members[user_id]) for user_id in ids))
         data = BannerData(settings.heading(), tuple(blocks), tuple(counters), settings.accent)

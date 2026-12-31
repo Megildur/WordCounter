@@ -740,20 +740,16 @@ async def collect_checks():
     )
     asked = []
 
-    async def fake_run(db_, query):
-        asked.append((query.metric, query.view, query.timeframe))
+    async def fake_together(db_, queries):
+        asked.extend((query.metric, query.view, query.timeframe) for query in queries)
         rows = [(3, 900), (9, 800), (6, 700), (7, 600), (1, 500), (5, 450), (2, 400), (4, 300)]
-        return lookup.Result(query, lookup.Window("all"), total=12345, rows=rows)
-
-    async def fake_overall(db_, query):
-        return lookup.Result(query, lookup.Window("all"), rows=[(1, 7)])
+        return [lookup.Result(query, lookup.Window("all"), total=12345, rows=rows) for query in queries]
 
     async def no_face(user):
         return None
 
     with (
-        mock.patch.object(lookup, "run", fake_run),
-        mock.patch.object(lookup, "overall", fake_overall),
+        mock.patch.object(lookup, "together", fake_together),
         mock.patch.object(cards, "avatar", no_face),
     ):
         found, faces = await cog.collect(guild, B.BannerSettings(timeframe="30d"))
@@ -835,13 +831,13 @@ async def public_checks():
     async def no_face(user):
         return None
 
-    async def collected(guild, voice):
+    async def collected(guild, voice, settings=None):
         db.get_rules = mock.AsyncMock(
             return_value=types.SimpleNamespace(settings=GuildRules(track_messages=True, track_voice=voice))
         )
         cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
         with mock.patch.object(cards, "avatar", no_face):
-            return shown_by((await cog.collect(guild, B.BannerSettings()))[0])
+            return shown_by((await cog.collect(guild, settings or B.BannerSettings()))[0])
 
     db, _, guild = counted_server()
     found = await collected(guild, True)
@@ -868,6 +864,46 @@ async def public_checks():
             {"Members": "3", "Messages": "30"},
         ),
         f"a server that stopped counting voice time has none in its overall points either ({found})",
+    )
+    trips = {}
+    session = type(db.db_session)
+    enter = session.__aenter__
+    for label, voice, settings in (
+        ("everything", True, B.BannerSettings()),
+        ("words", True, B.BannerSettings(text_metric="words")),
+        ("no voice time", False, B.BannerSettings()),
+        ("only totals", True, B.BannerSettings(show_text=False, show_voice=False, show_overall=False)),
+        (
+            "only the title",
+            True,
+            B.BannerSettings(show_text=False, show_voice=False, show_overall=False, show_counters=False),
+        ),
+    ):
+        opened = []
+
+        async def counted(block):
+            entered = await enter(block)
+            run_many = entered.run_many
+
+            async def noted(statements):
+                opened.append([sql for sql, _ in statements])
+                return await run_many(statements)
+
+            entered.run_many = noted
+            return entered
+
+        with mock.patch.object(session, "__aenter__", counted):
+            found = await collected(guild, voice, settings)
+        trips[label] = [len(opened), sum(map(len, opened)), len({sql for sqls in opened for sql in sqls}), found[1]]
+    check(
+        all(count <= 1 for count, *_ in trips.values()) and trips["only the title"][0] == 0,
+        f"all of a banner's numbers are read in one round trip, and none when it shows none ({trips})",
+    )
+    check(
+        trips["only totals"][3] == {"Members": "3", "Messages": "30", "Voice time": "1h 00m"}
+        and trips["words"][3] == {"Members": "3", "Words": "0", "Voice time": "1h 00m"}
+        and trips["only totals"][1] == 2,
+        f"totals without their panels are read as totals only ({trips})",
     )
     db, _, guild = counted_server(open_channels=(), closed_channels=(11, 12, 21, 22))
     found = await collected(guild, True)
