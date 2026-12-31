@@ -1,4 +1,4 @@
-"""Voice time, through the real code: who counts in a channel (`voice_time.counted`), the open stretches (`Ledger`: moves, checkpoints, settling a whole server, forgetting), how a stretch is cut into days and months (`pieces`), the cog over fake servers and a fake database (`cogs/voice.py`), what one credit writes (`_plan_activity`), what a reset and a re-analysis delete (`_clear_counts`), and the overall ranking (`lookup.overall`). That the resets drop open stretches before their delete and again after it is checked in wc_resets_check.py. Run from the WordCounter repo root:
+"""Voice time, through the real code: who counts in a channel (`voice_time.counted`), the open stretches (`Ledger`: moves, checkpoints, settling a whole server, forgetting), how a stretch is cut into days and months (`pieces`), a member's months with their voice time (`with_voice_months`),the cog over fake servers and a fake database (`cogs/voice.py`), what one credit writes (`_plan_activity`), what a reset and a re-analysis delete (`_clear_counts`), and the overall ranking (`lookup.overall`). That the resets drop open stretches before their delete and again after it is checked in wc_resets_check.py. Run from the WordCounter repo root:
 .venv\\Scripts\\python.exe tests\\wc_voice_time_check.py
 """
 
@@ -34,6 +34,7 @@ from cogs.utils.voice_time import (  # noqa: E402
     forget_voice,
     on_calendar,
     pieces,
+    with_voice_months,
 )
 
 FAILS = []
@@ -175,6 +176,54 @@ def pieces_checks():
         == ["0s", "45s", "1m", "12m", "1h 00m", "3h 05m", "100h 00m"],
         "durations read as seconds, minutes, then hours and minutes",
     )
+
+
+def month_checks():
+    """A member's months with their voice time (`with_voice_months`), as /stats user and the website show them."""
+
+    def month(year, number, **counts):
+        empty = {"words": 0, "messages": 0, "attachments": 0, "emojis": 0, "keywords": {}, "channels": {}}
+        return {"year": year, "month": number, **empty, **counts}
+
+    def both(months):
+        return [(m["year"], m["month"], m["messages"], m["voice"]) for m in months]
+
+    sent = [month(2027, 1, messages=4), month(2026, 11, messages=2)]
+    found = with_voice_months(sent, {(2027, 1): 60, (2026, 12): 30, (2026, 9): 0, (2025, 12): 7})
+    check(
+        both(found) == [(2027, 1, 4, 60), (2026, 12, 0, 30), (2026, 11, 2, 0), (2025, 12, 0, 7)],
+        f"months with only voice time are added, one without any isn't, newest first ({both(found)})",
+    )
+    check(all(set(m) == set(month(1, 1)) | {"voice"} for m in found), "an added month has every number the others have")
+    check("voice" not in sent[0], "and the months given to it aren't changed")
+    check(
+        both(with_voice_months([], {(2026, 12): 5})) == [(2026, 12, 0, 5)] and with_voice_months([], {}) == [],
+        "a member who never wrote has the months they were in voice, and one who did neither has none",
+    )
+
+
+async def start_checks():
+    """As the bot becomes ready, `on_ready` and the first checkpoint both settle every server, at the same time."""
+    bot, db, cog = many_servers(5, rules())
+    clock = [stamp(2026, 12, 10, 12, 0)]
+
+    def slowly(read):
+        async def slow(asked):
+            await asyncio.sleep(0)
+            return await read(asked)
+
+        return slow
+
+    for name in ("voice_servers", "get_guild_tracking_config", "get_rules"):
+        setattr(db, name, slowly(getattr(db, name)))
+    with running(clock):
+        await asyncio.gather(cog.on_ready(), cog.checkpoint.coro(cog))
+        check(len(cog.ledger) == 10, f"both together open one stretch for each member ({len(cog.ledger)})")
+        clock[0] += 100
+        await asyncio.gather(cog.on_ready(), cog.checkpoint.coro(cog))
+        await cog.cog_unload()
+    total = sum(q[4] for q in db.queued)
+    check(total == 10 * 100, f"and nobody's time is counted twice ({total} s for 10 members of 100 s)")
 
 
 class FakeDb:
@@ -1103,7 +1152,9 @@ async def main():
     counted_checks()
     ledger_checks()
     pieces_checks()
+    month_checks()
     await cog_checks()
+    await start_checks()
     await clock_checks()
     await read_checks()
     await voice_servers_checks()
