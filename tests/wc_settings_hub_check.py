@@ -20,6 +20,7 @@ from cogs.counter_cmds import SECTIONS, SettingsMenuView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import settings_pages as P  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET, family_tracked  # noqa: E402
+from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE  # noqa: E402
 
 FAILS = []
 GUILD_ID = 999
@@ -510,9 +511,9 @@ async def keyword_list_changed_elsewhere(db):
     check(f"Tracking {len(now)} keyword" in said and "somebody else" in said, f"and the answer says so ({said})")
 
 
-async def on_page(db, tab, *, server=None, **keeps):
-    """A menu that shows section `tab`, with no banner and with what `keeps` names set on it."""
-    menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), server or guild(), 1))
+async def on_page(db, tab, *, server=None, cogs=None, **keeps):
+    """A menu that shows section `tab`, with no banner and with what `keeps` names set on it. `cogs` are the loaded ones by name."""
+    menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=(cogs or {}).get), server or guild(), 1))
     for name, value in keeps.items():
         setattr(menu, name, value)
     await render(menu, tab, banner=False)
@@ -805,6 +806,54 @@ async def switching_modes():
         check(not saves, "picking what is already saved saves nothing")
 
 
+async def resets_and_turning_off():
+    db, _ = make_db()
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_ignored_channels(GUILD_ID, [50])
+    lists = await db.get_guild_tracking_config(GUILD_ID)
+    running = {GUILD_ID}
+    menu = await on_page(db, "overview", cogs={"AnalyzeChat": SimpleNamespace(running_guilds=running)})
+    await press(menu, "Turn off tracking")
+    question = "\n".join(text_of(item) for item in menu.children)
+    check("ignored channels are cleared" in question, "turning tracking off says that the channel lists go with it")
+    await press(menu, "Turn off")
+    now = await db.get_guild_tracking_config(GUILD_ID)
+    check(
+        now == lists and menu.status_banner == (ANALYSIS_BUSY_MESSAGE, P.WARNING_COLOR),
+        f"tracking can't be turned off while an analysis runs, as on the website ({now}, {menu.status_banner[0]})",
+    )
+    running.clear()
+    await press(menu, "Turn off tracking")
+    await press(menu, "Turn off")
+    check(await db.get_guild_tracking_config(GUILD_ID) == (set(), set()), "and can once it is over")
+
+    menu = await on_page(db, "reset")
+    for placeholder, kind, name in (
+        ("Pick a member", discord.ui.UserSelect, "selected_reset_user_id"),
+        ("Pick a channel", discord.ui.ChannelSelect, "selected_reset_channel_id"),
+    ):
+        await press(menu, placeholder, [42], kind)
+        shown = [picked.id for picked in find(menu, kind, placeholder).default_values]
+        check(shown == [42], f"“{placeholder}” shows what is picked, so it can be taken off again ({shown})")
+        await press(menu, placeholder, [], kind)
+        left = find(menu, kind, placeholder).default_values
+        check(getattr(menu, name) is None and not left, f"and is empty once it was ({left})")
+
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    menu = await on_page(
+        db,
+        "reset",
+        keyword_name="bruh",
+        keyword_offset=25,
+        keyword_page="alerts",
+        waiting_mode={"channel_mode": "only"},
+    )
+    await press(menu, "Reset everything")
+    await press(menu, "Reset stats and settings")
+    left = menu.keyword_name, menu.keyword_offset, menu.waiting_mode
+    check(left == (None, 0, None), f"after the settings were deleted, the menu forgets the keyword it was on ({left})")
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -817,6 +866,7 @@ async def main():
     await everyone_role()
     await tracking_lists()
     await switching_modes()
+    await resets_and_turning_off()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

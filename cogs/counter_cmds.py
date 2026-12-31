@@ -44,10 +44,12 @@ from cogs.utils.menus import Banner, SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
 from cogs.utils.settings_pages import RulesPages
 from cogs.utils.server_settings import (
+    ANALYSIS_BUSY_MESSAGE,
     LEADERBOARDS,
     MODE_CHANGED,
     TRACKABLE_CHANNEL_TYPES,
     WIPES,
+    analysis_running,
     parse_keywords,
 )
 from paginator import TabbedPaginator
@@ -238,7 +240,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         if self.pending_confirmation == "disable_server":
             self._confirmation(
                 container,
-                "**Turn off tracking?**\nNew messages won't be counted. Existing stats stay.",
+                "**Turn off tracking?**\nNew messages won't be counted, and the lists of tracked and ignored channels are cleared. Existing stats, keywords and settings stay.",
                 "Turn off",
                 discord.ButtonStyle.danger,
                 self._confirm_disable_server,
@@ -483,8 +485,13 @@ class SettingsMenuView(RulesPages, SectionMenu):
             )
             return
 
-        # min_values=0 lets the admin clear a pick, which falls back to everyone for the member and the whole server for the channel.
-        user_select = discord.ui.UserSelect(placeholder="Pick a member", min_values=0, max_values=1)
+        # min_values=0 lets the admin take a pick off, which falls back to everyone for the member and the whole server for the channel. Discord only offers that for a pick that is shown.
+        user_select = discord.ui.UserSelect(
+            placeholder="Pick a member",
+            min_values=0,
+            max_values=1,
+            default_values=[discord.Object(id=self.selected_reset_user_id)] if self.selected_reset_user_id else [],
+        )
         user_select.callback = self._on_reset_user_selected
         container.add_item(discord.ui.ActionRow(user_select))
 
@@ -493,6 +500,9 @@ class SettingsMenuView(RulesPages, SectionMenu):
             channel_types=list(TRACKABLE_CHANNEL_TYPES),
             min_values=0,
             max_values=1,
+            default_values=[discord.Object(id=self.selected_reset_channel_id)]
+            if self.selected_reset_channel_id
+            else [],
         )
         channel_select.callback = self._on_reset_channel_selected
         container.add_item(discord.ui.ActionRow(channel_select))
@@ -561,11 +571,14 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
     async def _confirm_disable_server(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        await self.bot.db.disable_server_tracking(self.guild.id)
-        self._invalidate_jar()
-        await self.refresh_and_edit(
-            interaction, pending_confirmation=None, status_banner=("Tracking is off.", WARNING_COLOR)
-        )
+        # As on the website, only an analysis that is running now refuses this.
+        if analysis_running(self.bot, self.guild.id):
+            said = ANALYSIS_BUSY_MESSAGE
+        else:
+            await self.bot.db.disable_server_tracking(self.guild.id)
+            self._invalidate_jar()
+            said = "Tracking is off."
+        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(said, WARNING_COLOR))
 
     async def _on_channels_added(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -696,7 +709,14 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 )
                 return
             start_over = (
-                {"selected_reset_user_id": None, "selected_reset_channel_id": None, "active_tab": "overview"}
+                {
+                    "selected_reset_user_id": None,
+                    "selected_reset_channel_id": None,
+                    "keyword_name": None,
+                    "keyword_offset": 0,
+                    "waiting_mode": None,
+                    "active_tab": "overview",
+                }
                 if counts
                 else {}
             )
