@@ -1078,7 +1078,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 }
 .panel + .panel { margin-top: var(--s-5); }
 .panel h2, .panel h3 { font-size: var(--step-2); line-height: 1.25; }
-.panel > p { margin-top: var(--s-2); color: var(--text-2); max-width: 44rem; }
+.panel > p { margin-top: var(--s-2); color: var(--text-2); max-width: 44rem; overflow-wrap: anywhere; }
 .panel__body { margin-top: var(--s-3); }
 .panel--danger { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
 .panel--danger h2, .panel--danger h3 { color: var(--danger); }
@@ -1086,8 +1086,8 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 .form { display: grid; gap: var(--s-4); margin-top: var(--s-4); }
 .form .input { max-width: 40rem; }
 .form-row { display: grid; gap: var(--s-2); }
-.form-row label, .form-label { font-weight: 700; font-size: 0.9375rem; }
-.form-hint { font-size: 0.875rem; color: var(--text-3); }
+.form-row label, .form-label { font-weight: 700; font-size: 0.9375rem; overflow-wrap: anywhere; }
+.form-hint { font-size: 0.875rem; color: var(--text-3); overflow-wrap: anywhere; }
 .form-hint--warn { font-weight: 700; color: var(--text); }
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-3); }
 .input {
@@ -1210,7 +1210,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .form-grid .input { max-width: none; }
 
 .panel .panel__sub { margin-top: var(--s-6); font-size: var(--step-1); }
-.word-tier { margin: 0; padding: 0; border: 0; min-width: 0; max-width: 40rem; }
+.word-tier { margin: 0; padding: 0; border: 0; min-width: 0; max-width: 40rem; overflow-wrap: anywhere; }
 .word-tier > legend { float: left; width: 100%; padding: 0; margin-bottom: var(--s-2); }
 .word-tier > legend span { margin-left: var(--s-2); font-size: 0.875rem; color: var(--text-3); }
 .word-tier > legend .word-tier__count { margin-left: 0; }
@@ -1256,7 +1256,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 }
 .tier-pick label:has(input:checked) { border-color: var(--accent); }
 .tier-pick input { accent-color: var(--accent); }
-.tier-pick small { font-weight: 400; color: var(--text-3); }
+.tier-pick small { font-weight: 400; color: var(--text-3); overflow-wrap: anywhere; }
 
 .jar-notes { margin-top: var(--s-4); display: grid; gap: var(--s-2); color: var(--text-2); }
 .jar-notes__warn { color: var(--accent-hi); font-weight: 700; }
