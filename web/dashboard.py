@@ -433,7 +433,7 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
     spam_until = data["spam_until"] if data["spam_until"] > time.time() else None
     return {
         "label": "Debt" if balance < 0 else "Wallet",
-        "balance": money(settings, balance),
+        "balance": money(settings, abs(balance)),
         "in_debt": balance < 0,
         "streak": data["streak"],
         "best": data["best_streak"],

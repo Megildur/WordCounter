@@ -212,6 +212,11 @@ def safe_money(settings: dict[str, Any], units: int) -> str:
     return safe_name(money(settings, units))
 
 
+def past_its_record(message: discord.Message) -> bool:
+    """Whether a message is so old that the record of its fine may be deleted (FINE_HISTORY_DAYS), so nobody can tell any more what it was fined."""
+    return time.time() - message.created_at.timestamp() >= FINE_HISTORY_DAYS * DAY_SECONDS
+
+
 def word_list(words: Sequence[str], limit: int = 25) -> str:
     shown = ", ".join(discord.utils.escape_markdown(word) for word in words[:limit])
     if len(words) > limit:
@@ -222,7 +227,7 @@ def word_list(words: Sequence[str], limit: int = 25) -> str:
 def wallet_fields(settings: dict[str, Any], data: dict[str, Any]) -> list[tuple[str, str]]:
     balance = data["balance"]
     fields = [
-        ("Debt" if balance < 0 else "Wallet", f"**{safe_money(settings, balance)}**"),
+        ("Debt" if balance < 0 else "Wallet", f"**{safe_money(settings, abs(balance))}**"),
         ("Clean streak", f"{data['streak']:,} day(s) · best {data['best_streak']:,}"),
         ("Swears", f"{data['swears']:,} counted · {safe_money(settings, data['week_fines'])} fined this week"),
     ]
@@ -285,7 +290,7 @@ class JarTopPaginator(TabbedPaginator):
 
     def _value(self, value: int) -> str:
         if self.active_tab == "swears":
-            return f"{value:,} swears"
+            return f"{value:,} swear{'' if value == 1 else 's'}"
         if self.active_tab == "streak":
             return f"{value:,} day(s)"
         return safe_money(self.settings, value)
@@ -1294,8 +1299,8 @@ class SwearJar(commands.Cog):
         # discord.py only sends this event for messages it still has cached, so edits to older messages aren't fined.
         if after.guild is None or after.author.bot or after.is_system() or before.content == after.content:
             return
-        # The record of what such an old message was fined is deleted, so an edit would be charged for all of it again.
-        if time.time() - after.created_at.timestamp() >= FINE_HISTORY_DAYS * DAY_SECONDS:
+        # Without the record of what it was fined, an edit would be charged for the whole message again.
+        if past_its_record(after):
             return
         with self._working_on(after) as work:
             await self._handle_edit(after, work)
@@ -1863,6 +1868,8 @@ class SwearJar(commands.Cog):
         settings, record = found["settings"], found["fine"]
         if record:
             description = f"{message.author.mention} was fined **{safe_money(settings, record['amount'])}** for {record['swears']} swear(s) in this message."
+        elif past_its_record(message):
+            description = f"Fines are kept on record for {FINE_HISTORY_DAYS} days, and this message from {message.author.mention} is older, so there's no telling whether it was fined."
         else:
             description = f"This message from {message.author.mention} wasn't fined."
         await interaction.followup.send(

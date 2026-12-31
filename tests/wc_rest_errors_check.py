@@ -209,6 +209,12 @@ def widened():
         found = sum("DISCORD_REST_ERRORS" in types for types in caught)
         if found < count:
             wrong[name] = found
+        if name == "cogs/swear_jar.py":
+            narrow = [types for types in caught if "HTTPException" in types]
+            check(
+                not narrow,
+                f"the swear jar never catches HTTPException alone, which lets a lost connection escape ({narrow})",
+            )
     check(not wrong, f"each of those Discord calls catches DISCORD_REST_ERRORS ({wrong or 'all'})")
 
 

@@ -483,6 +483,10 @@ async def main() -> None:
                 or 'class="btn btn--danger-solid">Reset their swear jar</button>' in html_member,
                 "GET /members keeps the swear jar reset open while the saved analysis is one of the whole server",
             )
+            check(
+                "Debt</dt>" in html_member and "$1.00" in html_member and "-$1.00" not in html_member,
+                "GET /members shows a debt as the amount owed, without a minus",
+            )
 
             jar_cog.forget_member.reset_mock()
             jar_reset_members.reset_mock()

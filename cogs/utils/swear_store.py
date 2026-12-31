@@ -13,7 +13,7 @@ from cogs.utils.list_history import ListHistory
 from cogs.utils.mysql import TABLE_OPTIONS, now_snowflake
 from cogs.utils.swear_words import TIER_NAMES
 
-# jar_prune_fines deletes a message's fine record after this many days. After that the message menu says the message wasn't fined.
+# jar_prune_fines deletes a message's fine record after this many days. After that the message menu says it can't tell whether the message was fined, and an edit isn't fined any more.
 FINE_HISTORY_DAYS = 30
 # How many days back run_daily will still credit missed days, and how long jar_days rows are kept.
 DAY_HISTORY_DAYS = 14

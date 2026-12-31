@@ -1171,6 +1171,18 @@ async def one_trip_each():
             len(sent) == 1 and said in press.said[0][0] and "best 12" in press.said[0][0] and press.said[0][1],
             f"the message menu takes one read for a message that says {said!r} ({len(sent)}, {press.said})",
         )
+    check(
+        "**Debt**\n**$3.00**" in press.said[0][0] and "-$" not in press.said[0][0].replace("\\", ""),
+        f"a debt is the amount owed, without a minus ({press.said})",
+    )
+    for age, known in ((S.FINE_HISTORY_DAYS * DAY - 1, True), (S.FINE_HISTORY_DAYS * DAY, False)):
+        press = Pressed(w)
+        await w.jar.message_fine(press, w.message(5, at=w.clock.now - age))
+        said = press.said[0][0]
+        check(
+            ("wasn't fined" in said) is known and ("30 days" in said and "no telling" in said) is not known,
+            f"a message {age / DAY:.2f} days old {'was not fined' if known else 'is too old to tell'} ({said[:200]!r})",
+        )
     press, bots = Pressed(w), w.message(3)
     bots.author.bot = True
     with trips() as sent:
@@ -1230,6 +1242,11 @@ async def rankings():
             f"the {tab} ranking has {pages} pages, its order and '{footer}', and flushes nothing ({len(board.pages)}, {top}, {flushed.await_count}, {shown[-60:]!r})",
         )
         check(len(sent) <= 1, f"with one read ({len(sent)})")
+    w.put("UPDATE swears_users SET count = 1 WHERE user_id = ?", BOB)
+    w.put("DELETE FROM swears_users WHERE user_id != ?", BOB)
+    await board.load("swears")
+    shown = text_of(await board.format_page(board.pages[0]))
+    check(shown.count("1 swear\n") == 1, f"one swear is '1 swear' ({shown[-60:]!r})")
 
 
 async def the_message_menu():
