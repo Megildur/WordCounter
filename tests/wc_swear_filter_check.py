@@ -27,6 +27,8 @@ MESSAGE_SECONDS = 0.25
 # How late the event loop may run while a message is read. One read by a pattern that backtracks holds it for seconds.
 LATE_SECONDS = 1.0
 NITRO_LENGTH = 4000
+# A letter or digit that is part of a word. Japanese ones aren't, because Japanese is written without spaces.
+WORD = r"[^\W_\u3040-\u30ff]"
 
 
 def check(cond: bool, msg: str) -> None:
@@ -40,9 +42,11 @@ def plain_pattern(entry: swear_filter.Entry) -> str:
     core = ""
     for char, run in groupby(entry.letters):
         core += (r"\s" if char == " " else re.escape(char)) + f"{{{len(list(run))},}}"
-    main = {"exact": core + "(?:e?s)?", "prefix": core + "[a-z]*", "anywhere": f"[a-z]*{core}[a-z]*"}[entry.kind]
+    letters = r"[^\W\d_\u3040-\u30ff]*"
+    main = {"exact": core + "(?:e?s)?", "prefix": core + letters, "anywhere": letters + core + letters}[entry.kind]
     if " " not in entry.letters and len(entry.letters) >= 3:
-        main = f"(?:{main}|{'[ ._-]'.join(re.escape(char) for char in entry.letters)})"
+        between = "[ ._-]" if len(entry.letters) == 3 else "(?:  |[ ._-])"
+        main = f"(?:{main}|{between.join(re.escape(char) for char in entry.letters)})"
     return main
 
 
@@ -50,7 +54,7 @@ def plain_matches(entries: list[swear_filter.Entry], normalized: str) -> dict[in
     found = {}
     for tier in {entry.tier for entry in entries if entry.kind != "spelling"}:
         parts = "|".join(plain_pattern(e) for e in entries if e.tier == tier and e.kind != "spelling")
-        pattern = _compiled.setdefault(parts, re.compile(rf"(?<![a-z0-9])(?:{parts})(?![a-z0-9])"))
+        pattern = _compiled.setdefault(parts, re.compile(rf"(?<!{WORD})(?:{parts})(?!{WORD})"))
         found[tier] = [match.span() for match in pattern.finditer(normalized)]
     return found
 
@@ -207,6 +211,100 @@ def test_censored_words() -> None:
         check(sorted(found) == tiers, f"with a word of its own on it too, {text!r} counts as {tiers} ({found})")
 
 
+# Words and names a pattern on the list would hit, which mean no harm.
+HARMLESS = """
+shitake Shitakes shiitake mishit mishits mishitting shiite Shiites Shih-tzu shitzu shitzus Cushite Shittim
+spices japes tardes monges dickes helles crape crapes crapshoot crapshooter pollack pollacks Jaap moong woops wooops
+heebie-jeebies heebies injunction injunctions injunctive squawk squawks squawked squawking squawker squawfish
+niggard niggardly niggardliness beanery beaneries Wankel Wankhede skanking pissoir Pissaro Pissarro crappie Slutsk Slutsky Slutskaya Jizzakh
+ashita deshita mashita gozaimashita wakarimashita soshite doushite shitsurei aishiteru shiteru sagashite shitteru kuroshitsuji
+Yamashita Matsushita Kinoshita Morishita Takeshita Ishitani shitou
+Harshit Akshita Rakshit Dikshit Nishit Ishita Kshitij Lakshita Darshit Rishita Harshitha Shital
+Nasrallah dupe dupes duped
+ракі бракі дракі мракі сіра сіре соса
+""".split()
+HARMLESS_TEXTS = (
+    "Play the notes F, A, G on piano",
+    "Signed by J. A. P.",
+    "W. O. P. report",
+    "Y. I. D. code",
+    "C. U. M. committee",
+    "My tier list ranks them A, S, S",
+    "Grades were A. S. S.",
+    "options (a) (s) (s)",
+    "HTTPS://example.com/fuck",
+    "Http://example.com/shit",
+    "(HTTPS://a.b/ass)",
+    "try </ass:123456789> or </jar fuck shit:123456789>",
+    "spick and span",
+    "a spic-and-span kitchen",
+    "the honky tonk bar",
+    "honky-tonk piano",
+    "a chink in the armor",
+    "chinks in his armour",
+    "my Maine Coon and two maine coons",
+    "doo wop",
+    "doo-wop night",
+    "she graduated magna cum laude",
+    "Dick Van Dyke",
+    "Moby Dick",
+    "buenas tardes",
+    "assı ıhell любляhell",
+)
+
+
+def test_harmless_words() -> None:
+    """Words, names, lists, links and other languages that only look like a swear cost nothing, and real swears next to them still do."""
+    english = swear_filter.matcher_for((), ("en",))
+    both = swear_filter.matcher_for(())
+    fined = [word for word in (*HARMLESS, *HARMLESS_TEXTS) if english.find(word) or both.find(word)]
+    check(not fined, f"harmless words and sentences cost nothing (fined: {len(fined)}, {fined[:12]})")
+    texts = {
+        "s, h, i, t": 1,
+        "f u c k and f.a.g": 2,
+        "f a g": 1,
+        "a_s_s": 1,
+        "what the fuck, a chink": 2,
+        "chink in the armor, chink": 1,
+        "spick": 1,
+        "shite shita bullshite shiteee shitty shithead": 6,
+        "shittin shittiest shitter": 3,
+        "shit*ake": 0,
+        "piss*rro": 0,
+        "h*nky t*nk": 1,
+        "fuсk (with a Cyrillic letter) and shіt": 2,
+        "f u с k": 1,
+        "f.u.с.k": 1,
+        "これfuckです": 1,
+        "https://a.b/fuck shit": 1,
+        "f*ck, f*ck": 2,
+    }
+    for text, hits in texts.items():
+        check(len(english.find(text)) == hits, f"{text!r} has {hits} swears ({english.find(text)})")
+    check(both.find("dupę") == [1] and both.find("w DUPĘ!") == [1], "the Polish dupę is found in its own spelling")
+
+    own = swear_filter.matcher_for(
+        (("бля", 3, False), ("хуй*", 2, False), ("сука", 1, False), ("ばか", 1, False), ("ты бля", 1, False)), ()
+    )
+    for text, tiers in {
+        "бля": [3],
+        "Бля!": [3],
+        "любля": [],
+        "блядь": [],
+        "хуйня": [2],
+        "xуй": [2],
+        "хyйня": [2],
+        "х*й": [2],
+        "сука сyка cyka с у к а": [1, 1, 1, 1],
+        "б л я": [3],
+        "お前ばかだな": [1],
+    }.items():
+        found = own.find(text)
+        check(found == tiers, f"with words of its own, {text!r} counts as {tiers} ({found})")
+    wanted = swear_filter.matcher_for((("ashita", 1, False), ("crape*", 3, False)), ())
+    check(wanted.find("ashita, crapes") == [1, 3], "a harmless word a server put on its own list is fined there")
+
+
 def test_same_matches_as_written_out() -> None:
     """The patterns only have to be quick where the plain ones aren't: on short texts both must find the same."""
     rnd = random.Random(20261213)
@@ -214,7 +312,7 @@ def test_same_matches_as_written_out() -> None:
     words = [entry.word for entry in matcher.entries]
     texts = hits = 0
     different: list[str] = []
-    for _ in range(6000):
+    for _ in range(7000):
         parts = []
         for _ in range(rnd.randint(1, 4)):
             if rnd.random() < 0.7:
@@ -235,21 +333,23 @@ def test_same_matches_as_written_out() -> None:
         f"the default lists match what their entries say ({texts} texts, {hits} with swears, different: {different[:3]})",
     )
 
-    # One word of a server's own at a time, with letters outside a-z, which the lookarounds don't count as part of a word.
+    # One word of a server's own at a time, with letters outside a-z and Japanese ones, which the lookarounds don't count as part of a word.
     hits = 0
     different = []
-    for _ in range(1500):
-        word = "".join(rnd.choice("бжaфs2'-ℐ") for _ in range(rnd.randint(0, 5)))
-        word = rnd.choice("бжaℐ") + word + rnd.choice(("", "*"))
+    for _ in range(2500):
+        word = "".join(rnd.choice("бжaばs2'-ℐ") for _ in range(rnd.randint(0, 5)))
+        word = rnd.choice("бжaばℐ") + word + rnd.choice(("", "*"))
         entries = [swear_filter.parse_entry(word, 3)]
         matcher = swear_filter.SwearMatcher(entries)
         for _ in range(6):
-            text = "".join(rnd.choice("бжaфs2'-ℐ ") * rnd.choice((1, 1, 2)) for _ in range(rnd.randint(0, 5)))
-            text += "".join(char * rnd.choice((1, 1, 2)) for char in word.rstrip("*")) + rnd.choice(("", "2", "s", "ж"))
+            text = "".join(rnd.choice("бжaばs2'-ℐ ") * rnd.choice((1, 1, 2)) for _ in range(rnd.randint(0, 5)))
+            text += "".join(char * rnd.choice((1, 1, 2)) for char in word.rstrip("*")) + rnd.choice(
+                ("", "2", "s", "ば")
+            )
             normalized = swear_filter.normalize(text)
             expected = plain_matches(entries, normalized)
             hits += any(expected.values())
-            # A word that begins and ends with the same such letter may be counted once where two stand against each other ("шишшиш").
+            # A word that begins and ends with the same such letter may be counted once where two stand against each other ("ばaばばaば").
             if matches(matcher, normalized) != expected and word[0] not in word.rstrip("*")[1:]:
                 different.append(f"{word} in {normalized}")
     check(
@@ -272,11 +372,11 @@ def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str
     """Messages whose one long word almost matches, so a pattern that backtracks tries every way to split it."""
     half = length // 2
     default = swear_filter.matcher_for(())
-    own, capital = (
+    own, japanese = (
         swear_filter.matcher_for(
             tuple((f"{first}{chr(0x432 + i)}{end}", 3, False) for i in range(14) for end in ("", "*")), ()
         )
-        for first in "бℐ"
+        for first in "бは"
     )
     return {
         "a word found anywhere (fff...uc...kkk2)": (default, "f" * (half - 2) + "uc" + "k" * (half - 1) + "2"),
@@ -287,7 +387,10 @@ def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str
         "censored words (a*a*a*...)": (default, "a*" * half),
         "spaced letters (f f f ...)": (default, "f " * half),
         "a server's own words in another alphabet": (own, "б" * length),
-        "own words with a capital that has no small form": (capital, "ℐ" * length),
+        "own words with a letter that isn't part of the word next to it": (japanese, "は" * length),
+        "a long harmless word (shitashitashita...)": (default, "shita" * (length // 5)),
+        "harmless phrases": (default, "moby dick " * (length // 10)),
+        "slash commands that never end": (default, "</a" * (length // 3)),
     }
 
 
@@ -340,6 +443,7 @@ async def main() -> None:
     test_known_words()
     test_dressed_up_words()
     test_censored_words()
+    test_harmless_words()
     test_same_matches_as_written_out()
     test_own_words()
     test_long_messages()
