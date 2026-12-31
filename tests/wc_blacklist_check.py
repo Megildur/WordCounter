@@ -403,6 +403,7 @@ async def what_was_under_way():
         jar.bot = bot
         state = SimpleNamespace(settings={"delete_mode": False}, matcher=object(), live_since=0)
         jar.state = AsyncMock(return_value=state)
+        jar._working = set()
         jar._checks, jar._is_forgotten = lambda *_: (True, CHANNEL), lambda *_: True
         message.author.bot = False
         with patch.multiple(J, _find_swears=find, prices=lambda _: {}, fine_for=lambda *_: (1, 10)):

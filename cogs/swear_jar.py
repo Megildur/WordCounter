@@ -13,7 +13,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -170,6 +170,15 @@ class JarState:
     ignored: set[int] = field(default_factory=set)
     live_since: int = 0
     loaded_at: float = field(default_factory=time.monotonic)
+
+
+@dataclass(eq=False)
+class MessageWork:
+    """A message the jar is working on. `dropped` is set when its member's or server's data is reset or deleted meanwhile (`SwearJar.forget`), and nothing about it is counted or saved from then on."""
+
+    guild_id: int
+    user_id: int
+    dropped: bool = False
 
 
 def role_mention(role_id: int | None, empty: str) -> str:
@@ -1036,6 +1045,8 @@ class SwearJar(commands.Cog):
         self.recent: dict[tuple[int, int], deque[float]] = defaultdict(deque)
         # When each member's doubled fines end. In memory only, so a restart clears it: the spam rule reads this, and jar_members.spam_until is a copy for the wallet display.
         self.spam_until: dict[tuple[int, int], float] = {}
+        # The messages being worked on right now, so a reset or deletion reaches one that already passed every check and waits for the database.
+        self._working: set[MessageWork] = set()
         # Messages per (guild, user, UTC day) that aren't saved yet. upkeep writes them to jar_days every minute, so counting a message doesn't touch the database.
         self.day_counts: dict[tuple[int, int, int], int] = defaultdict(int)
         # IDs whose data was just deleted by the owner commands, with the monotonic time their refusal ends.
@@ -1088,6 +1099,9 @@ class SwearJar(commands.Cog):
     def forget(self, target_id: int) -> None:
         """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-jar and whole-server resets (resets.py) and the data deletions (through `forget_target`) call it before their delete and again after: a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
         self.invalidate(target_id)
+        for work in self._working:
+            if target_id in (work.guild_id, work.user_id):
+                work.dropped = True
         for store in (self.recent, self.spam_until, self.day_counts):
             for key in [key for key in store if target_id in key]:
                 del store[key]
@@ -1101,6 +1115,9 @@ class SwearJar(commands.Cog):
     def forget_member(self, guild_id: int, user_id: int) -> None:
         """Drops unsaved spam tracking and day counts for one member in one server. A member's jar reset (resets.py) calls it before its delete and again after, for the same reason `forget` is called both sides of a delete."""
         pair = (guild_id, user_id)
+        for work in self._working:
+            if (work.guild_id, work.user_id) == pair:
+                work.dropped = True
         self.recent.pop(pair, None)
         self.spam_until.pop(pair, None)
         for key in [k for k in self.day_counts if k[0] == guild_id and k[1] == user_id]:
@@ -1194,10 +1211,24 @@ class SwearJar(commands.Cog):
             guild, channel, state.watched, state.ignored, state.rules, bool(state.settings["skip_age_restricted"])
         )
 
+    @contextlib.contextmanager
+    def _working_on(self, message: discord.Message) -> Iterator[MessageWork]:
+        """Lists the message in `_working` for as long as the block runs."""
+        work = MessageWork(message.guild.id, message.author.id)
+        self._working.add(work)
+        try:
+            yield work
+        finally:
+            self._working.discard(work)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         if message.guild is None or message.author.bot or message.is_system():
             return
+        with self._working_on(message) as work:
+            await self._handle_message(message, work)
+
+    async def _handle_message(self, message: discord.Message, work: MessageWork) -> None:
         state = await self.state(message.guild.id)
         if state.matcher is None or not await find_channel(message):
             return
@@ -1206,17 +1237,21 @@ class SwearJar(commands.Cog):
         if not allowed or await self._banned(message, state):
             return
         # Every message that gets this far counts toward the member's active day, whether or not it is fined.
-        if not self._is_forgotten(message.guild.id, message.author.id):
+        if not work.dropped and not self._is_forgotten(message.guild.id, message.author.id):
             self._count_day((message.guild.id, message.author.id, utc_day(message.created_at.timestamp())))
         tiers = await _find_swears(state.matcher, message.content)
         if tiers:
-            await self._fine(message, channel_id, state, tiers)
+            await self._fine(message, channel_id, state, tiers, work)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # discord.py only sends this event for messages it still has cached, so edits to older messages aren't fined.
         if after.guild is None or after.author.bot or before.content == after.content:
             return
+        with self._working_on(after) as work:
+            await self._handle_edit(after, work)
+
+    async def _handle_edit(self, after: discord.Message, work: MessageWork) -> None:
         state = await self.state(after.guild.id)
         # Edits to messages from before the jar was last turned on are skipped, so past messages can't be fined.
         if state.matcher is None or after.id < state.live_since or not await find_channel(after):
@@ -1226,17 +1261,23 @@ class SwearJar(commands.Cog):
             return
         tiers = await _find_swears(state.matcher, after.content)
         if tiers:
-            await self._fine(after, channel_id, state, tiers)
+            await self._fine(after, channel_id, state, tiers, work)
 
-    def _register_fine(self, key: tuple[int, int], now: float) -> bool:
-        """Adds a fined message to the member's recent list and returns True if this fine is doubled. More than SPAM_LIMIT fines within SPAM_WINDOW seconds starts a penalty of SPAM_PENALTY seconds, and the message that trips it is already doubled."""
+    def _spam_rule(self, key: tuple[int, int], now: float) -> tuple[bool, float]:
+        """Returns whether a fine at `now` is doubled and when the member's penalty ends (0 for none), without changing anything. More than SPAM_LIMIT fines within SPAM_WINDOW seconds, this one included, starts a penalty of SPAM_PENALTY seconds, and the message that trips it is already doubled."""
+        recent = sum(now - at <= SPAM_WINDOW for at in self.recent.get(key, ()))
+        until = now + SPAM_PENALTY if recent >= SPAM_LIMIT else self.spam_until.get(key, 0.0)
+        return until > now, until
+
+    def _register_fine(self, key: tuple[int, int], now: float) -> None:
+        """Adds a saved fine to the member's recent list and keeps the end of a penalty it started."""
+        spam, until = self._spam_rule(key, now)
         recent = self.recent[key]
         recent.append(now)
-        while recent and now - recent[0] > SPAM_WINDOW:
+        while now - recent[0] > SPAM_WINDOW:
             recent.popleft()
-        if len(recent) > SPAM_LIMIT:
-            self.spam_until[key] = now + SPAM_PENALTY
-        return self.spam_until.get(key, 0.0) > now
+        if spam:
+            self.spam_until[key] = until
 
     async def _fine(
         self,
@@ -1244,10 +1285,15 @@ class SwearJar(commands.Cog):
         channel_id: int,
         state: JarState,
         tiers: list[int],
+        work: MessageWork,
     ) -> None:
-        """Charges a swearing message (or the increase from an edit) atomically and replies to it. One whose author or server was banned while its swears were looked for is left alone, since their data is being deleted by then."""
+        """Charges a swearing message (or the increase from an edit) atomically and replies to it. One whose author or server was banned, reset or deleted since the message arrived is left alone, also when that happened while the fine waited for the database."""
         swears, amount = fine_for(tiers, prices(state.settings))
-        if not amount or blacklist.blocked_by(self.bot, (message,)):
+
+        def may_save() -> bool:
+            return not work.dropped and not blacklist.blocked_by(self.bot, (message,))
+
+        if not amount or not may_save():
             return
         key = (message.guild.id, message.author.id)
         # Prior-fine dedup and delta calculation run under the server's database lock, so concurrent edits can't double-charge.
@@ -1260,7 +1306,10 @@ class SwearJar(commands.Cog):
             amount=amount,
             day=utc_day(time.time()),
             spam_multiplier=SPAM_MULTIPLIER,
-            on_fine=lambda now: (self._register_fine(key, now), self.spam_until.get(key, 0.0)),
+            may_save=may_save,
+            on_fine=lambda now: self._spam_rule(key, now),
+            # A reset that began while the fine was being saved deletes it right after, so it isn't remembered for the spam rule either.
+            on_saved=lambda now: None if work.dropped else self._register_fine(key, now),
         )
         if member is None or added_amount <= 0:
             return

@@ -72,6 +72,7 @@ class Store(S.SwearJarQueries):
         self.db_session = asyncio.Lock()
         for statement in S.JAR_SCHEMA:
             self.db.conn.execute(sqlite_table(statement))
+        self.db.conn.execute("INSERT INTO jar_settings (guild_id, enabled) VALUES (1, 1)")
 
     async def ensure_connected(self):
         pass

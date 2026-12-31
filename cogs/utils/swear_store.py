@@ -435,22 +435,32 @@ class SwearJarQueries:
         amount: int,
         day: int,
         spam_multiplier: int = 1,
+        may_save: Callable[[], bool] | None = None,
         on_fine: Callable[[float], tuple[bool, float]] | None = None,
+        on_saved: Callable[[float], None] | None = None,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int, bool]:
         """Atomically checks any prior fine for `message_id` and records the increase in one transaction.
 
-        `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. The flush lock is held too, because the fine writes the swear counts and a jar day row, so a data deletion or reset that holds it never has a fine land between its count and its delete. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when nothing new is owed.
+        `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` and changes nothing, and `on_saved(now)` is called once the fine is committed, so a fine that couldn't be saved never counts toward the spam rule. All of it runs while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. The flush lock is held too, because the fine writes the swear counts and a jar day row, so a data deletion or reset that holds it never has a fine land between its count and its delete.
+
+        A fine that waited for those locks behind a reset, a deletion or the jar being turned off must not bring the rows back: `may_save()` is asked once the locks are held, and nothing is written for a server whose jar isn't on. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when nothing new is owed or nothing may be saved.
         """
-        now = time.time()
         # Everything below is one transaction and uses execute rather than _write, so the update parts can take placeholders of their own.
         member = (guild_id, user_id)
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
-            cursor = await self.db.execute(
-                "SELECT swears, amount, units FROM jar_fines WHERE message_id = ?",
-                (message_id,),
+            if may_save is not None and not may_save():
+                return None, None, 0, False
+            now = time.time()
+            fine_out, jar_out = await self.db.run_many(
+                [
+                    ("SELECT swears, amount, units FROM jar_fines WHERE message_id = ?", (message_id,)),
+                    ("SELECT enabled FROM jar_settings WHERE guild_id = ?", (guild_id,)),
+                ]
             )
-            existing = await cursor.fetchone()
+            if not jar_out.rows or not jar_out.rows[0][0]:
+                return None, None, 0, False
+            existing = fine_out.rows[0] if fine_out.rows else None
             prev_swears, prev_amount = (existing[0], existing[1]) if existing else (0, 0)
             # `amount` is what was charged, doubled during a spam penalty, so an edit is measured against the fine before doubling (`units`). A row from before that column has only `amount`.
             prev_units = existing[2] if existing and existing[2] is not None else prev_amount
@@ -491,9 +501,8 @@ class SwearJarQueries:
                 statements.append((SWEAR_USER_UPSERT, (*member, delta_swears)))
             statements.append(
                 (
-                    """INSERT INTO jar_settings (guild_id, lifetime_fines) VALUES (?, ?)
-                ON DUPLICATE KEY UPDATE lifetime_fines = lifetime_fines + VALUES(lifetime_fines)""",
-                    (guild_id, delta_amount),
+                    "UPDATE jar_settings SET lifetime_fines = lifetime_fines + ? WHERE guild_id = ?",
+                    (delta_amount, guild_id),
                 )
             )
             goal_update_index = len(statements)
@@ -531,6 +540,8 @@ class SwearJarQueries:
                     reached = None
             row = outcomes[member_select_index].rows[0]
             await self.db.commit()
+            if on_saved is not None:
+                on_saved(now)
         return dict(zip(("balance", "streak", "best_streak", "fines", "spam_until"), row)), reached, delta_amount, spam
 
     async def jar_add_day_messages(self, rows: Iterable[tuple[int, int, int, int]]) -> None:

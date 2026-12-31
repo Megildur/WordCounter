@@ -1,0 +1,297 @@
+"""The swear jar while things happen at once: fines, the daily pay, resets, deletions and switching the jar off, through the real SwearJar cog, resets.py, stored_data.py and swear_store.py on SQLite (tests/helpers/wc_sqlite_db.py).
+
+A race is played with a paused read or write: the statement of one side waits at a gate while the other side starts, so the order is the same on every run. Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_swear_jar_runtime_check.py
+"""
+
+import asyncio
+import contextlib
+import datetime
+import logging
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import discord  # noqa: E402
+from cogs import swear_jar as SJ  # noqa: E402
+from cogs.utils import resets, stored_data  # noqa: E402
+from cogs.utils import swear_store as S  # noqa: E402
+from cogs.utils.sql_batch import errors  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
+
+FAILS = []
+G, H, ALICE, BOB, CHANNEL = 10, 11, 20, 21, 30
+DAY = 86400
+# The day the checks take as today, and noon of it.
+TODAY = 20_000
+NOON = TODAY * DAY + DAY // 2
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class Clock:
+    """Stands in for the time module of the cog and the store: `now` is what time() says, and monotonic() follows it."""
+
+    def __init__(self, now=NOON):
+        self.now = float(now)
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+
+class Gate:
+    """Holds the first statement that contains `text` until `open` is called. `reached` is set once it waits there."""
+
+    def __init__(self, text):
+        self.text = text
+        self.reached = asyncio.Event()
+        self.go = asyncio.Event()
+
+    def open(self):
+        self.go.set()
+
+
+gates = []
+statements = []
+real_execute = SqliteSession.execute
+
+
+async def gated_execute(self, sql, args=()):
+    text = " ".join(sql.split())
+    statements.append(text)
+    for gate in list(gates):
+        if gate.text in text:
+            gates.remove(gate)
+            gate.reached.set()
+            await gate.go.wait()
+    return await real_execute(self, sql, args)
+
+
+@contextlib.contextmanager
+def gate(text):
+    """A Gate for one statement, opened at the latest when the block ends."""
+    waiting = Gate(text)
+    gates.append(waiting)
+    try:
+        yield waiting
+    finally:
+        waiting.open()
+        if waiting in gates:
+            gates.remove(waiting)
+
+
+class World:
+    """A bot with the real database layer and the real swear jar cog, in one server whose jar is on."""
+
+    def __init__(self):
+        self.clock = Clock()
+        self.db, self.conn = make_db()
+        self.cogs = {}
+        self.guild = self.server(G)
+        self.bot = SimpleNamespace(
+            db=self.db,
+            tree=MagicMock(),
+            cogs=self.cogs,
+            get_cog=self.cogs.get,
+            blacklisted=set(),
+            user=None,
+            guilds=[self.guild],
+        )
+        self.bot.get_guild = lambda guild_id: discord.utils.get(self.bot.guilds, id=guild_id)
+        self.jar = self.cogs["SwearJar"] = SJ.SwearJar(self.bot)
+
+    @staticmethod
+    def server(guild_id):
+        guild = MagicMock(spec=discord.Guild, id=guild_id, unavailable=False, roles=[], members=[])
+        guild.get_role.return_value = None
+        guild.get_member.return_value = None
+        return guild
+
+    async def turn_on(self, guild_id=G):
+        await self.db.jar_set_enabled(guild_id, True, TODAY, SJ.week_index(TODAY))
+        self.jar.invalidate(guild_id)
+
+    def message(self, message_id, text="fuck", *, author=ALICE, at=None):
+        author = MagicMock(spec=discord.Member, id=author, bot=False, roles=[], mention=f"<@{author}>")
+        sent = MagicMock(spec=discord.Message, id=message_id, content=text, guild=self.guild, author=author)
+        sent.channel = MagicMock(spec=discord.TextChannel, id=CHANNEL)
+        sent.created_at = datetime.datetime.fromtimestamp(self.clock.now if at is None else at, datetime.UTC)
+        sent.is_system.return_value = False
+        return sent
+
+    def rows(self, sql, *args):
+        return self.conn.execute(sql, args).fetchall()
+
+    def member(self, user_id=ALICE):
+        """(balance, streak, best_streak) as stored, or None."""
+        found = self.rows(
+            "SELECT balance, streak, best_streak FROM jar_members WHERE guild_id = ? AND user_id = ?", G, user_id
+        )
+        return found[0] if found else None
+
+
+async def world():
+    made = World()
+    SJ.time = S.time = made.clock
+    await made.turn_on()
+    return made
+
+
+async def settle(times=30):
+    """Lets every task that can go on do so."""
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+JAR_ROWS = ("jar_members", "jar_days", "jar_fines", "swears_users", "swears_channels", "jar_settings")
+
+
+async def fine_behind(w, gate_text, other, message):
+    """Starts `other`, waits until it stands at `gate_text` with the locks it holds, lets a swearing message in, and then lets both finish."""
+    with gate(gate_text) as waiting:
+        first = asyncio.create_task(other())
+        await asyncio.wait_for(waiting.reached.wait(), 5)
+        second = asyncio.create_task(w.jar.on_message(message))
+        await settle()
+        waiting.open()
+        await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+
+async def fines_under_way():
+    """A fine that waits for the locks behind something that takes the member's or the server's data away writes nothing back."""
+
+    async def member_reset(w):
+        assert await resets.reset_jar_member(w.bot, G, ALICE) is None
+
+    async def jar_reset(w):
+        assert await resets.reset_jar_all(w.bot, G) is None
+
+    async def wiped(w):
+        assert await resets.wipe_server(w.bot, G, counts=False, jar=True) is None
+
+    async def user_deleted(w):
+        await stored_data.delete(w.bot, ALICE, "user")
+
+    async def server_deleted(w):
+        await stored_data.delete(w.bot, G, "server")
+
+    async def user_banned(w):
+        w.bot.blacklisted.add(ALICE)
+        await stored_data.delete(w.bot, ALICE, "user")
+
+    async def turned_off(w):
+        await w.db.jar_set_enabled(G, False, TODAY, 0)
+
+    for name, act, gate_text, settings_stay in (
+        ("a member's jar reset", member_reset, "DELETE FROM `jar_fines`", True),
+        ("a whole-jar reset", jar_reset, "DELETE FROM `jar_fines`", True),
+        ("a wipe of the jar", wiped, "DELETE FROM `jar_fines`", False),
+        ("the member's data deletion", user_deleted, "jar_fines", True),
+        ("the server's data deletion", server_deleted, "jar_fines", False),
+        ("the member's ban", user_banned, "jar_fines", True),
+        ("the jar being turned off", turned_off, "UPDATE jar_settings SET enabled = 0", True),
+    ):
+        w = await world()
+        # The settings are cached before, as in a server where people talk.
+        await w.jar.state(G)
+        message = w.message(1)
+        await fine_behind(w, gate_text, lambda w=w, act=act: act(w), message)
+        left = {table: w.rows(f"SELECT COUNT(*) FROM {table}")[0][0] for table in JAR_ROWS}
+        want = dict.fromkeys(JAR_ROWS, 0) | {"jar_settings": int(settings_stay)}
+        check(left == want, f"a fine that waited behind {name} brings nothing back ({left})")
+        check(not w.jar.recent and not w.jar.spam_until, f"and it isn't remembered for the spam rule ({name})")
+        check(
+            not message.add_reaction.called, f"and the message gets no reaction for a fine that wasn't saved ({name})"
+        )
+        check(not getattr(w.jar, "_working", ()), f"and no message stays listed as being worked on ({name})")
+
+    # The other way round: the reset finds the message earlier still, while its swears are looked for.
+    w = await world()
+    await w.jar.state(G)
+    looking, found = asyncio.Event(), asyncio.Event()
+
+    async def slow_find(matcher, text):
+        looking.set()
+        await found.wait()
+        return matcher.find(text)
+
+    with patch.object(SJ, "_find_swears", slow_find):
+        fining = asyncio.create_task(w.jar.on_message(w.message(2)))
+        await looking.wait()
+        await resets.reset_jar_member(w.bot, G, ALICE)
+        found.set()
+        await asyncio.wait_for(fining, 5)
+    check(w.member() is None, f"a message that came in before a reset isn't fined after it ({w.member()})")
+
+    # Nothing outlasts the reset: the next message is fined and remembered as any other.
+    await w.jar.on_message(w.message(3))
+    check(
+        w.member() == (-4, 0, 0) and len(w.jar.recent[(G, ALICE)]) == 1,
+        f"the first swear after a reset is fined at once ({w.member()})",
+    )
+    await w.jar.on_message(w.message(4, author=BOB))
+    check(w.member(BOB) == (-4, 0, 0), "and so is another member's")
+
+
+async def spam_rule_follows_the_database():
+    """Only a fine that was saved counts toward the spam rule."""
+    w = await world()
+    real_commit = SqliteSession.commit
+
+    async def lost(self):
+        raise errors.OperationalError(2013, "Lost connection to MySQL server during query")
+
+    await w.jar.state(G)
+    with patch.object(SqliteSession, "commit", lost):
+        for number in range(SJ.SPAM_LIMIT + 1):
+            with contextlib.suppress(errors.OperationalError):
+                await w.jar.on_message(w.message(100 + number))
+    check(SqliteSession.commit is real_commit, "the commit is the real one again")
+    check(
+        not w.jar.recent and not w.jar.spam_until,
+        f"fines that couldn't be saved don't count toward the spam rule ({dict(w.jar.recent)}, {w.jar.spam_until})",
+    )
+    for number in range(SJ.SPAM_LIMIT + 1):
+        await w.jar.on_message(w.message(200 + number))
+    amounts = [row[0] for row in w.rows("SELECT amount FROM jar_fines ORDER BY message_id")]
+    check(
+        amounts == [4] * SJ.SPAM_LIMIT + [4 * SJ.SPAM_MULTIPLIER],
+        f"saved ones do: the fine after {SJ.SPAM_LIMIT} in a row is doubled ({amounts})",
+    )
+    w.clock.now += SJ.SPAM_PENALTY + SJ.SPAM_WINDOW + 1
+    await w.jar.on_message(w.message(300))
+    check(
+        w.rows("SELECT amount FROM jar_fines WHERE message_id = 300") == [(4,)] and len(w.jar.recent[(G, ALICE)]) == 1,
+        "and once the penalty is over a fine is single again",
+    )
+
+
+async def main():
+    logging.disable(logging.CRITICAL)
+    with (
+        patch.object(SqliteSession, "execute", gated_execute),
+        patch.object(SJ, "find_channel", AsyncMock(return_value=True)),
+        patch.object(SJ, "jar_checks", lambda *_: (True, CHANNEL)),
+    ):
+        for part in PARTS:
+            try:
+                await part()
+            except Exception as error:
+                check(False, f"{part.__name__} broke off: {type(error).__name__}: {error}")
+
+
+PARTS = (fines_under_way, spam_rule_follows_the_database)
+
+asyncio.run(main())
+print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
+sys.exit(1 if FAILS else 0)
