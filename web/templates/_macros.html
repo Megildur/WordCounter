@@ -68,15 +68,16 @@
 </div>
 {% endmacro %}
 
-{# Tick boxes, or a choice of one with kind="radio". With an `id` it has a problem slot (field_error). #}
+{# Tick boxes, or a choice of one with kind="radio". `selected` is what is ticked: one value, or a list of them. With an `id` it has a problem slot (field_error). #}
 {% macro checklist(name, groups, label, hint=None, kind="checkbox", selected=None, id=None, error=None) %}
+{% set ticked = ([selected] if selected is string or selected is number else selected or [])|map("string")|list %}
 <fieldset class="form-row checklist-field{% if error %} has-error{% endif %}"{% if id %} data-field="{{ name }}" aria-describedby="err-{{ id }}"{% endif %}>
   <legend class="form-label">{{ label }}</legend>
   <div class="checklist">
     {% for group in groups %}
       {% if group.label %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
       {% for option in group.options %}
-        <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if selected is not none and option.id|string == selected|string %} checked{% endif %}><span>{{ option.label }}</span></label>
+        <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if option.id|string in ticked %} checked{% endif %}><span>{{ option.label }}</span></label>
       {% endfor %}
     {% endfor %}
   </div>

@@ -15,8 +15,10 @@ from cogs.utils.jar import (
     AMOUNT_LIMIT,
     GOAL_LABEL_LIMIT,
     OWN_WORDS_LIMIT,
+    PRICE_LIMIT,
     SAME_ROLE,
     SPAM_NOTE,
+    TOKENS_LIMIT,
     WORDS_FULL,
     WORDS_LENGTH,
     WORD_TABS,
@@ -35,9 +37,10 @@ from cogs.utils.jar import (
     money,
     moved_words,
     parse_amount,
-    parse_prices,
+    parse_price,
     parse_tier,
-    parse_tokens,
+    parse_token_name,
+    parse_tokens_per_unit,
     parse_unit_cents,
     picked_changes,
     prices,
@@ -88,6 +91,30 @@ SKIPPED_NAMED = 10
 PICK_TIER = "Pick a tier first."
 RULE_ACTIONS = {"rule_include": "include", "rule_exclude": "exclude"}
 
+# The fields of the fines form: the setting each one is saved in, what reads it, and what is wrong when that finds nothing. FINE_COLUMNS holds what a unit is worth, by the currency it is for.
+FineFields = dict[str, tuple[str, Callable[[str], Any], str]]
+FINE_COLUMNS: dict[str, FineFields] = {
+    "money": {"unit": ("unit_cents", parse_unit_cents, "Type an amount from 0.01 to 1,000, like 0.25.")},
+    "tokens": {
+        "tokens_per_unit": (
+            "tokens_per_unit",
+            parse_tokens_per_unit,
+            f"Type a whole number from 1 to {TOKENS_LIMIT:,}.",
+        ),
+        "token_name": ("token_name", parse_token_name, "Type the name for one token."),
+        "token_plural": ("token_plural", parse_token_name, "Type the name for more than one."),
+    },
+}
+PRICE_COLUMNS: FineFields = {
+    f"tier{tier}": (f"tier{tier}", parse_price, f"Type a whole number from 1 to {PRICE_LIMIT:,}.")
+    for tier in TIER_NAMES
+}
+# What the fines form is opened with.
+FINE_SETTINGS = (
+    "currency",
+    *(column for group in (*FINE_COLUMNS.values(), PRICE_COLUMNS) for column, *_ in group.values()),
+)
+
 
 def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) -> dict[str, Any]:
     """Builds what the Words tab shows for one language tab: each tier's price and words, the removed words, the tab and language switches, and the totals. `total` counts the words of languages that are on plus the server's own."""
@@ -131,6 +158,11 @@ def role_options(
     return [{"id": role.id, "label": f"@{role.name}"} for role in roles]
 
 
+def role_named(problem: str, role: discord.Role | None) -> str:
+    """A problem with a role as a page shows it: with the role's name in place of its mention, which only Discord shows as one."""
+    return problem if role is None else problem.replace(role.mention, f"@{role.name}")
+
+
 def current_role_info(
     guild: discord.Guild, settings: dict[str, Any], column: str, member: discord.Member | None = None
 ) -> dict[str, Any] | None:
@@ -141,8 +173,8 @@ def current_role_info(
     role = guild.get_role(role_id)
     problem = saved_role_problem(guild, settings, column, member)
     label = f"@{role.name}" if role is not None else f"Deleted role ({role_id})"
-    if problem and role is not None:
-        problem = problem.replace(role.mention, label)
+    if problem:
+        problem = role_named(problem, role)
     # A role that is only in both places is still on the list to pick from.
     return {"id": role_id, "label": label, "problem": problem, "assignable": problem in (None, SAME_ROLE)}
 
@@ -218,6 +250,8 @@ def _page(
         notice,
         form=form,
         jar=settings,
+        fines_opened=seen_text({name: settings[name] for name in FINE_SETTINGS}),
+        roles_opened=seen_text({column: settings[column] for column in ROLE_COLUMNS}),
         tiers=words["tiers"],
         words=words,
         unit=money(settings, 1),
@@ -269,6 +303,9 @@ class FormShown:
     def text(self, name: str, saved: Any) -> Any:
         return saved if self.typed is None else self.typed.get(name, "")
 
+    def ticks(self, name: str) -> list[str]:
+        return [] if self.typed is None else self.typed.getall(name, [])
+
     def picked(self, name: str, value: Any, saved: bool = False) -> bool:
         """Whether the box or the choice `value` of `name` is ticked."""
         return saved if self.typed is None else str(value) in self.typed.getall(name, [])
@@ -279,15 +316,15 @@ def seen_text(values: dict[str, Any]) -> str:
     return json.dumps(values, separators=(",", ":"))
 
 
-def _changed(form: Any, picked: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
-    """What to save of the values a form was sent with: those that were changed on the page, so what somebody else saved meanwhile stays. A form that doesn't say what it was opened with goes by what is saved now. That comes from the browser, so it only tells what was changed, and nothing may be allowed because of it."""
+def _changed(form: Any, picked: dict[str, Any]) -> dict[str, Any]:
+    """What to save of the values a form was sent with: those that were changed on the page, so what somebody else saved meanwhile stays. In a form that doesn't say what it was opened with, that is all of them. It comes from the browser, so it only tells what was changed, and nothing may be allowed because of it."""
     try:
         seen = json.loads(str(form.get("seen", "")))
     except ValueError, RecursionError:
         seen = None
     if not isinstance(seen, dict):
         seen = {}
-    return {name: value for name, value in picked.items() if value != seen.get(name, saved[name])}
+    return {name: value for name, value in picked.items() if name not in seen or value != seen[name]}
 
 
 class Sent(NamedTuple):
@@ -313,30 +350,35 @@ async def _switch(sent: Sent) -> str:
     return "jar_on" if turning_on else "jar_off"
 
 
-async def _mode(sent: Sent) -> str:
-    delete = sent.form.get("mode") == "delete"
-    if delete and not (sent.guild.me and sent.guild.me.guild_permissions.manage_messages):
-        return "need_manage_messages"
-    await sent.saving(sent.db.jar_update(sent.guild.id, delete_mode=int(delete)))
+async def _mode(sent: Sent) -> str | Refused:
+    mode = sent.form.get("mode")
+    if mode not in ("react", "delete"):
+        return Refused({"mode": "Pick one of the two."})
+    if mode == "delete" and not (sent.guild.me and sent.guild.me.guild_permissions.manage_messages):
+        return Refused({"mode": "WordCounter needs the Manage Messages permission to delete messages."})
+    await sent.saving(sent.db.jar_update(sent.guild.id, delete_mode=int(mode == "delete")))
     return "jar_mode_saved"
 
 
-async def _fines(sent: Sent) -> str:
+async def _fines(sent: Sent) -> str | Refused:
+    """Saves what was changed of the prices and of what a unit is worth, both in money and in tokens. A field of the one the fines don't show as is saved when it can be, and is no reason to refuse the rest."""
     form = sent.form
     currency = form.get("currency")
-    if currency not in ("money", "tokens"):
-        currency = (await sent.db.jar_settings(sent.guild.id))["currency"]
-    new_prices = parse_prices([str(form.get(f"tier{n}", "")) for n in (1, 2, 3)])
-    if currency == "money":
-        cents = parse_unit_cents(str(form.get("unit", "")))
-        extra = {"unit_cents": cents} if cents else None
-    else:
-        extra = parse_tokens(
-            str(form.get("token_name", "")), str(form.get("token_plural", "")), str(form.get("tokens_per_unit", ""))
-        )
-    if new_prices is None or extra is None:
-        return "bad_fines"
-    await sent.saving(sent.db.jar_update(sent.guild.id, currency=currency, **new_prices, **extra))
+    if currency not in FINE_COLUMNS:
+        return Refused({"currency": "Pick money or tokens."})
+    picked: dict[str, Any] = {"currency": currency}
+    errors = {}
+    for shown_as, fields in (*FINE_COLUMNS.items(), (currency, PRICE_COLUMNS)):
+        for name, (column, read, problem_text) in fields.items():
+            value = read(str(form.get(name, "")))
+            if value is not None:
+                picked[column] = value
+            elif shown_as == currency:
+                errors[name] = problem_text
+    if errors:
+        return Refused(errors)
+    if changes := _changed(form, picked):
+        await sent.saving(sent.db.jar_update(sent.guild.id, **changes))
     return "fines_saved"
 
 
@@ -424,11 +466,14 @@ async def _restore_words(sent: Sent) -> str:
     return "words_restored"
 
 
-async def _add_rules(sent: Sent) -> str:
-    picked = (valid_channel(sent.guild, sent.member, value, True) for value in sent.form.getall("channel", []))
-    ids = [cid for cid in picked if cid]
-    if not ids:
-        return "nothing_selected"
+async def _add_rules(sent: Sent) -> str | Refused:
+    picked = dict.fromkeys(sent.form.getall("channel", []))
+    if not picked:
+        return Refused({"channel": "Tick at least one channel first."})
+    ids = [valid_channel(sent.guild, sent.member, value, True) for value in picked]
+    if None in ids:
+        gone = "One of the channels you ticked was deleted, or you can't see it any more. Load the page again."
+        return Refused({"channel": gone})
     await sent.saving(sent.db.jar_set_channel_rule(sent.guild.id, ids, RULE_ACTIONS[sent.form["action"]]))
     return "rules_saved"
 
@@ -443,30 +488,34 @@ async def _remove_rule(sent: Sent) -> str:
 
 
 async def _age_restricted(sent: Sent) -> str:
-    skipped = (await sent.db.jar_settings(sent.guild.id))["skip_age_restricted"]
-    await sent.saving(sent.db.jar_update(sent.guild.id, skip_age_restricted=int(not skipped)))
-    return "rules_saved"
+    # The form says which of the two it asks for, so sending it twice, or after somebody else did the same, never turns it back.
+    state = sent.form.get("state")
+    if state not in ("skip", "check"):
+        return "bad_action"
+    await sent.saving(sent.db.jar_update(sent.guild.id, skip_age_restricted=int(state == "skip")))
+    return "age_skipped" if state == "skip" else "age_checked"
 
 
-async def _roles(sent: Sent) -> str:
+async def _roles(sent: Sent) -> str | Refused:
+    """Saves the roles that were changed on the page. One that is left out, or picked as "keep" because it can't be handed out any more, stays as it is."""
     guild = sent.guild
-    updates: dict[str, int | None] = {}
+    picked: dict[str, int | None] = {}
     for column in ROLE_COLUMNS:
         raw = sent.form.get(column)
-        # Missing field or explicit "keep" preserves the currently saved role (prevents saving one role from silently wiping an unassignable other role).
-        if raw is None or raw == "keep":
-            continue
-        if raw == "":
-            updates[column] = None
-            continue
-        role_id = whole_number(raw)
-        if not role_id or role_problem(
-            guild, guild.get_role(role_id), sent.member, single_holder=(column == "potty_role_id")
-        ):
-            return "role_problem"
-        updates[column] = role_id
-    if updates and not await sent.saving(sent.db.jar_set_roles(guild.id, **updates), bool):
-        return "same_role"
+        if raw not in (None, "keep"):
+            # 0 is no role's id, so what isn't a number is a role that can't be found.
+            picked[column] = (whole_number(raw) or 0) if raw else None
+    changes = _changed(sent.form, picked)
+    errors = {}
+    for column, role_id in changes.items():
+        role = guild.get_role(role_id or 0)
+        reason = role_problem(guild, role, sent.member, single_holder=column == "potty_role_id")
+        if role_id is not None and reason:
+            errors[column] = role_named(reason, role)
+    if errors:
+        return Refused(errors)
+    if changes and not await sent.saving(sent.db.jar_set_roles(guild.id, **changes), bool):
+        return Refused({next(iter(changes)): SAME_ROLE})
     return "roles_saved"
 
 
@@ -532,7 +581,7 @@ async def _goal_update(sent: Sent) -> str | Refused:
     # Without a pick, as when the saved channel was deleted, the goal keeps what it has.
     if "channel" in form:
         picked["channel_id"] = channel_id
-    changes = _changed(form, picked, goal)
+    changes = _changed(form, picked)
     result = goal | changes
     if changes and result["ping"]:
         errors = errors or _ping_problem(sent.guild, result["channel_id"])

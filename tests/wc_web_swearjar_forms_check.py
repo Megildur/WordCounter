@@ -483,6 +483,144 @@ async def goal_forms(page: Page) -> None:
     )
 
 
+async def reactions_and_channels(page: Page) -> None:
+    """A form that doesn't say what it wants changes nothing, and one that is sent twice means the same twice."""
+    await page.send("mode", mode="delete")
+    for mode in ({}, {"mode": ""}, {"mode": "bogus"}):
+        status, said = await page.send("mode", **mode)
+        check(status == 422 and set(said["errors"]) == {"mode"}, f"mode {mode} is refused ({status}, {said})")
+        check((await page.settings())["delete_mode"] == 1, "and messages are still deleted")
+    await page.send("mode", mode="react")
+    with mock.patch.object(page.guild.get_role(BOT_ROLE), "_permissions", MAY(manage_roles=True).value):
+        status, said = await page.send("mode", mode="delete")
+        check(status == 422 and "Manage Messages" in said["errors"]["mode"], f"no Manage Messages ({status}, {said})")
+        status, shown = await page.send("mode", script=False, mode="delete")
+        check(status == 400 and 'value="delete" checked' in shown, f"the choice stays on the page ({status})")
+    check((await page.settings())["delete_mode"] == 0, "nothing is deleted without it")
+
+    for state, skipped, says in (("check", 0, "are fined now"), ("check", 0, "are fined now"), ("skip", 1, "skipped")):
+        status, said = await page.send("age_toggle", state=state)
+        saved = (await page.settings())["skip_age_restricted"]
+        check(status == 200 and saved == skipped and says in said["message"], f"{state}: {said['message']!r}, {saved}")
+    for more in ({}, {"state": "toggle"}):
+        status, _ = await page.send("age_toggle", **more)
+        check(status == 422 and (await page.settings())["skip_age_restricted"] == 1, f"no state to go to ({status})")
+    form = await page.opened("age_toggle")
+    check(form["state"] == ["check"], f"the button asks for what it says ({form})")
+
+    for name, action, fields in (
+        ("jar_set_channel_rule", "rule_include", {"page": "swearjar"}),
+        ("add_watched_channels", "add_channels", {"page": "settings"}),
+    ):
+        with mock.patch.object(page.db, name, mock.AsyncMock(return_value=True)) as change:
+            await page.send(action, channel=[str(OPEN)] * 300 + [str(QUIET)], **fields)
+            sent = change.await_args.args[1]
+            check(sent == [OPEN, QUIET], f"{action}: a channel sent many times is saved once ({sent[:4]})")
+    for picked in ([], [str(OPEN), "98765"], [str(OPEN), "²"]):
+        status, said = await page.send("rule_exclude", channel=picked)
+        rules = (await page.db.jar_bundle(GUILD))["rules"]
+        check(
+            status == 422 and set(said["errors"]) == {"channel"} and not rules, f"channels {picked} ({status}, {said})"
+        )
+    status, shown = await page.send("rule_exclude", script=False, channel=[str(OPEN), "98765"])
+    check(status == 400 and f'name="channel" value="{OPEN}" checked' in shown, f"the ticks stay on the page ({status})")
+
+
+async def fines_forms(page: Page) -> None:
+    """The fines form saves what was changed of both currencies, and says what is wrong with each field."""
+    form = await page.opened("fines")
+    check(form["unit"] == ["0.25"] and "seen" in form, f"the form knows what it was opened with ({form})")
+    for more, wrong in (
+        ({"tier2": "1001"}, {"tier2"}),
+        ({"tier1": "", "tier3": "1.5"}, {"tier1", "tier3"}),
+        ({"unit": "0"}, {"unit"}),
+        ({"unit": "1000.01", "tier1": "x"}, {"unit", "tier1"}),
+        ({"currency": "tokens", "tokens_per_unit": "20000"}, {"tokens_per_unit"}),
+        ({"currency": "tokens", "token_name": "\u200b", "token_plural": ""}, {"token_name", "token_plural"}),
+        ({"currency": ""}, {"currency"}),
+        ({"currency": "euros"}, {"currency"}),
+    ):
+        before = await page.settings()
+        status, said = await page.send("fines", **form | more)
+        check(status == 422 and set(said["errors"]) == wrong, f"fines with {more}: {wrong} ({status}, {said})")
+        status, shown = await page.send("fines", script=False, **form | more)
+        kept = all(f'name="{name}" value="{value}"' in shown for name, value in more.items() if name != "currency")
+        check(
+            status == 400 and kept and all(text in shown for text in said["errors"].values()),
+            f"and the page shows it with what was typed ({status}, {kept})",
+        )
+        check(await page.settings() == before, "and nothing is saved")
+    status, said = await page.send("fines", **form | {"currency": "tokens", "tokens_per_unit": "20000"})
+    check("1 to 10,000" in said["errors"]["tokens_per_unit"], f"the limit is named ({said['errors']})")
+
+    status, _ = await page.send("fines", **form | {"unit": "0.50", "token_name": "Gem", "tokens_per_unit": "10,000"})
+    saved = await page.settings()
+    check(
+        (status, saved["currency"], saved["unit_cents"], saved["token_name"], saved["tokens_per_unit"])
+        == (200, "money", 50, "Gem", 10_000),
+        f"what is typed for tokens is saved while the fines show as money ({status}, {saved})",
+    )
+    status, _ = await page.send("fines", **await page.opened("fines") | {"tier1": "3", "tokens_per_unit": "0"})
+    saved = await page.settings()
+    check(
+        (status, saved["tier1"], saved["tokens_per_unit"]) == (200, 3, 10_000),
+        f"and what can't be is no reason to refuse the rest ({status}, {saved['tier1']}, {saved['tokens_per_unit']})",
+    )
+    form = await page.opened("fines")
+    await page.db.jar_update(GUILD, currency="tokens", tier3=9)
+    await page.send("fines", **form | {"tier1": "2"})
+    saved = await page.settings()
+    check(
+        (saved["tier1"], saved["tier3"], saved["currency"]) == (2, 9, "tokens"),
+        f"what somebody else saved meanwhile stays ({saved})",
+    )
+    _, shown = await page.send("fines", script=False, **form | {"tier1": "0"})
+    check(form["seen"][0] in shown, "also through a try that was refused")
+    status, _ = await page.send("fines", **FINES | {"tier1": "7", "tier2": "8", "tier3": "9"})
+    saved = await page.settings()
+    check(
+        (status, saved["currency"], saved["tier2"]) == (200, "money", 8),
+        f"a form that doesn't say what it was opened with is saved whole ({status}, {saved})",
+    )
+
+
+async def role_forms(page: Page) -> None:
+    """The roles form saves the role that was changed on the page, and says what is wrong with which."""
+    form = await page.opened("roles")
+    await page.db.jar_set_roles(GUILD, clean_role_id=CLEAN)
+    status, _ = await page.send("roles", **form | {"potty_role_id": str(POTTY)})
+    saved = await page.settings()
+    check(
+        (status, saved["potty_role_id"], saved["clean_role_id"]) == (200, POTTY, CLEAN),
+        f"a role somebody else set meanwhile stays ({status}, {saved['potty_role_id']}, {saved['clean_role_id']})",
+    )
+    for more, wrong, says in (
+        ({"potty_role_id": str(STAFF)}, "potty_role_id", "@Staff has moderator permissions"),
+        ({"clean_role_id": str(HIGH)}, "clean_role_id", "above @High"),
+        ({"clean_role_id": "98765"}, "clean_role_id", "no longer exists"),
+        ({"potty_role_id": "²"}, "potty_role_id", "no longer exists"),
+        ({"potty_role_id": str(CLEAN)}, "potty_role_id", "two different roles"),
+        ({"clean_role_id": str(POTTY)}, "clean_role_id", "two different roles"),
+    ):
+        form = await page.opened("roles")
+        status, said = await page.send("roles", **form | more)
+        check(
+            status == 422 and set(said["errors"]) == {wrong} and says in said["errors"][wrong],
+            f"roles with {more}: {says!r} ({status}, {said})",
+        )
+        status, shown = await page.send("roles", script=False, **form | more)
+        check(status == 400 and says in shown and "<@&" not in shown, f"and on the page ({status})")
+        saved = await page.settings()
+        check((saved["potty_role_id"], saved["clean_role_id"]) == (POTTY, CLEAN), "and nothing is saved")
+    # A role that was given moderator permissions since can stay while the other one is changed.
+    with mock.patch.object(page.guild.get_role(POTTY), "_permissions", MAY(ban_members=True).value):
+        form = await page.opened("roles")
+        check(form["potty_role_id"] == ["keep"], f"it is offered to stay ({form})")
+        status, _ = await page.send("roles", **form | {"clean_role_id": ""})
+    saved = await page.settings()
+    check((status, saved["potty_role_id"], saved["clean_role_id"]) == (200, POTTY, None), f"{status}, {saved}")
+
+
 class Tracked(HTMLParser):
     """The forms the dashboard's script keeps track of: each one's name, its number of buttons, and whether it is a list to tick, which only asks before its ticks are lost."""
 
@@ -514,7 +652,17 @@ async def unsaved_changes(page: Page) -> None:
     check(not {"words en", "removed en"} & other, "ticks in one word list are never put in another")
 
 
-PARTS = (kept_state, kept_channels, adding_words, a_yes_to_one_goal, goal_forms, unsaved_changes)
+PARTS = (
+    kept_state,
+    kept_channels,
+    adding_words,
+    a_yes_to_one_goal,
+    goal_forms,
+    reactions_and_channels,
+    fines_forms,
+    role_forms,
+    unsaved_changes,
+)
 
 
 async def main() -> None:
@@ -528,7 +676,8 @@ async def main() -> None:
     with contextlib.ExitStack() as patches:
         for limit in limits:
             patches.enter_context(limit)
-        for part in PARTS:
+        # Parts can be named after the file, to run only those.
+        for part in [part for part in PARTS if not sys.argv[1:] or part.__name__ in sys.argv[1:]]:
             bot = live_bot(server())
             app = wc_web.create_app(bot)
             async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as client:

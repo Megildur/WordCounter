@@ -934,7 +934,7 @@ async def settings_action(request: web.Request) -> web.Response:
             result = "mode_saved"
         elif action == "add_channels":
             picked = (valid_channel(guild, viewer, value, True) for value in form.getall("channel", []))
-            ids = [cid for cid in picked if cid]
+            ids = list(dict.fromkeys(cid for cid in picked if cid))
             if ids:
                 add = db.add_ignored_channels if ignoring else db.add_watched_channels
                 saved = await save_jar(request, guild.id, add(guild.id, ids), bool)

@@ -1,6 +1,16 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
 
+{# A text field of the form `f`, with what is wrong with it below. `saved` is what it holds until something is typed. #}
+{% macro box(f, name, id, label, saved, maxlength, inputmode="text", hint=None) %}
+<div class="form-row{% if f.errors[name] %} has-error{% endif %}" data-field="{{ name }}">
+  <label for="{{ id }}">{{ label }}</label>
+  <input class="input" id="{{ id }}" name="{{ name }}" value="{{ f.text(name, saved) }}" inputmode="{{ inputmode }}" maxlength="{{ maxlength }}" aria-describedby="{% if hint %}help-{{ id }} {% endif %}err-{{ id }}"{% if f.errors[name] %} aria-invalid="true"{% endif %}>
+  {% if hint %}<p class="form-hint" id="help-{{ id }}">{{ hint }}</p>{% endif %}
+  {{ ui.field_error(id, f.errors[name]) }}
+</div>
+{% endmacro %}
+
 {# Where a goal is announced and whether that pings everyone, in the form `f`. `id` tells the page's two goal forms apart. #}
 {% macro announcement(f, id, channel_id, ping) %}
 {% if goal_channels %}
@@ -59,16 +69,18 @@
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="mode">
     <input type="hidden" name="tab" value="{{ words.tab }}">
-    <fieldset class="choices">
+    {% set f = form("mode") %}
+    <fieldset class="choices" data-field="mode" aria-describedby="err-jar-mode">
       <legend class="sr-only">When someone swears</legend>
       <label class="choice">
-        <input type="radio" name="mode" value="react" {% if not jar.delete_mode %}checked{% endif %}>
+        <input type="radio" name="mode" value="react"{% if f.picked("mode", "react", not jar.delete_mode) %} checked{% endif %}>
         <span><b>Fine and react</b>The message stays up and gets a 🫙 reaction, or 🚫 while someone is spamming.</span>
       </label>
       <label class="choice">
-        <input type="radio" name="mode" value="delete" {% if jar.delete_mode %}checked{% endif %}>
+        <input type="radio" name="mode" value="delete"{% if f.picked("mode", "delete", jar.delete_mode) %} checked{% endif %}>
         <span><b>Delete and fine</b>The message is deleted, and a notice saying why and what they were fined shows for 5 seconds.{% if not can_delete %} WordCounter needs the Manage Messages permission for this.{% endif %}</span>
       </label>
+      {{ ui.field_error("jar-mode", f.errors.mode) }}
     </fieldset>
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save</button></div>
   </form>
@@ -81,42 +93,31 @@
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="fines">
     <input type="hidden" name="tab" value="{{ words.tab }}">
-    <fieldset class="choices">
+    {% set f = form("fines") %}
+    <input type="hidden" name="seen" value="{{ f.text('seen', fines_opened) }}">
+    <fieldset class="choices" data-field="currency" aria-describedby="err-jar-currency">
       <legend class="form-label">Show fines as</legend>
       <label class="choice">
-        <input type="radio" name="currency" value="money" {% if jar.currency == "money" %}checked{% endif %}>
+        <input type="radio" name="currency" value="money"{% if f.picked("currency", "money", jar.currency == "money") %} checked{% endif %}>
         <span><b>Money</b>Like $0.25 per unit.</span>
       </label>
       <label class="choice">
-        <input type="radio" name="currency" value="tokens" {% if jar.currency == "tokens" %}checked{% endif %}>
+        <input type="radio" name="currency" value="tokens"{% if f.picked("currency", "tokens", jar.currency == "tokens") %} checked{% endif %}>
         <span><b>Tokens</b>Your own server currency, like Jar Dimes.</span>
       </label>
+      {{ ui.field_error("jar-currency", f.errors.currency) }}
     </fieldset>
-    <div class="form-grid">
-      <div class="form-row">
-        <label for="jar-unit">Money: value of one unit, in dollars</label>
-        <input class="input" id="jar-unit" name="unit" value="{{ '%.2f'|format(jar.unit_cents / 100) }}" inputmode="decimal" maxlength="10">
-      </div>
-      <div class="form-row">
-        <label for="jar-per-unit">Tokens: how many per unit</label>
-        <input class="input" id="jar-per-unit" name="tokens_per_unit" value="{{ jar.tokens_per_unit }}" inputmode="numeric" maxlength="6">
-      </div>
-      <div class="form-row">
-        <label for="jar-token-name">Tokens: name for one</label>
-        <input class="input" id="jar-token-name" name="token_name" value="{{ jar.token_name }}" maxlength="30">
-      </div>
-      <div class="form-row">
-        <label for="jar-token-plural">Tokens: name for more than one</label>
-        <input class="input" id="jar-token-plural" name="token_plural" value="{{ jar.token_plural }}" maxlength="30">
-      </div>
+    <div class="form-grid" data-show-when="currency=money">
+      {{ box(f, "unit", "jar-unit", "Money: value of one unit, in dollars", "%.2f"|format(jar.unit_cents / 100), 10, "decimal") }}
+    </div>
+    <div class="form-grid" data-show-when="currency=tokens">
+      {{ box(f, "tokens_per_unit", "jar-per-unit", "Tokens: how many per unit", jar.tokens_per_unit, 6, "numeric") }}
+      {{ box(f, "token_name", "jar-token-name", "Tokens: name for one", jar.token_name, 30) }}
+      {{ box(f, "token_plural", "jar-token-plural", "Tokens: name for more than one", jar.token_plural, 30) }}
     </div>
     <div class="form-grid">
       {% for tier in tiers %}
-        <div class="form-row">
-          <label for="jar-tier{{ tier.tier }}">{{ tier.name }}, in units</label>
-          <input class="input" id="jar-tier{{ tier.tier }}" name="tier{{ tier.tier }}" value="{{ tier.price }}" inputmode="numeric" maxlength="4">
-          <p class="form-hint">Now {{ tier.money }} per swear.</p>
-        </div>
+        {{ box(f, "tier" ~ tier.tier, "jar-tier" ~ tier.tier, tier.name ~ ", in units", tier.price, 5, "numeric", "Now " ~ tier.money ~ " per swear.") }}
       {% endfor %}
     </div>
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save fines</button></div>
@@ -265,7 +266,8 @@
     <form method="post" class="form" data-track="channels" data-picks>
       {{ ui.csrf_field() }}
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      {{ ui.checklist("channel", add_groups, "Channels or categories", hint="Tick as many as you like.") }}
+      {% set f = form("rule_include", "rule_exclude") %}
+      {{ ui.checklist("channel", add_groups, "Channels or categories", hint="Tick as many as you like.", selected=f.ticks("channel"), id="jar-rules", error=f.errors.channel) }}
       <div class="form-actions">
         <button type="submit" name="action" value="rule_include" class="btn btn--primary">Also listen here</button>
         <button type="submit" name="action" value="rule_exclude" class="btn btn--ghost">Never listen here</button>
@@ -275,6 +277,7 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="age_toggle">
+    <input type="hidden" name="state" value="{{ 'check' if jar.skip_age_restricted else 'skip' }}">
     <input type="hidden" name="tab" value="{{ words.tab }}">
     <p>Age-restricted channels are <strong>{{ "skipped" if jar.skip_age_restricted else "checked" }}</strong>.</p>
     <div class="form-actions">
@@ -295,7 +298,9 @@
   {% endif %}
   <form method="post" class="form" data-track="roles">
     {{ ui.csrf_field() }}
+    {% set f = form("roles") %}
     <input type="hidden" name="action" value="roles">
+    <input type="hidden" name="seen" value="{{ f.text('seen', roles_opened) }}">
     <input type="hidden" name="tab" value="{{ words.tab }}">
     {% set potty_keep = [{"id": "keep", "label": "Keep current (" ~ potty_current.label ~ ")"}] if potty_current and not potty_current.assignable else [] %}
     {% set clean_keep = [{"id": "keep", "label": "Keep current (" ~ clean_current.label ~ ")"}] if clean_current and not clean_current.assignable else [] %}
@@ -303,8 +308,8 @@
     {% set clean_groups = [{"label": None, "options": clean_keep + [{"id": "", "label": "No role"}] + clean_roles}] %}
     {% set potty_selected = "keep" if potty_current and not potty_current.assignable else (jar.potty_role_id or "") %}
     {% set clean_selected = "keep" if clean_current and not clean_current.assignable else (jar.clean_role_id or "") %}
-    {{ ui.checklist("potty_role_id", potty_groups, "Potty Mouth role", kind="radio", selected=potty_selected, hint="Only dedicated roles (up to 10 holders) without moderator permissions that both WordCounter and you can assign are listed.") }}
-    {{ ui.checklist("clean_role_id", clean_groups, "Clean streak role", kind="radio", selected=clean_selected, hint="Only roles without moderator permissions that both WordCounter and you can assign are listed.") }}
+    {{ ui.checklist("potty_role_id", potty_groups, "Potty Mouth role", kind="radio", selected=f.text("potty_role_id", potty_selected), id="jar-potty-role", error=f.errors.potty_role_id, hint="Only dedicated roles (up to 10 holders) without moderator permissions that both WordCounter and you can assign are listed.") }}
+    {{ ui.checklist("clean_role_id", clean_groups, "Clean streak role", kind="radio", selected=f.text("clean_role_id", clean_selected), id="jar-clean-role", error=f.errors.clean_role_id, hint="Only roles without moderator permissions that both WordCounter and you can assign are listed.") }}
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save roles</button></div>
   </form>
 </section>

@@ -282,19 +282,36 @@ def typed_name(text: str, limit: int) -> str:
     return name if INVISIBLE.sub("", name).strip() else ""
 
 
+def parse_token_name(text: str) -> str | None:
+    """Reads a name for the server's tokens, cut to NAME_LIMIT characters, or returns None when there is nothing in it to see."""
+    return typed_name(text, NAME_LIMIT) or None
+
+
+def parse_tokens_per_unit(text: str) -> int | None:
+    count = _whole_number(text)
+    return count if count is not None and 1 <= count <= TOKENS_LIMIT else None
+
+
 def parse_tokens(name: str, plural: str, per_unit: str) -> dict[str, Any] | None:
-    """Returns the token settings as jar_settings columns, or None unless both names are filled in and tokens per unit is a whole number from 1 to TOKENS_LIMIT. Names are cut to NAME_LIMIT characters."""
-    name, plural = typed_name(name, NAME_LIMIT), typed_name(plural, NAME_LIMIT)
-    count = _whole_number(per_unit)
-    if not (name and plural and count is not None and 1 <= count <= TOKENS_LIMIT):
-        return None
-    return {"token_name": name, "token_plural": plural, "tokens_per_unit": count}
+    """Returns the token settings as jar_settings columns, or None unless both names are filled in and tokens per unit is a whole number from 1 to TOKENS_LIMIT."""
+    tokens = {
+        "token_name": parse_token_name(name),
+        "token_plural": parse_token_name(plural),
+        "tokens_per_unit": parse_tokens_per_unit(per_unit),
+    }
+    return None if None in tokens.values() else tokens
+
+
+def parse_price(text: str) -> int | None:
+    """Reads a tier's price in units, or returns None if it isn't a whole number from 1 to PRICE_LIMIT."""
+    price = _whole_number(text)
+    return price if price is not None and 1 <= price <= PRICE_LIMIT else None
 
 
 def parse_prices(values: Iterable[str]) -> dict[str, int] | None:
-    """Returns the three tier prices as jar_settings columns, or None unless there are three whole numbers of units from 1 to PRICE_LIMIT."""
-    prices = [_whole_number(value) for value in values]
-    if len(prices) != 3 or not all(price is not None and 1 <= price <= PRICE_LIMIT for price in prices):
+    """Returns the three tier prices as jar_settings columns, or None unless there are three and each is a price."""
+    prices = [parse_price(value) for value in values]
+    if len(prices) != 3 or None in prices:
         return None
     return {"tier1": prices[0], "tier2": prices[1], "tier3": prices[2]}
 

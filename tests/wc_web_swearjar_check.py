@@ -378,7 +378,10 @@ async def main() -> None:
                 allow_redirects=False,
             )
             jar_set_roles.return_value = True
-            check("msg=same_role" in resp.headers.get("Location", ""), f"one role isn't taken twice ({resp.headers})")
+            check(
+                resp.status == 400 and "need two different roles" in await resp.text(),
+                f"one role isn't taken twice ({resp.status})",
+            )
             both = {"potty_role_id": clean_role.id, "clean_role_id": clean_role.id}
             for column in both:
                 info = swearjar.current_role_info(guild, both, column)
