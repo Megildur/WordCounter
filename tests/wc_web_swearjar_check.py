@@ -236,21 +236,28 @@ async def main() -> None:
         jar_update_goal=jar_update_goal,
         jar_set_goal=jar_set_goal,
         jar_reset_members=jar_reset_members,
-        jar_member=mock.AsyncMock(
-            return_value={
-                "swears": 3,
-                "fines": 4,
-                "balance": -4,
-                "streak": 1,
-                "best_streak": 2,
-                "week_fines": 2,
-                "spam_until": 0,
+        dashboard_member_bundle=mock.AsyncMock(
+            side_effect=lambda gid, uid, week, **parts: {
+                "full_stats": (10, 2, 0, 0, []),
+                "months": [],
+                "voice": (0, {}),
+                "keywords": [],
+                "jar_settings": dict(state["settings"]),
+                "jar_member": {
+                    "swears": 3,
+                    "fines": 4,
+                    "balance": -4,
+                    "streak": 1,
+                    "best_streak": 2,
+                    "week_fines": 2,
+                    "spam_until": 0,
+                },
+                "tracking": True,
+                "analyzed": True,
+                "recorded": True,
             }
         ),
         get_guild_tracking_config=mock.AsyncMock(return_value=({1}, set())),
-        get_keywords=mock.AsyncMock(return_value=[]),
-        get_user_stats_with_monthly=mock.AsyncMock(return_value=((10, 2, 0, 0, []), [], (0, {}))),
-        is_user_analyzed=mock.AsyncMock(return_value=True),
         reset_counts=reset_counts,
     )
 
