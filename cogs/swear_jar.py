@@ -413,7 +413,7 @@ class JarSettingsView(SectionMenu):
             return
         container.add_item(
             discord.ui.ActionRow(
-                make_button("Turn off", discord.ButtonStyle.danger, self._prompt("turn_off"))
+                make_button("Turn off", discord.ButtonStyle.danger, self._ask("turn_off"))
                 if s["enabled"]
                 else make_button("Turn on", discord.ButtonStyle.success, self._turn_on),
                 make_button(
@@ -523,7 +523,7 @@ class JarSettingsView(SectionMenu):
                 make_button(
                     "Restore defaults",
                     discord.ButtonStyle.danger,
-                    self._prompt("restore_words"),
+                    self._ask("restore_words"),
                     disabled=not self.overrides,
                 ),
             )
@@ -697,7 +697,7 @@ class JarSettingsView(SectionMenu):
                     discord.ButtonStyle.secondary,
                     self._toggle_goal_ping,
                 ),
-                make_button("End goal", discord.ButtonStyle.danger, self._prompt("end_goal")),
+                make_button("End goal", discord.ButtonStyle.danger, self._ask("end_goal")),
             )
         )
 
@@ -740,10 +740,10 @@ class JarSettingsView(SectionMenu):
                 make_button(
                     "Reset this member",
                     discord.ButtonStyle.primary,
-                    self._prompt("reset_member"),
+                    self._ask("reset_member"),
                     disabled=self.reset_user_id is None,
                 ),
-                make_button("Reset the whole jar", discord.ButtonStyle.danger, self._prompt("reset_all")),
+                make_button("Reset the whole jar", discord.ButtonStyle.danger, self._ask("reset_all")),
             )
         )
 
@@ -751,6 +751,14 @@ class JarSettingsView(SectionMenu):
     def _done(text: str, color: discord.Colour = SUCCESS_COLOR) -> dict[str, Any]:
         """What the next panel changes once something is done: the question that was open is gone, and the banner says `text`."""
         return {"pending_confirmation": None, "status_banner": (text, color)}
+
+    def _ask(self, question: str) -> Callback:
+        """`_prompt` for a question of this panel's. None of them says anything the panel doesn't show already."""
+        return self._prompt(question, reload=False)
+
+    async def _refuse(self, interaction: discord.Interaction, text: str) -> None:
+        """Says why nothing was saved, or tried."""
+        await self.refresh_and_edit(interaction, reload=False, **self._done(text, WARNING_COLOR))
 
     async def _turn_on(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in the swear jar settings")
@@ -768,21 +776,21 @@ class JarSettingsView(SectionMenu):
         turning_on = not self.settings["delete_mode"]
         me = self.guild.me
         if turning_on and (me is None or not me.guild_permissions.manage_messages):
-            done = self._done("WordCounter needs the Manage Messages permission to delete messages.", WARNING_COLOR)
-        else:
-            await self._saving(self.bot.db.jar_update(self.guild.id, delete_mode=int(turning_on)))
-            done = self._done(
-                f"Swearing messages are now deleted, with a notice that disappears after {NOTICE_SECONDS} seconds."
-                if turning_on
-                else f"Swearing messages now stay up and get a {JAR_EMOJI} reaction."
-            )
+            await self._refuse(interaction, "WordCounter needs the Manage Messages permission to delete messages.")
+            return
+        await self._saving(self.bot.db.jar_update(self.guild.id, delete_mode=int(turning_on)))
+        done = self._done(
+            f"Swearing messages are now deleted, with a notice that disappears after {NOTICE_SECONDS} seconds."
+            if turning_on
+            else f"Swearing messages now stay up and get a {JAR_EMOJI} reaction."
+        )
         await self.refresh_and_edit(interaction, **done)
 
     async def _on_currency(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in the swear jar settings")
         value = next(iter(interaction.data.get("values") or ()), None)
         if value not in ("money", "tokens"):
-            await self.refresh_and_edit(interaction, status_banner=None)
+            await self.refresh_and_edit(interaction, reload=False, status_banner=None)
             return
         await self._saving(self.bot.db.jar_update(self.guild.id, currency=value))
         await self.refresh_and_edit(interaction, **self._done(f"Fines now show as {value}."))
@@ -812,20 +820,18 @@ class JarSettingsView(SectionMenu):
         if mode == "money":
             cents = parse_unit_cents(values[0]) if values else None
             if cents is None:
-                done = self._done("Enter a value from 0.01 to 1000, like 0.25.", WARNING_COLOR)
-            else:
-                await self._saving(self.bot.db.jar_update(self.guild.id, unit_cents=cents))
-                done = self._done(f"Money value saved: ${cents / 100:,.2f} per unit.")
+                await self._refuse(interaction, "Enter a value from 0.01 to 1000, like 0.25.")
+                return
+            fields = {"unit_cents": cents}
+            said = f"Money value saved: ${cents / 100:,.2f} per unit."
         else:
-            tokens = parse_tokens(*values[:3]) if len(values) >= 3 else None
-            if tokens is None:
-                done = self._done("Give both names and a whole number of tokens from 1 to 10000.", WARNING_COLOR)
-            else:
-                await self._saving(self.bot.db.jar_update(self.guild.id, **tokens))
-                done = self._done(
-                    f"Token names saved: {safe_name(tokens['token_name'])} / {safe_name(tokens['token_plural'])}, {tokens['tokens_per_unit']:,} per unit."
-                )
-        await self.refresh_and_edit(interaction, **done)
+            fields = parse_tokens(*values[:3]) if len(values) >= 3 else None
+            if fields is None:
+                await self._refuse(interaction, "Give both names and a whole number of tokens from 1 to 10000.")
+                return
+            said = f"Token names saved: {safe_name(fields['token_name'])} / {safe_name(fields['token_plural'])}, {fields['tokens_per_unit']:,} per unit."
+        await self._saving(self.bot.db.jar_update(self.guild.id, **fields))
+        await self.refresh_and_edit(interaction, **self._done(said))
 
     async def _open_prices_modal(self, interaction: discord.Interaction) -> None:
         fields = [(f"{TIER_NAMES[tier]} (units)", str(price), "", 6) for tier, price in prices(self.settings).items()]
@@ -834,11 +840,10 @@ class JarSettingsView(SectionMenu):
     async def _save_prices(self, interaction: discord.Interaction, values: list[str]) -> None:
         new_prices = parse_prices(values)
         if new_prices is None:
-            done = self._done("Each price has to be a whole number of units from 1 to 1000.", WARNING_COLOR)
-        else:
-            await self._saving(self.bot.db.jar_update(self.guild.id, **new_prices))
-            done = self._done("Tier prices saved.")
-        await self.refresh_and_edit(interaction, **done)
+            await self._refuse(interaction, "Each price has to be a whole number of units from 1 to 1000.")
+            return
+        await self._saving(self.bot.db.jar_update(self.guild.id, **new_prices))
+        await self.refresh_and_edit(interaction, **self._done("Tier prices saved."))
 
     def _open_words_modal(self, action: str) -> Callback:
         titles = {"add": "Add swear words", "remove": "Remove swear words", "tier": "Change tier"}
@@ -857,10 +862,9 @@ class JarSettingsView(SectionMenu):
         async def handler(interaction: discord.Interaction, values: list[str]) -> None:
             tier = parse_tier(values[1]) if action != "remove" else None
             if action != "remove" and tier is None:
-                done = self._done("The tier has to be 1, 2 or 3.", WARNING_COLOR)
-            else:
-                done = await self._apply_words(action, parse_keywords(values[0]), tier)
-            await self.refresh_and_edit(interaction, **done)
+                await self._refuse(interaction, "The tier has to be 1, 2 or 3.")
+                return
+            await self.refresh_and_edit(interaction, **await self._apply_words(action, parse_keywords(values[0]), tier))
 
         return handler
 
@@ -953,8 +957,7 @@ class JarSettingsView(SectionMenu):
             ids = [cid for cid in picked if rule is None or self.guild.get_channel(cid) is not None]
             gone = f"{len(picked) - len(ids)} channel(s) couldn't be used, because they don't exist any more."
             if not ids:
-                done = self._done(gone if picked else "Nothing changed, because no channel was picked.", WARNING_COLOR)
-                await self.refresh_and_edit(interaction, **done)
+                await self._refuse(interaction, gone if picked else "Nothing changed, because no channel was picked.")
                 return
             await self._saving(self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule))
             listed = summarize_channels(
@@ -982,13 +985,13 @@ class JarSettingsView(SectionMenu):
         async def callback(interaction: discord.Interaction) -> None:
             await acknowledge(interaction, "a press in the swear jar settings")
             ids = self._selected_ids(interaction)
-            if not ids:
-                done = await self._save_role(column, None)
-            else:
-                role = self.guild.get_role(ids[0])
-                problem = role_problem(self.guild, role, interaction.user, single_holder=(column == "potty_role_id"))
-                done = self._done(problem, WARNING_COLOR) if problem else await self._save_role(column, role)
-            await self.refresh_and_edit(interaction, **done)
+            role = self.guild.get_role(ids[0]) if ids else None
+            if ids and (
+                problem := role_problem(self.guild, role, interaction.user, single_holder=(column == "potty_role_id"))
+            ):
+                await self._refuse(interaction, problem)
+                return
+            await self.refresh_and_edit(interaction, **await self._save_role(column, role))
 
         return callback
 
@@ -1032,7 +1035,7 @@ class JarSettingsView(SectionMenu):
         """Sets the goal typed in the form, or asks first when the running one has collected something."""
         label, target = typed_name(values[0], GOAL_LABEL_LIMIT), parse_amount(self.settings, values[1])
         if not label or target is None:
-            await self.refresh_and_edit(interaction, **self._done(BAD_GOAL, WARNING_COLOR))
+            await self._refuse(interaction, BAD_GOAL)
             return
         # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
         goal = await self.bot.db.jar_goal(self.guild.id)
@@ -1128,7 +1131,7 @@ class JarSettingsView(SectionMenu):
             picked, banner = None, ("Bots are never fined, so they have no jar to reset.", WARNING_COLOR)
         else:
             picked, banner = ids[0] if ids else None, None
-        await self.refresh_and_edit(interaction, reset_user_id=picked, status_banner=banner)
+        await self.refresh_and_edit(interaction, reload=False, reset_user_id=picked, status_banner=banner)
 
     def _reset(self, member_only: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:

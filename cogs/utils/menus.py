@@ -214,12 +214,16 @@ class SectionMenu(AuthorOnlyView):
 
         return callback
 
-    def _prompt(self, confirmation: str) -> Callback:
-        """Returns a button callback that sets the pending confirmation and redraws, so the section shows that question."""
+    def _prompt(self, confirmation: str, *, reload: bool = True) -> Callback:
+        """Returns a button callback that sets the pending confirmation and redraws, so the section shows that question. `reload` is as in `refresh_and_edit`."""
 
         async def callback(interaction: discord.Interaction) -> None:
             await self.refresh_and_edit(
-                interaction, active_tab=self.active_tab, pending_confirmation=confirmation, status_banner=None
+                interaction,
+                reload=reload,
+                active_tab=self.active_tab,
+                pending_confirmation=confirmation,
+                status_banner=None,
             )
 
         return callback
@@ -231,7 +235,7 @@ class SectionMenu(AuthorOnlyView):
         await self._goto(picked if known else self.active_tab)(interaction)
 
     async def _cancel_confirmation(self, interaction: discord.Interaction) -> None:
-        await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=CANCELLED)
+        await self.refresh_and_edit(interaction, reload=False, pending_confirmation=None, status_banner=CANCELLED)
 
     def _selected_ids(self, interaction: discord.Interaction) -> list[int]:
         """Returns the ids picked in a channel, user or role select, taken from the raw interaction data because the select itself is out of reach of the view's callbacks."""
@@ -276,7 +280,7 @@ class SectionMenu(AuthorOnlyView):
             if error.code not in (ALREADY_ANSWERED, TOO_LATE):
                 raise
         log.warning("%s couldn't open %r, because its press was too late", self.title or "A settings menu", form.title)
-        await self.refresh_and_edit(interaction, status_banner=FORM_TOO_LATE)
+        await self.refresh_and_edit(interaction, reload=False, status_banner=FORM_TOO_LATE)
 
     def _next_panel(self, guild: discord.Guild | None, viewer: discord.Member | None, changes: dict[str, Any]) -> Self:
         """A new panel that has everything this one keeps, with `changes` made. It isn't built with the subclass's constructor, so a subclass can take whatever arguments it likes."""
@@ -297,8 +301,10 @@ class SectionMenu(AuthorOnlyView):
             setattr(panel, name, value)
         return panel
 
-    async def refresh_and_edit(self, interaction: discord.Interaction, **changes: Any) -> None:
+    async def refresh_and_edit(self, interaction: discord.Interaction, *, reload: bool = True, **changes: Any) -> None:
         """Puts up a new panel with `changes` made: answers the press if the handler hasn't, reloads the state from the database, builds the panel and edits the message.
+
+        `reload=False` leaves the state as the panel on the message has it, which saves a trip to the database for a press that neither saved anything nor asks for something the panel hasn't read: a question, its Cancel, a refusal of what was typed.
 
         Handlers that write to the database call `acknowledge` first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. When that is another menu (`open_menu`), it stays as it is, and only shows the banner of something that was saved.
         """
@@ -311,7 +317,7 @@ class SectionMenu(AuthorOnlyView):
                 return None
             return old._next_panel(guild, viewer, {"status_banner": banner})
 
-        await self._replace(interaction, next_panel, banner)
+        await self._replace(interaction, next_panel, banner, reload=reload)
 
     async def open_menu(self, interaction: discord.Interaction, menu: SectionMenu, *, back: str) -> None:
         """Puts `menu`, a new menu of another class, in this one's place on the same message. `back` is the label of the button on its first section that brings this one back."""
@@ -339,9 +345,14 @@ class SectionMenu(AuthorOnlyView):
         await self._replace(interaction, first)
 
     async def _replace(
-        self, interaction: discord.Interaction, next_panel: NextPanel, banner: Banner | None = None
+        self,
+        interaction: discord.Interaction,
+        next_panel: NextPanel,
+        banner: Banner | None = None,
+        *,
+        reload: bool = True,
     ) -> None:
-        """Puts up the panel that `next_panel` makes from the one on the message and the press's server and member, or leaves the message alone when it returns None. `banner` is what the press did, for the person to be told if the panel can't be shown.
+        """Puts up the panel that `next_panel` makes from the one on the message and the press's server and member, or leaves the message alone when it returns None. `banner` is what the press did, for the person to be told if the panel can't be shown. `reload` says whether the panel reads its state from the database first.
 
         The panel on the message answers presses until the new one is there. If Discord refuses the new one, the old one stays as it was and the person is told.
         """
@@ -356,7 +367,8 @@ class SectionMenu(AuthorOnlyView):
             if panel is None:
                 return
             try:
-                await panel.load_state()
+                if reload:
+                    await panel.load_state()
                 panel.build_ui()
                 listen_before_edit(interaction, panel, lineage.message)
                 shown = await self._put_up(interaction, panel, banner)

@@ -804,6 +804,53 @@ async def forms():
     check(await room.settings() == before, "saves nothing")
 
 
+async def trips():
+    """A press that saves nothing and asks for nothing new doesn't read the settings from the database again."""
+    room = Room(permissions=discord.Permissions(view_channel=True, send_messages=True).value)
+    await room.db.jar_set_enabled(G, True, 1, 1)
+    await room.db.jar_set_goal(G, "Pizza", 400, GENERAL, False)
+    reads = []
+    real = room.db.jar_bundle
+
+    async def counted(*args, **kwargs):
+        reads.append(args)
+        return await real(*args, **kwargs)
+
+    async def reads_of(name, tab, act, expected, **kept):
+        message = await room.open(tab, **kept)
+        reads.clear()
+        await act(message)
+        check(len(reads) == expected, f"{name} reads the settings {len(reads)} time(s)")
+
+    with patch.object(room.db, "jar_bundle", counted):
+        for name, tab, act in (
+            ("asking to turn it off", "overview", lambda m: click(m, "Turn off")),
+            ("asking to end the goal", "goal", lambda m: click(m, "End goal")),
+            ("asking to reset the jar", "reset", lambda m: click(m, "Reset the whole jar")),
+            ("picking a member", "reset", lambda m: pick(m, "Pick a member", ALICE)),
+            ("a missing permission", "overview", lambda m: click(m, "Switch to delete and fine")),
+            ("a role that can't be used", "roles", lambda m: pick(m, "Pick the Potty Mouth role", POTTY)),
+            ("a wrong money value", "fines", lambda m: fill(m, "Set money value", "lots")),
+            ("a wrong price", "fines", lambda m: fill(m, "Set tier prices", "0", "1", "1")),
+            ("a wrong tier", "words", lambda m: fill(m, "Add words", "pog", "9")),
+            ("a wrong amount", "goal", lambda m: fill(m, "Change goal", "Cake", "-1")),
+            ("a deleted channel", "channels", lambda m: pick(m, "Never listen here", 777)),
+        ):
+            await reads_of(name, tab, act, 0)
+        await reads_of("Cancel", "overview", lambda m: click(m, "Cancel"), 0, pending_confirmation="turn_off")
+        await reads_of("another section", "overview", lambda m: pick(m, "Go to a section", "words"), 1)
+        await reads_of("a saved price", "fines", lambda m: fill(m, "Set tier prices", "2", "3", "4"), 1)
+
+        # What another person changed since is on the next page that is read.
+        message = await room.open("overview")
+        await room.db.jar_set_enabled(G, False, 1, 1)
+        await click(message, "Turn off")
+        await click(message, "Cancel")
+        check(button(message, "Turn off") is not None, "a question and its Cancel leave the page as it was")
+        await pick(message, "Go to a section", "overview")
+        check(button(message, "Turn on") is not None, "and going to a section shows what changed meanwhile")
+
+
 async def picks():
     """Channels that are gone aren't saved as exceptions, an empty pick changes nothing, and what is said about the currency is so whichever one is shown."""
     room = Room()
@@ -863,6 +910,7 @@ PARTS = (
     long_lists,
     late_presses,
     forms,
+    trips,
     picks,
 )
 
