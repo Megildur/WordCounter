@@ -408,9 +408,7 @@ async def stats_panel_outage():
         if error:
             raise error[0]
 
-    cog = P.StatsPanel.__new__(P.StatsPanel)
-    cog.lock, cog._mutated = asyncio.Lock(), set()
-    cog._backoff = resilience.GuildBackoff(P.FIRST_BACKOFF, P.MAX_BACKOFF)
+    cog = P.StatsPanel(None)
     cog._draw = mock.AsyncMock(return_value=(None, b""))
     cog.bot = SimpleNamespace(
         db=SimpleNamespace(

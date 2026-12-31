@@ -143,13 +143,13 @@ async def test_stats_panel_lock_and_prune() -> None:
 
     async def fake_draw():
         nonlocal draw_unlocked
-        draw_unlocked = not cog.lock.locked()
+        draw_unlocked = not any(lock.locked() for lock in cog._locks.values())
         await cog.on_guild_remove(types.SimpleNamespace(id=2))
         return mock.MagicMock(), b"png"
 
     async def fake_refresh(panel, _now, _pic):
         refreshed.append(panel[0])
-        check(cog.lock.locked(), f"lock held during refresh for guild {panel[0]}")
+        check(cog._lock(panel[0]).locked(), f"lock held during refresh for guild {panel[0]}")
         return True
 
     cog._draw = fake_draw
@@ -185,16 +185,16 @@ async def test_stats_panel_lock_and_prune() -> None:
         "an unavailable server's panel isn't forgotten",
     )
 
-    # 3. on_guild_remove acquires self.lock.
+    # 3. on_guild_remove acquires the server's lock.
     lock_held_on_remove = False
 
-    async def check_remove_lock(_gid: int) -> None:
+    async def check_remove_lock(gid: int) -> None:
         nonlocal lock_held_on_remove
-        lock_held_on_remove = cog.lock.locked()
+        lock_held_on_remove = cog._lock(gid).locked()
 
     db.delete_stats_panel = mock.AsyncMock(side_effect=check_remove_lock)
     await cog.on_guild_remove(types.SimpleNamespace(id=5))
-    check(lock_held_on_remove, "on_guild_remove acquires self.lock")
+    check(lock_held_on_remove, "on_guild_remove acquires the server's lock")
 
 
 async def main() -> None:

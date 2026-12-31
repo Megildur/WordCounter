@@ -8,6 +8,7 @@ import asyncio
 import logging
 import math
 import time
+import weakref
 from dataclasses import dataclass
 from typing import NamedTuple
 import discord
@@ -145,8 +146,8 @@ def panel_view(figures: Figures, updated_at: int) -> discord.ui.LayoutView:
 class StatsPanel(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        # Held per panel mutation or edit so channel/guild events or /owner stats_panel can run between panels during a pass.
-        self.lock = asyncio.Lock()
+        self._locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+        # Servers whose panel was posted, moved or forgotten since the last pass began.
         self._mutated: set[int] = set()
         # Servers /owner stats_panel is posting in right now. A deletion of a server's data takes it out, which tells `_post` not to keep the panel.
         self._posting: set[int] = set()
@@ -157,6 +158,13 @@ class StatsPanel(commands.Cog):
 
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
+
+    def _lock(self, guild_id: int) -> asyncio.Lock:
+        """Held while a server's panel is updated, posted, moved or forgotten, so these take turns there. A slow answer from Discord holds up that server's panel and no other."""
+        lock = self._locks.get(guild_id)
+        if lock is None:
+            lock = self._locks[guild_id] = asyncio.Lock()
+        return lock
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
         """For a data deletion (`stored_data.delete`): a server's panel goes with its rows, so its wait ends, a pass under way looks the panel up again before it edits or reposts it, and a panel /owner stats_panel is posting there is taken back (`_post`). A user's ID is no server's, and changes nothing."""
@@ -307,23 +315,21 @@ class StatsPanel(commands.Cog):
     @tasks.loop(minutes=UPDATE_MINUTES)
     @resilience.keep_running
     async def updates(self) -> None:
-        async with self.lock:
-            panels = await self.bot.db.stats_panels()
-            self._mutated.clear()
-            # A wait ends with its panel, also when no event said the panel is gone (its channel deleted, or the server left while the bot was offline).
-            self._backoff.prune(panel[0] for panel in panels)
+        # Before the read, so what changes while it runs is noticed below.
+        self._mutated.clear()
+        panels = await self.bot.db.stats_panels()
+        # A wait ends with its panel, also when no event said the panel is gone (its channel deleted, or the server left while the bot was offline).
+        self._backoff.prune(panel[0] for panel in panels)
         panels = [panel for panel in panels if self._backoff.due(panel[0])]
         if not panels:
             return
         now, picture = await self._draw()
         for panel in panels:
             try:
-                async with self.lock:
-                    if panel[0] in self._mutated:
-                        current = await self.bot.db.stats_panel(panel[0])
-                        if current is None:
-                            continue
-                        panel = current
+                async with self._lock(panel[0]):
+                    if panel[0] in self._mutated and await self.bot.db.stats_panel(panel[0]) != panel:
+                        # It's gone, or was posted anew since the pass began, with newer numbers than these.
+                        continue
                     if not await self.refresh(panel, now, picture):
                         break
             except Exception as error:
@@ -340,7 +346,7 @@ class StatsPanel(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
         # Waits for a post or a move in progress, so a channel deleted meanwhile doesn't get a row saved after it.
-        async with self.lock:
+        async with self._lock(channel.guild.id):
             try:
                 await self.bot.db.delete_stats_panel_channel(channel.guild.id, channel.id)
                 self._mutated.add(channel.guild.id)
@@ -349,7 +355,7 @@ class StatsPanel(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        async with self.lock:
+        async with self._lock(guild.id):
             self._backoff.clear(guild.id)
             try:
                 await self.bot.db.delete_stats_panel(guild.id)
@@ -375,7 +381,7 @@ class StatsPanel(commands.Cog):
             )
             return
         await interaction.response.defer(ephemeral=True)
-        async with self.lock:
+        async with self._lock(guild.id):
             # An error of Discord's is answered where it happens, or a timeout there would be blamed on the database here.
             try:
                 current = await self.bot.db.stats_panel(guild.id)

@@ -455,6 +455,91 @@ async def starts_and_stops():
         )
 
 
+async def side_by_side():
+    """A pass leaves a panel alone that was posted since it began, because that one's numbers are newer. A slow post holds up its own server and no other."""
+    world = World()
+    world.panel()
+    old, new = world.room(), world.room(number=2)
+    older, newer = P.Figures(10, 2, True, 3, 4, 5, 50, None), P.Figures(11, 2, True, 3, 4, 5, 50, None)
+    drawing, go_on = asyncio.Event(), asyncio.Event()
+
+    async def draw():
+        if drawing.is_set():
+            return newer, b"newer"
+        drawing.set()
+        await go_on.wait()
+        return older, b"older"
+
+    world.cog._draw = draw
+    updating = asyncio.create_task(P.StatsPanel.updates.coro(world.cog))
+    await asyncio.wait_for(drawing.wait(), 5)
+    said = await world.ask(new)
+    go_on.set()
+    await asyncio.wait_for(updating, 5)
+    check(
+        "Moved to" in said and new.count("send") == 1 and not new.count("edit") and not old.count("edit"),
+        f"a panel moved while a pass draws keeps its newer numbers ({[what for what, _ in new.asked]}, {[what for what, _ in old.asked]})",
+    )
+
+    # The move comes between the read of the panels and its answer.
+    world = World()
+    world.panel()
+    read, moved = world.db.stats_panels, []
+
+    async def slow_read():
+        rows = await read()
+        if not moved:
+            moved.append(asyncio.create_task(world.ask(world.room(number=2))))
+            await turns(200)
+        return rows
+
+    world.db.stats_panels = slow_read
+    await asyncio.wait_for(P.StatsPanel.updates.coro(world.cog), 5)
+    await moved[0]
+    check(
+        not world.room().messages and len(world.room(number=2).messages) == 1 and len(world.saved()) == 1,
+        f"and one moved while the panels are read isn't posted in its old channel again ({world.room().messages}, {world.saved()})",
+    )
+
+    world = World(G, OTHER)
+    slow, other = world.room(), world.room(OTHER)
+    world.panel(OTHER)
+    send, sending, go_on = slow.send, asyncio.Event(), asyncio.Event()
+
+    async def slow_send(**options):
+        sending.set()
+        await go_on.wait()
+        return await send(**options)
+
+    slow.send = slow_send
+    posting = asyncio.create_task(world.ask(slow))
+    await asyncio.wait_for(sending.wait(), 5)
+
+    async def meanwhile():
+        await P.StatsPanel.updates.coro(world.cog)
+        said = await world.ask(guild_id=OTHER)
+        await world.cog.on_guild_channel_delete(other)
+        return said
+
+    try:
+        said = await asyncio.wait_for(meanwhile(), 1)
+    except TimeoutError:
+        said = "still waiting"
+    check(
+        "It's in" in said and other.count("edit") == 1 and world.saved() == [],
+        f"while a post in one server waits for Discord, another's panel is updated, looked up and forgotten ({said!r}, {world.saved()})",
+    )
+    deleting = asyncio.create_task(world.cog.on_guild_channel_delete(slow))
+    await turns()
+    waited = not deleting.done()
+    go_on.set()
+    await asyncio.gather(posting, deleting)
+    check(
+        waited and world.saved() == [],
+        f"a channel deleted while its own panel is posted there leaves no row behind ({waited}, {world.saved()})",
+    )
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
     for part in (
@@ -465,6 +550,7 @@ async def main():
         quiet_refusals,
         the_command_says_why,
         starts_and_stops,
+        side_by_side,
     ):
         try:
             await part()
