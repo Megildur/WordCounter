@@ -12,7 +12,9 @@ import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath("."))
+sys.path.insert(0, os.path.abspath("tests/helpers"))
 
+import wc_sqlite_db  # noqa: E402
 from cogs import swear_jar  # noqa: E402
 from cogs.utils import jar, swear_filter, swear_store, swear_words  # noqa: E402
 from cogs.utils.server_settings import parse_keywords  # noqa: E402
@@ -22,6 +24,7 @@ FAILS: list[str] = []
 MILD, EXPLICIT, SLUR = swear_words.MILD, swear_words.EXPLICIT, swear_words.SLUR
 ENGLISH = ("en",)
 BOTH = ("en", "pl")
+GUILD = 1
 
 
 def check(cond: bool, msg: str) -> None:
@@ -203,11 +206,48 @@ async def test_both_places() -> None:
     same(db.overrides, [("hell", 1, True)], "and leaves it off")
 
 
+async def test_damaged_rows() -> None:
+    """A row with a value no form saves, from a change by hand or an old version, doesn't stop the server's jar, its settings or its members' pages: a setting goes back to its default and a word is left out."""
+    db, conn = wc_sqlite_db.make_db()
+    damaged = {"currency": "gold", "unit_cents": 0, "tokens_per_unit": -5, "tier1": -5, "tier2": 0}
+    await db.jar_update(GUILD, enabled=1, tier3=7, token_name="", token_plural=" ", **damaged)
+    rows = [("yeet", 99), ("", 3), ("~(", 3), ("~\\", 3), ("~[z", 3), ("hell", 0), ("damn*", 3), ("fine", 2)]
+    conn.executemany("INSERT INTO jar_words (guild_id, word, tier) VALUES (?, ?, ?)", [(GUILD, *row) for row in rows])
+    conn.execute("INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, 'crap*', 0, 1)", (GUILD,))
+    conn.commit()
+    defaults = swear_store.JAR_DEFAULTS
+    expected = {**{name: defaults[name] for name in (*damaged, "token_name", "token_plural")}, "tier3": 7, "enabled": 1}
+    bundle = await db.jar_bundle(GUILD)
+    page = await db.dashboard_member_bundle(GUILD, 5, 0.0)
+    for name, settings in (
+        ("the settings", await db.jar_settings(GUILD)),
+        ("the jar's own read", bundle["settings"]),
+        ("a member's page", page["jar_settings"]),
+    ):
+        same({key: settings[key] for key in expected}, expected, f"{name}: damaged values are the defaults again")
+        same(jar.money(settings, -4), "-$1.00", f"{name}: a debt of 4 units is shown as money")
+        same(jar.parse_amount(settings, "10"), 40, f"{name}: a goal of $10 is 40 units")
+    for name, words in (("the word list", await db.jar_word_overrides(GUILD)), ("the bundle", bundle["overrides"])):
+        same(find(words, "yeet hell damn fine crap", ENGLISH), [MILD, SLUR, EXPLICIT], f"{name}: whole rows still work")
+        listed = [key for tier in jar.listed_words(words, jar.YOURS).values() for key, _, _ in tier]
+        check(
+            "fine" in listed and "yeet" not in listed, f"{name}: the words page opens, without the damaged ({listed})"
+        )
+        same([key for key, _, _ in jar.removed_words(words)], ["crap*"], f"{name}: a removed word stays removed")
+        priced = swear_filter.fine_for(find(words, "yeet hell damn", ENGLISH), jar.prices(bundle["settings"]))
+        same(priced, (2, 8), f"{name}: a message is fined at the prices that hold")
+    same(swear_store.word_rows([(None, 3, 0), ("yeet", None, 0)]), [], "a word or a tier that is missing is left out")
+    missing = swear_store.settings_from([[None] * len(defaults)])
+    same(missing["tier1"], defaults["tier1"], "a price that is missing is the default")
+    same(swear_store.settings_from([]), dict(defaults), "a server with no row has the defaults")
+
+
 async def main() -> None:
     test_word_lists()
     test_typed_words()
     test_ticked_words()
     await test_both_places()
+    await test_damaged_rows()
 
 
 if __name__ == "__main__":

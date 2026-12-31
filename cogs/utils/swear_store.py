@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from cogs.utils import list_history, sql_batch
 from cogs.utils.list_history import ListHistory
 from cogs.utils.mysql import TABLE_OPTIONS, now_snowflake
+from cogs.utils.swear_words import TIER_NAMES
 
 # jar_prune_fines deletes a message's fine record after this many days. After that the message menu says the message wasn't fined.
 FINE_HISTORY_DAYS = 30
@@ -38,6 +39,31 @@ JAR_DEFAULTS: dict[str, Any] = {
     "lifetime_fines": 0,
 }
 LANGUAGE_SETTING_COLUMNS = ("english", "polish")
+
+
+def _usable(name: str, value: Any) -> bool:
+    """False for a setting the jar can't work with: a price, or what a unit is worth, that isn't above zero, no name for the tokens, or an unknown currency."""
+    if name in ("unit_cents", "tokens_per_unit", "tier1", "tier2", "tier3"):
+        return isinstance(value, int) and value > 0
+    if name in ("token_name", "token_plural"):
+        return isinstance(value, str) and bool(value.strip())
+    return name != "currency" or value in ("money", "tokens")
+
+
+def settings_from(rows: Sequence[Sequence[Any]]) -> dict[str, Any]:
+    """Returns a server's settings from its jar_settings row, read in the order of JAR_DEFAULTS, or the defaults when it has none. A value no form saves (a row changed by hand) is read as its default, so one damaged value can't stop the jar on every message."""
+    if not rows:
+        return dict(JAR_DEFAULTS)
+    return {
+        name: value if _usable(name, value) else default
+        for (name, default), value in zip(JAR_DEFAULTS.items(), rows[0], strict=True)
+    }
+
+
+def word_rows(rows: Iterable[Sequence[Any]]) -> list[tuple[str, int, bool]]:
+    """Returns a server's jar_words rows as (key, tier, removed), without those that have no word or a tier that doesn't exist. A default word whose row is left out keeps its own tier. A removed word needs no tier."""
+    return [(word, tier, bool(removed)) for word, tier, removed in rows if word and (removed or tier in TIER_NAMES)]
+
 
 # english and polish are also listed in ADDED_COLUMNS (database.py), which adds them to a jar_settings table made without them.
 JAR_SCHEMA = tuple(
@@ -142,8 +168,7 @@ class SwearJarQueries:
             cursor = await self.db.execute(
                 f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)
             )
-            row = await cursor.fetchone()
-        return dict(zip(JAR_DEFAULTS, row)) if row else dict(JAR_DEFAULTS)
+            return settings_from(await cursor.fetchall())
 
     async def jar_update(self, guild_id: int, **fields: Any) -> None:
         # The column names go into the SQL text, so only names from JAR_DEFAULTS are accepted.
@@ -242,7 +267,7 @@ class SwearJarQueries:
             cursor = await self.db.execute(
                 "SELECT word, tier, removed FROM jar_words WHERE guild_id = ? ORDER BY word", (guild_id,)
             )
-            return [(word, tier, bool(removed)) for word, tier, removed in await cursor.fetchall()]
+            return word_rows(await cursor.fetchall())
 
     async def jar_set_words(self, guild_id: int, words: Iterable[tuple[str, int, bool]]) -> None:
         await self._write(
@@ -362,10 +387,9 @@ class SwearJarQueries:
         async with self.db_session:
             outcomes = await self.db.run_many(statements)
         idx = 0
-        settings_rows = outcomes[idx].rows
+        settings = settings_from(outcomes[idx].rows)
         idx += 1
-        settings = dict(zip(JAR_DEFAULTS, settings_rows[0])) if settings_rows else dict(JAR_DEFAULTS)
-        overrides = [(word, tier, bool(removed)) for word, tier, removed in outcomes[idx].rows]
+        overrides = word_rows(outcomes[idx].rows)
         idx += 1
         rules = {channel_id: rule for channel_id, rule in outcomes[idx].rows}
         idx += 1

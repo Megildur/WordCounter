@@ -204,8 +204,8 @@ def entry_pattern(entry: Entry) -> str:
     elif entry.kind == "prefix":
         main = f"{core}{_LETTER}*+"
     else:
-        # The word is all letters (no default ~ entry has anything else), so a match is always a whole run of letters. Checking first where that run ends, and trying the word only where its first letter starts, reads a long run once instead of once for every way to split it.
-        main = rf"(?={_LETTER}++(?!{_WORD})){_LETTER}*?(?<!{entry.letters[0]}){core}{_LETTER}*+"
+        # The word is all letters (no default ~ entry has anything else, and no form saves one), so a match is always a whole run of letters. Checking first where that run ends, and trying the word only where its first letter starts, reads a long run once instead of once for every way to split it.
+        main = rf"(?={_LETTER}++(?!{_WORD})){_LETTER}*?(?<!{re.escape(entry.letters[0])}){core}{_LETTER}*+"
     # Single words of three or more letters also match when spaced out, like f u c k or f.u.c.k.
     if " " not in entry.letters and len(entry.letters) >= 3:
         separator = SEPARATOR if len(entry.letters) == 3 else LONG_SEPARATOR

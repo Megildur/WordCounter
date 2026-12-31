@@ -84,6 +84,7 @@ from cogs.utils.swear_store import (
     SWEAR_COUNT_TABLES,
     SwearCounts,
     SwearJarQueries,
+    settings_from,
 )
 from cogs.utils.web_sessions import WEB_SESSION_SCHEMA, WebSessionQueries
 
@@ -3046,8 +3047,7 @@ class WordCounterDatabase(
         months = self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
         voice = _user_voice(outcomes[voice_at], outcomes[voice_at + 1])
 
-        jar_settings_rows = outcomes[7].rows
-        jar_settings = dict(zip(JAR_DEFAULTS, jar_settings_rows[0])) if jar_settings_rows else dict(JAR_DEFAULTS)
+        jar_settings = settings_from(outcomes[7].rows)
         jar_member = None
         if jar_settings["enabled"]:
             row = outcomes[8].rows[0] if outcomes[8].rows else (0, 0, 0, 0, 0.0)
