@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 
 from live_site import (
     MANAGE_SERVER,
+    ME,
     add_guild,
     guild_payload,
     live_bot,
@@ -35,7 +36,8 @@ from web import core, dashboard  # noqa: E402
 
 FAILS = []
 MANAGER, GUILD = 42, 1
-ONE, TWO, FUN = 101, 102, 200
+# Two channels everybody can use, one the manager can't see but WordCounter can post in, one it can't post in, a voice channel and a category.
+ONE, TWO, HIDDEN, QUIET, VOICE, FUN = 101, 102, 110, 111, 112, 200
 BOTS, MODS = 12, 13
 # IDs as long as Discord's own: the forms take nothing shorter for one.
 SAM, NICKED, HELPER, STRANGER = (10**17 + n for n in range(1, 5))
@@ -58,6 +60,10 @@ def channel(channel_id: int, name: str, kind: int = 0, parent: int | None = None
         "parent_id": str(parent) if parent else None,
         "permission_overwrites": [{"id": str(GUILD), "type": 0, "allow": "0", "deny": str(deny)}] if deny else [],
         "flags": 0,
+        # What only a voice channel has.
+        "bitrate": 64000,
+        "user_limit": 0,
+        "rtc_region": None,
     }
 
 
@@ -70,7 +76,17 @@ def server() -> dict:
     roles = [role_payload(11, MANAGE_SERVER), role_payload(BOTS), role_payload(MODS)]
     payload = guild_payload(GUILD, [member_payload(MANAGER, 11), nicked, sam, helper], roles)
     payload["roles"][0]["permissions"] = str(discord.Permissions(view_channel=True, send_messages=True).value)
-    payload["channels"] = [channel(ONE, "general"), channel(TWO, "memes", parent=FUN), channel(FUN, "Fun", 4)]
+    hidden = channel(HIDDEN, "owner-only", deny=discord.Permissions(view_channel=True).value)
+    may = discord.Permissions(view_channel=True, send_messages=True).value
+    hidden["permission_overwrites"].append({"id": str(ME), "type": 1, "allow": str(may), "deny": "0"})
+    payload["channels"] = [
+        channel(ONE, "general"),
+        channel(TWO, "memes", parent=FUN),
+        hidden,
+        channel(QUIET, "news", deny=discord.Permissions(send_messages=True).value),
+        channel(VOICE, "lounge", 2),
+        channel(FUN, "Fun", 4),
+    ]
     return payload
 
 
@@ -254,7 +270,193 @@ async def picked_lists() -> None:
         check("at most" in answer["errors"].get("add_users", ""), f"and not longer ({answer['errors']})")
 
 
-PARTS = (who_is_named, how_members_are_found, picked_lists)
+def options(page: str, select: str) -> dict[str, str]:
+    """A menu's options, by value."""
+    menu = re.search(rf'<select[^>]* name="{select}".*?</select>', page, re.S)
+    return dict(re.findall(r'<option value="([^"]*)"[^>]*>([^<]*)</option>', menu[0])) if menu else {}
+
+
+def selected(page: str, select: str) -> str:
+    menu = re.search(rf'<select[^>]* name="{select}".*?</select>', page, re.S)
+    found = re.findall(r'<option value="([^"]*)" selected>', menu[0]) if menu else []
+    return found[0] if found else ""
+
+
+def marked(page: str, field: str, input_id: str) -> tuple[bool, bool]:
+    """Whether a field of a page that came back is marked as wrong: (its row, its input)."""
+    row = re.search(rf'<[^>]*data-field="{field}"[^>]*>', page)
+    typed = re.search(rf'<(?:input|select)[^>]* id="{input_id}"[^>]*>', page)
+    return bool(row and "has-error" in row[0]), bool(typed and 'aria-invalid="true"' in typed[0])
+
+
+async def alert_channels() -> None:
+    """Where a keyword's alerts go: only somewhere the manager sees and WordCounter can post, and never moved without being asked."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        rule = {**RULE, "alert_mode": "milestone"}
+        page = await s.get("/keywords?keyword=bruh")
+        offered = options(page, "alert_channel")
+        check(set(offered) == {"", str(ONE), str(TWO), str(VOICE)}, f"only channels that work are offered ({offered})")
+        check(re.search(r'<optgroup label="[^"]*Fun[^"]*">', page) is not None, "under their categories")
+        await s.script("/keywords", {**rule, "alert_channel": str(ONE)})
+        for typed, what in ((HIDDEN, "hidden from them"), (QUIET, "read only"), (FUN, "a category"), ("no", "no ID")):
+            answer = await s.script("/keywords", {**rule, "alert_channel": str(typed)})
+            check(
+                "alert_channel" in answer["errors"] and (await s.rule()).alert_channel_id == ONE,
+                f"a channel that is {what} is refused, and the saved one stays ({answer})",
+            )
+        _, _, page = await s.send("/keywords", {**rule, "alert_channel": str(TWO), "alert_step": "0"})
+        check(selected(page, "alert_channel") == str(TWO), "a page that comes back keeps the channel picked")
+
+        for channel_id, gone, said in (
+            (QUIET, False, "WordCounter can&#39;t post in #news"),
+            (HIDDEN, False, f"WordCounter can&#39;t post in Hidden channel {HIDDEN}"),
+            (199, True, "deleted"),
+        ):
+            s.bot.conn.execute("UPDATE keyword SET alert_channel_id = ?, alert_mode = 'milestone'", (channel_id,))
+            s.db.forget_kept(GUILD)
+            page = await s.get("/keywords?keyword=bruh")
+            check(selected(page, "alert_channel") == str(channel_id), f"the saved channel {channel_id} is shown")
+            warned = re.search(r'id="alert-channel-problem"[^>]*>([^<]*)<', page)
+            works = channel_id == HIDDEN
+            check(
+                (warned is None) if works else (warned is not None and said in warned[1]),
+                f"and a problem with it is told ({warned and warned[1]})",
+            )
+            check("owner-only" not in page, "without the name of a channel they can't see")
+            answer = await s.script("/keywords", {**rule, "case_sensitive": "1", "alert_channel": str(channel_id)})
+            saved = await s.rule()
+            check(
+                answer["ok"] and saved.alert_channel_id == channel_id,
+                f"another change leaves the alerts where they were ({answer['errors']}, {saved.alert_channel_id})",
+            )
+        page = await s.get("/keywords?keyword=bruh")
+        s.bot.conn.execute("UPDATE keyword SET alert_mode = 'off'")
+        s.db.forget_kept(GUILD)
+        page = await s.get("/keywords?keyword=bruh")
+        check("alert-channel-problem" not in page, "a keyword that posts nothing has no such problem")
+        answer = await s.script("/keywords", {**rule, "alert_channel": ""})
+        check(answer["ok"] and (await s.rule()).alert_channel_id == 0, "and where it was said can be picked again")
+
+
+async def channel_modes() -> None:
+    """A keyword's channels belong to its mode: they don't turn into their opposite, and don't count when no mode goes by them."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        exclude = {**RULE, "channel_mode": "exclude"}
+        await s.script("/keywords", {**exclude, "channel": str(ONE)})
+
+        async def now():
+            rule = await s.rule()
+            return rule.channel_mode, set(rule.channels)
+
+        carried = {**RULE, "channel_mode": "only", "channel": str(ONE)}
+        answer = await s.script("/keywords", carried)
+        check(
+            "channel" in answer["errors"] and await now() == ("exclude", {ONE}),
+            f"channels left out don't become the only ones counted ({answer['errors']}, {await now()})",
+        )
+        status, _, page = await s.send("/keywords", carried)
+        check(status == 400 and boxes(page, "channel").get(str(ONE)) is False, "the page comes back without the tick")
+        check('name="channel_fresh"' in page, "and knows that what is ticked next was picked for the new mode")
+        check('data-saved="exclude"' in page, "and which mode is saved")
+        answer = await s.script("/keywords", [*carried.items(), ("channel", str(TWO))])
+        check(answer["ok"] and await now() == ("only", {TWO}), f"what was ticked for it is taken ({await now()})")
+        answer = await s.script("/keywords", {**exclude, "channel": str(TWO), "channel_fresh": "1"})
+        check(answer["ok"] and await now() == ("exclude", {TWO}), f"also the same one, ticked again ({await now()})")
+
+        for mode in ("server", "everywhere"):
+            await s.script("/keywords", {**exclude, "channel": str(TWO)})
+            answer = await s.script("/keywords", [*{**RULE, "channel_mode": mode}.items(), ("channel", "999")])
+            check(answer["ok"] and await now() == (mode, set()), f"{mode} ignores the hidden list ({answer['errors']})")
+        for form, field in (
+            ({**RULE, "channel_mode": "only"}, "channel"),
+            (exclude, "channel"),
+            ({**RULE, "people_mode": "only"}, "add_users"),
+            (IGNORING, "add_users"),
+        ):
+            answer = await s.script("/keywords", form)
+            check(set(answer["errors"]) == {field}, f"an empty list is told by its field ({answer})")
+
+
+async def alert_numbers() -> None:
+    """The milestone and the cooldown are read only for the choice that uses them, as plain numbers."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        typed = {**RULE, "alert_step": "100", "alert_cooldown": "90"}
+        milestone, every = {**typed, "alert_mode": "milestone"}, {**typed, "alert_mode": "every"}
+        await s.script("/keywords", {**milestone, "alert_step": "50"})
+        await s.script("/keywords", every)
+
+        async def now():
+            rule = await s.rule()
+            return rule.alert_step, rule.alert_cooldown
+
+        check(await now() == (100, 90), f"a form that sends both saves both ({await now()})")
+        for form in (typed, milestone, every):
+            sent = {key: value for key, value in form.items() if key not in ("alert_step", "alert_cooldown")}
+            answer = await s.script("/keywords", sent)
+            check(answer["ok"] and await now() == (100, 90), f"one that sends neither keeps both ({answer['errors']})")
+        for form, field, refused in (
+            ({**typed, "alert_step": "", "alert_cooldown": "x"}, None, "counting silently needs neither"),
+            ({**milestone, "alert_cooldown": ""}, None, "a milestone needs no cooldown"),
+            ({**every, "alert_step": "0"}, None, "a reply every time needs no milestone"),
+            ({**milestone, "alert_step": ""}, "alert_step", "a milestone needs its number"),
+            ({**every, "alert_cooldown": ""}, "alert_cooldown", "a reply every time needs its cooldown"),
+            ({**milestone, "alert_step": "\u0665\u0660"}, "alert_step", "Arabic digits are no number here"),
+            ({**every, "alert_cooldown": "1_000"}, "alert_cooldown", "nor is an underscore"),
+            ({**milestone, "alert_step": "9" * 5000}, "alert_step", "nor 5,000 digits"),
+        ):
+            answer = await s.script("/keywords", form)
+            check(set(answer["errors"]) == ({field} if field else set()), f"{refused} ({answer['errors']})")
+            check(await now() == (100, 90), f"and the saved numbers stay ({await now()})")
+        answer = await s.script("/keywords", {**milestone, "alert_step": "1,000"})
+        check(answer["ok"] and await now() == (1000, 90), "a comma in a number is fine")
+
+
+async def without_the_script() -> None:
+    """A page that comes back to a browser without the script says what was wrong next to its field, and keeps everything typed."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        long = "word, " * 400
+        status, _, page = await s.send("/keywords", {"action": "add", "keywords": long})
+        shown = re.search(r'id="err-keywords" role="alert">([^<]*)<', page)
+        check(status == 400 and shown and "2,000 characters" in shown[1], f"a list that is too long says so ({shown})")
+        check(f'value="{long}"' in page, "and nothing typed is cut off")
+        check(marked(page, "keywords", "add-keywords") == (True, True), "and the field is marked")
+        for typed, said in (("BRUH", "already tracked"), ("x" * 256, "up to 255"), (" , ", "at least one keyword")):
+            status, _, page = await s.send("/keywords", {"action": "add", "keywords": typed})
+            check(status == 400 and said in page, f"nothing added is said on the page ({status}, {said})")
+            check(f'value="{typed}"' in page, "with what was typed still there")
+        answer = await s.script("/keywords", {"action": "add", "keywords": "fresh, bruh"})
+        check(answer["ok"] and "already" in answer["message"], f"one known already is told ({answer['message']})")
+
+        wrong = {**RULE, "alert_mode": "milestone", "alert_step": "0", "alert_channel": "5", "alert_reaction": "no"}
+        _, _, page = await s.send("/keywords", wrong)
+        for field, input_id in (
+            ("alert_step", "alert-step"),
+            ("alert_channel", "alert-channel"),
+            ("alert_reaction", "alert-reaction"),
+        ):
+            check(marked(page, field, input_id) == (True, True), f"{field} is marked as wrong on the page")
+        _, _, page = await s.send("/keywords", {**RULE, "alert_mode": "every", "alert_cooldown": "x"})
+        check(marked(page, "alert_cooldown", "alert-cooldown") == (True, True), "alert_cooldown is marked too")
+        for path, form, input_id in (("/rules/who", WHO, "add-users"), ("/keywords", IGNORING, "rule-add-users")):
+            _, _, page = await s.send(path, {**form, "add_users": "nobody"})
+            check(marked(page, "add_users", input_id) == (True, True), f"{path}: add_users is marked as wrong")
+        page = await s.get("/keywords?keyword=bruh")
+        check("has-error" not in page and "aria-invalid" not in page, "a page with nothing wrong marks nothing")
+
+
+PARTS = (
+    who_is_named,
+    how_members_are_found,
+    picked_lists,
+    alert_channels,
+    channel_modes,
+    alert_numbers,
+    without_the_script,
+)
 
 
 async def main() -> None:

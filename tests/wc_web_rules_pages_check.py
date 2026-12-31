@@ -66,7 +66,10 @@ class Channel:
             self.channels = children
 
     def permissions_for(self, who):
-        return discord.Permissions(view_channel=True)
+        return discord.Permissions(view_channel=True, send_messages=True)
+
+    async def send(self, *args, **kwargs):
+        raise AssertionError("the pages never post anything")
 
 
 class Role:
@@ -89,6 +92,7 @@ class Guild:
         self.roles = [Role(GID, "@everyone", 0, default=True), Role(301, "Bots", 1), Role(302, "Mods", 2)]
         self._members = {42: member(42, True, "boss"), 43: member(43, False, "pleb"), 44: member(44, False, "spammer")}
         self.members = list(self._members.values())
+        self.me = member(123456, False, "wordcounter")
         for item in (*self.channels, *self.members):
             item.guild = self
 
@@ -224,16 +228,14 @@ async def main() -> None:
             < source.find("else if (reply.navigate && reply.location)"),
             "a form refused for its old token gets the new one in place, before the script would leave the page",
         )
-        switch_back = source[
-            source.index("function syncPeopleSwitch") : source.index('document.addEventListener("change"')
-        ]
+        switch_back = source[source.index("function syncSwitch") : source.index('document.addEventListener("change"')]
         check(
-            "box.checked = box.defaultChecked" in switch_back
-            and source.count("delete part.dataset.peopleSwitched") == 2,
-            "a keyword's People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch",
+            "box.checked = box.defaultChecked" in switch_back and source.count("forgetSwitch(part)") == 3,
+            "a keyword's Channels or People choice switched back to the saved one gets its saved ticks back, and Discard forgets the switch",
         )
         check(
-            'name="people_fresh"' in switch_back and "marker.remove()" in source,
+            'name="${fresh}" value="1" data-added' in switch_back
+            and 'querySelector("[data-added]")?.remove()' in switch_back,
             "a switch tells the server its ticks were made after it, and going back or Discard takes that away",
         )
         swap = source[source.index("async function swap(") : source.index("async function saveAll(")]
@@ -479,9 +481,9 @@ async def main() -> None:
         body = await nothing.json()
         check(
             nothing.status == 422
-            and "at least one channel" in body["message"]
+            and "at least one channel" in body["errors"].get("channel", "")
             and (await rules()).keyword("bruh").channel_mode == "server",
-            "Only with no channels is refused and nothing changes",
+            "Only with no channels is refused next to the list and nothing changes",
         )
         bad_step = await post("/dashboard/1/keywords", {**base, "alert_step": "0"})
         check("alert_step" in (await bad_step.json())["errors"], "a milestone of 0 is refused by its field")
@@ -524,7 +526,7 @@ async def main() -> None:
         )
         page = await (await client.get("/dashboard/1/keywords?keyword=bruh", headers=boss_h)).text()
         check(
-            'data-saved-people-mode="ignore"' in page and "data-people-cleared" in page,
+            'data-switch="people_mode" data-saved="ignore"' in page and "data-cleared hidden" in page,
             "the keyword editor marks the saved people mode and its clear notice",
         )
         carry = await post(

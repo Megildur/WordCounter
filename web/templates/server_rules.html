@@ -27,14 +27,14 @@
       <p>Messages from these never count, keywords included.</p>
       <div class="settings-grid">
         {{ ui.picklist("ignored_role", [{"label": None, "options": roles}], "Roles", hint="Tick up to 25.", error=errors.get("ignored_role"), empty="This server has no roles to pick.") }}
-        <div class="form-row" data-field="add_users">
+        <div class="form-row{% if errors.add_users %} has-error{% endif %}" data-field="add_users">
           {% if people %}
             {{ ui.picklist("ignored_user", [{"label": None, "options": people}], "Members ignored now", hint="Untick someone to count them again.") }}
           {% endif %}
           <label for="add-users">Ignore more members</label>
-          <input class="input" type="text" id="add-users" name="add_users" value="{{ people_typed }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-add-users err-add_users">
+          <input class="input" type="text" id="add-users" name="add_users" value="{{ people_typed }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-add-users err-add_users"{% if errors.add_users %} aria-invalid="true"{% endif %}>
           <p class="form-hint" id="help-add-users">User IDs, mentions or exact usernames, separated by commas. Up to 25 members in all. A member on this list stays on it if they ask WordCounter to delete their data, so they aren't counted again; they can see it with <code>/kept_data</code>.</p>
-          <p class="form-error" id="err-add_users" role="alert"{% if not errors.get("add_users") %} hidden{% endif %}>{{ errors.get("add_users", "") }}</p>
+          {{ ui.field_error("add_users", errors.add_users) }}
         </div>
       </div>
     </section>

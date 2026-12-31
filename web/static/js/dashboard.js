@@ -259,12 +259,12 @@
     for (const [old, input] of pairs) {
       if (old.type !== "radio" || !old.checked || old.defaultChecked) continue;
       input.checked = true;
-      syncPeopleSwitch(input);
+      syncSwitch(input);
     }
     for (const [old, input] of pairs) {
       if (old.type === "radio") continue;
       if (old.type === "checkbox") {
-        if (old.checked !== old.defaultChecked || old.closest("[data-people-switched]")) input.checked = old.checked;
+        if (old.checked !== old.defaultChecked || old.closest("[data-turned]")) input.checked = old.checked;
       } else if (old.type === "hidden") {
         const about = typedFor(from, old);
         if (about && typed(about)) setHidden(input, old.value);
@@ -368,9 +368,7 @@
       for (const input of form.querySelectorAll('input[type="hidden"]')) restoreHidden(input);
       clearErrors(form);
       showWhen(form);
-      for (const note of form.querySelectorAll("[data-people-cleared]")) note.hidden = true;
-      for (const part of form.querySelectorAll("[data-saved-people-mode]")) delete part.dataset.peopleSwitched;
-      for (const marker of form.querySelectorAll("[data-people-fresh]")) marker.remove();
+      for (const part of form.querySelectorAll("[data-switch]")) forgetSwitch(part);
     }
     refreshBar();
     toast("Changes discarded.", "success");
@@ -451,34 +449,35 @@
       for (const row of document.querySelectorAll(`${filter.dataset.filter} [data-filter-text]`)) row.hidden = words !== "" && !row.dataset.filterText.includes(words);
     }
   });
-  // Switching a keyword between "only" and "ignore" clears the previous member and role ticks so a left-out member isn't carried into a tracking list.
-  function syncPeopleSwitch(target) {
-    if (target?.name !== "people_mode") return;
-    const part = target.closest("[data-saved-people-mode]");
+  // A keyword's mode turned around, from leaving its list out to counting only its list or back, unticks that list, so what was left out doesn't become the only thing counted.
+  function syncSwitch(target) {
+    const part = target.closest(`[data-switch="${CSS.escape(target.name)}"]`);
     if (!part) return;
-    const saved = part.dataset.savedPeopleMode;
-    const next = target.value;
-    const switching = (saved === "ignore" && next === "only") || (saved === "only" && next === "ignore");
-    const note = part.querySelector("[data-people-cleared]");
-    if (note) note.hidden = !switching;
-    const boxes = part.querySelectorAll('input[name="user"], input[name="role"]');
-    if (switching) {
+    const { saved, opposites, lists, fresh } = part.dataset;
+    const turned = target.value !== saved && [target.value, saved].every((mode) => opposites.split(",").includes(mode));
+    const boxes = part.querySelectorAll(lists.split(",").map((name) => `input[name="${name}"]`).join(", "));
+    if (turned) {
       for (const box of boxes) box.checked = false;
-      part.dataset.peopleSwitched = "1";
-      // Tells the server every tick sent was made after the switch, so a role or member ticked again is kept rather than taken for a leftover.
-      if (!part.querySelector("[data-people-fresh]")) part.insertAdjacentHTML("beforeend", '<input type="hidden" name="people_fresh" value="1" data-people-fresh>');
-    } else if (part.dataset.peopleSwitched) {
-      // Back from a switch: the saved ticks come back, so saving the saved choice again doesn't quietly drop the members and roles it lists.
+      part.dataset.turned = "1";
+      part.querySelector("[data-cleared]").hidden = false;
+      // Tells the server every tick sent was made after the switch, so one that is ticked again is kept rather than taken for a leftover.
+      if (!part.querySelector(`input[name="${fresh}"]`)) part.insertAdjacentHTML("beforeend", `<input type="hidden" name="${fresh}" value="1" data-added>`);
+    } else if (part.dataset.turned) {
+      // Back from a switch: the saved ticks come back, so saving the saved choice again doesn't quietly drop what it lists.
       for (const box of boxes) box.checked = box.defaultChecked;
-      delete part.dataset.peopleSwitched;
-      part.querySelector("[data-people-fresh]")?.remove();
+      forgetSwitch(part);
     }
+  }
+  function forgetSwitch(part) {
+    delete part.dataset.turned;
+    part.querySelector("[data-cleared]").hidden = true;
+    part.querySelector("[data-added]")?.remove();
   }
 
   document.addEventListener("change", (event) => {
     const form = event.target.closest?.("form");
     if (!form) return;
-    syncPeopleSwitch(event.target);
+    syncSwitch(event.target);
     showWhen(form);
     if (tracked.has(form)) refreshBar();
   });

@@ -651,6 +651,15 @@ RULE_CONFLICTS: dict[str, str] = {
 }
 
 
+# For each of a keyword's modes that go by a list, the two that mean the opposite with the same list.
+OPPOSITE_MODES: dict[str, tuple[str, str]] = {"channel_mode": ("only", "exclude"), "people_mode": ("only", "ignore")}
+
+
+def turned_around(rule: KeywordRule, field: str, mode: str) -> bool:
+    """Whether `mode` means the opposite of the rule's own, so that the channels or members it leaves out would become the only ones it counts. Its list is never carried over then."""
+    return {getattr(rule, field), mode} == set(OPPOSITE_MODES.get(field, ()))
+
+
 def merge_keyword_rule(now: KeywordRule, was: KeywordRule, picked: KeywordRule) -> KeywordRule:
     """The rule as it is saved `now`, with what this person changed (`picked`) from the rule as they saw it (`was`). Under the same mode, what they added to and took off a list is done to the list as it is now; a new mode takes the lists they picked for it. Raises ValueError, with a sentence for the person, when they changed a mode or its lists and somebody else has changed that mode."""
     tied = {name for mode, lists in RULE_LISTS.items() for name in (mode, *lists)}

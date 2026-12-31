@@ -15,7 +15,7 @@ import discord
 from aiohttp import web
 
 from cogs.utils import lookup
-from cogs.utils.components import member_can_see
+from cogs.utils.components import can_post_in, member_can_see
 from cogs.utils.emoji import is_emoji, qualify_emoji
 from cogs.utils.rules import (
     ALERT_COOLDOWN_RANGE,
@@ -27,14 +27,17 @@ from cogs.utils.rules import (
     GROUPS,
     KEPT_FIELDS,
     KEYWORDS_PER_SERVER,
+    LISTED_CHANNEL_MODES,
     MATCH_MODES,
     MAX_RULE_TARGETS,
+    OPPOSITE_MODES,
     PEOPLE_MODES,
     PRESETS,
     SETTING_BY_NAME,
     SETTINGS,
     TIMEFRAMES,
     GuildRules,
+    KeywordChange,
     KeywordRule,
     ServerRules,
     format_utc_offset,
@@ -42,13 +45,15 @@ from cogs.utils.rules import (
     preset_changes,
     rule_badges,
     setting_value,
+    turned_around,
     validate_keyword_rule,
     whole_number,
 )
 from cogs.utils.server_settings import parse_keywords
-from web.core import done, post_form, problem, render
+from web.core import MESSAGES, done, post_form, problem, render
 from web.dashboard import (
     HIDDEN_CHANNELS,
+    category_heading,
     channel_gone,
     channel_groups,
     channel_label,
@@ -138,6 +143,8 @@ def page_fields(page: str) -> tuple[str, ...]:
     return (*(setting.name for setting in SETTINGS if setting.group in groups), *lists)
 
 
+# The field of the keyword rule form that says, for a mode turned around on it, that every tick in its list was made after that.
+FRESH = {"channel_mode": "channel_fresh", "people_mode": "people_fresh"}
 # What the keyword rule form edits: everything but the keyword itself and the times the database keeps about it.
 RULE_FIELDS = tuple(item.name for item in fields(KeywordRule) if item.name not in ("keyword", *KEPT_FIELDS))
 
@@ -470,42 +477,85 @@ def keyword_url(guild_id: int, keyword: str | None) -> str:
     )
 
 
-def alert_options(guild: discord.Guild, member: discord.Member, saved: int | None) -> list[dict[str, Any]]:
-    """The channels `member` can pick for a keyword's alerts. A saved one that they or WordCounter can't see stays picked, by its ID, so saving the rule doesn't move its alerts."""
-    return [
-        {"id": channel.id, "label": channel_label(guild, channel.id, member), "selected": channel.id == saved}
-        for channel in sorted(guild.channels, key=lambda c: (getattr(c, "position", 0), c.id))
-        if channel.type in ALERT_CHANNEL_TYPES and (channel.id == saved or member_can_see(member, channel))
-    ]
+def fits_alerts(guild: discord.Guild, member: discord.Member, channel: Any) -> bool:
+    """Whether `member` may pick `channel` for a keyword's alerts: they can see it, and WordCounter can post in it."""
+    return channel.type in ALERT_CHANNEL_TYPES and member_can_see(member, channel) and can_post_in(channel, guild.me)
+
+
+def alert_options(guild: discord.Guild, member: discord.Member, saved: int) -> list[dict[str, Any]]:
+    """The channels `member` can pick for a keyword's alerts, by category. The saved one is there as well when it wouldn't be, by its ID when it is gone or they can't see it, so saving the rule for something else doesn't move its alerts."""
+    groups = []
+    for category, channels in guild.by_category():
+        fitting = [
+            {"id": channel.id, "label": f"#{channel.name}"}
+            for channel in channels
+            if fits_alerts(guild, member, channel)
+        ]
+        if fitting:
+            groups.append({"label": category_heading(category, member), "options": fitting})
+    if saved and all(option["id"] != saved for group in groups for option in group["options"]):
+        groups.insert(
+            0, {"label": "Saved now", "options": [{"id": saved, "label": channel_label(guild, saved, member)}]}
+        )
+    return groups
+
+
+def alert_problem(guild: discord.Guild, member: discord.Member, rule: KeywordRule) -> str:
+    """Why a keyword's alerts aren't posted in the channel saved for them, or nothing."""
+    channel_id = rule.alert_channel_id
+    if not channel_id or rule.alert_mode == "off" or guild.me is None:
+        return ""
+    channel = guild.get_channel_or_thread(channel_id)
+    if channel is None:
+        return "The channel for these alerts was deleted, so they aren't sent. Pick another one."
+    if can_post_in(channel, guild.me):
+        return ""
+    return f"WordCounter can't post in {channel_label(guild, channel_id, member)}, so these alerts aren't sent. Give it View Channel and Send Messages there, or pick another channel."
+
+
+def typed_rule(rule: KeywordRule, typed) -> tuple[KeywordRule, set[str]]:
+    """The rule as a form that came back with a problem shows it, over the one it was opened with, and which modes were turned around on it (`rules.turned_around`). A list ticked before its mode was turned around isn't ticked any more."""
+
+    def ids(field: str) -> frozenset[int]:
+        return frozenset(value for value in ticked(typed, field) if value)
+
+    modes = {name: str(typed.get(name, getattr(rule, name))) for name in OPPOSITE_MODES}
+    turned = {name for name, mode in modes.items() if turned_around(rule, name, mode)}
+    carried = {name for name in turned if FRESH[name] not in typed}
+    alert_channel = whole_number(typed.get("alert_channel", ""))
+    shown_rule = replace(
+        rule,
+        **modes,
+        match_mode=typed.get("match_mode", rule.match_mode),
+        case_sensitive="case_sensitive" in typed,
+        once_per_message="once_per_message" in typed,
+        alert_mode=typed.get("alert_mode", rule.alert_mode),
+        alert_channel_id=alert_channel or 0,
+        channels=ids("channel") - rule.channels if "channel_mode" in carried else ids("channel"),
+        roles=ids("role") - rule.roles if "people_mode" in carried else ids("role"),
+        users=frozenset() if "people_mode" in carried else ids("user"),
+    )
+    return shown_rule, turned
 
 
 def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRule, typed=None) -> dict[str, Any]:
     """The rule builder's fields for one keyword, holding what was typed when the form comes back with a problem."""
+    kept, turned = rule, set()
     seen = typed.get("seen", "") if typed is not None else seen_text(rule, RULE_FIELDS)
     if typed is not None:
         rule = seen_in(typed, rule, RULE_FIELDS) or rule
-
-        def ids(field: str) -> list[int]:
-            return [cid for cid in (whole_number(v) for v in typed.getall(field, [])) if cid]
-
-        new_people_mode = typed.get("people_mode", rule.people_mode)
-        switching_people = {rule.people_mode, new_people_mode} == {"only", "ignore"}
-        carried = switching_people and "people_fresh" not in typed
-        rule = replace(
-            rule,
-            match_mode=typed.get("match_mode", rule.match_mode),
-            case_sensitive="case_sensitive" in typed,
-            once_per_message="once_per_message" in typed,
-            channel_mode=typed.get("channel_mode", rule.channel_mode),
-            people_mode=new_people_mode,
-            alert_mode=typed.get("alert_mode", rule.alert_mode),
-            channels=frozenset(ids("channel")),
-            roles=frozenset(ids("role")) - rule.roles if carried else frozenset(ids("role")),
-            users=frozenset() if carried else frozenset(ids("user")),
-        )
+    # What the page's script compares a newly picked mode with.
+    opened_modes = {name: getattr(rule, name) for name in OPPOSITE_MODES}
+    if typed is not None:
+        rule, turned = typed_rule(rule, typed)
     return {
         "rule": rule,
         "seen": seen,
+        "opened_modes": opened_modes,
+        # The page comes back after a mode was turned around with the old ticks gone, so what is ticked when it is sent again was ticked after that.
+        "turned": turned,
+        "fresh": FRESH,
+        "opposites": OPPOSITE_MODES,
         "match_modes": MATCH_MODES,
         "channel_modes": CHANNEL_MODES,
         "people_modes": PEOPLE_MODES,
@@ -513,7 +563,8 @@ def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRu
         "channels": channel_options(guild, member, rule.channels, include_categories=True),
         "roles": roles_to_pick(guild, rule.roles),
         "people": people_options(guild, rule.users),
-        "alert_channels": alert_options(guild, member, rule.alert_channel_id),
+        "alert_channels": alert_options(guild, member, kept.alert_channel_id),
+        "alert_problem": alert_problem(guild, member, kept),
         "alert_step": typed.get("alert_step", rule.alert_step) if typed is not None else rule.alert_step,
         "alert_cooldown": typed.get("alert_cooldown", rule.alert_cooldown)
         if typed is not None
@@ -522,8 +573,6 @@ def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRu
         if typed is not None
         else rule.alert_reaction,
         "add_users": typed.get("add_users", "") if typed is not None else "",
-        # The page comes back after a switch with the old ticks gone, so what is ticked when it is sent again was ticked after the switch.
-        "people_fresh": typed is not None and switching_people,
         "step_range": ALERT_STEP_RANGE,
         "cooldown_range": ALERT_COOLDOWN_RANGE,
     }
@@ -568,16 +617,18 @@ def keywords_page(
     )
 
 
-def whole_field(form, name: str, low: int, high: int, label: str, errors: dict[str, str]) -> int | None:
-    try:
-        number = int(str(form.get(name, "")).replace(",", "").strip())
-    except ValueError:
+def whole_field(form, name: str, low: int, high: int, label: str, errors: dict[str, str], saved: int) -> int:
+    """The number typed in a field, or `saved` with a problem in `errors` when it can't be used. A field that wasn't sent keeps what is saved: the script leaves out the ones the picked choice hides."""
+    if name not in form:
+        return saved
+    number = whole_number(str(form[name]).replace(",", "").strip())
+    if number is None:
         errors[name] = f"{label} must be a whole number."
-        return None
-    if not low <= number <= high:
+    elif not low <= number <= high:
         errors[name] = f"{label} must be between {low:,} and {high:,}."
-        return None
-    return number
+    else:
+        return number
+    return saved
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/keywords")
@@ -587,41 +638,45 @@ async def keywords_get(request: web.Request) -> web.Response:
     return keywords_page(request, guild, member, rules, request.query.get("keyword"))
 
 
+async def add_typed_keywords(db: Any, guild_id: int, typed: str) -> tuple[str, KeywordChange | None]:
+    """Adds the keywords typed in the "Add keywords" box. Returns (which of `MESSAGES` says what came of it, the change, or None when there was nothing to add)."""
+    if len(typed) > TYPED_LENGTH:
+        return "keywords_too_much", None
+    keywords = parse_keywords(typed)
+    if not keywords:
+        return "no_keywords", None
+    change = await db.add_keywords(guild_id, keywords)
+    if change.added:
+        if change.left_out():
+            return "keywords_added_some", change
+        return "keywords_added_new" if change.known else "keywords_added", change
+    if change.no_room:
+        return "keywords_full", change
+    return "keywords_over_limit" if change.too_long else "keywords_known", change
+
+
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/keywords")
 async def keywords_post(request: web.Request) -> web.Response:
     guild, member = await manager_access(request)
     db = request.app["bot"].db
     form = await post_form(request)
     action = form.get("action")
-    rules_now = await db.get_rules(guild.id)
     if action == "add":
         typed = str(form.get("keywords", ""))
-        if len(typed) > 2000:
-            return problem(
-                request,
-                {"keywords": "That's over 2,000 characters. Add them in a few goes."},
-                lambda notice: keywords_page(
-                    request, guild, member, rules_now, None, notice=notice, status=400, add_typed=typed[:2000]
-                ),
-            )
-        keywords = parse_keywords(typed)
-        if not keywords:
-            return done(request, guild.id, "keywords", "no_keywords")
-        change = await db.add_keywords(guild.id, keywords)
-        if change.added:
-            result = "keywords_added_some" if change.left_out() else "keywords_added"
-        elif change.no_room:
-            result = "keywords_full"
-        else:
-            result = "keywords_over_limit" if change.too_long else "keywords_known"
-        return done(
+        result, change = await add_typed_keywords(db, guild.id, typed)
+        if change is not None and change.added:
+            return done(request, guild.id, "keywords", result, anchor="rule", keyword=change.added[0])
+        why = MESSAGES[result][1]
+        errors = {"_": why, "keywords": why}
+        rules_now = await db.get_rules(guild.id)
+        return problem(
             request,
-            guild.id,
-            "keywords",
-            result,
-            anchor="rule" if change.added else "",
-            keyword=change.added[0] if change.added else None,
+            errors,
+            lambda notice: keywords_page(
+                request, guild, member, rules_now, None, errors=errors, notice=notice, status=400, add_typed=typed
+            ),
         )
+    rules_now = await db.get_rules(guild.id)
     keyword = str(form.get("keyword", ""))
     current = rules_now.keyword(keyword)
     if current is None:
@@ -636,15 +691,46 @@ async def keywords_post(request: web.Request) -> web.Response:
     kept = current
     current = opened or current
     errors: dict[str, str] = {}
-    step = whole_field(form, "alert_step", *ALERT_STEP_RANGE, "The milestone", errors)
-    cooldown = whole_field(form, "alert_cooldown", *ALERT_COOLDOWN_RANGE, "The cooldown", errors)
-    alert_channel = whole_number(form.get("alert_channel")) or 0
-    if alert_channel and alert_channel != current.alert_channel_id:
-        channel = guild.get_channel(alert_channel)
-        if channel is None or channel.type not in ALERT_CHANNEL_TYPES or not member_can_see(member, channel):
-            errors["alert_channel"] = "Pick a text channel that you and WordCounter can see for the alerts."
+    alert_mode = str(form.get("alert_mode", ""))
+    # A number only matters to the choice that goes by it. Under another one it is saved when it can be, and holds nothing up when it can't.
+    unused: dict[str, str] = {}
+    step = whole_field(
+        form,
+        "alert_step",
+        *ALERT_STEP_RANGE,
+        "The milestone",
+        errors if alert_mode == "milestone" else unused,
+        current.alert_step,
+    )
+    cooldown = whole_field(
+        form,
+        "alert_cooldown",
+        *ALERT_COOLDOWN_RANGE,
+        "The cooldown",
+        errors if alert_mode == "every" else unused,
+        current.alert_cooldown,
+    )
+    picked_channel = str(form.get("alert_channel", current.alert_channel_id or "")).strip()
+    alert_channel = whole_number(picked_channel or "0")
+    if alert_channel is None or alert_channel not in (0, current.alert_channel_id, kept.alert_channel_id):
+        channel = guild.get_channel(alert_channel or 0)
+        if channel is None or not fits_alerts(guild, member, channel):
+            errors["alert_channel"] = (
+                "Pick a text, announcement or voice channel that you can see and WordCounter can post in, or the channel it was said in."
+            )
+    channel_mode = str(form.get("channel_mode", ""))
+    switching_channels = turned_around(current, "channel_mode", channel_mode)
+    # A list the picked mode doesn't go by is still in the form, only hidden, so what is in it isn't even looked at.
+    channels = (
+        frozenset(picked_channels(guild, member, form, "channel", True, errors, known=kept.channels))
+        if channel_mode in LISTED_CHANNEL_MODES
+        else frozenset()
+    )
+    if switching_channels and FRESH["channel_mode"] not in form:
+        # Turned around, the ticks the form was opened with would mean the opposite, so only the ones made since count.
+        channels -= current.channels
     people_mode = str(form.get("people_mode", ""))
-    switching_people = {current.people_mode, people_mode} == {"only", "ignore"}
+    switching_people = turned_around(current, "people_mode", people_mode)
     if people_mode == "everyone":
         rule_roles = frozenset()
         rule_users = frozenset()
@@ -661,26 +747,33 @@ async def keywords_post(request: web.Request) -> web.Response:
         match_mode=str(form.get("match_mode", "")),
         case_sensitive="case_sensitive" in form,
         once_per_message="once_per_message" in form,
-        channel_mode=str(form.get("channel_mode", "")),
-        channels=frozenset(picked_channels(guild, member, form, "channel", True, errors, known=kept.channels)),
+        channel_mode=channel_mode,
+        channels=channels,
         people_mode=people_mode,
         roles=rule_roles,
         users=rule_users,
-        alert_mode=str(form.get("alert_mode", "")),
-        alert_step=step if step is not None else current.alert_step,
-        alert_cooldown=cooldown if cooldown is not None else current.alert_cooldown,
+        alert_mode=alert_mode,
+        alert_step=step,
+        alert_cooldown=cooldown,
         alert_reaction=qualify_emoji(str(form.get("alert_reaction", "")).strip()),
-        alert_channel_id=alert_channel,
+        alert_channel_id=alert_channel or 0,
     )
     if rule.alert_reaction and not is_emoji(rule.alert_reaction):
         errors["alert_reaction"] = "Type one emoji, or leave it empty for none."
-    if rule.channel_mode == "exclude" and not rule.channels:
+    if channel_mode in LISTED_CHANNEL_MODES and not channels and "channel" not in errors:
         errors["channel"] = (
-            "Pick at least one channel or category to leave out, or count it wherever the server counts."
+            "Switching between leaving channels out and counting only picked channels clears the previous list. Pick at least one channel or category and save again."
+            if switching_channels
+            else "Pick at least one channel or category to leave out, or count it wherever the server counts."
+            if channel_mode == "exclude"
+            else "Pick at least one channel or category to count it in, or count it wherever the server counts."
         )
-    if switching_people and not (rule.roles or rule.users) and "add_users" not in errors:
+    nobody = people_mode in OPPOSITE_MODES["people_mode"] and not (rule.roles or rule.users)
+    if nobody and not {"role", "add_users"} & set(errors):
         errors["add_users"] = (
             "Switching between leaving members out and counting only picked members clears the previous list. Pick at least one role or member and save again."
+            if switching_people
+            else "Pick at least one role or member, or count everyone."
         )
     if not errors:
         trouble = validate_keyword_rule(rule)

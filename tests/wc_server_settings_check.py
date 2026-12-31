@@ -97,8 +97,15 @@ def channel_kinds():
     check(isinstance(S.TRACKABLE_CHANNEL_TYPES, tuple), "and the list can't be changed by accident")
     check(set(settings_pages.PICKABLE_CHANNELS) == {*counted, kinds.category}, "a keyword's channels")
 
-    channels = [SimpleNamespace(id=n, name=kind.name, type=kind, position=n) for n, kind in enumerate(kinds, 1)]
+    may = discord.Permissions(view_channel=True, send_messages=True)
+    channels = [
+        SimpleNamespace(
+            id=n, name=kind.name, type=kind, position=n, flags=None, send=None, permissions_for=lambda me: may
+        )
+        for n, kind in enumerate(kinds, 1)
+    ]
     guild = SimpleNamespace(
+        me=object(),
         channels=channels,
         by_category=lambda: [(None, [channel for channel in channels if channel.type is not kinds.category])],
         get_channel=lambda channel_id: next((channel for channel in channels if channel.id == channel_id), None),
@@ -116,7 +123,11 @@ def channel_kinds():
                 for option in group["options"]
             }
             taken = {channel.type for channel in channels if dashboard.valid_channel(guild, None, channel.id, False)}
-            alerts = {guild.get_channel(option["id"]).type for option in rules_pages.alert_options(guild, None, 0)}
+            alerts = {
+                guild.get_channel(option["id"]).type
+                for group in rules_pages.alert_options(guild, None, 0)
+                for option in group["options"]
+            }
         wanted = counted - ({hide.type} if hide else set())
         what = "without one they can't see" if hide else "all of them"
         check(offered == taken == wanted, f"the website offers and takes the same, {what} ({offered ^ wanted})")

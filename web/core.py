@@ -168,6 +168,8 @@ MESSAGES = {
         "success",
         f"Keywords added, without the ones that are over {KEYWORD_LIMIT} characters or past the {KEYWORDS_PER_SERVER} a server can have.",
     ),
+    "keywords_added_new": ("success", "Keywords added. The ones that were tracked already stay as they were."),
+    "keywords_too_much": ("error", "That's over 2,000 characters. Add them in a few goes."),
     "keywords_known": ("error", "Those keywords are already tracked."),
     "keywords_over_limit": ("error", f"Nothing was added: a keyword can have up to {KEYWORD_LIMIT} characters."),
     "keywords_full": (

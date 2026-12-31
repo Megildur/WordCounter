@@ -47,6 +47,7 @@ from cogs.utils.rules import (
     parse_utc_offset,
     preset_changes,
     rule_badges,
+    turned_around,
 )
 from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES
 
@@ -82,10 +83,6 @@ KEYWORD_PAGES = {"match": "Matching", "channels": "Channels", "people": "People"
 PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
 
 
-# For each of a keyword's modes that go by a list, the two that mean the opposite with the same list.
-OPPOSITE_MODES = {"channel_mode": {"only", "exclude"}, "people_mode": {"only", "ignore"}}
-
-
 def _switched(changes: dict[str, bool]) -> str:
     """What to say once these settings were turned on or off."""
     if len(changes) == 1:
@@ -101,11 +98,6 @@ def _switched(changes: dict[str, bool]) -> str:
 def setting_line(label: str, value: str, explained: str, button: discord.ui.Button) -> discord.ui.Section:
     """One setting on a line of its own: what it is and what it's set to, with the button that changes it beside it."""
     return discord.ui.Section(discord.ui.TextDisplay(f"**{label}:** {value}\n-# {explained}"), accessory=button)
-
-
-def _turned_around(rule: KeywordRule, field: str, mode: str) -> bool:
-    """Whether `mode` means the opposite of the rule's own, so that the channels or members it leaves out would become the only ones it counts. Its list is never carried over then."""
-    return {getattr(rule, field), mode} == OPPOSITE_MODES.get(field)
 
 
 class TextModal(ManagerModal):
@@ -666,7 +658,7 @@ class RulesPages:
                 await self.refresh_and_edit(interaction, waiting_mode=None, status_banner=None)
                 return
             lists = {"channel_mode": rule.channels, "people_mode": rule.roles | rule.users}
-            opposite = _turned_around(rule, field, value)
+            opposite = turned_around(rule, field, value)
             if opposite or (value in needs_list and not lists.get(field)):
                 # Saved together with the first pick below, since the rule isn't valid without one.
                 hint = (
@@ -711,7 +703,7 @@ class RulesPages:
 
     def _keyword_channels(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         mode, waiting = self._mode_shown(rule, "channel_mode")
-        channels = frozenset() if _turned_around(rule, "channel_mode", mode) else rule.channels
+        channels = frozenset() if turned_around(rule, "channel_mode", mode) else rule.channels
         listed = summarize_channels(
             self.guild, channels, self.viewer, limit=MAX_RULE_TARGETS, sep=", ", empty="none picked"
         )
@@ -744,7 +736,7 @@ class RulesPages:
 
     def _keyword_people(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         mode, waiting = self._mode_shown(rule, "people_mode")
-        switching = _turned_around(rule, "people_mode", mode)
+        switching = turned_around(rule, "people_mode", mode)
         shown_roles = frozenset() if switching else rule.roles
         shown_users = frozenset() if switching else rule.users
         container.add_item(
