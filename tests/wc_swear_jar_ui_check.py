@@ -17,6 +17,7 @@ import discord  # noqa: E402
 import hidden_channels as HC  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import jar, mysql  # noqa: E402
+from cogs.utils.components import TEXT_BUDGET  # noqa: E402
 from live_message import Message, controls, words  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
@@ -977,6 +978,83 @@ async def resets_during_an_analysis():
         check(found == ([text] if text else []), f"{name}: the tab says {found}")
 
 
+async def full_pages():
+    """Every section and every question fits Discord's limits with everything it can hold, before anything has to be cut, with no ID used twice and no question answered by the button that asks it."""
+    categories = range(5000, 5080)
+    room = Room(
+        permissions=discord.Permissions(view_channel=True, send_messages=True, manage_roles=True).value,
+        channels=[HC.channel_payload("category", cid, name="*_" * 48 + str(cid)) for cid in categories],
+    )
+    room.cogs["AnalyzeChat"] = SimpleNamespace(running_guilds={G})
+    await room.db.jar_set_enabled(G, True, 1, 1)
+    await room.db.jar_update(
+        G, currency="tokens", token_name="*" * 30, token_plural="_" * 30, tokens_per_unit=10_000, delete_mode=1
+    )
+    room.put("UPDATE jar_settings SET potty_role_id = ?, clean_role_id = ? WHERE guild_id = ?", HIGH, HIGH, G)
+    await room.db.jar_set_channel_rule(G, categories[:40], "include")
+    await room.db.jar_set_channel_rule(G, categories[40:], "exclude")
+    await room.db.add_watched_channels(G, categories)
+    defaults = list(jar.DEFAULT_TIERS.items())
+    rows = [(key, tier, 1) for key, tier in defaults[::2]]
+    rows += [(key, tier % 3 + 1, 0) for key, tier in defaults[1::2]]
+    rows += [("_" * 36 + f"{number:04d}", 3, 0) for number in range(jar.OWN_WORDS_LIMIT)]
+    for key, tier, gone in rows:
+        room.put("INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)", G, key, tier, gone)
+    await room.db.jar_set_goal(G, "*" * jar.GOAL_LABEL_LIMIT, 1_000_000_000, GENERAL, True)
+    room.guild._channels.pop(GENERAL)
+
+    message = await room.open("words")
+    await fill(message, "Remove words", ", ".join(["_" * 80 + str(number) for number in range(12)]))
+    banner = room.shown.status_banner
+    check("Skipped" in banner[0], f"the longest notice is one of {len(banner[0])} characters")
+    fullest, plain = {}, {}
+    with patch("cogs.utils.menus.fit_container_text", lambda container: None):
+        for section, _, _ in SJ.SECTIONS:
+            for question in (None, *QUESTIONS.get(section, ())):
+                for offset in (0, 25):
+                    kept = {"removed_offset": offset, "exception_offset": offset, "reset_user_id": ALICE}
+                    message = await room.open(
+                        section,
+                        pending_confirmation=question,
+                        new_goal=("_" * jar.GOAL_LABEL_LIMIT, 1_000_000_000),
+                        status_banner=banner,
+                        **kept,
+                    )
+                    what = f"{section} {question or offset}"
+                    box = room.menu.children[0]
+                    items = [box, *box.walk_children()]
+                    texts = [item.content for item in items if isinstance(item, discord.ui.TextDisplay)]
+                    rows = [item for item in items if isinstance(item, discord.ui.ActionRow)]
+                    ids = {item.custom_id: item for item in controls(message.on_screen)}
+                    fullest[what] = (len(items), sum(map(len, texts)))
+                    wrong = []
+                    wrong += ["components"] if len(items) > 40 else []
+                    wrong += ["text"] if sum(map(len, texts)) > TEXT_BUDGET else []
+                    wrong += ["a row"] if any(len(row.children) > 5 for row in rows) else []
+                    wrong += ["an ID twice"] if len(ids) != len(controls(message.on_screen)) else []
+                    for item in ids.values():
+                        options = getattr(item, "options", [])
+                        long = [
+                            o.label for o in options if max(map(len, (o.label, o.value, o.description or ""))) > 100
+                        ]
+                        wrong += ["a menu"] if len(options) > 25 or long else []
+                        wrong += ["a label"] if len(getattr(item, "label", None) or "") > 80 else []
+                    if question is None:
+                        plain = ids
+                    else:
+                        labels = [getattr(item, "label", None) for item in ids.values()]
+                        wrong += [] if "Cancel" in labels else ["the question isn't there"]
+                        answers = [item for item in ids.values() if getattr(item, "label", None) not in (None, "Close")]
+                        wrong += [
+                            f"{item.label} was there before"
+                            for item in answers
+                            if item.custom_id in plain
+                            and "language_" not in item.custom_id
+                            and item.label != "Back to overview"
+                        ]
+                    check(not wrong, f"{what}: {fullest[what]} is within Discord's limits {wrong}")
+
+
 async def picks():
     """Channels that are gone aren't saved as exceptions, an empty pick changes nothing, and what is said about the currency is so whichever one is shown."""
     room = Room()
@@ -1042,6 +1120,7 @@ PARTS = (
     words_back,
     where_it_listens,
     resets_during_an_analysis,
+    full_pages,
 )
 
 
