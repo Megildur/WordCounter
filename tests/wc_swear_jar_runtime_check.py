@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hel
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
-from cogs.utils import resets, resilience, stored_data  # noqa: E402
+from cogs.utils import member_lookup, resets, resilience, stored_data  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils.sql_batch import errors  # noqa: E402
 from multidict import MultiDict  # noqa: E402
@@ -188,9 +188,14 @@ class World:
         return found[0] if found else None
 
 
+RealJarState = SJ.JarState
+
+
 async def world():
     made = World()
     SJ.time = S.time = made.clock
+    # The class took the real clock for the moment a state was loaded, by which every kept one would be too old here.
+    SJ.JarState = lambda *args, **fields: RealJarState(*args, **{"loaded_at": made.clock.monotonic(), **fields})
     await made.turn_on()
     return made
 
@@ -204,15 +209,36 @@ async def settle(times=30):
 JAR_ROWS = ("jar_members", "jar_days", "jar_fines", "swears_users", "swears_channels", "jar_settings")
 
 
-async def fine_behind(w, gate_text, other, message):
-    """Starts `other`, waits until it stands at `gate_text` with the locks it holds, lets a swearing message in, and then lets both finish."""
-    with gate(gate_text) as waiting:
+async def fine_behind(w, gate_text, other, message, *, early=False):
+    """Starts `other`, waits until it stands at `gate_text` with the locks it holds, lets a swearing message in, and then lets both finish. With `early` the message came in before `other` began, and its swears are found once `other` stands there. Returns whether the fine had asked the database before `other` went on."""
+    looking, asked = asyncio.Event(), []
+    find, record, kept = SJ._find_swears, w.db.jar_record_fine, await w.jar.state(G)
+
+    async def slow_find(matcher, text):
+        await looking.wait()
+        return await find(matcher, text)
+
+    async def recorded(*args, **fields):
+        asked.append(waiting.go.is_set())
+        return await record(*args, **fields)
+
+    with (
+        gate(gate_text) as waiting,
+        patch.object(SJ, "_find_swears", slow_find),
+        patch.object(w.db, "jar_record_fine", recorded),
+    ):
+        fining = asyncio.create_task(w.jar.on_message(message)) if early else None
+        await settle()
         first = asyncio.create_task(other())
         await asyncio.wait_for(waiting.reached.wait(), 5)
-        second = asyncio.create_task(w.jar.on_message(message))
+        looking.set()
+        # On MySQL the settings that a reset has read again come over a connection of their own, without waiting for it. Here there is one connection, so they are put back.
+        w.jar.states.setdefault(G, kept)
+        fining = fining or asyncio.create_task(w.jar.on_message(message))
         await settle()
         waiting.open()
-        await asyncio.wait_for(asyncio.gather(first, second), 5)
+        await asyncio.wait_for(asyncio.gather(first, fining), 5)
+    return asked == [False]
 
 
 async def fines_under_way():
@@ -240,28 +266,27 @@ async def fines_under_way():
     async def turned_off(w):
         await w.db.jar_set_enabled(G, False, TODAY, 0)
 
-    for name, act, gate_text, settings_stay in (
-        ("a member's jar reset", member_reset, "DELETE FROM `jar_fines`", True),
-        ("a whole-jar reset", jar_reset, "DELETE FROM `jar_fines`", True),
-        ("a wipe of the jar", wiped, "DELETE FROM `jar_fines`", False),
-        ("the member's data deletion", user_deleted, "jar_fines", True),
-        ("the server's data deletion", server_deleted, "jar_fines", False),
-        ("the member's ban", user_banned, "jar_fines", True),
-        ("the jar being turned off", turned_off, "UPDATE jar_settings SET enabled = 0", True),
+    # Each with whether the settings stay, whether delete mode still removes the message, and what a message has to do with it: "early" came in before it began and "during" while it runs, whose fine waits for a lock ("waits") or not.
+    fines = "DELETE FROM `jar_fines`"
+    for name, act, gate_text, settings_stay, removed, moments in (
+        ("a member's jar reset", member_reset, fines, True, True, {"early": False, "during": True}),
+        ("a whole-jar reset", jar_reset, fines, True, True, {"early": False, "during": True}),
+        ("a wipe of the jar", wiped, fines, False, None, {"early": False, "during": True}),
+        # A message sent while a member's data is being deleted is new activity, as it is for the word counts, so only an earlier one is given up.
+        ("the member's data deletion", user_deleted, "jar_fines", True, True, {"early": False}),
+        ("the server's data deletion", server_deleted, "jar_fines", False, None, {"early": False, "during": True}),
+        ("the member's ban", user_banned, "jar_fines", True, True, {"early": False, "during": False}),
+        (
+            "the jar being turned off",
+            turned_off,
+            "UPDATE jar_settings SET enabled = 0",
+            True,
+            False,
+            {"early": True, "during": True},
+        ),
     ):
-        w = await world()
-        # The settings are cached before, as in a server where people talk.
-        await w.jar.state(G)
-        message = w.message(1)
-        await fine_behind(w, gate_text, lambda w=w, act=act: act(w), message)
-        left = {table: w.rows(f"SELECT COUNT(*) FROM {table}")[0][0] for table in JAR_ROWS}
-        want = dict.fromkeys(JAR_ROWS, 0) | {"jar_settings": int(settings_stay)}
-        check(left == want, f"a fine that waited behind {name} brings nothing back ({left})")
-        check(not w.jar.recent and not w.jar.spam_until, f"and it isn't remembered for the spam rule ({name})")
-        check(
-            not message.add_reaction.called, f"and the message gets no reaction for a fine that wasn't saved ({name})"
-        )
-        check(not getattr(w.jar, "_working", ()), f"and no message stays listed as being worked on ({name})")
+        for moment, waits in moments.items():
+            await fine_given_up(f"{name} ({moment})", act, gate_text, settings_stay, removed, moment == "early", waits)
 
     # The other way round: the reset finds the message earlier still, while its swears are looked for.
     w = await world()
@@ -289,6 +314,31 @@ async def fines_under_way():
     )
     await w.jar.on_message(w.message(4, author=BOB))
     check(w.member(BOB) == (-4, 0, 0), "and so is another member's")
+
+
+async def fine_given_up(name, act, gate_text, settings_stay, removed, early, waits):
+    """Plays one message against `act` with delete mode off and on, and checks that nothing of its fine is left."""
+    for delete_mode in (0, 1):
+        w = await world()
+        w.put("UPDATE jar_settings SET delete_mode = ?", delete_mode)
+        message = w.message(1)
+        waited = await fine_behind(w, gate_text, lambda w=w: act(w), message, early=early)
+        if delete_mode:
+            # None is for a jar that goes away with its settings: the message may be judged by either.
+            check(
+                removed is None or message.delete.await_count == int(removed),
+                f"delete mode {'still removes' if removed else 'leaves'} the message of a fine given up for {name} ({message.delete.await_count})",
+            )
+            continue
+        check(waited == waits, f"the fine {'waits' if waits else 'does not ask'} while {name} runs ({waited})")
+        left = {table: w.rows(f"SELECT COUNT(*) FROM {table}")[0][0] for table in JAR_ROWS}
+        want = dict.fromkeys(JAR_ROWS, 0) | {"jar_settings": int(settings_stay)}
+        check(left == want, f"a fine that waited behind {name} brings nothing back ({left})")
+        check(not w.jar.recent and not w.jar.spam_until, f"and it isn't remembered for the spam rule ({name})")
+        check(
+            not message.add_reaction.called, f"and the message gets no reaction for a fine that wasn't saved ({name})"
+        )
+        check(not getattr(w.jar, "_working", ()), f"and no message stays listed as being worked on ({name})")
 
 
 async def spam_rule_follows_the_database():
@@ -489,6 +539,41 @@ async def old_days_go():
         left = w.rows("SELECT user_id, day FROM jar_days")
         check(left == [(ALICE, first_kept)], f"a server {name} keeps no older day counts ({left})")
 
+    # A server that can't be paid for weeks: the fined day that ended a streak is deleted before any pay came past it.
+    w = await world()
+    w.guild.unavailable = True
+    w.put("UPDATE jar_settings SET processed_day = ?", TODAY - 20)
+    for user_id, fined in ((ALICE, 1), (BOB, 0)):
+        w.has(user_id, balance=-4, streak=6, best=6)
+        w.day(user_id, TODAY - 18, 1, fined=fined)
+    await w.jar.run_daily(TODAY)
+    kept = (w.member(ALICE), w.member(BOB), w.rows("SELECT COUNT(*) FROM jar_days")[0][0])
+    check(
+        kept == ((-4, 0, 6), (-4, 6, 6), 0),
+        f"a streak that a fine ended stays over when the fined day is deleted unpaid, and others go on ({kept})",
+    )
+
+
+async def the_pass_and_the_switch_take_turns():
+    """What the daily pass changes in many servers at once and the switch of one jar never run side by side, which MySQL could end as a deadlock."""
+    w = await world()
+    w.behind(days=2, week=True)
+    for name, act in (
+        ("the pass", lambda: w.db.jar_pass_quiet([G], TODAY - 1, SJ.week_index(TODAY))),
+        ("the switch", lambda: w.db.jar_set_enabled(G, False, TODAY, 0)),
+    ):
+        async with w.db._flush_lock:
+            statements.clear()
+            waiting = asyncio.create_task(act())
+            await settle()
+            early = list(statements)
+        await asyncio.wait_for(waiting, 5)
+        after = len(statements)
+        check(not early and after, f"{name} waits for the flush lock ({len(early)} early, {after} after)")
+    week = w.rows("SELECT rotated_week FROM jar_settings")
+    await w.db.jar_mark_week(G, 9_999)
+    check(w.rows("SELECT rotated_week FROM jar_settings") == week, "a jar that is off gets no week marked")
+
 
 async def edits():
     """An edit adds the swears and the price it raised, to messages whose record is still kept, and nothing else."""
@@ -630,6 +715,26 @@ async def partial_saves():
     ):
         await w.db.jar_update_goal(G, **fields)
         check(w.rows(goal) == [expected], f"a goal saved with {fields} is {expected} ({w.rows(goal)})")
+
+    # The website's form, when the browser sent no channel with it.
+    await w.db.jar_update_goal(G, channel_id=CHANNEL, ping=True)
+    said = await web_swearjar._goal_update(w.db, w.guild, w.person(ALICE), await w.db.jar_goal(G), MultiDict())
+    check(
+        said == "goal_updated" and w.rows(goal) == [(CHANNEL, 0)],
+        f"a goal form without a channel leaves the goal's own ({said}, {w.rows(goal)})",
+    )
+
+
+async def the_notice():
+    """Delete mode's notice says what the member owes the way the wallet does."""
+    for balance, expected in ((0, "Debt: **$1.00**"), (9, "Wallet: **$1.25**")):
+        w = await world()
+        w.put("UPDATE jar_settings SET delete_mode = 1")
+        w.has(ALICE, balance=balance)
+        swear = w.message(1)
+        await w.jar.on_message(swear)
+        shown = text_of(swear.channel.send.await_args.kwargs["view"])
+        check(expected in shown, f"with {balance} saved, the notice says {expected} ({shown[-60:]!r})")
 
 
 async def word_changes():
@@ -994,6 +1099,41 @@ async def roles():
     w.guild.fetch_member = AsyncMock(return_value=alice)
     await w.jar.run_daily(TODAY)
     check(alice.add_roles.await_count == 1, "a winner missing from the member list is asked of Discord")
+    for status, kind, ends in ((503, discord.DiscordServerError, True), (403, discord.Forbidden, False)):
+        w.behind(days=0, week=True)
+        member_lookup.forget(G)
+        w.guild.fetch_member = AsyncMock(side_effect=refusal(kind, status))
+        raised = None
+        try:
+            await w.jar.run_daily(TODAY)
+        except member_lookup.Unanswered as caught:
+            raised = caught
+        waits = not w.jar._daily_waits.due(G)
+        left = w.rows("SELECT rotated_week FROM jar_settings")[0][0]
+        check(
+            (raised is not None, waits, left) == (ends, not ends, SJ.week_index(TODAY) - 1),
+            f"when Discord answers that lookup with {status}, {'the pass ends as in any outage' if ends else 'only this server waits'} and the week is tried again ({raised!r}, {waits}, {left})",
+        )
+        w.jar.invalidate(G)
+
+    # An outage while the clean streak role is given.
+    w = await world()
+    w.behind(days=1)
+    w.role(6)
+    crowd = [w.person(100 + number) for number in range(SJ.MAX_ROLE_FAILURES + 3)]
+    for person in crowd:
+        clean_for(w, person.id)
+        person.add_roles.side_effect = outage
+    raised = None
+    try:
+        await w.jar.run_daily(TODAY)
+    except discord.DiscordServerError as caught:
+        raised = caught
+    asked = sum(person.add_roles.await_count for person in crowd)
+    check(
+        raised is outage and asked == SJ.MAX_ROLE_FAILURES,
+        f"an outage while the clean streak role is given ends the pass after {SJ.MAX_ROLE_FAILURES} members ({raised!r}, {asked})",
+    )
 
     # A server in an outage has no roles or members to go by, and one that isn't loaded has no WordCounter in it.
     for name, change in (("in an outage", {"unavailable": True}), ("not loaded yet", {"me": None})):
@@ -1161,12 +1301,12 @@ def trips():
         answers = await real_batch(self, batched)
         # The fake sends a batch one statement at a time, and each was listed on its way.
         del sent[before:]
-        if any("jar_" in sql for sql, _ in batched):
+        if any("jar_" in sql or "swears_" in sql for sql, _ in batched):
             sent.append([sql for sql, _ in batched])
         return answers
 
     async def alone(self, sql, args=()):
-        if "jar_" in sql:
+        if "jar_" in sql or "swears_" in sql:
             sent.append([sql])
         return await gated_execute(self, sql, args)
 
@@ -1276,7 +1416,7 @@ async def rankings():
             len(board.pages) == pages and footer in shown and top == first and not flushed.await_count,
             f"the {tab} ranking has {pages} pages, its order and '{footer}', and flushes nothing ({len(board.pages)}, {top}, {flushed.await_count}, {shown[-60:]!r})",
         )
-        check(len(sent) <= 1, f"with one read ({len(sent)})")
+        check(len(sent) == 1, f"with one read ({len(sent)})")
     w.put("UPDATE swears_users SET count = 1 WHERE user_id = ?", BOB)
     w.put("DELETE FROM swears_users WHERE user_id != ?", BOB)
     await board.load("swears")
@@ -1320,7 +1460,9 @@ PARTS = (
     old_days_go,
     edits,
     the_switch,
+    the_pass_and_the_switch_take_turns,
     partial_saves,
+    the_notice,
     word_changes,
     swears_around_midnight,
     day_counts,

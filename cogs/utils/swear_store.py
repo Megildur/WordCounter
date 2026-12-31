@@ -233,7 +233,7 @@ SwearCounts = Mapping[int, Mapping[int, int]]
 
 
 class SwearJarQueries:
-    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) and the resets that delete them also hold `_flush_lock`, after the server's lock."""
+    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) turning the jar on or off and the resets also hold `_flush_lock`, after the server's lock. What the daily pass does for every server at once (`jar_pass_quiet`, the pruning) holds `_flush_lock` alone, and changes only rows that still are as it expects."""
 
     async def jar_settings(self, guild_id: int) -> dict[str, Any]:
         await self.ensure_connected()
@@ -294,8 +294,9 @@ class SwearJarQueries:
     async def jar_set_enabled(self, guild_id: int, enabled: bool, today: int, week: int) -> None:
         """Turns a server's jar on or off, and opens or closes its coverage period. `today` and `week` are only used when turning it on, and turning on a jar that is on changes nothing."""
         await self.ensure_connected()
-        async with self._guild_lock(guild_id):
-            # Taken under the lock, so the switch that waited for another one is also the later one in the coverage periods.
+        # The flush lock too: turning a jar off reads and writes the rows `jar_pass_quiet` changes for many servers at once, and MySQL would end one of the two as a deadlock.
+        async with self._guild_lock(guild_id), self._flush_lock:
+            # Taken under the locks, so the switch that waited for another one is also the later one in the coverage periods.
             stamp = now_snowflake()
             statements: list[tuple[str, Sequence[Sequence[Any]]]]
             if enabled:
@@ -753,7 +754,22 @@ class SwearJarQueries:
 
     async def jar_prune_days(self, today: int) -> None:
         """Deletes the day counts no server needs any more. `jar_credit_day` does so for the server it pays; this is for one whose jar is off, that WordCounter left, or where nobody writes. The first day kept is the oldest one the daily pay on `today` still goes by."""
-        await self._prune("jar_days", "day", today - DAY_HISTORY_DAYS)
+        before = today - DAY_HISTORY_DAYS
+        await self.ensure_connected()
+        async with self._flush_lock, self.db_session:
+            # A fined day after the last one paid is all that says that streak is over (STREAK_ENDED), so the streak is ended for good before the day goes.
+            cursor = await self.db.execute(
+                """SELECT DISTINCT d.guild_id, d.user_id FROM jar_days d JOIN jar_settings s ON s.guild_id = d.guild_id
+                WHERE d.day < ? AND d.fined = 1 AND d.day > s.processed_day""",
+                (before,),
+            )
+            ended = await cursor.fetchall()
+            if ended:
+                await self.db.run_many(
+                    [("UPDATE jar_members SET streak = 0 WHERE guild_id = ? AND user_id = ?", tuple(m)) for m in ended]
+                )
+                await self.db.commit()
+        await self._prune("jar_days", "day", before)
 
     async def _prune(self, table: str, column: str, before: float) -> None:
         """Deletes a table's rows whose `column` is lower than `before`, a batch at a time, so no statement holds the table long and fines can be saved in between. `column` needs an index of its own."""

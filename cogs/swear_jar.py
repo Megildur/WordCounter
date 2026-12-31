@@ -1346,7 +1346,10 @@ class SwearJar(commands.Cog):
         def may_save() -> bool:
             return not work.dropped and not blacklist.blocked_by(self.bot, (message,))
 
-        if not amount or not may_save():
+        if not amount:
+            return
+        if not may_save():
+            await self._take_down_unfined(message)
             return
         key = (message.guild.id, message.author.id)
 
@@ -1371,11 +1374,13 @@ class SwearJar(commands.Cog):
             on_saved=saved,
         )
         if member is None:
+            if not may_save():
+                await self._take_down_unfined(message)
             return
         if added_amount <= 0:
             # An edit to more swears that cost no more: there is no fine to answer with, but delete mode still removes the message.
             if state.settings["delete_mode"]:
-                await self._remove(message, f"{message.author.mention}'s message was removed for swearing.")
+                await self._take_down(message)
             return
         await self._answer(message, state.settings, added_amount, member["balance"], spam)
         # A fine ends the clean streak, so that role is taken away. Only a Member has roles, and the author can be a plain User.
@@ -1389,8 +1394,21 @@ class SwearJar(commands.Cog):
         if message.author.id not in self.bot.blacklisted:
             return False
         if state.settings["delete_mode"] and await _find_swears(state.matcher, message.content):
-            await self._remove(message, f"{message.author.mention}'s message was removed for swearing.")
+            await self._take_down(message)
         return True
+
+    async def _take_down(self, message: discord.Message) -> bool:
+        """`_remove` for a swearing message that isn't fined."""
+        return await self._remove(message, f"{message.author.mention}'s message was removed for swearing.")
+
+    async def _take_down_unfined(self, message: discord.Message) -> None:
+        """Removes a swearing message whose fine was given up because of a reset, a deletion or a ban, when the server's jar is still on, in delete mode, and the server isn't banned itself."""
+        if message.guild.id in self.bot.blacklisted:
+            return
+        # Read again, because what was reset can be the jar itself.
+        state = await self.state(message.guild.id)
+        if state.matcher is not None and state.settings["delete_mode"]:
+            await self._take_down(message)
 
     async def _remove(self, message: discord.Message, description: str) -> bool:
         """Deletes a message and posts a short notice. Returns False if the message couldn't be deleted. What WordCounter lacks a permission for isn't asked of Discord, which counts refused requests against the whole bot."""
@@ -1418,7 +1436,7 @@ class SwearJar(commands.Cog):
             doubled = f" That's doubled: {SPAM_NOTE}" if spam else ""
             description = (
                 f"{message.author.mention}'s message was removed for swearing and fined **{safe_money(settings, amount)}**.{doubled}\n"
-                f"Wallet: **{safe_money(settings, balance)}**"
+                f"{'Debt' if balance < 0 else 'Wallet'}: **{safe_money(settings, abs(balance))}**"
             )
             if await self._remove(message, description):
                 return
@@ -1610,7 +1628,9 @@ class SwearJar(commands.Cog):
             try:
                 await self._run_daily_for(guild, jar, today, week, self._payday)
             except Exception as error:
-                if resilience.is_transient_error(error):
+                # A member lookup that got no answer says why in its cause.
+                reason = error.__cause__ if isinstance(error, member_lookup.Unanswered) else error
+                if reason is not None and resilience.is_transient_error(reason):
                     # At the end, also when it was there already, so the servers kept here don't hold each other up either.
                     self._daily_last.pop(guild_id, None)
                     self._daily_last[guild_id] = None
