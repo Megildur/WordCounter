@@ -21,9 +21,11 @@ from cogs.utils.components import (
     error_view,
     is_member_timed_out,
     make_button,
+    send_ephemeral,
 )
 from cogs.utils.config import BOTZILLA_URL, PRIVACY_URL, SITE_URL, SUPPORT_EMAIL, SUPPORT_URL, TERMS_URL, invite_url
 from cogs.utils.jar import SPAM_NOTE
+from cogs.utils.resilience import DISCORD_REST_ERRORS, describe
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
 from paginator import ButtonPaginator
 
@@ -463,29 +465,19 @@ class HelpCog(commands.Cog, name="Help"):
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def ad_command(self, interaction: discord.Interaction) -> None:
-        if not await can_attach(interaction, "Can't post the card here"):
-            return
         channel = interaction.channel
         # Only a server WordCounter is really in has a channel it can post in on its own (a user-installed command in another server gets a stand-in guild); in a DM, a group DM or such a server the card is the user's own reply, which Discord's own rules govern.
-        if not (
-            self.bot.get_guild(interaction.guild_id or 0) is not None and isinstance(channel, discord.abc.Messageable)
-        ):
-            turn = take_ad_turn(interaction)
-            posted = False
-            try:
-                await interaction.response.send_message(
-                    view=AdvertisementView(self.bot),
-                    file=picture_file(AD_POSTER),
-                    allowed_mentions=NO_PINGS,
-                )
-                posted = True
-            finally:
-                if not posted:
-                    turn.give_back()
+        if self.bot.get_guild(interaction.guild_id or 0) is None:
+            await self._ad_as_reply(interaction)
             return
-        refusal = ad_refusal(interaction)
+        if isinstance(channel, discord.abc.Messageable):
+            refusal = ad_refusal(interaction)
+        else:
+            refusal = "Can't post the card here", "WordCounter can't tell which channel this is. Try another one."
         if refusal is not None:
-            await interaction.response.send_message(view=error_view(refusal[1], title=refusal[0]), ephemeral=True)
+            await send_ephemeral(interaction, error_view(refusal[1], title=refusal[0]))
+            return
+        if not await can_attach(interaction, "Can't post the card here"):
             return
         turn = take_ad_turn(interaction)
         posted = False
@@ -497,30 +489,51 @@ class HelpCog(commands.Cog, name="Help"):
                     view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS
                 )
             except discord.Forbidden:
-                await interaction.followup.send(
-                    view=error_view(
+                await send_ephemeral(
+                    interaction,
+                    error_view(
                         "WordCounter doesn't have permission to post in this channel.", title="Missing permission"
                     ),
-                    ephemeral=True,
                 )
                 return
-            except discord.HTTPException:
-                log.warning("Could not post the ad in %s", interaction.channel_id, exc_info=True)
-                await interaction.followup.send(
-                    view=error_view(
-                        "Discord didn't take the post. Try again in a moment.", title="Couldn't post the ad"
-                    ),
-                    ephemeral=True,
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Could not post the ad in %s: %s", interaction.channel_id, describe(error))
+                # Without an answer, the card may be up all the same.
+                reason = (
+                    "Discord didn't take the post. Try again in a moment."
+                    if isinstance(error, discord.HTTPException)
+                    else "Discord didn't answer. If the card isn't in the channel, try again in a moment."
                 )
+                await send_ephemeral(interaction, error_view(reason, title="Couldn't post the ad"))
                 return
             posted = True
         finally:
             if not posted:
                 turn.give_back()
-        await interaction.followup.send(
-            view=create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR),
-            ephemeral=True,
+        await send_ephemeral(
+            interaction,
+            create_v2_view("Ad posted", f"Posted in <#{interaction.channel_id}>.", color=SUCCESS_COLOR),
         )
+
+    async def _ad_as_reply(self, interaction: discord.Interaction) -> None:
+        """/ad where WordCounter can't post by itself: the card is the user's own reply, with the user's own permissions."""
+        if not interaction.app_permissions.attach_files:
+            where = "in this channel " if interaction.guild_id else ""
+            await send_ephemeral(
+                interaction,
+                error_view(f"You need **Attach Files** {where}to post the card.", title="Can't post the card here"),
+            )
+            return
+        turn = take_ad_turn(interaction)
+        posted = False
+        try:
+            await interaction.response.send_message(
+                view=AdvertisementView(self.bot), file=picture_file(AD_POSTER), allowed_mentions=NO_PINGS
+            )
+            posted = True
+        finally:
+            if not posted:
+                turn.give_back()
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
@@ -531,9 +544,9 @@ class HelpCog(commands.Cog, name="Help"):
             await channel.send(
                 view=welcome_view(self.bot), file=picture_file(WELCOME_BANNER), allowed_mentions=NO_PINGS
             )
-        except discord.HTTPException:
+        except DISCORD_REST_ERRORS as error:
             # A failed post is only logged: the welcome is optional, and the permission check above can already be out of date.
-            log.info("Could not post the welcome in %s", guild.id, exc_info=True)
+            log.info("Could not post the welcome in %s: %s", guild.id, describe(error))
 
 
 async def setup(bot: commands.Bot) -> None:
