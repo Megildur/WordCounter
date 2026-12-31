@@ -208,20 +208,22 @@ def typed_people(text: str) -> list[str]:
 
 
 def members_named(guild: discord.Guild, names: Iterable[str]) -> dict[str, int]:
-    """The IDs of the members with these names, by name: a username (a bot's can have its tag, `name#1234`) before a nickname or display name, which anybody can set to somebody else's username. All are looked up in one pass, because `Guild.get_member_named` goes through every member for each name while the whole bot waits."""
+    """The IDs of the members with these names, by name: a username (a bot's with its tag, `name#1234`), then a bot's without the tag, then a nickname or display name, which anybody can set to somebody else's username. One that several members have in the same way is left out, because nobody can tell who was meant. All are looked up in one pass, because `Guild.get_member_named` goes through every member for each name while the whole bot waits."""
     wanted = {name for name in names if name}
     if not wanted:
         return {}
-    usernames: dict[str, int] = {}
-    shown_names: dict[str, int] = {}
+    by_kind: tuple[dict[str, set[int]], ...] = ({}, {}, {})
     for member in guild.members:
-        for name in (member.name, str(member)):
-            if name in wanted:
-                usernames.setdefault(name, member.id)
-        for name in (member.nick, member.global_name):
-            if name in wanted:
-                shown_names.setdefault(name, member.id)
-    return shown_names | usernames
+        for having, kind in zip(by_kind, ((str(member),), (member.name,), (member.nick, member.global_name))):
+            for name in kind:
+                if name in wanted:
+                    having.setdefault(name, set()).add(member.id)
+    found: dict[str, int] = {}
+    for name in wanted:
+        members = next((having[name] for having in by_kind if name in having), set())
+        if len(members) == 1:
+            found[name] = next(iter(members))
+    return found
 
 
 def find_people(guild: discord.Guild, typed: Iterable[str]) -> tuple[list[int], list[str]]:
@@ -320,7 +322,8 @@ def picked_people(
     guild: discord.Guild, form, kept_field: str, added_field: str, errors: dict[str, str], known: Collection[int]
 ) -> list[int]:
     """The members left ticked in `kept_field` ("" for none) with the ones typed in `added_field`. What is typed is only looked up when it isn't more than can be picked."""
-    kept = [user_id for user_id in ticked(form, kept_field) if user_id] if kept_field else []
+    ids = ticked(form, kept_field) if kept_field else []
+    kept = [user_id for user_id in ids if user_id]
     text = str(form.get(added_field, ""))
     typed = typed_people(text)
     too_many = f"Pick at most {MAX_RULE_TARGETS} members."
@@ -336,6 +339,8 @@ def picked_people(
         errors[added_field] = (
             f"Couldn't find {', '.join(unknown[:5])}. Use their user ID, a mention or their exact username."
         )
+    elif len(kept) != len(ids):
+        errors[added_field] = "One of the members ticked isn't a user ID. Refresh the page and pick again."
     elif len(people) > most_picked(known):
         errors[added_field] = too_many
     return people
@@ -519,8 +524,13 @@ def alert_problem(guild: discord.Guild, member: discord.Member, rule: KeywordRul
     return f"WordCounter can't post in {channel_label(guild, channel_id, member)}, so these alerts aren't sent. Give it View Channel and Send Messages there, or pick another channel."
 
 
+def turned_back(rule: KeywordRule, field: str, mode: str, form) -> bool:
+    """Whether a mode was turned around on a page that came back with its list unticked, and then turned back to what `rule` has. That page didn't show the list, so it is kept beside what was ticked there: nobody chose to empty it."""
+    return FRESH[field] in form and mode == getattr(rule, field) and mode in OPPOSITE_MODES[field]
+
+
 def typed_rule(rule: KeywordRule, typed) -> tuple[KeywordRule, set[str]]:
-    """The rule as a form that came back with a problem shows it, over the one it was opened with, and which modes were turned around on it (`rules.turned_around`). A list ticked before its mode was turned around isn't ticked any more."""
+    """The rule as a form that came back with a problem shows it, over the one it was opened with, and which modes were turned around on it (`rules.turned_around`). A list ticked before its mode was turned around isn't ticked any more, and is again once the mode is turned back (`turned_back`)."""
 
     def ids(field: str) -> frozenset[int]:
         return frozenset(value for value in ticked(typed, field) if value)
@@ -528,6 +538,9 @@ def typed_rule(rule: KeywordRule, typed) -> tuple[KeywordRule, set[str]]:
     modes = {name: str(typed.get(name, getattr(rule, name))) for name in OPPOSITE_MODES}
     turned = {name for name, mode in modes.items() if turned_around(rule, name, mode)}
     carried = {name for name in turned if FRESH[name] not in typed}
+    channels_back, people_back = (
+        turned_back(rule, name, modes[name], typed) for name in ("channel_mode", "people_mode")
+    )
     alert_channel = whole_number(typed.get("alert_channel", ""))
     shown_rule = replace(
         rule,
@@ -537,9 +550,13 @@ def typed_rule(rule: KeywordRule, typed) -> tuple[KeywordRule, set[str]]:
         once_per_message="once_per_message" in typed,
         alert_mode=typed.get("alert_mode", rule.alert_mode),
         alert_channel_id=alert_channel or 0,
-        channels=ids("channel") - rule.channels if "channel_mode" in carried else ids("channel"),
-        roles=ids("role") - rule.roles if "people_mode" in carried else ids("role"),
-        users=frozenset() if "people_mode" in carried else ids("user"),
+        channels=ids("channel") - rule.channels
+        if "channel_mode" in carried
+        else ids("channel") | (rule.channels if channels_back else frozenset()),
+        roles=ids("role") - rule.roles
+        if "people_mode" in carried
+        else ids("role") | (rule.roles if people_back else frozenset()),
+        users=frozenset() if "people_mode" in carried else ids("user") | (rule.users if people_back else frozenset()),
     )
     return shown_rule, turned
 
@@ -740,6 +757,8 @@ async def keywords_post(request: web.Request) -> web.Response:
     if switching_channels and FRESH["channel_mode"] not in form:
         # Turned around, the ticks the form was opened with would mean the opposite, so only the ones made since count.
         channels -= current.channels
+    elif turned_back(current, "channel_mode", channel_mode, form):
+        channels |= current.channels
     people_mode = str(form.get("people_mode", ""))
     switching_people = turned_around(current, "people_mode", people_mode)
     if people_mode == "everyone":
@@ -753,6 +772,9 @@ async def keywords_post(request: web.Request) -> web.Response:
         # With people_fresh the old ticks were cleared at the switch (by the script, or on the page that came back), so every tick was made after it and is kept; save_keyword_rule still refuses a member moved straight from left out to counted.
         rule_roles = frozenset(picked_roles(guild, form, "role", errors, kept.roles, EVERYONE_PICKED))
         rule_users = frozenset(picked_people(guild, form, "user", "add_users", errors, kept.users))
+        if turned_back(current, "people_mode", people_mode, form):
+            rule_roles |= current.roles
+            rule_users |= current.users
     rule = replace(
         current,
         match_mode=str(form.get("match_mode", "")),

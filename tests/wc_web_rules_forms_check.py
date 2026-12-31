@@ -403,6 +403,61 @@ async def channel_modes() -> None:
             check(set(answer["errors"]) == {field}, f"an empty list is told by its field ({answer})")
 
 
+async def turned_and_back() -> None:
+    """A mode turned around on a page that came back unticked, and then turned back, keeps the list the page no longer showed."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        saved = {**IGNORING, "channel_mode": "exclude", "channel": str(ONE), "role": str(MODS), "add_users": str(SAM)}
+        await s.script("/keywords", saved)
+        around = {**RULE, "channel_mode": "only", "channel": str(ONE), "people_mode": "only", "role": str(MODS)}
+        _, _, page = await s.send("/keywords", around)
+        fresh = {name: "1" for name in ("channel_fresh", "people_fresh") if f'name="{name}"' in page}
+        seen = re.search(r'name="seen" value="([^"]*)"', page)
+        check(len(fresh) == 2 and seen is not None, f"the page comes back with both lists empty ({fresh})")
+        back = {**IGNORING, "channel_mode": "exclude", **fresh, "seen": unescape(seen[1])}
+
+        _, _, page = await s.send("/keywords", {**back, "alert_reaction": "not an emoji"})
+        ticks = boxes(page, "channel").get(str(ONE)), boxes(page, "role").get(str(MODS)), boxes(page, "user")
+        check(ticks == (True, True, {str(SAM): True}), f"turned back, another problem shows the lists again ({ticks})")
+        check(re.search(r'name="\w+_fresh"', page) is None, "as lists that were never emptied")
+
+        status, code, _ = await s.send("/keywords", {**back, "channel": str(TWO), "role": str(BOTS)})
+        rule = await s.rule()
+        check(code == "keyword_rule_saved", f"and it can be saved ({status}, {code})")
+        check(
+            (rule.channel_mode, set(rule.channels)) == ("exclude", {ONE, TWO}),
+            f"with every channel left out before and the new one ({rule.channel_mode}, {set(rule.channels)})",
+        )
+        check(
+            (rule.people_mode, set(rule.roles), set(rule.users)) == ("ignore", {MODS, BOTS}, {SAM}),
+            f"and nobody left out before is counted ({rule.people_mode}, {set(rule.roles)}, {set(rule.users)})",
+        )
+
+
+async def shared_names() -> None:
+    """A name several members show is nobody's in particular, and a value that can't be an ID is refused in a list too."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        for n, name in enumerate(("alpha", "beta"), 700):
+            payload = {**member_payload(10**17 + n, name=name), "nick": "dup"}
+            s.guild._add_member(discord.Member(guild=s.guild, state=s.bot._connection, data=payload))
+        twin = member_payload(10**17 + 702, name="alpha")
+        twin["user"] |= {"discriminator": "4321", "bot": True}
+        s.guild._add_member(discord.Member(guild=s.guild, state=s.bot._connection, data=twin))
+        for path, form in (("/rules/who", WHO), ("/keywords", IGNORING)):
+            answer = await s.script(path, {**form, "add_users": "dup"})
+            said = answer["errors"].get("add_users", "")
+            check(
+                "Couldn't find dup" in said, f"{path}: a nickname two members have isn't guessed ({answer['errors']})"
+            )
+        check(rules_pages.find_people(s.guild, ["alpha"])[0] == [10**17 + 700], "a person's username is before a bot's")
+        check(rules_pages.find_people(s.guild, ["Big", "alpha#4321"])[0] == [10**17 + 702], "a bot goes by its tag")
+        for path, form, field in (("/rules/who", WHO, "ignored_user"), ("/keywords", IGNORING, "user")):
+            for value in ("0", "abc", "²", "9" * 19):
+                answer = await s.script(path, [*form.items(), (field, value), ("add_users", str(SAM))])
+                check("add_users" in answer["errors"], f"{path}: {field}={value} is refused ({answer['errors']})")
+
+
 async def alert_numbers() -> None:
     """The milestone and the cooldown are read only for the choice that uses them, as plain numbers."""
     async with site() as s:
@@ -828,6 +883,8 @@ PARTS = (
     picked_lists,
     alert_channels,
     channel_modes,
+    turned_and_back,
+    shared_names,
     alert_numbers,
     without_the_script,
 )
