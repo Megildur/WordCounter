@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import sys
+import time
 import types
 from datetime import UTC, datetime, timedelta
 from unittest import mock
@@ -37,7 +38,7 @@ from cogs.utils import rules as R  # noqa: E402
 from web import analytics as page_module  # noqa: E402
 from web import auth, core, dashboard  # noqa: E402
 import web_site  # noqa: E402
-from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
+from wc_sqlite_db import Block, SqliteSession, make_db  # noqa: E402
 
 FAILS = []
 GID, OTHER = 1, 2
@@ -45,6 +46,23 @@ NOW = discord.utils.utcnow()
 TODAY = R.day_number(NOW)
 OWNER = 99
 DOWN = mysql_errors.OperationalError(2003, "Can't connect to MySQL server")
+REFUSED = mysql_errors.ProgrammingError(1146, "Table doesn't exist")
+# Each of the pages' reads, by words only its own statement has.
+READS = {
+    "members": "SELECT DISTINCT user_id FROM daily_counts",
+    "activity": "SELECT day, channel_id, metric, SUM(count)",
+    "keywords": "FROM daily_keywords WHERE guild_id = ? AND day BETWEEN ? AND ? AND keyword IN",
+    "hours": "FROM hourly_counts AS hours",
+    "commands": "FROM analytics_daily_guild",
+    "counts": "FROM analytics_daily_global",
+    "totals": "SELECT day, metric, SUM(count) FROM daily_counts",
+    "adoption": "SELECT part, COUNT(*)",
+    "tables": "SELECT 'daily_counts', 12345",
+}
+# SQLite has no information_schema.TABLES.
+page_module.tables_read = lambda: A.Read(
+    [("SELECT 'daily_counts', 12345 UNION ALL SELECT 'keyword', 2", ())], A.tables_read().parse
+)
 STRICT = "script-src 'none'"
 
 
@@ -52,6 +70,23 @@ def check(cond, msg: str) -> None:
     print(("PASS " if cond else "FAIL ") + msg)
     if not cond:
         FAILS.append(msg)
+
+
+def failing(name: str, error: Exception):
+    """The database answers everything but this one of READS."""
+    real_execute = SqliteSession.execute
+
+    async def execute(session, sql, args=()):
+        if READS[name] in sql:
+            raise error
+        return await real_execute(session, sql, args)
+
+    return mock.patch.object(SqliteSession, "execute", execute)
+
+
+async def found_by(db, read: A.Read):
+    """What one read finds."""
+    return (await db.analytics_read(read))[0]
 
 
 def day(back: int) -> int:
@@ -491,7 +526,7 @@ async def store_checks() -> None:
     )
     conn.commit()
     for guild_id, want in ((1, (1, 1, 1, 1)), (2, (0, 0, 0, 0)), (3, (1, 0, 0, 1))):
-        used = await db.analytics_adoption([guild_id])
+        used = await found_by(db, A.adoption_read([guild_id]))
         found = tuple(used[key] for key in ("tracking", "keywords", "alerts", "voice"))
         check(found == want, f"server {guild_id} uses tracking, keywords, alerts and voice time {want}: {found}")
 
@@ -500,7 +535,7 @@ async def store_checks() -> None:
 
     with mock.patch.object(db, "ensure_connected", nowhere):
         try:
-            found = await db.analytics_keywords(GID, TODAY, TODAY, [], [])
+            found = await found_by(db, A.keywords_read(GID, TODAY, TODAY, [], []))
         except ConnectionError as error:
             found = error
     check(found == [], f"a server without keywords needs no database for them ({found!r})")
@@ -514,7 +549,7 @@ async def store_checks() -> None:
 
     everywhere = [1, 2, 3, *range(1000, 5000)]
     with mock.patch.object(SqliteSession, "execute", execute):
-        used = await db.analytics_adoption(everywhere)
+        used = await found_by(db, A.adoption_read(everywhere))
         check(
             used == {**dict.fromkeys(used, 0), "tracking": 2, "keywords": 1, "alerts": 1, "voice": 2},
             f"over all the servers each part is counted once for every server that uses it ({used})",
@@ -524,8 +559,7 @@ async def store_checks() -> None:
             f"it is one statement, so all of it is from one moment, and names each server once ({len(asked)} statements, {sum(len(params) for _, params in asked)} IDs for {len(everywhere)} servers)",
         )
         asked.clear()
-        await db.analytics_commands(GID, TODAY, TODAY)
-        await db.analytics_global(TODAY, TODAY)
+        await db.analytics_read(A.commands_read(GID, TODAY, TODAY), A.global_read(TODAY, TODAY))
     for sql, params in asked:
         plan = [row[3] for row in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
         check(
@@ -748,7 +782,6 @@ class World:
         self.sessions = {}
         self.db.web_session_user = mock.AsyncMock(side_effect=lambda th: self.sessions.get(th))
         self.db.web_servers = lambda uid: []
-        self.db.analytics_tables = mock.AsyncMock(return_value=[("daily_counts", 12345), ("keyword", 2)])
         self.bot = types.SimpleNamespace(
             db=self.db,
             guilds=[self.guild],
@@ -961,19 +994,17 @@ async def server_page_checks() -> None:
         # The reads themselves keep to one server, even for a channel ID both servers have rows for.
         await say(db, 42, 101, n=900, hour=3, guild=OTHER, keywords={"hi": 900})
         await settle(db)
-        activity = await db.analytics_activity(GID, TODAY, TODAY)
+        activity, hours, keywords = await db.analytics_read(
+            A.activity_read(GID, TODAY, TODAY),
+            A.hours_read(GID, TODAY, TODAY),
+            A.keywords_read(GID, TODAY, TODAY, ["hi"], []),
+        )
         check(
             sum(count for _, channel, metric, count in activity if (channel, metric) == (101, "messages")) == 10,
             "a server's daily counts are read for that server only",
         )
-        check(
-            3 not in {hour for _, hour, _ in await db.analytics_hours(GID, TODAY, TODAY)},
-            "and so are its hours",
-        )
-        check(
-            [count for _, _, _, count in await db.analytics_keywords(GID, TODAY, TODAY, ["hi"], [])] == [4],
-            "and its keywords",
-        )
+        check(3 not in {hour for _, hour, _ in hours}, "and so are its hours")
+        check([count for _, _, _, count in keywords] == [4], "and its keywords")
         await db.reset_counts(OTHER)
 
         # Settings that are off.
@@ -1260,8 +1291,13 @@ async def server_page_checks() -> None:
 
         # A database that doesn't answer.
         with mock.patch.object(page_module.resilience, "tracker") as tracker:
-            for name in ("get_rules", "get_guild_tracking_config", "analytics_members", "analytics_activity"):
-                with mock.patch.object(db, name, side_effect=DOWN):
+            for name, down in (
+                ("get_rules", mock.patch.object(db, "get_rules", side_effect=DOWN)),
+                ("get_guild_tracking_config", mock.patch.object(db, "get_guild_tracking_config", side_effect=DOWN)),
+                ("members", failing("members", DOWN)),
+                ("activity", failing("activity", DOWN)),
+            ):
+                with down:
                     response, html = await get("?days=7")
                 guarded(response, f"{name} failing", 503)
                 check(
@@ -1272,15 +1308,13 @@ async def server_page_checks() -> None:
         with mock.patch.object(db, "flush_activity", side_effect=ConnectionError("down")):
             response, _ = await get("?days=7")
         guarded(response, "the waiting counts not saving", 503)
-        for name, part in (
-            ("analytics_keywords", "an-keywords"),
-            ("analytics_hours", "an-hours"),
-            ("analytics_commands", "an-commands"),
-        ):
-            with (
-                mock.patch.object(db, name, side_effect=mysql_errors.ProgrammingError(1146, "Table doesn't exist")),
-                mock.patch.object(page_module.log, "warning") as warned,
-            ):
+        page_module._failure_logged.clear()
+        with failing("activity", REFUSED), mock.patch.object(page_module.log, "warning") as warned:
+            response, _ = await get("?days=7")
+        guarded(response, "daily counts the database refuses", 503)
+        check(warned.call_count == 1, f"which is logged once ({warned.call_count})")
+        for name, part in (("keywords", "an-keywords"), ("hours", "an-hours"), ("commands", "an-commands")):
+            with failing(name, REFUSED), mock.patch.object(page_module.log, "warning") as warned:
                 page_module._failure_logged.clear()
                 for _ in range(5):
                     response, html = await get("?days=7")
@@ -1588,7 +1622,7 @@ async def counted_now_checks() -> None:
             "Nothing was counted" not in html and tile and tile[1] == "110" and "notkw" not in listed(html),
             f"a server that counts only keywords has them in a tile, and isn't told that nothing was counted ({tile and tile[1]})",
         )
-        with mock.patch.object(db, "analytics_keywords", side_effect=mysql_errors.ProgrammingError(1146, "no")):
+        with failing("keywords", REFUSED):
             _, html = await get()
         check(
             "Nothing was counted" not in html and "<dt>Keywords</dt><dd>–</dd>" in html,
@@ -1652,6 +1686,173 @@ async def owner_days_checks() -> None:
         check("each server's own day" in html, "and the page says whose days these are")
 
 
+class Trips:
+    """Counts the database blocks and round trips while it is open, and how many blocks were open at once."""
+
+    def __init__(self):
+        self.blocks = self.trips = self.open = self.most = 0
+        self.asked: list[str] = []
+
+    def __enter__(self):
+        trips, real_enter, real_exit = self, Block.__aenter__, Block.__aexit__
+        real_execute = SqliteSession.execute
+
+        async def enter(block):
+            trips.blocks += 1
+            trips.open += 1
+            trips.most = max(trips.most, trips.open)
+            return await real_enter(block)
+
+        async def leave(block, *what):
+            trips.open -= 1
+            return await real_exit(block, *what)
+
+        async def execute(session, sql, args=()):
+            trips.trips += 1
+            trips.asked.append(sql)
+            return await real_execute(session, sql, args)
+
+        async def run_many(session, statements):
+            trips.trips += 1
+            trips.asked += [sql for sql, _ in statements]
+            return [await real_execute(session, sql, args) for sql, args in statements]
+
+        self.patches = [
+            mock.patch.object(Block, "__aenter__", enter),
+            mock.patch.object(Block, "__aexit__", leave),
+            mock.patch.object(SqliteSession, "execute", execute),
+            mock.patch.object(SqliteSession, "run_many", run_many),
+        ]
+        for patch in self.patches:
+            patch.start()
+        return self
+
+    def __exit__(self, *what):
+        for patch in self.patches:
+            patch.stop()
+
+    def read(self) -> list[str]:
+        """Which of READS were asked for, in order."""
+        return [name for sql in self.asked for name, words in READS.items() if words in sql]
+
+
+async def round_trip_checks() -> None:
+    """The database is about 90 ms away and has few connections, so a page takes one of them and as few round trips as it can."""
+    world = World()
+    db = world.db
+    world.run("INSERT INTO keyword (guild_id, keyword) VALUES (1, 'hi')")
+    world.run("INSERT INTO keyword (guild_id, keyword, people_mode) VALUES (1, 'yo', 'ignore')")
+    await say(db, 42, 101, n=5, keywords={"hi": 2, "yo": 3})
+    await settle(db)
+    async with server_page(world) as get:
+        await get()
+        db.forget_kept()
+        with Trips() as trips:
+            response, _ = await get()
+        check(
+            response.status == 200 and (trips.trips, trips.blocks, trips.most) == (3, 3, 1),
+            f"a server's page takes three round trips, one at a time: its settings, who is in the counts, and all of the rest ({trips.trips} in {trips.blocks} blocks, {trips.most} at once)",
+        )
+        check(
+            sorted(trips.read()) == ["activity", "commands", "hours", "keywords", "keywords", "members"],
+            f"each part is read once ({trips.read()})",
+        )
+        with failing("keywords", DOWN), Trips() as trips:
+            response, _ = await get()
+        check(
+            response.status == 503 and trips.trips == 2,
+            f"a database that went away isn't asked for each part again ({response.status}, {trips.trips})",
+        )
+        resilience._trackers.clear()
+
+        # A channel's place is worked out once, not for every day it has voice time in.
+        world.setting("track_voice", "1")
+        for back in range(6):
+            await db.queue_activity(GID, 43, 104, NOW.year, NOW.month, day=day(back), voice=600)
+        with mock.patch.object(page_module, "place_of", wraps=page_module.place_of) as placed:
+            _, html = await get()
+        asked = [call.args[1] for call in placed.call_args_list].count(104)
+        check("1h 00m" in html and asked <= 2, f"for its chat and its voice time ({asked})")
+
+
+async def owner_reads_checks() -> None:
+    world = World()
+    db = world.db
+    await say(db, 42, 101, n=5)
+    await settle(db)
+    slow = ["adoption", "tables", "totals"]
+    async with owner_page(world) as get:
+        with Trips() as trips:
+            response, html = await get()
+        check(
+            response.status == 200
+            and trips.most == 1
+            and sorted(trips.read()) == ["adoption", "counts", "tables", "totals"],
+            f"the owner's page holds one connection at a time ({trips.most}) and reads each part once ({trips.read()})",
+        )
+        together = [sql for sql in trips.asked if any(words in sql for words in READS.values())]
+        check(len(together) == 4 and trips.trips <= 4, f"together ({trips.trips} round trips with the sign-in's)")
+        tiles = re.search(r"<dt>Messages</dt><dd>(.*?)</dd>", html)[1]
+        check(tiles == "5", "with the totals")
+
+        await say(db, 42, 101, n=2)
+        await settle(db)
+        with Trips() as trips:
+            _, html = await get()
+        check(trips.read() == ["counts"], f"a reload reads only the bot's own small table again ({trips.read()})")
+        check("<dt>Messages</dt><dd>5</dd>" in html and "up to a minute old" in html, "and the page says so")
+        check("Counting messages" in html and "12,347 rows" in html, "with the kept parts still on it")
+        with Trips() as trips:
+            await get("?days=30")
+        check(sorted(trips.read()) == ["counts", "totals"], "another time frame has totals of its own")
+
+        later = time.monotonic
+        with mock.patch.object(page_module.time, "monotonic", lambda: later() + 61), Trips() as trips:
+            _, html = await get()
+        check(
+            sorted(trips.read()) == ["counts", "totals"] and "<dt>Messages</dt><dd>7</dd>" in html,
+            f"the totals are read again after a minute ({trips.read()})",
+        )
+        with mock.patch.object(page_module.time, "monotonic", lambda: later() + 400), Trips() as trips:
+            await get()
+        check(sorted(trips.read()) == ["adoption", "counts", "tables", "totals"], "and the rest after five")
+
+        await db.reset_counts(GID)
+        with Trips() as trips:
+            _, html = await get()
+        check(
+            "totals" in trips.read() and "<dt>Messages</dt><dd>0</dd>" in html,
+            "deleted counts are gone from it at once",
+        )
+
+        # Two at once share the read, and one that a deletion overtakes isn't kept.
+        db.forget_global_totals()
+        with Trips() as trips:
+            await asyncio.gather(get(), get())
+        check(
+            sorted(name for name in trips.read() if name in slow) == slow,
+            f"two who open it at once share the slow reads ({trips.read()})",
+        )
+        db.forget_global_totals()
+        real_read = db.analytics_read
+
+        async def overtaken(*reads):
+            found = await real_read(*reads)
+            db.forget_global_totals()
+            return found
+
+        with mock.patch.object(db, "analytics_read", overtaken):
+            await get()
+        check(not db.owner_kept, "what was read while counts were being deleted isn't kept")
+        with failing("adoption", REFUSED), mock.patch.object(page_module.log, "warning"):
+            await get()
+        check(sorted(key[0] for key in db.owner_kept) == ["tables", "totals"], "nor is a part that couldn't be read")
+        with mock.patch.dict(world.bot.__dict__, guilds=[]):
+            db.forget_global_totals()
+            response, _ = await get()
+        check(response.status == 200, "the page opens with no server at all")
+
+
 async def owner_page_checks() -> None:
     world = World()
     db = world.db
@@ -1662,6 +1863,8 @@ async def owner_page_checks() -> None:
 
         async def ask(method, address, headers):
             calm()
+            # `owner_reads_checks` covers what the page keeps.
+            db.owner_kept.clear()
             response = await client.request(method, address, headers=headers, allow_redirects=False)
             text = (await response.text()).replace(address, "/X")
             kept = {
@@ -1700,12 +1903,12 @@ async def owner_page_checks() -> None:
             await asyncio.sleep(1)
             return True
 
-        for what, failing in (
+        for what, lookup in (
             ("fails", mock.AsyncMock(side_effect=discord.DiscordException("no"))),
             ("never answers", mock.AsyncMock(side_effect=never)),
         ):
             with (
-                mock.patch.object(world.bot, "is_owner", failing),
+                mock.patch.object(world.bot, "is_owner", lookup),
                 mock.patch.object(dashboard, "OWNER_LOOKUP_SECONDS", 0.01),
             ):
                 response, _, _ = await ask("GET", path, owner)
@@ -1782,7 +1985,7 @@ async def owner_page_checks() -> None:
         for bad in ("?days=" + "9" * 4301, "?days=%C2%B2"):
             response, text, _ = await ask("GET", path + bad, owner)
             guarded(response, f"the owner's page with {bad[:12]}", 200)
-        adoption = await db.analytics_adoption([GID])
+        adoption = await found_by(db, A.adoption_read([GID]))
         check(
             adoption
             == {
@@ -1797,10 +2000,11 @@ async def owner_page_checks() -> None:
             },
             f"adoption counts each server once, and only servers WordCounter is in ({adoption})",
         )
-        check(await db.analytics_adoption([]) == dict.fromkeys(adoption, 0), "adoption with no servers")
+        nobody = await found_by(db, A.adoption_read([]))
+        check(nobody == dict.fromkeys(adoption, 0), "adoption with no servers")
         for reason in ("feature", "permission"):
             world.run(f"UPDATE server_banners SET paused = '{reason}' WHERE guild_id = 1")
-            paused = await db.analytics_adoption([GID])
+            paused = await found_by(db, A.adoption_read([GID]))
             check(
                 paused == adoption | {"banner": 0}, f"a banner paused for '{reason}' isn't counted as used ({paused})"
             )
@@ -1818,19 +2022,13 @@ async def owner_page_checks() -> None:
         check("12,347 rows" in text and "daily_counts" in text, "table sizes")
         check("42 ms" in text and "not running: Analytics.hand_over_regularly" in text, "health and stopped loops")
 
-        with mock.patch.object(db, "analytics_global", side_effect=DOWN):
-            response, _, _ = await ask("GET", path, owner)
-        guarded(response, "the owner's page while the database is down", 503)
-        for name, part in (
-            ("analytics_totals", "ow-counted"),
-            ("analytics_adoption", "ow-adoption"),
-            ("analytics_tables", "ow-tables"),
-        ):
+        for error, what in ((DOWN, "while the database is down"), (REFUSED, "without the bot's totals")):
+            with failing("counts", error):
+                response, _, _ = await ask("GET", path, owner)
+            guarded(response, f"the owner's page {what}", 503)
+        for name, part in (("totals", "ow-counted"), ("adoption", "ow-adoption"), ("tables", "ow-tables")):
             page_module._failure_logged.clear()
-            with (
-                mock.patch.object(db, name, side_effect=mysql_errors.ProgrammingError(1146, "Table doesn't exist")),
-                mock.patch.object(page_module.log, "warning") as warned,
-            ):
+            with failing(name, REFUSED), mock.patch.object(page_module.log, "warning") as warned:
                 for _ in range(20):
                     response, text, _ = await ask("GET", path, owner)
             check(
@@ -1839,10 +2037,7 @@ async def owner_page_checks() -> None:
             )
             check(warned.call_count == 1, f"and twenty failures log one line ({warned.call_count})")
         resilience._trackers.clear()
-        with (
-            mock.patch.object(db, "analytics_adoption", side_effect=DOWN),
-            mock.patch.object(resilience.log, "warning") as warned,
-        ):
+        with failing("adoption", DOWN), mock.patch.object(resilience.log, "warning") as warned:
             for _ in range(20):
                 await ask("GET", path, owner)
         check(warned.call_count == 1, f"an outage logs one line for all its failures ({warned.call_count})")
@@ -1899,6 +2094,8 @@ async def main() -> None:
     await small_group_checks()
     await needless_read_checks()
     await counted_now_checks()
+    await round_trip_checks()
+    await owner_reads_checks()
     # Its servers have two or three people in them.
     with mock.patch.object(A, "HOURS_PEOPLE", 1):
         await server_page_checks()

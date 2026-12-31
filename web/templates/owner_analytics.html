@@ -10,7 +10,7 @@
     <header class="page-head">
       <p class="eyebrow"><a class="link" href="/dashboard">Dashboard</a> / Owner only</p>
       <h1 class="page-title display">The last {{ days }} days</h1>
-      <p class="page-lede">Every server together, today included. Days are UTC days, except where it says otherwise. No server or person is named. Read at {{ read_at }}.</p>
+      <p class="page-lede">Every server together, today included. Days are UTC days, except where it says otherwise. No server or person is named. Opened at {{ read_at }}; messages, words and voice time can be up to a minute old, and what servers use and the table sizes up to five.</p>
     </header>
     {{ an.period_links(periods) }}
     {{ an.tiles(tiles, "Totals for the last " ~ days ~ " days") }}

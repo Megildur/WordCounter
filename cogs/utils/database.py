@@ -767,6 +767,9 @@ class WordCounterDatabase(
         self._totals_epoch = 0
         self._totals_failed: tuple[float, Exception] | None = None
         self._totals_lock = asyncio.Lock()
+        # The same for the slow parts of the owner's analytics page (web/analytics.py, `owner_parts`), as (when each is too old, the answer), and the lock its readers take turns with.
+        self.owner_kept: dict[tuple[Any, ...], tuple[float, Any]] = {}
+        self.owner_lock = asyncio.Lock()
         # Counts waiting to be written (see activity_buffer.py), the task that writes them every few seconds, and when a loss was last logged.
         self._activity = ActivityBuffer(ACTIVITY_KEY_NAMES)
         # The latest deletions of counts, which a message being worked on meanwhile mustn't undo (`clearing`).
@@ -807,9 +810,11 @@ class WordCounterDatabase(
             self._counts_cleared_all += 1
 
     def forget_global_totals(self) -> None:
-        """Drops the kept totals of the status line and home page and the kept global lookups, so a server that stopped sharing its numbers or had counts deleted is out of them at once. One still being read isn't kept either."""
+        """Drops the kept totals of the status line, the home page and the owner's analytics page, and the kept global lookups, so a server that stopped sharing its numbers or had counts deleted is out of them at once. One still being read isn't kept either."""
         self._totals_epoch += 1
         self._totals_kept = None
+        # A new dict, not an emptied one: a read under way puts its answer in the old one.
+        self.owner_kept = {}
         forget_global()
 
     def counts_version(self, guild_id: int) -> tuple[int, int]:

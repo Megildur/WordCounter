@@ -4,7 +4,7 @@ Both show daily totals for the last 7, 30 or 90 days. A server's page names chan
 
 The charts are SVG drawn in templates/_analytics.html with no script, so these pages keep the site's strictest policy (script-src 'none'); each chart's numbers are in a table under it. `dashboard_guard` (web/dashboard.py) checks every request for both pages before anything here runs.
 
-A page needs its main read (the daily counts, or the bot's totals) and answers 503 "try again" when the database doesn't give it. Everything else is read on its own, so a part that can't be read says so and the rest still shows.
+A page reads its parts together, in one round trip on one connection, and answers 503 "try again" when the database isn't answering or its main part (the daily counts, or the bot's totals) can't be read. When only another part is refused, that part says so and the rest still shows (`read_parts`).
 
 `count_answers`, the middleware that counts how the website answers, is here too. It keeps the part of the site and the kind of status, never the address, the visitor or their IP address.
 """
@@ -24,7 +24,22 @@ from aiohttp import web
 from discord.ext import tasks
 
 from cogs.utils import people, resilience
-from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, HOURS_PEOPLE, WEB
+from cogs.utils.analytics_store import (
+    COMMAND,
+    GUILD_JOIN,
+    GUILD_LEAVE,
+    HOURS_PEOPLE,
+    WEB,
+    Read,
+    activity_read,
+    adoption_read,
+    commands_read,
+    global_read,
+    hours_read,
+    keywords_read,
+    tables_read,
+    totals_read,
+)
 from cogs.utils.components import author_of, place_of
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.rules import Author, GuildRules, Place, ServerRules, format_utc_offset
@@ -59,6 +74,8 @@ DATABASE_DOWN = (
 )
 MEMBERS_UNKNOWN = "WordCounter couldn't get this server's member list from Discord, so it can't tell whose messages to leave out. Refresh the page in a moment."
 
+# How long the owner's page keeps the reads that go through whole tables. The daily totals move with every message, and what servers use and how big the tables are hardly do.
+OWNER_KEPT_SECONDS = {"totals": 60.0, "adoption": 300.0, "tables": 300.0}
 _failure_logged: dict[str, float] = {}
 # How long an answer to "send this server's member list" is used. People who have left never come with it, so without this every view of a page that counts one would ask Discord again.
 MEMBER_LIST_AGAIN_SECONDS = 300.0
@@ -173,6 +190,48 @@ async def optional(read: Awaitable[Any], what: str) -> Any:
     except READ_ERRORS as error:
         note_failure(error, what)
         return None
+
+
+async def read_parts(db: Any, parts: Mapping[str, tuple[Read, str]]) -> dict[str, Any]:
+    """What each part of a page found, all of them read in one round trip on one connection. When the database refuses that (a table that is missing, say), each is read again on its own, one after the other, and one that fails then is None. A database that isn't answering isn't asked again: its error is raised."""
+    try:
+        return dict(zip(parts, await db.analytics_read(*(read for read, _ in parts.values())), strict=True))
+    except READ_ERRORS as error:
+        if resilience.is_transient_error(error) or isinstance(error, resilience.DatabaseUnavailable):
+            raise
+    found = {}
+    for name, (read, what) in parts.items():
+        answer = await optional(db.analytics_read(read), what)
+        found[name] = None if answer is None else answer[0]
+    return found
+
+
+async def written_first(db: Any, parts: Mapping[str, tuple[Read, str]]) -> dict[str, Any]:
+    """`read_parts` after the waiting counts are written, so what was counted a moment ago is in it."""
+    await db.flush_activity()
+    return await read_parts(db, parts)
+
+
+async def owner_parts(db: Any, first: int, last: int, tomorrow: int, guild_ids: Sequence[int]) -> dict[str, Any]:
+    """What the owner's page reads. Its three slow parts, which go through whole tables, are kept on the database object for OWNER_KEPT_SECONDS, and whoever asks during a read waits for it, so reloading the page doesn't read them again. `forget_global_totals` puts a new dict in `owner_kept`, so what a read under way finds isn't kept after a server's counts were deleted or it stopped sharing."""
+    keys = {"totals": ("totals", first, last), "adoption": ("adoption",), "tables": ("tables",)}
+    parts = {
+        "counts": (global_read(first, last), "the bot's daily totals"),
+        "totals": (totals_read(first, tomorrow), "every server's totals"),
+        "adoption": (adoption_read(guild_ids), "what servers use"),
+        "tables": (tables_read(), "the table sizes"),
+    }
+    async with db.owner_lock:
+        kept = db.owner_kept
+        now = time.monotonic()
+        for key in [key for key, (until, _) in kept.items() if until <= now]:
+            del kept[key]
+        known = {name: kept[key][1] for name, key in keys.items() if key in kept}
+        found = await written_first(db, {name: part for name, part in parts.items() if name not in known})
+        for name, answer in found.items():
+            if name in keys and answer is not None:
+                kept[keys[name]] = (time.monotonic() + OWNER_KEPT_SECONDS[name], answer)
+    return known | found
 
 
 def page(request: web.Request, template: str, days: int, path: str, **context: Any) -> web.Response:
@@ -331,18 +390,34 @@ async def server_analytics(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     db = bot.db
     days = period(request.query.get("days"))
-    rules = await needed(db.get_rules(guild.id), "a server's rules")
+    # In this order: reading the tracked channels brings the rules along, so asking for those next costs nothing.
     watched, ignored = await needed(db.get_guild_tracking_config(guild.id), "a server's tracked channels")
+    rules = await needed(db.get_rules(guild.id), "a server's rules")
     settings = rules.settings
     dates = days_back(days, settings.utc_offset)
     first, last = number(dates[0]), number(dates[-1])
     on = metrics_on(settings)
 
-    left_out, bots, activity = [], [], []
+    # With counting off the page shows only the commands, so nothing else is read.
+    with_keywords = bool(watched and settings.track_keywords and rules.keywords)
+    parts = {"commands": (commands_read(guild.id, first, last), "a server's command counts")}
     if watched:
         members = await needed(db.analytics_members(guild.id, first, last), "who a server's counts belong to")
         left_out, bots = await left_out_members(bot, guild, rules, members)
-        activity = await needed(db.analytics_activity(guild.id, first, last, left_out), "a server's daily counts")
+        parts["activity"] = (activity_read(guild.id, first, last, left_out), "a server's daily counts")
+        if "messages" in on:
+            parts["hours"] = (hours_read(guild.id, first, last, left_out, bots), "a server's hourly counts")
+        if with_keywords:
+            everyone = [rule.keyword for rule in rules.keywords if rule.people_mode == "everyone"]
+            picky = [rule.keyword for rule in rules.keywords if rule.people_mode != "everyone"]
+            read = keywords_read(guild.id, first, last, everyone, picky, left_out)
+            parts["keywords"] = (read, "a server's keyword counts")
+        found = await needed(read_parts(db, parts), "a server's daily counts")
+        if found["activity"] is None:
+            raise TryAgain(text=DATABASE_DOWN)
+    else:
+        found = await optional(written_first(db, parts), "a server's command counts") or {}
+    commands = found.get("commands")
 
     sight: dict[int, bool] = {}
     places: dict[int, Place | None] = {}
@@ -375,37 +450,19 @@ async def server_analytics(request: web.Request) -> web.Response:
 
     per_day: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     per_channel: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-    for day, channel_id, metric, count in activity:
+    for day, channel_id, metric, count in found.get("activity") or ():
         if metric in on and (heard(channel_id) if metric == "voice" else counted(channel_id)):
             per_day[metric][day] += count
             per_channel[metric][channel_id] += count
 
-    async def keywords() -> dict[str, int]:
-        everyone = [rule.keyword for rule in rules.keywords if rule.people_mode == "everyone"]
-        picky = [rule.keyword for rule in rules.keywords if rule.people_mode != "everyone"]
-        rows = await db.analytics_keywords(guild.id, first, last, everyone, picky, left_out)
-        return keyword_totals(guild, rules, rows, place)
-
-    async def hours() -> list[int]:
-        totals = [0] * 24
-        for channel_id, hour, count in await db.analytics_hours(guild.id, first, last, left_out, bots):
+    top_keywords = by_hour = None
+    if found.get("keywords") is not None:
+        top_keywords = keyword_totals(guild, rules, found["keywords"], place)
+    if found.get("hours") is not None:
+        by_hour = [0] * 24
+        for channel_id, hour, count in found["hours"]:
             if counted(channel_id) and 0 <= hour < 24:
-                totals[hour] += count
-        return totals
-
-    async def used() -> list[tuple[int, str, int]]:
-        if not watched:
-            # Otherwise reading the members has written what is waiting.
-            await db.flush_activity()
-        return await db.analytics_commands(guild.id, first, last)
-
-    # Each in a task and a database block of its own, so one that fails takes nothing else with it. With counting off the page shows only the commands, so nothing else is read.
-    with_keywords = watched and settings.track_keywords and rules.keywords
-    top_keywords, by_hour, commands = await asyncio.gather(
-        optional(keywords(), "a server's keyword counts") if with_keywords else _nothing(),
-        optional(hours(), "a server's hourly counts") if watched and "messages" in on else _nothing(),
-        optional(used(), "a server's command counts"),
-    )
+                by_hour[hour] += count
 
     labels = [day_label(day) for day in dates]
 
@@ -484,10 +541,6 @@ async def server_analytics(request: web.Request) -> web.Response:
     )
 
 
-async def _nothing() -> None:
-    return None
-
-
 # The owner's page: how each part of WordCounter is named, by the key analytics_store.ADOPTION counts it under.
 ADOPTION_NAMES = {
     "tracking": "Counting turned on",
@@ -528,14 +581,16 @@ async def owner_analytics(request: web.Request) -> web.Response:
     if cog is not None:
         # The website's answers since the last minute, so the page has them too.
         await needed(cog.hand_over(), "the website's own counts")
-    counts = await needed(db.analytics_global(first, last), "the bot's daily totals")
     guilds = [guild for guild in bot.guilds if guild.id not in bot.blacklisted]
-    totals, adoption, tables, all_time = await asyncio.gather(
-        optional(db.analytics_totals(first, number(dates[-1] + timedelta(days=1))), "every server's totals"),
-        optional(db.analytics_adoption([guild.id for guild in guilds]), "what servers use"),
-        optional(db.analytics_tables(), "the table sizes"),
-        optional(db.get_global_totals(), "the all-time totals"),
+    tomorrow = number(dates[-1] + timedelta(days=1))
+    found = await needed(
+        owner_parts(db, first, last, tomorrow, [guild.id for guild in guilds]), "the bot's daily totals"
     )
+    counts, totals, adoption, tables = (found[name] for name in ("counts", "totals", "adoption", "tables"))
+    if counts is None:
+        raise TryAgain(text=DATABASE_DOWN)
+    # After the others and not beside them, so the page never holds more than one connection.
+    all_time = await optional(db.get_global_totals(), "the all-time totals")
 
     per_day: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     per_command: dict[str, int] = defaultdict(int)
@@ -576,7 +631,8 @@ async def owner_analytics(request: web.Request) -> web.Response:
         ("Voice time", unread if totals is None else duration(sum(values("voice")))),
     ]
     if adoption is not None:
-        adoption["messages_on"] = adoption["tracking"] - adoption["messages_off"]
+        # In a copy, because the answer itself is kept.
+        adoption = adoption | {"messages_on": adoption["tracking"] - adoption["messages_off"]}
     running, stopped = loops_of(bot)
     latency = getattr(bot, "latency", float("nan"))
     started = getattr(bot, "started_at", None)
