@@ -21,7 +21,7 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import server_banner as SB  # noqa: E402
-from cogs.utils import cards, lookup  # noqa: E402
+from cogs.utils import banner_store, cards, lookup  # noqa: E402
 from cogs.utils import server_banner as B  # noqa: E402
 from cogs.utils.banner_store import BannerRow  # noqa: E402
 from cogs.utils.mysql import LostCommit  # noqa: E402
@@ -921,6 +921,42 @@ async def store_checks():
     )
     await db.reset_entire_server(5, counts=True, jar=False)
     check((await db.banner(5)) == BannerRow(5), "a stats and settings wipe deletes the banner settings")
+
+    for label, write in (
+        ("saving the settings", lambda: db.save_banner_settings(5, B.BannerSettings(enabled=True))),
+        ("changing one of them", lambda: db.change_banner_settings(5, title="Late")),
+        ("noting a sent banner", lambda: db.note_banner_upload(5, "f" * 64, 1.0)),
+        ("noting a pause", lambda: db.note_banner_paused(5, B.PAUSED_FEATURE)),
+    ):
+        async with db._guild_lock(5):
+            writing = asyncio.create_task(write())
+            for _ in range(50):
+                await asyncio.sleep(0)
+            waited = not writing.done()
+        await writing
+        check(waited, f"{label} waits for a deletion of the server's data that is under way")
+
+    both = await asyncio.gather(
+        db.change_banner_settings(8, enabled=True),
+        db.change_banner_settings(8, accent="cyan"),
+        db.change_banner_settings(8, title="  Ours "),
+    )
+    row = await db.banner(8)
+    check(
+        row.settings == B.BannerSettings(enabled=True, accent="cyan", title="Ours") == both[-1].settings,
+        f"changes made at the same moment are all kept, whoever's comes last ({row.settings})",
+    )
+    await db.note_banner_upload(8, "f" * 64, 123.0)
+    changed = await db.change_banner_settings(8, timeframe="30d")
+    check(
+        changed == await db.banner(8) and changed.uploaded_at == 123.0 and changed.fingerprint is None,
+        f"a change returns the row as it is now ({changed})",
+    )
+    broken = banner_store._row((5, 1, 1, 1, 1, 1, "messages", "7d", None, "orange", None, None, None, None))
+    check(
+        broken.settings == B.BannerSettings(enabled=True),
+        f"a row with a value missing has its default there, and doesn't stop the other servers' banners ({broken.settings})",
+    )
 
 
 def gate_checks():
