@@ -35,6 +35,7 @@ from wc_web_swearjar_forms_check import (
     main,
     server,
 )
+from yarl import URL
 
 from cogs.utils.jar import WORD_TABS
 from live_site import member_payload, sign_in
@@ -205,6 +206,22 @@ async def who_may(page: Page) -> None:
     role._permissions = had
     status, _ = await page.send("mode", mode="delete")
     check(status == 200, f"and the manager's own form is saved ({status})")
+    # An expired form leads back to the word list that was open.
+    page.token = "expired"
+    for query, back in (
+        ("", "?msg=expired_form"),
+        ("?lang=pl", "?lang=pl&msg=expired_form"),
+        ("?msg=fines_saved&lang=yours", "?lang=yours&msg=expired_form"),
+        ("?lang=%0d%0ax%26msg%3dy", "?lang=%0D%0Ax%26msg%3Dy&msg=expired_form"),
+    ):
+        _, to = await page.send("mode", script=False, query=query, mode="react")
+        check(to == PATH + back, f"an expired form sent from {query!r} leads to {to}")
+        status, said = await page.send("mode", query=query, mode="react")
+        check((status, said["location"]) == (403, PATH + back), f"also with the script ({status}, {said['location']})")
+    # Bytes that are no text can't be sent on as they are, and are no error either.
+    broken = URL(f"{PATH}?lang=%ff%ed%a0%80", encoded=True)
+    answer = await page.client.post(broken, headers=page.headers, data={"csrf": "x"}, allow_redirects=False)
+    check(answer.status == 302, f"a broken address leads back too ({answer.status}, {answer.headers.get('Location')})")
 
 
 async def kept_to_the_browser(page: Page) -> None:

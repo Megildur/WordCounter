@@ -55,6 +55,7 @@ from web.dashboard import (
     manager_only,
     member_access,
     person,
+    role_options,
     valid_channel,
 )
 
@@ -211,15 +212,10 @@ def find_people(guild: discord.Guild, text: str) -> tuple[list[int], list[str]]:
     return list(dict.fromkeys(found)), unknown
 
 
-def role_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:
-    """The server's roles, highest first, ticked when picked. @everyone, which can't be picked, is only there when an older version saved it, so it can be unticked."""
+def roles_to_pick(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:
+    """The server's roles, ticked when picked. @everyone, which can't be picked, is only there when an older version saved it, so it can be unticked."""
     chosen = set(picked)
-    roles = sorted(
-        (role for role in guild.roles if not role.is_default() or role.id in chosen),
-        key=lambda role: role.position,
-        reverse=True,
-    )
-    return [{"id": role.id, "label": f"@{role.name.lstrip('@')}", "checked": role.id in chosen} for role in roles]
+    return role_options(guild, lambda role: not role.is_default() or role.id in chosen, chosen)
 
 
 def people_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:
@@ -345,7 +341,7 @@ def rules_page(
         ],
     }
     if "ignored_roles" in lists:
-        context["roles"] = role_options(guild, typed_ids("ignored_role") if typed_ids else settings.ignored_roles)
+        context["roles"] = roles_to_pick(guild, typed_ids("ignored_role") if typed_ids else settings.ignored_roles)
         context["people"] = people_options(guild, typed_ids("ignored_user") if typed_ids else settings.ignored_users)
         context["people_typed"] = typed.get("add_users", "") if typed is not None else ""
     if "command_channels" in lists:
@@ -468,7 +464,7 @@ def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRu
         "people_modes": PEOPLE_MODES,
         "alert_modes": ALERT_MODES,
         "channels": channel_options(guild, member, rule.channels, include_categories=True),
-        "roles": role_options(guild, rule.roles),
+        "roles": roles_to_pick(guild, rule.roles),
         "people": people_options(guild, rule.users),
         "alert_channels": alert_options(guild, member, rule.alert_channel_id),
         "alert_step": typed.get("alert_step", rule.alert_step) if typed is not None else rule.alert_step,

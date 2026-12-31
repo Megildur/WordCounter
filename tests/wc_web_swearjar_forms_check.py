@@ -619,6 +619,12 @@ async def role_forms(page: Page) -> None:
         status, _ = await page.send("roles", **form | {"clean_role_id": ""})
     saved = await page.settings()
     check((status, saved["potty_role_id"], saved["clean_role_id"]) == (200, POTTY, None), f"{status}, {saved}")
+    # Discord shows the older of two roles at the same height first, and so does each page with roles on it.
+    for path in ("swearjar", "rules/who"):
+        answer = await page.client.get(f"/dashboard/{GUILD}/{path}", headers=page.headers)
+        text = await answer.text()
+        order = [text.find(f"<span>@{name}</span>") for name in ("Potty", "Clean")]
+        check(-1 < order[0] < order[1], f"the roles on {path} are in Discord's order ({order})")
 
 
 @contextlib.contextmanager

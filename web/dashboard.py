@@ -10,7 +10,7 @@ import math
 import time
 from datetime import datetime, UTC
 from typing import Any, NamedTuple
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from urllib.parse import quote, urlencode
 import discord
 from aiohttp import web
@@ -206,10 +206,11 @@ def manager_only(request: web.Request) -> web.Response:
 
 
 def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
-    """Safe GET target after a failed CSRF check so POST-only dashboard routes never redirect into a 405 Method Not Allowed."""
+    """Where a form with a bad CSRF token leads: back to its own page, with what the address asked for (an open word list, say), or to the server's first page when its address takes nothing but forms, so it never ends in a 405."""
     resource = request.match_info.route.resource
     if resource is not None and any(route.method == "GET" for route in resource):
-        return f"{request.path}?msg=expired_form"
+        asked = [(name, value) for name, value in request.query.items() if name != "msg"]
+        return f"{request.path}?{urlencode([*asked, ('msg', 'expired_form')], errors='replace')}"
     if guild_id is not None:
         return f"/dashboard/{guild_id}?msg=expired_form"
     return "/dashboard?msg=expired_form"
@@ -346,6 +347,14 @@ def channel_menu(
             for group in groups
         ],
     }
+
+
+def role_options(
+    guild: discord.Guild, fits: Callable[[discord.Role], bool], picked: Collection[int] = ()
+) -> list[dict[str, Any]]:
+    """The server's roles that `fits` lets through, to pick from: in Discord's own order (highest first, and the older one of two at the same height), ticked when picked."""
+    roles = sorted((role for role in guild.roles if fits(role)), key=lambda role: (-role.position, role.id))
+    return [{"id": role.id, "label": f"@{role.name.lstrip('@')}", "checked": role.id in picked} for role in roles]
 
 
 def valid_channel(guild: discord.Guild, member: discord.Member, value: Any, include_categories: bool) -> int | None:

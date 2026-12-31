@@ -1,6 +1,6 @@
 """The swear jar page of the dashboard, at /dashboard/{guild_id}/swearjar, for members with Manage Server.
 
-The page shows the jar's settings, words, channel rules, roles and goal. One POST route handles every form on it, picking what to do from the `action` field, and redirects back with a `msg` code for the alert box. It uses the same database methods and rules (cogs/utils/jar.py) as /swearjar settings in Discord.
+The page shows the jar's settings, words, channel rules, roles and goal. One POST route handles every form on it, picking what to do from the `action` field. A saved form redirects back to the page with a `msg` code for the alert box, and one with a problem shows the page again with what was typed and what is wrong beside its field (the dashboard's script gets either as JSON). It uses the same database methods and rules (cogs/utils/jar.py) as /swearjar settings in Discord.
 """
 
 from __future__ import annotations
@@ -62,14 +62,14 @@ from cogs.utils.server_settings import AnalysisState, analysis_running, parse_ke
 from cogs.utils.swear_filter import DEFAULT_KEYS, WORD_LIMIT, Override, languages_for
 from cogs.utils.swear_store import ROLE_COLUMNS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
-from web.core import done, problem, render, wants_json
+from web.core import done, post_form, problem, render, wants_json
 from web.dashboard import (
     channel_groups,
     channel_label,
     guild_context,
     manager_only,
     member_access,
-    read_form,
+    role_options,
     run_reset,
     save_jar,
     valid_channel,
@@ -148,19 +148,6 @@ def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) ->
     }
 
 
-def role_options(
-    guild: discord.Guild,
-    member: discord.Member | None = None,
-    *,
-    single_holder: bool = False,
-) -> list[dict[str, Any]]:
-    roles = sorted(
-        (role for role in guild.roles if role_problem(guild, role, member, single_holder=single_holder) is None),
-        key=lambda role: -role.position,
-    )
-    return [{"id": role.id, "label": f"@{role.name}"} for role in roles]
-
-
 def role_named(problem: str, role: discord.Role | None) -> str:
     """A problem with a role as a page shows it: with the role's name in place of its mention, which only Discord shows as one."""
     return problem if role is None else problem.replace(role.mention, f"@{role.name}")
@@ -169,7 +156,7 @@ def role_named(problem: str, role: discord.Role | None) -> str:
 def current_role_info(
     guild: discord.Guild, settings: dict[str, Any], column: str, member: discord.Member | None = None
 ) -> dict[str, Any] | None:
-    """Describes the role saved in `column` (of `ROLE_COLUMNS`) so the UI can display and preserve it even when it is currently absent from `role_options`, which `assignable` says."""
+    """Describes the role saved in `column` (of `ROLE_COLUMNS`) so the page can show and keep it even when it can't be picked now, which `assignable` says."""
     role_id = settings[column]
     if not role_id:
         return None
@@ -287,8 +274,8 @@ def _page(
             {"id": cid, "label": channel_label(guild, cid, member), "rule": rule} for cid, rule in sorted(rules.items())
         ],
         add_groups=channel_groups(guild, member, include_categories=True, exclude=tuple(rules)),
-        potty_roles=role_options(guild, member, single_holder=True),
-        clean_roles=role_options(guild, member),
+        potty_roles=role_options(guild, lambda role: role_problem(guild, role, member, single_holder=True) is None),
+        clean_roles=role_options(guild, lambda role: role_problem(guild, role, member) is None),
         potty_current=current_role_info(guild, settings, "potty_role_id", member),
         clean_current=current_role_info(guild, settings, "clean_role_id", member),
         goal=goal_view(settings, goal),
@@ -697,18 +684,15 @@ ACTIONS: dict[str, tuple[Callable[[Sent], Awaitable[str | Saved | Refused]], str
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar_action(request: web.Request) -> web.Response:
-    """Handles every form on the page. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a problem changes nothing: the script gets each problem by its field, and a browser without it the page again with what was typed. A form with a bad CSRF token changes nothing and gets "expired_form"."""
+    """Handles every form on the page, once `dashboard_guard` has checked its CSRF token. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a problem changes nothing: the script gets each problem by its field, and a browser without it the page again with what was typed."""
     guild, member, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
-    form, csrf_ok = await read_form(request)
-    result: str | Saved | Refused = "expired_form"
-    anchor = ""
-    if csrf_ok:
-        action, part = ACTIONS.get(form.get("action"), (None, ""))
-        anchor = f"jar-{part}-title" if part else ""
-        result = "bad_action" if action is None else await action(Sent(request, guild, member, form))
-    tab = word_tab(form.get("tab") if csrf_ok else None)
+    form = await post_form(request)
+    action, part = ACTIONS.get(form.get("action"), (None, ""))
+    anchor = f"jar-{part}-title" if part else ""
+    result = "bad_action" if action is None else await action(Sent(request, guild, member, form))
+    tab = word_tab(form.get("tab"))
     if isinstance(result, Refused):
         bundle = None if wants_json(request) else await _read(request, guild)
         return problem(
