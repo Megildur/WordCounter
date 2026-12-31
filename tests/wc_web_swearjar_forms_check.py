@@ -27,6 +27,7 @@ from wc_sqlite_db import SqliteSession  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs.utils import discord_shims, mysql  # noqa: E402
+from cogs.utils.jar import WordEdit  # noqa: E402
 from web import core, dashboard  # noqa: E402
 
 FAILS = []
@@ -239,7 +240,65 @@ async def kept_channels(page: Page) -> None:
         check(page.dropped == 0, f"{action} with {fields} keeps the jar's state ({page.dropped})")
 
 
-PARTS = (kept_state, kept_channels)
+async def adding_words(page: Page) -> None:
+    """Typed words are all saved or none is, with what is wrong said next to the box and the text left in it, and the answer says what became of them."""
+    for typed, named in (
+        ("", "at least one"),
+        (" ,\n, ", "at least one"),
+        ("pog, 1337, yeet*", "1337"),
+        ("pog\r\n" + "x" * 41, "x" * 40 + "…"),
+        (", ".join(["ok", *(f"{number}x" for number in range(12))]), "9x and 2 more"),
+        ("pog, " + "yeet, " * 400, "2,000"),
+    ):
+        what = f"words_add with {typed[:40]!r}"
+        status, said = await page.send("words_add", words=typed, tier="2", tab="en")
+        problem = said["errors"].get("words", "")
+        check(status == 422 and named in problem, f"{what}: refused by its field ({status}, {problem!r})")
+        check(await page.words() == {}, f"{what}: nothing is saved ({await page.words()})")
+        status, shown = await page.send("words_add", script=False, words=typed, tier="2", tab="en")
+        kept = typed.replace("\r\n", "\n")
+        check(
+            status == 400 and f">\n{kept}</textarea>" in shown.replace("\r\n", "\n"),
+            f"{what}: the text stays ({status})",
+        )
+        check(problem in shown and 'name="tier" value="2" checked' in shown, f"{what}: with the problem and the tier")
+    status, said = await page.send("words_add", words="pog")
+    check(status == 422 and set(said["errors"]) == {"tier"}, f"no tier picked ({status}, {said['errors']})")
+
+    for typed, tier, tab, says, opens in (
+        ("pog", "1", "en", "Words added.", "yours"),
+        ("pog", "1", "en", "Nothing changed", "en"),
+        ("pog", "2", "pl", "were on the list already", "yours"),
+        ("hell", "3", "en", "were on the list already", "en"),
+        ("hell", "2", "yours", "were on the list already", "en"),
+        ("yeet, hell", "1", "en", "Words added. The ones", "yours"),
+    ):
+        status, said = await page.send("words_add", words=typed, tier=tier, tab=tab)
+        check(status == 200 and says in said["message"], f"{typed} to tier {tier} ({status}, {said['message']!r})")
+        check(said["location"].endswith(f"lang={opens}"), f"and opens the list it is on ({said['location']})")
+    full = [
+        (f"own{'abcdefghij'[n // 100]}{'abcdefghij'[n // 10 % 10]}{'abcdefghij'[n % 10]}", 1, False) for n in range(500)
+    ]
+    await page.db.jar_edit_words(GUILD, lambda *_: WordEdit(full, [], []))
+    status, said = await page.send("words_add", words="onemore", tier="1")
+    check(status == 422 and "500" in said["errors"].get("words", ""), f"a full list is said so ({status}, {said})")
+
+    for action, fields, wrong in (
+        ("words_move", {"tier": "1"}, {"word"}),
+        ("words_move", {}, {"word", "tier"}),
+        ("words_move", {"word": ["hell"]}, {"tier"}),
+        ("words_drop", {}, {"word"}),
+        ("words_back", {}, {"word"}),
+    ):
+        status, said = await page.send(action, **fields)
+        check(status == 422 and set(said["errors"]) == wrong, f"{action} with {fields} ({status}, {said['errors']})")
+    status, shown = await page.send("words_move", script=False, word=["hell"], tab="en")
+    check(status == 400 and 'name="word" value="hell" checked' in shown, f"a ticked word stays ticked ({status})")
+    status, said = await page.send("words_drop", word=["gone"])
+    check(status == 422 and "on the list any more" in said["message"], f"a word that is gone ({status}, {said})")
+
+
+PARTS = (kept_state, kept_channels, adding_words)
 
 
 async def main() -> None:

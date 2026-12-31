@@ -587,7 +587,7 @@ async def test_both_places() -> None:
         same(web_db.overrides, expected, "and on the website")
         moved = 1 + polish
         done = f"Added {3 - moved} word(s). Moved {moved} word(s) to {swear_words.TIER_NAMES[SLUR]}."
-        same((said, code), (done, "words_saved"), "and both say so")
+        same((said, code), (done, ("words_saved_moved", "yours")), "and both say so")
     db = FakeDatabase([("hell", 1, True)])
     said = await typed_on_discord(db, "tier", "hell", 2)
     same(
@@ -607,7 +607,8 @@ async def test_full_list() -> None:
 
         db = FakeDatabase(rows)
         said = await add(db, "one, two")
-        same(said, jar.WORDS_FULL if name == "Discord" else "words_full", f"{name} says when the words don't fit")
+        full = jar.WORDS_FULL if name == "Discord" else web_swearjar.Refused({"words": jar.WORDS_FULL})
+        same(said, full, f"{name} says when the words don't fit")
         same(len(db.overrides), 499, f"{name} adds none of them")
         await add(db, "one")
         same(len(db.overrides), 500, f"{name} adds the last one that fits")
@@ -617,7 +618,7 @@ async def test_full_list() -> None:
         db = FakeDatabase([*rows, *((f"zeet{number}", 3, False) for number in range(300))])
         await add(db, "yeet1")
         same(("yeet1", 2, False) in db.overrides, True, f"{name} still changes a list that was longer before")
-    check("500" in web_core.MESSAGES["words_full"][1], "the website's message says how many a server can have")
+    check("500" in jar.WORDS_FULL, "and how many a server can have")
 
 
 async def test_goal_forms() -> None:
@@ -723,8 +724,11 @@ async def test_word_boxes() -> None:
     same(sent.await_args.args[0].inputs[0].max_length, jar.WORDS_LENGTH, "Discord's box takes its room from the rules")
     check('name="words" maxlength="{{ words_length }}"' in page, "and so does the website's")
     db = FakeDatabase()
-    await typed_on_the_website(db, "a" * 3 + ", " * (jar.WORDS_LENGTH // 2 - 3) + "yeet, zeet", 2)
-    same([key for key, _, _ in db.overrides], ["aaa", "yee"], "the website reads no further than its box is long")
+    text = "aaa\r\nyeet" + "," * (jar.WORDS_LENGTH - 8)
+    await typed_on_the_website(db, text, 2)
+    same([key for key, _, _ in db.overrides], ["aaa", "yeet"], "the website reads as much as fits in its box")
+    said = await typed_on_the_website(db, f"{text},", 2)
+    same(list(said.errors), ["words"], "and refuses more than that, rather than leaving some of it out")
 
 
 def test_numbers() -> None:

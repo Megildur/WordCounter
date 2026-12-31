@@ -15,14 +15,17 @@ from cogs.utils.jar import (
     OWN_WORDS_LIMIT,
     SAME_ROLE,
     SPAM_NOTE,
+    WORDS_FULL,
     WORDS_LENGTH,
     WORD_TABS,
+    YOURS,
     WordEdit,
     can_ping_everyone,
     default_counts,
     goal_channel_fits,
     goal_input,
     goal_percent,
+    in_tab,
     is_replaced,
     listed_words,
     money,
@@ -48,10 +51,10 @@ from cogs.utils.jar import (
 )
 from cogs.utils.rules import whole_number
 from cogs.utils.server_settings import analysis_state, parse_keywords
-from cogs.utils.swear_filter import DEFAULT_KEYS, Override, languages_for
+from cogs.utils.swear_filter import DEFAULT_KEYS, WORD_LIMIT, Override, languages_for
 from cogs.utils.swear_store import ROLE_COLUMNS
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
-from web.core import done, render
+from web.core import done, problem, render, wants_json
 from web.dashboard import (
     channel_groups,
     channel_label,
@@ -66,9 +69,19 @@ from web.dashboard import (
 
 routes = web.RouteTableDef()
 
-# Form action to the kind of word change it makes. WORD_RESULTS gives the msg code shown after each kind.
-WORD_ACTIONS = {"words_add": "add", "words_move": "tier", "words_drop": "remove", "words_back": "back"}
-WORD_RESULTS = {"add": "words_saved", "tier": "words_moved", "remove": "words_dropped", "back": "words_back"}
+# Form action to the kind of word change it makes to the ticked words. WORD_RESULTS gives the msg code shown after each kind, and ADD_RESULTS the one after typed words: by whether any was added, and whether any was moved.
+WORD_ACTIONS = {"words_move": "tier", "words_drop": "remove", "words_back": "back"}
+WORD_RESULTS = {"tier": "words_moved", "remove": "words_dropped", "back": "words_back"}
+ADD_RESULTS = {
+    (True, False): "words_saved",
+    (True, True): "words_saved_moved",
+    (False, True): "words_retiered",
+    (False, False): "words_known",
+}
+WORD_SHAPE = f"A word has to start with a letter, end with a letter or a digit (with or without a * after it) and be {WORD_LIMIT} characters or less."
+# How many of the words that can't be used are named.
+SKIPPED_NAMED = 10
+PICK_TIER = "Pick a tier first."
 RULE_ACTIONS = {"rule_include": "include", "rule_exclude": "exclude"}
 
 
@@ -153,16 +166,45 @@ async def swearjar(request: web.Request) -> web.Response:
     guild, member, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
+    return _page(request, guild, member, await _read(request, guild), word_tab(request.query.get("lang")))
+
+
+async def _read(request: web.Request, guild: discord.Guild) -> dict[str, Any]:
+    """What the page shows of the server's jar: `jar_bundle` with the goal, and the server's analysis (an `AnalysisState`)."""
     bot = request.app["bot"]
     bundle = await bot.db.jar_bundle(guild.id, include_goal=True)
+    return bundle | {"analysis": await analysis_state(bot, guild.id)}
+
+
+def _page(
+    request: web.Request,
+    guild: discord.Guild,
+    member: discord.Member,
+    bundle: dict[str, Any],
+    tab: str,
+    *,
+    typed: Any = None,
+    errors: dict[str, str] | None = None,
+    notice: dict[str, str] | None = None,
+    status: int = 200,
+) -> web.Response:
+    """The page, with the word list `tab` open. `typed` is a form that comes back with `errors`, shown as it was sent."""
     settings, overrides, rules, goal = (bundle[part] for part in ("settings", "overrides", "rules", "goal"))
-    words = word_lists(settings, overrides, word_tab(request.query.get("lang")))
-    analysis = await analysis_state(bot, guild.id)
+    words = word_lists(settings, overrides, tab)
     me = guild.me
+
+    def form(*actions: str) -> FormShown:
+        """What the form that sends one of these actions is filled in with."""
+        back = typed is not None and typed.get("action") in actions
+        return FormShown(typed, errors) if back else FormShown()
+
     return render(
         request,
         "server_swearjar.html",
         "dashboard",
+        status,
+        notice,
+        form=form,
         jar=settings,
         tiers=words["tiers"],
         words=words,
@@ -180,14 +222,41 @@ async def swearjar(request: web.Request) -> web.Response:
         goal_channels=goal_channels(guild, member, goal),
         can_delete=bool(me and me.guild_permissions.manage_messages),
         can_manage_roles=bool(me and me.guild_permissions.manage_roles),
-        analysis=analysis,
+        analysis=bundle["analysis"],
         spam_note=SPAM_NOTE,
         own_words_limit=OWN_WORDS_LIMIT,
         words_length=WORDS_LENGTH,
         goal_label_limit=GOAL_LABEL_LIMIT,
         amount_length=AMOUNT_LENGTH,
-        **guild_context(guild, can_manage, "swearjar"),
+        **guild_context(guild, True, "swearjar"),
     )
+
+
+class Saved(NamedTuple):
+    """What a form that was carried out answers when the page should open on another word list than it had: the `msg` code to show, and that list."""
+
+    code: str
+    tab: str
+
+
+class Refused(NamedTuple):
+    """Why nothing was saved: what is wrong, by the form's field, with "_" for the form as a whole."""
+
+    errors: dict[str, str]
+
+
+class FormShown:
+    """What a form on the page is filled in with: what was typed when it comes back with a problem, and what is saved otherwise."""
+
+    def __init__(self, typed: Any = None, errors: dict[str, str] | None = None) -> None:
+        self.typed, self.errors = typed, errors or {}
+
+    def text(self, name: str, saved: Any) -> Any:
+        return saved if self.typed is None else self.typed.get(name, "")
+
+    def picked(self, name: str, value: Any, saved: bool = False) -> bool:
+        """Whether the box or the choice `value` of `name` is ticked."""
+        return saved if self.typed is None else str(value) in self.typed.getall(name, [])
 
 
 class Sent(NamedTuple):
@@ -251,33 +320,70 @@ async def _language(sent: Sent) -> str:
     return "language_on" if turning_on else "language_off"
 
 
-async def _words(sent: Sent) -> str:
-    form = sent.form
-    action = WORD_ACTIONS[form["action"]]
-    tier = parse_tier(str(form.get("tier", ""))) if action in ("add", "tier") else None
+async def _edit_words(sent: Sent, plan: Callable[[list[Override], dict[str, Any]], WordEdit]) -> WordEdit:
+    change = sent.db.jar_edit_words(sent.guild.id, plan)
+    return await sent.saving(change, lambda edit: bool(edit.changes or edit.forget))
 
-    async def edit_words(plan) -> WordEdit:
-        change = sent.db.jar_edit_words(sent.guild.id, plan)
-        return await sent.saving(change, lambda edit: bool(edit.changes or edit.forget))
 
-    if action == "add":
-        if tier is None:
-            return "bad_tier"
-        words = parse_keywords(str(form.get("words", ""))[:WORDS_LENGTH])
-        edit = await edit_words(
-            lambda overrides, settings: word_changes(action, words, tier, overrides, languages_for(settings))
+def _tab_with(edit: WordEdit, tab: str) -> str:
+    """The word list that shows what was changed: the server's own words when one of them was, or else the one that was open, if anything in it was."""
+    keys = [*(key for key, _, _ in edit.changes), *edit.forget]
+    return next((shown for shown in (YOURS, tab, *WORD_TABS) if any(in_tab(key, shown) for key in keys)), tab)
+
+
+async def _add_words(sent: Sent) -> Saved | Refused:
+    """Adds the words that were typed, or moves the ones that are on the list. With one among them that can't be used nothing is saved, so the whole text stays in its box to be put right."""
+    # A browser counts a new line as one character of the box and sends it as two.
+    text = str(sent.form.get("words", "")).replace("\r\n", "\n")
+    words, tier = parse_keywords(text), parse_tier(str(sent.form.get("tier", "")))
+    errors = {}
+    if len(text) > WORDS_LENGTH:
+        errors["words"] = f"That is more than {WORDS_LENGTH:,} characters. Add the words in smaller parts."
+    elif not words:
+        errors["words"] = "Type at least one word first."
+    if tier is None:
+        errors["tier"] = PICK_TIER
+    if errors:
+        return Refused(errors)
+
+    def plan(overrides: list[Override], settings: dict[str, Any]) -> WordEdit:
+        edit = word_changes("add", words, tier, overrides, languages_for(settings))
+        return edit._replace(changes=[], forget=[]) if edit.skipped else edit
+
+    edit = await _edit_words(sent, plan)
+    if edit.skipped:
+        # What was typed can be one long word.
+        named = ", ".join(
+            f"{word[:WORD_LIMIT]}…" if len(word) > WORD_LIMIT else word for word in edit.skipped[:SKIPPED_NAMED]
         )
-        if edit.full:
-            return "words_full"
-        return "words_skipped" if edit.skipped else WORD_RESULTS[action]
+        more = f" and {len(edit.skipped) - SKIPPED_NAMED} more" if len(edit.skipped) > SKIPPED_NAMED else ""
+        return Refused({"words": f"Nothing was added, because the jar can't match these: {named}{more}. {WORD_SHAPE}"})
+    if edit.full:
+        return Refused({"words": WORDS_FULL})
+    code = ADD_RESULTS[bool(edit.added), bool(edit.moved)]
+    return Saved(code, _tab_with(edit, word_tab(sent.form.get("tab"))))
+
+
+async def _pick_words(sent: Sent) -> str | Refused:
+    """Moves the words ticked in a list to another tier, takes them off it, or puts them back."""
+    action = WORD_ACTIONS[sent.form["action"]]
+    tier = parse_tier(str(sent.form.get("tier", ""))) if action == "tier" else None
     # Words arrive as list keys.
-    keys = dict.fromkeys(form.getall("word", []))
+    keys = dict.fromkeys(sent.form.getall("word", []))
+    errors = {}
     if not keys:
-        return "no_words_selected"
+        errors["word"] = "Tick at least one word first."
     if action == "tier" and tier is None:
-        return "bad_tier"
-    edit = await edit_words(lambda overrides, _: picked_changes(action, keys, tier, overrides))
-    return WORD_RESULTS[action] if len(edit.skipped) < len(keys) else "no_words_selected"
+        errors["tier"] = PICK_TIER
+    if errors:
+        return Refused(errors)
+    edit = await _edit_words(sent, lambda overrides, _: picked_changes(action, keys, tier, overrides))
+    if len(edit.skipped) < len(keys):
+        return WORD_RESULTS[action]
+    where = "are on the list already" if action == "back" else "aren't on the list any more"
+    return Refused(
+        {"_": f"Nothing changed, because those words {where}. Load the page again to see the list as it is."}
+    )
 
 
 async def _restore_words(sent: Sent) -> str:
@@ -389,14 +495,15 @@ async def _reset(sent: Sent) -> str:
     return await run_reset(sent.form, lambda: resets.reset_jar_all(sent.request.app["bot"], sent.guild.id), "jar_reset")
 
 
-# What each form's `action` field does. Every one of these answers with the `msg` code to show.
-ACTIONS: dict[str, Callable[[Sent], Awaitable[str]]] = {
+# What each form's `action` field does. A plain string is the `msg` code to show.
+ACTIONS: dict[str, Callable[[Sent], Awaitable[str | Saved | Refused]]] = {
     "jar_on": _switch,
     "jar_off": _switch,
     "mode": _mode,
     "fines": _fines,
     "language": _language,
-    **dict.fromkeys(WORD_ACTIONS, _words),
+    "words_add": _add_words,
+    **dict.fromkeys(WORD_ACTIONS, _pick_words),
     "words_restore": _restore_words,
     **dict.fromkeys(RULE_ACTIONS, _add_rules),
     "rule_remove": _remove_rule,
@@ -411,13 +518,25 @@ ACTIONS: dict[str, Callable[[Sent], Awaitable[str]]] = {
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar_action(request: web.Request) -> web.Response:
-    """Handles every form on the page. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a bad CSRF token changes nothing and gets "expired_form"."""
+    """Handles every form on the page. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a problem changes nothing: the script gets each problem by its field, and a browser without it the page again with what was typed. A form with a bad CSRF token changes nothing and gets "expired_form"."""
     guild, member, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
     form, csrf_ok = await read_form(request)
-    result = "expired_form"
+    result: str | Saved | Refused = "expired_form"
     if csrf_ok:
         action = ACTIONS.get(form.get("action"))
         result = "bad_action" if action is None else await action(Sent(request, guild, member, form))
-    return done(request, guild.id, "swearjar", result, lang=word_tab(form.get("tab") if csrf_ok else None))
+    tab = word_tab(form.get("tab") if csrf_ok else None)
+    if isinstance(result, Refused):
+        bundle = None if wants_json(request) else await _read(request, guild)
+        return problem(
+            request,
+            result.errors,
+            lambda notice: _page(
+                request, guild, member, bundle, tab, typed=form, errors=result.errors, notice=notice, status=400
+            ),
+        )
+    if isinstance(result, Saved):
+        result, tab = result
+    return done(request, guild.id, "swearjar", result, lang=tab)

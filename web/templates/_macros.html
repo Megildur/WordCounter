@@ -256,6 +256,11 @@
 </div>
 {% endmacro %}
 
+{# The problem slot of one field, inside the part of the form that has the field's `data-field`. `id` is the slot's own, because several forms on a page can have a field of that name. #}
+{% macro field_error(id, error) %}
+<p class="form-error" id="err-{{ id }}" role="alert"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
+{% endmacro %}
+
 {# The problem slot for a whole form, filled by the page or the dashboard's script. #}
 {% macro form_problem(errors) %}
 <div class="form-error form-error--general" data-field="_" role="alert"{% if not errors.get("_") %} hidden{% endif %}>{{ errors.get("_", "") }}</div>

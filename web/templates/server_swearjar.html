@@ -123,6 +123,7 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="tab" value="{{ words.tab }}">
+    {% set picks = form("words_move", "words_drop") %}
     <p class="form-hint">A * means endings count too, so <code>yeet*</code> also catches yeeted. Default words shown between stars also count inside longer words. Tick words, then move them or take them off the list.</p>
     {% for tier in tiers %}
       <fieldset class="word-tier">
@@ -130,7 +131,7 @@
         {% if tier.words %}
           <div class="word-grid">
             {% for key, word, note in tier.words %}
-              <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"><span>{{ word }}{% if note %} <small>{{ note }}</small>{% endif %}</span></label>
+              <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"{% if picks.picked("word", key) %} checked{% endif %}><span>{{ word }}{% if note %} <small>{{ note }}</small>{% endif %}</span></label>
             {% endfor %}
           </div>
         {% else %}
@@ -138,14 +139,17 @@
         {% endif %}
       </fieldset>
     {% endfor %}
-    <fieldset class="tier-pick">
+    <fieldset class="tier-pick" data-field="tier" aria-describedby="err-jar-move-tier">
       <legend class="form-label">Move ticked words to</legend>
       <div class="tier-pick__options">
         {% for tier in tiers %}
-          <label><input type="radio" name="tier" value="{{ tier.tier }}"><span>{{ tier.name }}</span></label>
+          <label><input type="radio" name="tier" value="{{ tier.tier }}"{% if picks.picked("tier", tier.tier) %} checked{% endif %}><span>{{ tier.name }}</span></label>
         {% endfor %}
       </div>
+      {{ ui.field_error("jar-move-tier", picks.errors.tier) }}
     </fieldset>
+    <div data-field="word">{{ ui.field_error("jar-picks", picks.errors.word) }}</div>
+    {{ ui.form_problem(picks.errors) }}
     <div class="form-actions">
       <button type="submit" name="action" value="words_move" class="btn btn--primary">Move ticked words</button>
       <button type="submit" name="action" value="words_drop" class="btn btn--ghost">Take ticked words off the list</button>
@@ -158,14 +162,17 @@
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="words_back">
       <input type="hidden" name="tab" value="{{ words.tab }}">
+      {% set back = form("words_back") %}
       <fieldset class="word-tier">
         <legend><span class="word-tier__count">{{ ui.counted(words.removed|length, "default word") }} the jar ignores</span></legend>
         <div class="word-grid">
           {% for key, word, note in words.removed %}
-            <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"><span>{{ word }} <small>{{ note }}</small></span></label>
+            <label class="word-pick"><input type="checkbox" name="word" value="{{ key }}"{% if back.picked("word", key) %} checked{% endif %}><span>{{ word }} <small>{{ note }}</small></span></label>
           {% endfor %}
         </div>
       </fieldset>
+      <div data-field="word">{{ ui.field_error("jar-back", back.errors.word) }}</div>
+      {{ ui.form_problem(back.errors) }}
       <div class="form-actions"><button type="submit" class="btn btn--ghost">Put ticked words back</button></div>
     </form>
   {% endif %}
@@ -174,19 +181,23 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="words_add">
-    <input type="hidden" name="tab" value="yours">
-    <div class="form-row">
+    <input type="hidden" name="tab" value="{{ words.tab }}">
+    {% set add = form("words_add") %}
+    <div class="form-row{% if add.errors.words %} has-error{% endif %}" data-field="words">
       <label for="jar-words">Words</label>
-      <textarea class="input" id="jar-words" name="words" maxlength="{{ words_length }}" spellcheck="false" placeholder="pog, yeet*"></textarea>
-      <p class="form-hint">Separate them with commas or new lines. A word that's already on the list moves to the tier you pick. Your words count whichever languages are on, and you can add up to {{ own_words_limit }}.</p>
+      <textarea class="input" id="jar-words" name="words" maxlength="{{ words_length }}" required spellcheck="false" placeholder="pog, yeet*" aria-describedby="help-jar-words err-jar-words"{% if add.errors.words %} aria-invalid="true"{% endif %}>
+{{ add.text("words", "") }}</textarea>
+      <p class="form-hint" id="help-jar-words">Separate them with commas or new lines. A word that's already on the list moves to the tier you pick. Your words count whichever languages are on, and you can add up to {{ own_words_limit }}.</p>
+      {{ ui.field_error("jar-words", add.errors.words) }}
     </div>
-    <fieldset class="tier-pick">
+    <fieldset class="tier-pick" data-field="tier" aria-describedby="err-jar-add-tier">
       <legend class="form-label">Tier</legend>
       <div class="tier-pick__options">
         {% for tier in tiers %}
-          <label><input type="radio" name="tier" value="{{ tier.tier }}" {% if tier.tier == 3 %}checked{% endif %}><span>{{ tier.name }} <small>{{ tier.money }}</small></span></label>
+          <label><input type="radio" name="tier" value="{{ tier.tier }}"{% if add.picked("tier", tier.tier, tier.tier == 3) %} checked{% endif %}><span>{{ tier.name }} <small>{{ tier.money }}</small></span></label>
         {% endfor %}
       </div>
+      {{ ui.field_error("jar-add-tier", add.errors.tier) }}
     </fieldset>
     <div class="form-actions"><button type="submit" class="btn btn--primary">Add words</button></div>
   </form>

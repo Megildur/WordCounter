@@ -35,7 +35,7 @@ from cogs.utils.config import (
     TRUSTED_PROXY_CIDRS,
     invite_url,
 )
-from cogs.utils.jar import BAD_GOAL, NO_GOAL, SAME_ROLE, WORDS_FULL
+from cogs.utils.jar import BAD_GOAL, NO_GOAL, SAME_ROLE
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
 from cogs.utils.voice_time import duration
@@ -179,16 +179,15 @@ MESSAGES = {
         "Check the fines: prices are whole units from 1 to 1000, a unit is worth 0.01 to 1000, and tokens need both names.",
     ),
     "words_saved": ("success", "Words added."),
-    "words_skipped": (
-        "error",
-        "Some words were skipped. A word has to start with a letter, end with a letter or a digit (with or without a * after it) and be 40 characters or less.",
+    "words_saved_moved": (
+        "success",
+        "Words added. The ones that were on the list already are in the tier you picked now.",
     ),
-    "words_full": ("error", WORDS_FULL),
+    "words_retiered": ("success", "Those words were on the list already. They are in the tier you picked now."),
+    "words_known": ("success", "Nothing changed: those words are on the list in that tier already."),
     "words_moved": ("success", "Moved the ticked words."),
     "words_dropped": ("success", "Took the ticked words off the list."),
     "words_back": ("success", "Put the ticked words back on the list."),
-    "no_words_selected": ("error", "Tick at least one word first."),
-    "bad_tier": ("error", "Pick a tier first."),
     "words_restored": ("success", "The default word list is back."),
     "rules_saved": ("success", "Swear jar channels saved."),
     "roles_saved": ("success", "Roles saved."),
