@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import types
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,7 +20,16 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
-from live_site import MANAGE_SERVER, guild_payload, live_bot, member_payload, role_payload, sign_in, user_payload  # noqa: E402
+from live_site import (
+    MANAGE_SERVER,
+    add_guild,
+    guild_payload,
+    live_bot,
+    member_payload,
+    role_payload,
+    sign_in,
+    user_payload,
+)  # noqa: E402
 from wc_sqlite_db import Block, SqliteSession  # noqa: E402
 
 import web as wc_web  # noqa: E402
@@ -737,8 +747,156 @@ async def shell() -> None:
         check(said["location"] == f"/dashboard/{GUILD}/settings", f"a setting stays on the settings page ({said})")
 
 
+async def what_resets_take() -> None:
+    """Each reset clears what its form says and nothing else, and none of them runs beside an analysis."""
+
+    async def fill(s: Site) -> None:
+        for table in ("server", "counters", "swears_users"):
+            s.bot.conn.execute(f"DELETE FROM {table}")
+        for sql, rows in (
+            ("INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, ?)", [(GUILD, HERE, 30)]),
+            (
+                "INSERT INTO counters (guild_id, user_id, channel_id, count) VALUES (?, ?, ?, ?)",
+                [(GUILD, HERE, ONE, 10), (GUILD, HERE, TWO, 20)],
+            ),
+            ("INSERT INTO swears_users (guild_id, user_id, count) VALUES (?, ?, ?)", [(GUILD, HERE, 4)]),
+        ):
+            s.bot.conn.executemany(sql, rows)
+        s.bot.conn.commit()
+        await s.db.add_watched_channels(GUILD, [ONE])
+
+    async def left(s: Site) -> tuple[int, int, set[int]]:
+        """(words, swears, tracked channels)"""
+        sums = [
+            s.bot.conn.execute(f"SELECT COALESCE(SUM(count), 0) FROM {table}").fetchone()[0]
+            for table in ("server", "swears_users")
+        ]
+        return *sums, (await s.lists())[0]
+
+    payload = server()
+    payload["members"].append(member_payload(HERE))
+    async with site(payload) as s:
+        for fields, told, kept in (
+            ({"action": "reset_channel", "channel": str(TWO)}, "counts_reset", (10, 4, {ONE})),
+            ({"action": "reset_server", "what": "stats"}, "reset_stats", (0, 4, set())),
+            ({"action": "reset_server", "what": "jar"}, "reset_jar", (30, 0, {ONE})),
+            ({"action": "reset_server", "what": "both"}, "reset_both", (0, 0, set())),
+            ({"action": "reset_server", "what": "everything"}, "bad_reset", (30, 4, {ONE})),
+            ({"action": "reset_server"}, "bad_reset", (30, 4, {ONE})),
+            ({"action": "tracking_off"}, "tracking_off", (30, 4, set())),
+            ({"action": "reanalyze_all"}, "reanalysis_ready", None),
+        ):
+            await fill(s)
+            _, code, _ = await s.send("/resets", **fields)
+            unasked = await left(s)
+            check(
+                code == ("confirm_needed" if told != "bad_reset" else told) and unasked == (30, 4, {ONE}),
+                f"{fields} without its yes changes nothing ({code}, {unasked})",
+            )
+            _, code, _ = await s.send("/resets", **fields, confirm="yes")
+            now = await left(s)
+            check(code == told and kept in (None, now), f"{fields} takes what it says ({code}, {now})")
+
+        busy = types.SimpleNamespace(running_guilds={GUILD})
+        with mock.patch.object(s.bot, "get_cog", lambda name: busy if name == "AnalyzeChat" else None):
+            for fields in (
+                {"action": "reset_channel", "channel": str(TWO)},
+                {"action": "reset_server", "what": "both"},
+                {"action": "reanalyze_all"},
+                {"action": "tracking_off"},
+            ):
+                await fill(s)
+                _, code, _ = await s.send("/resets", **fields, confirm="yes")
+                now = await left(s)
+                check(
+                    code == "busy" and now == (30, 4, {ONE}), f"{fields} waits for a running analysis ({code}, {now})"
+                )
+            for action in ("reset_member", "reanalyze_member", "reset_jar"):
+                _, code, _ = await s.send(f"/members/{HERE}", action=action, confirm="yes")
+                check(code == "busy" and await left(s) == (30, 4, {ONE}), f"so does {action} of a member ({code})")
+        s.bot.conn.execute(
+            "INSERT INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, 'server', 1, 1.0, '{}')",
+            (GUILD,),
+        )
+        s.bot.conn.commit()
+        for fields, told in (
+            ({"action": "reset_channel", "channel": str(TWO)}, "analysis_saved"),
+            ({"action": "reanalyze_all"}, "analysis_saved"),
+            ({"action": "tracking_off"}, "tracking_off"),
+            ({"action": "reset_server", "what": "both"}, "reset_both"),
+        ):
+            await fill(s)
+            _, code, _ = await s.send("/resets", **fields, confirm="yes")
+            check(code == told, f"with an interrupted analysis saved, {fields} is {told} ({code})")
+        check(
+            s.bot.conn.execute("SELECT COUNT(*) FROM analysis_runs").fetchone()[0] == 0,
+            "a reset of the server takes the interrupted analysis with it",
+        )
+
+
+async def who_has_a_page() -> None:
+    """A member page is only for someone in the server or with something counted in it, so an address never says who else WordCounter knows."""
+    banned, stranger = 66, 77
+    payload = server()
+    payload["members"] += [member_payload(HERE), member_payload(banned)]
+    other = guild_payload(2, [member_payload(stranger, name="stranger")])
+    async with site(payload) as s:
+        add_guild(s.bot, other)
+        await seeded(s)
+        s.bot.blacklisted.add(banned)
+        with discord_finds({}):
+            for uid, wanted in ((HERE, 200), (LEFT, 200), (0, 404), (banned, 404), (stranger, 404), (10**18, 404)):
+                status, page = await s.get(f"/members/{uid}")
+                check(status == wanted and ">stranger" not in page, f"/members/{uid} is a {wanted} ({status})")
+            for uid in (0, banned):
+                status, _, _ = await s.send(f"/members/{uid}", action="reset_member", confirm="yes")
+                check(status == 404, f"and so is a reset of {uid} ({status})")
+        _, page = await s.get("/members")
+        check(str(banned) not in people(page), "a banned member isn't listed")
+
+        # Before Discord's first answer the bot doesn't know itself yet.
+        with mock.patch.object(s.bot._connection, "user", None):
+            status, page = await s.get("/members")
+            check(status == 200 and str(HERE) in people(page), f"the list works before the bot knows itself ({status})")
+
+        s.bot.conn.execute("INSERT INTO swears_users (guild_id, user_id, count) VALUES (?, ?, 4)", (GUILD, HERE))
+        s.bot.conn.commit()
+        _, page = await s.get("/leaderboard?metric=swears")
+        check(people(page) == [str(HERE)], f"the swears have a leaderboard ({people(page)})")
+        await s.db.add_keywords(GUILD, ["dog"])
+        await s.db.remove_keywords(GUILD, ["cat"])
+        s.bot.conn.executemany(
+            "INSERT OR REPLACE INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, ?, ?, 3)",
+            [(GUILD, HERE, "cat"), (GUILD, HERE, "dog")],
+        )
+        s.bot.conn.commit()
+        _, page = await s.get("/leaderboard?metric=keywords")
+        ranked = re.findall(r'<h3 id="kw-\d+" class="cmd__name">([^<]+)</h3>', page)
+        check(ranked == ["dog"], f"a keyword that is off the list isn't ranked ({ranked})")
+
+
+async def server_list() -> None:
+    async with site() as s:
+        add_guild(s.bot, guild_payload(3, [member_payload(MANAGER)]))
+        add_guild(s.bot, guild_payload(4, []))
+        add_guild(s.bot, guild_payload(5, [member_payload(MANAGER)]))
+        s.bot.blacklisted |= {5, 9}
+        logged_in = [{"id": gid, "name": f"Listed {gid}", "icon_url": None} for gid in (GUILD, 8, 9)]
+        for listed, invited in ((logged_in, ["8"]), (None, [])):
+            with mock.patch.object(s.db, "web_servers", lambda _uid, listed=listed: listed):
+                page = await (await s.client.get("/dashboard", headers=s.headers)).text()
+            opens = set(re.findall(r'href="/dashboard/(\d+)"', page))
+            check(opens == {str(GUILD), "3"}, f"the servers they share with the bot are listed ({opens})")
+            offers = re.findall(r"guild_id=(\d+)", page)
+            check(offers == invited, f"and the ones it can be added to ({offers})")
+        check("Listed" not in page, "none of which are known without the login's list")
+
+
 async def main() -> None:
     for part in (
+        what_resets_take,
+        who_has_a_page,
+        server_list,
         signed_out_forms,
         whole_lists,
         channel_answers,
