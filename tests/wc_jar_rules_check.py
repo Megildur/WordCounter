@@ -159,6 +159,52 @@ def test_ticked_words() -> None:
     same(changes, ([("yeet", 1, False)], ["hell"]), "ticked words: one back at its own tier needs no row")
 
 
+def test_word_pages() -> None:
+    """The pages show every word a server has once, in the tier it's fined at and the tab it belongs to, with where it came from."""
+    defaults = {code: sum(map(len, tiers.values())) for code, (_, tiers) in swear_words.LANGUAGES.items()}
+    same(jar.default_counts(), defaults, "the default words of each language are counted")
+    changed = [("yeet", 2, False), ("+dupa", 3, False), ("hell", 3, False), ("crap*", 1, True), ("gone", 2, True)]
+    counts = {"en": defaults["en"] - 1, "pl": defaults["pl"], "yours": 2}
+    same(jar.tab_counts(changed), counts, "a word taken off isn't counted, and an own one is")
+    same(jar.moved_words(changed), {"hell": SLUR}, "one default word was moved")
+    same(jar.moved_words([("hell", MILD, False)]), {}, "a word saved at its own tier wasn't")
+    same(jar.removed_words(changed), [("crap*", "crap*", "Mild")], "one default word was taken off")
+    same(jar.removed_words(changed, "pl"), [], "and it isn't a Polish one")
+    pages = {tab: jar.listed_words(changed, tab) for tab in jar.WORD_TABS}
+    for tab, tiers in pages.items():
+        same(sum(map(len, tiers.values())), counts[tab], f"{jar.tab_name(tab)} lists as many words as its tab says")
+    listed = [(tier, row) for tiers in pages.values() for tier, rows in tiers.items() for row in rows]
+    everything = [(tier, row) for tier, rows in jar.listed_words(changed).items() for row in rows]
+    same(sorted(listed) == sorted(everything), True, "the tabs together list what is fined, and no word twice")
+    notes = {key: (tier, shown, note) for tier, (key, shown, note) in listed}
+    for key, expected in (
+        ("yeet", (EXPLICIT, "yeet", "yours")),
+        ("+dupa", (SLUR, "dupa", "yours")),
+        ("hell", (SLUR, "hell", "moved from Mild")),
+        ("=pedał", (SLUR, "pedał", "this spelling only")),
+        ("~fuck", (EXPLICIT, "*fuck*", "")),
+    ):
+        same(notes.get(key), expected, f"{key} as the page shows it")
+    names = [jar.tab_name(tab) for tab in jar.WORD_TABS]
+    same(names, ["English", "Polish", "Your words"], "the tabs have names")
+    found = [jar.word_tab(value) for value in ("pl", "yours", "xx", "", None)]
+    same(found, ["pl", "yours", "en", "en", "en"], "an unknown tab opens the first")
+    for typed, tier in (
+        ("1", MILD),
+        (" 2 ", EXPLICIT),
+        ("SLURS", SLUR),
+        ("explicit", EXPLICIT),
+        ("4", None),
+        ("", None),
+    ):
+        same(jar.parse_tier(typed), tier, f"the tier typed as {typed!r}")
+    settings = priced("money", 25)
+    same(jar.prices(settings), {MILD: 1, EXPLICIT: 4, SLUR: 10}, "each tier has its price")
+    most = swear_filter.MAX_FINED_PER_MESSAGE
+    fined = swear_filter.fine_for([MILD] * most + [SLUR], jar.prices(settings))
+    same(fined, (most, most + 9), f"a message is fined for its {most} priciest swears")
+
+
 def test_where_the_jar_listens() -> None:
     """Tracking decides first, an exception for the channel, its parent or its category next, and an age-restricted channel is left out with everything in it."""
     channels = {
@@ -612,6 +658,7 @@ async def main() -> None:
     test_word_lists()
     test_typed_words()
     test_ticked_words()
+    test_word_pages()
     test_where_the_jar_listens()
     test_amounts()
     test_days()
