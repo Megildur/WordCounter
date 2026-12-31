@@ -154,6 +154,19 @@ class BannerData:
     def fingerprint(self) -> str:
         return hashlib.sha256(json.dumps(asdict(self), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
+    def drawn(self, faces: Faces) -> BannerData:
+        """This as `render` draws it with these avatars: a member whose avatar is missing gets a plain tile, so no avatar is named for them."""
+        blocks = tuple(
+            replace(
+                block,
+                entries=tuple(
+                    entry if faces.by_user.get(entry.user_id) else replace(entry, face="") for entry in block.entries
+                ),
+            )
+            for block in self.blocks
+        )
+        return replace(self, blocks=blocks)
+
 
 @dataclass
 class Faces:

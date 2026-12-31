@@ -147,9 +147,17 @@ class Db:
     def __init__(self):
         self.paused, self.uploads = [], []
         self.tracking = True
+        # The rows of the servers whose banner is on.
+        self.on = []
 
     async def has_tracking_enabled(self, guild_id):
         return self.tracking
+
+    async def enabled_banners(self):
+        return list(self.on)
+
+    async def banner(self, guild_id):
+        return next((row for row in self.on if row.guild_id == guild_id), BannerRow(guild_id))
 
     async def note_banner_paused(self, guild_id, reason):
         self.paused.append(reason)
@@ -162,69 +170,110 @@ def http_error(status):
     return discord.HTTPException(types.SimpleNamespace(status=status, reason="x"), "refused")
 
 
+async def send(cog, guild, row):
+    """One update of a server whose saved banner is `row`."""
+    cog.bot.db.on = [row]
+    await cog.update(guild, row)
+
+
+async def one_pass(cog, guild, row, now):
+    """The loop's own pass at `now` over a server whose saved banner is `row`, and the error it left for `keep_running` to count, or None."""
+    cog.bot.db.on, cog.bot.get_guild = [row], lambda _id: guild
+    with at(now):
+        try:
+            await SB.ServerBanner.updates.coro.__wrapped__(cog)
+        except Exception as error:
+            return error
+    return None
+
+
 async def update_checks():
     bot = types.SimpleNamespace(db=Db(), blacklisted=set())
     cog = SB.ServerBanner(bot)
     on = B.BannerSettings(enabled=True)
 
     async def fixed(guild, settings):
-        return data(), B.Faces()
+        return data(), B.Faces({1: b"face"})
 
     cog.collect = fixed
     guild = Guild()
-    await cog.update(guild, BannerRow(77, on))
+    await send(cog, guild, BannerRow(77, on))
     check(
         len(guild.edits) == 1
         and guild.edits[0]["banner"][:4] == b"\x89PNG"
         and bot.db.uploads == [data().fingerprint()],
         "an update sends a PNG and records its fingerprint",
     )
-    await cog.update(guild, BannerRow(77, on, fingerprint=data().fingerprint()))
+    await send(cog, guild, BannerRow(77, on, fingerprint=data().fingerprint()))
     check(len(guild.edits) == 1, "an unchanged banner isn't sent again")
-    await cog.update(guild, BannerRow(77, on, fingerprint=data().fingerprint(), paused=B.PAUSED_PERMISSION))
+    await send(cog, guild, BannerRow(77, on, fingerprint=data().fingerprint(), paused=B.PAUSED_PERMISSION))
     check(len(guild.edits) == 2, "a banner coming back from a pause is sent even when unchanged")
     low = Guild(features=())
-    await cog.update(low, BannerRow(77, on))
+    await send(cog, low, BannerRow(77, on))
     check(
         low.edits == [] and bot.db.paused[-1] == B.PAUSED_FEATURE,
         "below Level 2 nothing is sent and the banner is paused",
     )
     bot.db.paused.clear()
-    await cog.update(low, BannerRow(77, on, paused=B.PAUSED_FEATURE))
+    await send(cog, low, BannerRow(77, on, paused=B.PAUSED_FEATURE))
     check(bot.db.paused == [], "an already paused banner isn't written again")
     no_perm = Guild(manage=False)
-    await cog.update(no_perm, BannerRow(77, on))
+    await send(cog, no_perm, BannerRow(77, on))
     check(
         no_perm.edits == [] and bot.db.paused[-1] == B.PAUSED_PERMISSION,
         "without Manage Server nothing is sent and the banner is paused",
     )
     refused = Guild()
     refused.fail = discord.Forbidden(types.SimpleNamespace(status=403, reason="x"), "no")
-    await cog.update(refused, BannerRow(77, on))
-    check(bot.db.paused[-1] == B.PAUSED_PERMISSION, "a 403 pauses the banner like a lost permission")
-    with mock.patch.object(SB.resilience, "clock", lambda: 1000.0):
-        refused.fail = http_error(429)
-        await cog.update(refused, BannerRow(77, on))
-        check(cog._backoff.waits[77][0] == 1000.0 + SB.RATE_LIMITED_WAIT, "a 429 waits RATE_LIMITED_WAIT")
-        cog._backoff.clear(77)
-        refused.fail = http_error(503)
-        await cog.update(refused, BannerRow(77, on))
-        first = cog._backoff.waits[77][0]
-        await cog.update(refused, BannerRow(77, on))
+    bot.db.paused.clear()
+    with at(1000.0):
+        await send(cog, refused, BannerRow(77, on))
+        check(bot.db.paused == [B.PAUSED_PERMISSION], "a 403 pauses the banner like a lost permission")
+        await send(cog, refused, BannerRow(77, on, paused=B.PAUSED_PERMISSION))
         check(
-            first == 1000.0 + SB.FIRST_BACKOFF and cog._backoff.waits[77][0] == 1000.0 + 2 * SB.FIRST_BACKOFF,
-            "a 5xx waits FIRST_BACKOFF, then twice as long",
+            bot.db.paused == [B.PAUSED_PERMISSION]
+            and cog._backoff.waits.get(77, (0, 0))[0] == 1000.0 + 2 * SB.FIRST_BACKOFF,
+            f"and while the cache still says the permission is there it is noted once and waits longer each time ({bot.db.paused}, {cog._backoff.waits})",
         )
+        cog._backoff.clear(77)
+        for asked, label in ((None, "a 429 waits RATE_LIMITED_WAIT"), (7200.0, "or longer when Discord asks for it")):
+            refused.fail = http_error(429)
+            if asked:
+                refused.fail.response.headers = {"Retry-After": str(asked)}
+            await send(cog, refused, BannerRow(77, on))
+            check(cog._backoff.waits[77][0] == 1000.0 + (asked or SB.RATE_LIMITED_WAIT), label)
+            cog._backoff.clear(77)
+        refused.fail = discord.HTTPException(
+            types.SimpleNamespace(status=400, reason="Bad Request"), {"code": 50035, "message": "Invalid Form Body"}
+        )
+        with mock.patch.object(SB.log, "warning") as logged:
+            await send(cog, refused, BannerRow(77, on))
+        line = logged.call_args.args[0] % logged.call_args.args[1:]
+        check(
+            "50035" in line and "Invalid Form Body" in line,
+            f"a banner Discord doesn't take says why in the log ({line})",
+        )
+        cog._backoff.clear(77)
+    now, waits, row = 1000.0, [], BannerRow(77, on)
+    refused.fail = http_error(503)
+    for _ in range(8):
+        cog._tried.clear()
+        await one_pass(cog, refused, row, now)
+        waits.append(cog._backoff.waits[77][0] - now)
+        now += waits[-1]
+    first = SB.FIRST_BACKOFF
+    check(
+        waits[:3] == [first, 2 * first, 4 * first] and waits[-1] == SB.MAX_BACKOFF,
+        f"a 5xx waits FIRST_BACKOFF, then twice as long each time, and never longer than MAX_BACKOFF ({waits})",
+    )
+    with mock.patch.object(SB.resilience, "clock", lambda: now - 1):
         for wall in (0.0, 4e9):
             with mock.patch.object(SB.time, "time", lambda wall=wall: wall):
-                waits = not cog._due(BannerRow(77, on), wall)
-            check(waits, f"setting the computer's clock to {wall:.0f} doesn't end the wait")
-        for _ in range(10):
-            await cog.update(refused, BannerRow(77, on))
-        check(cog._backoff.waits[77][0] <= 1000.0 + SB.MAX_BACKOFF, "the wait never passes MAX_BACKOFF")
-        refused.fail = None
-        await cog.update(refused, BannerRow(77, on))
-        check(77 not in cog._backoff.waits, "a banner that goes up again ends the backoff")
+                still = not cog._due(row, wall)
+            check(still, f"setting the computer's clock to {wall:.0f} doesn't end the wait")
+    refused.fail = None
+    await one_pass(cog, refused, row, now)
+    check(77 not in cog._backoff.waits, "a banner that goes up again ends the backoff")
     # Through `update` itself, so the time it notes for the refresh is there too: a refused banner is due when its wait is over, whatever its refresh time.
     for minutes in (B.REFRESH_RANGE[0], 30, B.REFRESH_RANGE[1]):
         row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=minutes))
@@ -239,8 +288,7 @@ async def update_checks():
             now, due = 10_000.0, []
             for wait in waits:
                 around = []
-                with at(now):
-                    await cog.update(refused, row)
+                await one_pass(cog, refused, row, now)
                 for later in (now + wait - 1, now + wait):
                     with at(later):
                         around.append(cog._due(row, later))
@@ -251,12 +299,12 @@ async def update_checks():
                 f"after {label} a banner refreshed every {minutes} minutes is tried again when its wait is over ({due})",
             )
             refused.fail = None
-            with mock.patch.object(SB.time, "time", lambda now=now: now):
-                await cog.update(refused, row)
-            check(
-                not cog._due(row, now + minutes * 60 - 1) and cog._due(row, now + minutes * 60),
-                "and once it went up, at its refresh time",
-            )
+            await one_pass(cog, refused, row, now)
+            around = []
+            for later in (now + minutes * 60 - 1, now + minutes * 60):
+                with at(later):
+                    around.append(cog._due(row, later))
+            check(around == [False, True], f"and once it went up, at its refresh time ({around})")
     row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=30))
     cog._backoff.clear(77)
     cog._tried[77] = 1000.0
@@ -282,7 +330,7 @@ async def updates_checks():
     for number, guild in guilds.items():
         guild.id = number
     db = Db()
-    db.enabled_banners = mock.AsyncMock(return_value=[BannerRow(number, on) for number in guilds])
+    db.on = [BannerRow(number, on) for number in guilds]
     bot = types.SimpleNamespace(db=db, blacklisted=set(), get_guild=guilds.get)
     cog = SB.ServerBanner(bot)
     trouble = {}
@@ -344,13 +392,142 @@ async def updates_checks():
         await run_once(cog)
     check(edits() == [3, 3, 3], f"and the banners it missed go up once it is back ({edits()})")
 
+    for label, outage in (("a 5xx", http_error(502)), ("a lost connection", ConnectionResetError("gone"))):
+        cog, db.on = SB.ServerBanner(bot), [BannerRow(number, on) for number in guilds]
+        cog.collect, before, raised = fixed, edits(), None
+        for guild in guilds.values():
+            guild.fail = outage
+        with at(20_000.0), mock.patch.object(SB.log, "warning") as logged:
+            try:
+                await run_once(cog)
+            except Exception as error:
+                raised = error
+        check(
+            raised is outage and list(cog._backoff.waits) == [1] and not cog._busy and logged.call_count == 0,
+            f"{label} from Discord ends the pass at the first server, for the loop to count and log once ({raised!r}, {cog._backoff.waits})",
+        )
+        for guild in guilds.values():
+            guild.fail = None
+        with at(20_060.0):
+            await run_once(cog)
+        check(
+            edits() == [before[0], before[1] + 1, before[2] + 1], f"and the others go up on the next pass ({edits()})"
+        )
+
+
+async def race_checks():
+    """What happens while a banner is being drawn: somebody changes its settings, or asks for their data to be deleted."""
+    on = B.BannerSettings(enabled=True)
+    for label, meanwhile in (
+        ("turned off", B.BannerSettings()),
+        ("given another title", B.BannerSettings(enabled=True, title="Other")),
+    ):
+        db, guild = Db(), Guild()
+        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+        db.on = [BannerRow(77, on)]
+
+        async def changed(_guild, _settings, db=db, cog=cog, meanwhile=meanwhile):
+            db.on = [BannerRow(77, meanwhile)]
+            cog.refresh_soon(77)
+            return data(), B.Faces()
+
+        cog.collect = changed
+        await cog.update(guild, BannerRow(77, on))
+        check(
+            guild.edits == [] and db.uploads == [] and 77 not in cog._tried,
+            f"a banner {label} while it was being drawn isn't sent as it was, and is looked at again on the next pass ({len(guild.edits)} sent)",
+        )
+
+    db, guild = Db(), Guild()
+    cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+
+    async def deleted(_guild, _settings):
+        await cog.forget_target(1, "user")
+        return data(), B.Faces()
+
+    cog.collect = deleted
+    await send(cog, guild, BannerRow(77, on))
+    check(
+        guild.edits == [] and 77 not in cog._tried,
+        f"a banner drawn from before somebody's data was deleted isn't sent, and is drawn again on the next pass ({len(guild.edits)} sent)",
+    )
+
+
+async def face_checks():
+    """Avatars: kept once they are there, asked for again when they aren't, and never kept for somebody whose data was deleted meanwhile."""
+    bot = types.SimpleNamespace(db=Db(), blacklisted=set())
+    cog = SB.ServerBanner(bot)
+    person = types.SimpleNamespace(id=1, display_avatar=types.SimpleNamespace(key="a"))
+    answers, asked, hold = [], [], asyncio.Event()
+
+    async def cdn(member):
+        asked.append(member.id)
+        await hold.wait()
+        return answers.pop(0) if answers else b"face"
+
+    async def settled():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    with mock.patch.object(cards, "avatar", cdn):
+        hold.set()
+        answers.append(None)
+        got = [await cog._face(person) for _ in range(3)]
+        check(
+            got == [None, b"face", b"face"] and len(asked) == 2,
+            f"an avatar that didn't arrive is asked for again, and one that did is kept ({got}, {len(asked)} asked)",
+        )
+        cog._faces.clear()
+        asked.clear()
+        hold.clear()
+        both = [asyncio.create_task(cog._face(person)) for _ in range(4)]
+        await settled()
+        hold.set()
+        await asyncio.gather(*both)
+        check(asked == [1], f"banners drawn at the same time fetch an avatar once ({asked})")
+        for label, forget in (
+            ("whose data was deleted", lambda: cog.forget_target(1, "user")),
+            ("who was banned", lambda: asyncio.sleep(0, bot.blacklisted.add(1))),
+        ):
+            cog._faces.clear()
+            hold.clear()
+            going = asyncio.create_task(cog._face(person))
+            await settled()
+            await forget()
+            hold.set()
+            await going
+            await settled()
+            check(
+                not cog._faces,
+                f"the avatar of somebody {label} while it was on its way isn't kept ({list(cog._faces)})",
+            )
+
+    row, guild = BannerRow(77, B.BannerSettings(enabled=True)), Guild()
+    db, faces = bot.db, B.Faces({1: None})
+
+    async def drawn(_guild, _settings):
+        return data(), faces
+
+    cog.collect = drawn
+    await send(cog, guild, row)
+    without = db.uploads[-1]
+    await send(cog, guild, BannerRow(77, row.settings, fingerprint=without))
+    check(len(guild.edits) == 1, "a banner sent without an avatar isn't sent again while the avatar is still missing")
+    faces = B.Faces({1: pathlib.Path("assets/profile/avatar.png").read_bytes()})
+    await send(cog, guild, BannerRow(77, row.settings, fingerprint=without))
+    check(
+        len(guild.edits) == 2 and db.uploads[-1] == data().fingerprint() != without,
+        f"and it is sent once the avatar is there, though no number changed ({len(guild.edits)} sent)",
+    )
+    faces = B.Faces({1: None})
+    await send(cog, guild, BannerRow(77, row.settings, fingerprint=data().fingerprint()))
+    check(len(guild.edits) == 2, "and an avatar that can't be had for once doesn't take the one that is up away")
+
 
 async def unnoted_upload_checks():
     """A banner that goes up but can't be noted in the database is sent again, with a wait that grows as after any other error."""
     guild, db = Guild(), Db()
-    db.enabled_banners = mock.AsyncMock(
-        return_value=[BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=1440))]
-    )
+    db.on = [BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=1440))]
     db.note_banner_upload = mock.AsyncMock(side_effect=ValueError("refused"))
     cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set(), get_guild=lambda _id: guild))
 
@@ -701,15 +878,15 @@ async def public_checks():
     db.tracking = False
     cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
     cog.collect = mock.AsyncMock(return_value=(data(), B.Faces()))
-    await cog.update(guild, BannerRow(77, on))
+    await send(cog, guild, BannerRow(77, on))
     check(
         guild.edits == [] and db.paused == [B.PAUSED_TRACKING] and cog.collect.await_count == 0,
         f"with the server's tracking off the banner is paused, and no old numbers are sent ({db.paused})",
     )
-    await cog.update(guild, BannerRow(77, on, paused=B.PAUSED_TRACKING))
+    await send(cog, guild, BannerRow(77, on, paused=B.PAUSED_TRACKING))
     check(db.paused == [B.PAUSED_TRACKING], "which is noted once")
     db.tracking = True
-    await cog.update(guild, BannerRow(77, on, fingerprint=data().fingerprint(), paused=B.PAUSED_TRACKING))
+    await send(cog, guild, BannerRow(77, on, fingerprint=data().fingerprint(), paused=B.PAUSED_TRACKING))
     check(len(guild.edits) == 1, "and it goes up again once tracking is back on")
     said = B.status_text(guild, on, None, tracking=False)
     check(
@@ -877,6 +1054,8 @@ async def main():
     render_checks()
     await update_checks()
     await updates_checks()
+    await race_checks()
+    await face_checks()
     await unnoted_upload_checks()
     await preview_checks()
     await title_modal_checks()
