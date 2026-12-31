@@ -41,6 +41,7 @@ from cogs.utils.components import (
     manager_check_error,
     member_names,
     own_permissions,
+    packed,
     private_followup,
     rank_prefix,
     reply_privately,
@@ -159,6 +160,8 @@ MAX_ROLE_FAILURES = 3
 # The most (server, member, day) message counts kept in memory while they can't be saved (the database is down). Past it the oldest day's counts are dropped first, with a warning, so a long outage can't take the bot's memory.
 MAX_DAY_COUNTS = 50_000
 WORDS_PER_PAGE = 60
+# About how many characters of words one page of a word list holds, which leaves room for its title and footer.
+WORDS_PAGE_ROOM = 3000
 # How many characters of the settings page one list takes: each of the three on the Words tab, each of the two on the Channels tab, and one in the notice at the top. Together with the text around them they stay under TEXT_BUDGET, so the page is never cut in the middle of them.
 WORDS_ROOM = 600
 EXCEPTIONS_ROOM = 1000
@@ -972,7 +975,11 @@ class JarSettingsView(SectionMenu):
             if action != "remove" and tier is None:
                 await self._refuse(interaction, "The tier has to be 1, 2 or 3.")
                 return
-            await self.refresh_and_edit(interaction, **await self._apply_words(action, parse_keywords(values[0]), tier))
+            words = parse_keywords(values[0])
+            if not words:
+                await self._refuse(interaction, "Nothing changed, because no word was typed.")
+                return
+            await self.refresh_and_edit(interaction, **await self._apply_words(action, words, tier))
 
         return handler
 
@@ -1052,10 +1059,8 @@ class JarSettingsView(SectionMenu):
             off = tab in LANGUAGE_COLUMNS and not self.settings.get(LANGUAGE_COLUMNS[tab])
             pages = []
             for tier, words in listed_words(self.overrides, tab).items():
-                for start in range(0, max(1, len(words)), WORDS_PER_PAGE):
-                    chunk = [
-                        f"{word} ({note})" if note else word for _, word, note in words[start : start + WORDS_PER_PAGE]
-                    ]
+                shown = (safe_name(f"{word} ({note})" if note else word) for _, word, note in words)
+                for chunk in packed(shown, WORDS_PER_PAGE, WORDS_PAGE_ROOM):
                     footer = f"{len(words)} word(s) in this tier · a * at the end means endings count too"
                     if tab != YOURS:
                         footer += ", and a default word between stars also counts inside longer words"
@@ -1064,7 +1069,7 @@ class JarSettingsView(SectionMenu):
                     pages.append(
                         create_v2_container(
                             title=f"{name}, {TIER_NAMES[tier]}: {self._money(prices(self.settings)[tier])} each",
-                            description=word_list(chunk, WORDS_PER_PAGE) if chunk else "No words in this tier.",
+                            description=", ".join(chunk) or "No words in this tier.",
                             footer=footer,
                             color=NEUTRAL_COLOR if off else BRAND_COLOR,
                         )

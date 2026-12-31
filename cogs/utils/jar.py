@@ -473,7 +473,7 @@ def word_changes(
 ) -> WordEdit:
     """Works out what typing `words` into the add, remove or tier form changes in a server that has `languages` on.
 
-    A word that only a language that's off has is added as one of the server's own, because the default word isn't fined there. Remove and tier look among the server's own words and those of its languages first, and only then in a language that's off.
+    A word that only a language that's off has is added as one of the server's own, because the default word isn't fined there. With that language on again, adding the word changes both, or the one in the higher tier would go on counting. Remove and tier look among the server's own words and those of its languages first, and only then in a language that's off.
 
     The edit skips the words that couldn't be used: not on the list (or taken off it already) for remove and tier, or not a word the jar can match for add.
     """
@@ -485,7 +485,8 @@ def word_changes(
         cleaned = custom_key(word)
         own = [own_key(cleaned)] if cleaned else []
         if action == "add":
-            found = default_keys_for(word, languages) or own
+            found = default_keys_for(word, languages)
+            found = [*found, *(key for key in own if not found or (key in listed and key not in found))]
         else:
             found = [key for key in (*own, *default_keys_for(word, languages)) if key in listed]
             found = found or [key for key in default_keys_for(word) if key in listed]
