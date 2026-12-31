@@ -500,7 +500,7 @@ async def stats_panel_backoff():
     class Channel:
         def __init__(self, channel_id):
             self.id, self.mention = channel_id, f"<#{channel_id}>"
-            self.guild = SimpleNamespace(id=channel_id // 10)
+            self.guild = SimpleNamespace(id=channel_id // 10, me=object())
 
         def get_partial_message(self, _message_id):
             async def edit(**_options):
@@ -640,8 +640,7 @@ async def stats_panel_backoff():
             cog._draw.await_count == 1, f"a pass with every panel waiting draws nothing ({cog._draw.await_count} drawn)"
         )
 
-        interaction = SimpleNamespace(followup=SimpleNamespace(send=mock.AsyncMock()))
-        await cog._post(interaction, (1, 10, 100), Channel(10))
+        await cog._post((1, 10, 100), Channel(10))
         check(list(cog._backoff.waits) == [2], f"a panel posted anew starts without a wait ({cog._backoff.waits})")
 
         # The COMMIT of the new place got no answer, so what the database holds afterwards decides what is said and which message goes.
@@ -651,17 +650,14 @@ async def stats_panel_backoff():
             ("not saved", {"return_value": (1, 10, 100)}),
             ("unknown", {"side_effect": mysql_errors.OperationalError(2006, "gone")}),
         ):
-            cog._say, cog._delete_message = mock.AsyncMock(), mock.AsyncMock()
+            cog._delete_message = mock.AsyncMock()
             with (
                 mock.patch.object(cog.bot.db, "save_stats_panel", mock.AsyncMock(side_effect=LostCommit(2013, "lost"))),
                 mock.patch.object(cog.bot.db, "stats_panel", mock.AsyncMock(**held)),
             ):
-                await cog._post(interaction, (1, 10, 100), Channel(11))
-            titles[label] = (
-                cog._say.await_args.args[1],
-                [call.args[1] for call in cog._delete_message.await_args_list],
-            )
-        del cog._say, cog._delete_message
+                answer = await cog._post((1, 10, 100), Channel(11))
+            titles[label] = (answer.title, [call.args[1] for call in cog._delete_message.await_args_list])
+        del cog._delete_message
         check(
             titles["saved"][1] == [100] and titles["saved"][0] != "Couldn't save it",
             f"a move that was saved after all counts as one, and the old panel goes ({titles['saved']})",

@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 
+import aiohttp  # noqa: E402
 import discord  # noqa: E402
 
 from cogs import stats_panel as P  # noqa: E402
@@ -50,6 +51,8 @@ class Room:
         self.messages, self.fails, self.asked = {}, {}, []
 
     def permissions_for(self, member):
+        if member is None:
+            raise AttributeError("'NoneType' object has no attribute 'id'")
         return self.permissions
 
     def _ask(self, what, options=None):
@@ -145,7 +148,7 @@ class World:
         press = SimpleNamespace(
             guild=self.guilds[guild_id],
             guild_id=guild_id,
-            response=SimpleNamespace(defer=mock.AsyncMock(), send_message=answer),
+            response=SimpleNamespace(defer=mock.AsyncMock(), send_message=answer, is_done=lambda: True),
             followup=SimpleNamespace(send=answer),
         )
         await self.cog.owner_panel(press, room, remove)
@@ -358,9 +361,111 @@ async def quiet_refusals():
         )
 
 
+async def the_command_says_why():
+    """/owner stats_panel blames what failed: Discord, the channel, or the database, and never raises."""
+    world = World()
+    world.guilds[G].me = None
+    said = await world.ask(world.room())
+    check(
+        "isn't ready" in said and not world.room().asked and world.saved() == [],
+        f"a server whose own member isn't in memory yet is told so ({said!r})",
+    )
+
+    for error, words in (
+        (TimeoutError(), "Discord didn't answer"),
+        (aiohttp.ServerDisconnectedError(), "Discord didn't answer"),
+        (refusal(503), "Discord didn't answer"),
+        (refusal(429), "Discord didn't answer"),
+        (refusal(403, 50013), "Discord didn't accept"),
+        (refusal(404, UNKNOWN_CHANNEL), "was deleted"),
+    ):
+        world = World()
+        world.room().fails["send"] = error
+        said = await world.ask(world.room())
+        check(
+            words in said and "atabase" not in said and world.saved() == [],
+            f"a post that fails with {resilience.describe(error)} says {words!r} ({said!r})",
+        )
+
+    world = World()
+    with mock.patch.object(world.db, "stats_panel", mock.AsyncMock(side_effect=OSError("gone"))):
+        said = await world.ask(world.room())
+    check("database didn't answer" in said, f"a database that doesn't answer is named ({said!r})")
+
+    world, sends = World(), []
+
+    async def lost(**options):
+        sends.append(options)
+        raise TimeoutError
+
+    press = SimpleNamespace(
+        guild=world.guilds[G],
+        response=SimpleNamespace(defer=mock.AsyncMock()),
+        followup=SimpleNamespace(send=lost),
+        type=discord.InteractionType.application_command,
+    )
+    press.response.is_done = lambda: True
+    await world.cog.owner_panel(press, world.room(), False)
+    check(
+        len(sends) == 1 and len(world.saved()) == 1 and len(world.room().messages) == 1,
+        f"an answer Discord doesn't take leaves the posted panel alone and isn't followed by another ({len(sends)} tried)",
+    )
+
+
+async def starts_and_stops():
+    """The loop starts with the cog's loading and not before, a removal ends the server's wait, and a post that is cut off leaves no message."""
+    cog = P.StatsPanel(SimpleNamespace(wait_until_ready=asyncio.Event().wait))
+    before = cog.updates.is_running()
+    cog.updates.cancel()
+    await turns()
+    cog = P.StatsPanel(SimpleNamespace(wait_until_ready=asyncio.Event().wait))
+    await cog.cog_load()
+    during = cog.updates.is_running()
+    await cog.cog_unload()
+    check(
+        (before, during, cog.updates.is_running()) == (False, True, False),
+        f"the loop runs from loading to unloading ({before}, {during}, {cog.updates.is_running()})",
+    )
+
+    world = World()
+    world.panel()
+    world.cog._backoff.fail(G)
+    said = await world.ask(remove=True)
+    check("removed" in said and not world.cog._backoff.waits, f"a removed panel takes its wait along ({said!r})")
+
+    for how, method in (("a pass", "set_stats_panel_message"), ("the command", "save_stats_panel")):
+        world = World()
+        panel, room = world.panel(), world.room()
+        room.messages.clear()
+        saving = asyncio.Event()
+
+        async def never(*_, saving=saving):
+            saving.set()
+            await asyncio.Event().wait()
+
+        with mock.patch.object(world.db, method, never):
+            task = asyncio.create_task(world.refresh(panel) if how == "a pass" else world.ask(room))
+            await asyncio.wait_for(saving.wait(), 5)
+            posted = len(room.messages)
+            task.cancel()
+            await asyncio.wait([task])
+        check(
+            posted == 1 and task.cancelled() and not room.messages,
+            f"{how} that is cut off before its post is saved takes the post down ({posted}, {room.messages})",
+        )
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
-    for part in (the_store, deleted_meanwhile, deleted_channels, discord_down, quiet_refusals):
+    for part in (
+        the_store,
+        deleted_meanwhile,
+        deleted_channels,
+        discord_down,
+        quiet_refusals,
+        the_command_says_why,
+        starts_and_stops,
+    ):
         try:
             await part()
         except Exception as error:

@@ -9,10 +9,11 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from typing import NamedTuple
 import discord
 from discord.ext import commands, tasks
 from cogs.utils import background, cards, people, resilience
-from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view
+from cogs.utils.components import BRAND_COLOR, ERROR_COLOR, NEUTRAL_COLOR, create_v2_view, send_ephemeral
 from cogs.utils.discord_shims import is_obfuscated_channel
 from cogs.utils.mysql import DatabaseError, LostCommit
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -47,6 +48,14 @@ class Figures:
     started_at: int | None  # when the bot started, in Unix seconds
 
 
+class Answer(NamedTuple):
+    """What /owner stats_panel says when it's done."""
+
+    title: str
+    body: str
+    color: discord.Colour = BRAND_COLOR
+
+
 def short(number: int | None) -> str:
     """A count with thousands separators, written short from a billion up, or a dash when it isn't known."""
     if number is None:
@@ -75,9 +84,9 @@ def up_for(seconds: int) -> str:
 
 
 def missing_in(channel: discord.abc.GuildChannel | discord.Thread) -> tuple[str, ...]:
-    """The names of what the bot lacks in `channel` to post the panel, or nothing. It lacks everything in a channel it can't see: one Discord hides from it, even while the cache still says it's an administrator, as it does for a moment after losing that, a private one, and a thread whose channel isn't in memory."""
+    """The names of what the bot lacks in `channel` to post the panel, or nothing. It lacks everything in a channel it can't see: one Discord hides from it, even while the cache still says it's an administrator, as it does for a moment after losing that, a private one, and a thread whose channel isn't in memory. The same goes for a server whose own member isn't in memory (`guild.me` is None), as its permissions can't be read."""
     everything = tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS)
-    if is_obfuscated_channel(channel):
+    if channel.guild.me is None or is_obfuscated_channel(channel):
         return everything
     try:
         permissions = channel.permissions_for(channel.guild.me)
@@ -142,6 +151,8 @@ class StatsPanel(commands.Cog):
         # Servers /owner stats_panel is posting in right now. A deletion of a server's data takes it out, which tells `_post` not to keep the panel.
         self._posting: set[int] = set()
         self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
+
+    async def cog_load(self) -> None:
         self.updates.start()
 
     async def cog_unload(self) -> None:
@@ -275,6 +286,10 @@ class StatsPanel(commands.Cog):
         resilience.tracker("network").record_recovery()
         try:
             kept = await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
+        except asyncio.CancelledError:
+            # The bot is stopping. The next start posts the panel again, which would leave two.
+            await self._delete_message(channel, message.id)
+            raise
         except Exception as error:
             # A copy nobody edits would stay in the channel with frozen numbers, and the next pass would post another.
             await self._delete_message(channel, message.id)
@@ -361,51 +376,40 @@ class StatsPanel(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         async with self.lock:
+            # An error of Discord's is answered where it happens, or a timeout there would be blamed on the database here.
             try:
                 current = await self.bot.db.stats_panel(guild.id)
                 if remove:
-                    await self._remove(interaction, current)
+                    answer = await self._remove(current)
                 elif channel is None:
-                    await self._where(interaction, current)
+                    answer = self._where(current)
                 else:
-                    await self._post(interaction, current, channel)
+                    answer = await self._post(current, channel)
             except DatabaseError, OSError:
                 log.warning("The stats panel command couldn't use the database", exc_info=True)
-                await interaction.followup.send(
-                    view=create_v2_view(
-                        "Couldn't do that", "The database didn't answer. Try again in a moment.", color=ERROR_COLOR
-                    ),
-                    ephemeral=True,
-                )
+                answer = Answer("Couldn't do that", "The database didn't answer. Try again in a moment.", ERROR_COLOR)
+        await send_ephemeral(interaction, create_v2_view(answer.title, answer.body, color=answer.color))
 
-    async def _say(
-        self, interaction: discord.Interaction, title: str, body: str, color: discord.Colour = BRAND_COLOR
-    ) -> None:
-        await interaction.followup.send(view=create_v2_view(title, body, color=color), ephemeral=True)
-
-    async def _where(self, interaction: discord.Interaction, current: tuple[int, int, int] | None) -> None:
+    @staticmethod
+    def _where(current: tuple[int, int, int] | None) -> Answer:
         if current is None:
-            await self._say(
-                interaction, "No stats panel here", "Pick a channel in **channel** to post one.", NEUTRAL_COLOR
-            )
-            return
+            return Answer("No stats panel here", "Pick a channel in **channel** to post one.", NEUTRAL_COLOR)
         guild_id, channel_id, message_id = current
         link = f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
-        await self._say(
-            interaction,
+        return Answer(
             "Stats panel",
             f"It's in <#{channel_id}> ([the message](<{link}>)) and updates every {UPDATE_MINUTES} minutes. Pick another channel in **channel** to move it, or turn on **remove** to take it down.",
             NEUTRAL_COLOR,
         )
 
-    async def _remove(self, interaction: discord.Interaction, current: tuple[int, int, int] | None) -> None:
+    async def _remove(self, current: tuple[int, int, int] | None) -> Answer:
         if current is None:
-            await self._say(interaction, "Nothing to remove", "This server has no stats panel.", NEUTRAL_COLOR)
-            return
+            return Answer("Nothing to remove", "This server has no stats panel.", NEUTRAL_COLOR)
         await self.bot.db.delete_stats_panel(current[0])
         self._mutated.add(current[0])
+        self._backoff.clear(current[0])
         await self._delete_message(self.bot.get_channel(current[1]), current[2])
-        await self._say(interaction, "Stats panel removed", "It's deleted and won't be posted again.")
+        return Answer("Stats panel removed", "It's deleted and won't be posted again.")
 
     async def _save_place(self, place: tuple[int, int, int]) -> bool | None:
         """Save where a server's panel is now. True when it is saved, False when it isn't, and None when the database stopped answering before it said. When the save's answer was lost, what is saved now decides."""
@@ -428,33 +432,29 @@ class StatsPanel(commands.Cog):
             self._backoff.clear(place[0])
         return saved
 
-    async def _post(
-        self, interaction: discord.Interaction, current: tuple[int, int, int] | None, channel: discord.TextChannel
-    ) -> None:
+    async def _post(self, current: tuple[int, int, int] | None, channel: discord.TextChannel) -> Answer:
+        if channel.guild.me is None:
+            return Answer(
+                "Not ready yet", "WordCounter isn't ready in this server yet. Try again in a moment.", ERROR_COLOR
+            )
         missing = missing_in(channel)
         if missing:
-            await self._say(
-                interaction,
-                "Can't post there",
-                f"WordCounter needs {' and '.join(f'**{name}**' for name in missing)} in {channel.mention}.",
-                ERROR_COLOR,
-            )
-            return
+            needed = " and ".join(f"**{name}**" for name in missing)
+            return Answer("Can't post there", f"WordCounter needs {needed} in {channel.mention}.", ERROR_COLOR)
         now, picture = await self._draw()
         self._posting.add(channel.guild.id)
         try:
-            message = await self._send(channel, now, picture)
-            saved = await self._save_place((channel.guild.id, channel.id, message.id))
+            try:
+                message = await self._send(channel, now, picture)
+            except DISCORD_REST_ERRORS as error:
+                log.warning("Could not post the stats panel in channel %s: %s", channel.id, resilience.describe(error))
+                return self._not_posted(channel, error)
+            try:
+                saved = await self._save_place((channel.guild.id, channel.id, message.id))
+            except asyncio.CancelledError:
+                await self._delete_message(channel, message.id)
+                raise
             deleted = channel.guild.id not in self._posting
-        except discord.HTTPException:
-            log.warning("Could not post the stats panel in channel %s", channel.id, exc_info=True)
-            await self._say(
-                interaction,
-                "Can't post there",
-                "Discord didn't accept the message. Check WordCounter's permissions in the channel.",
-                ERROR_COLOR,
-            )
-            return
         finally:
             self._posting.discard(channel.guild.id)
         if deleted:
@@ -463,13 +463,11 @@ class StatsPanel(commands.Cog):
             if current is not None:
                 await self._delete_message(self.bot.get_channel(current[1]), current[2])
             await self.bot.db.delete_stats_panel(channel.guild.id)
-            await self._say(
-                interaction,
+            return Answer(
                 "Not posted",
                 "This server's data was deleted while the panel was being posted, so WordCounter took the panel down again. Use the command again if you still want one here.",
                 ERROR_COLOR,
             )
-            return
         if not saved:
             # A panel nobody updates is worse than saying it failed. If it was saved after all, the next update posts it again.
             await self._delete_message(channel, message.id)
@@ -479,13 +477,27 @@ class StatsPanel(commands.Cog):
             else:
                 title = "Couldn't save it"
                 body = "WordCounter took the new panel down again. The old one, if there was one, is still there. Try again in a moment."
-            await self._say(interaction, title, body, ERROR_COLOR)
-            return
+            return Answer(title, body, ERROR_COLOR)
         if current is not None:
             await self._delete_message(self.bot.get_channel(current[1]), current[2])
         verb = "Moved to" if current is not None and current[1] != channel.id else "Posted in"
-        await self._say(
-            interaction, "Stats panel is live", f"{verb} {channel.mention}. It updates every {UPDATE_MINUTES} minutes."
+        return Answer("Stats panel is live", f"{verb} {channel.mention}. It updates every {UPDATE_MINUTES} minutes.")
+
+    @staticmethod
+    def _not_posted(channel: discord.TextChannel, error: Exception) -> Answer:
+        """What to say after Discord didn't take the new panel."""
+        if getattr(error, "code", None) == UNKNOWN_CHANNEL:
+            return Answer("Can't post there", "That channel was deleted. Pick another one in **channel**.", ERROR_COLOR)
+        if isinstance(error, resilience.NETWORK_ERRORS) or resilience.is_transient_error(error):
+            return Answer(
+                "Couldn't post it",
+                f"Discord didn't answer, so nothing was changed. Try again in a moment. If a panel shows up in {channel.mention} anyway, delete it: it won't be updated.",
+                ERROR_COLOR,
+            )
+        return Answer(
+            "Can't post there",
+            "Discord didn't accept the message. Check WordCounter's permissions in the channel.",
+            ERROR_COLOR,
         )
 
 

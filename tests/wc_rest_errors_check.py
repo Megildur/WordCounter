@@ -195,7 +195,7 @@ def widened():
         "cogs/utils/expired.py": 1,
         "cogs/utils/startup.py": 1,
         "cogs/swear_jar.py": 4,
-        "cogs/stats_panel.py": 1,
+        "cogs/stats_panel.py": 4,
         "cogs/analyze_chat.py": 4,
     }
     wrong = {}
