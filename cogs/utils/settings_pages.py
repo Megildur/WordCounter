@@ -20,6 +20,7 @@ from cogs.utils.components import (
     control_rows,
     error_view,
     make_button,
+    summarize_roles,
     toggle_button,
 )
 from cogs.utils.emoji import qualify_emoji
@@ -276,11 +277,16 @@ class RulesPages:
     def _populate_who_tab(self, container: discord.ui.Container) -> None:
         settings = self.rules.settings
         prefixes = " ".join(code_span(p) for p in settings.prefixes()) or "none"
+        everyone = (
+            "**Nobody is counted now**, because @everyone is one of the ignored roles. Take it off in the menu below.\n"
+            if self.guild.id in settings.ignored_roles
+            else ""
+        )
         container.add_item(
             discord.ui.TextDisplay(
                 f"### Who and where\nWhich messages count at all, before any keyword rule.\n\n{self._setting_lines(PAGE_SETTINGS['who'])}\n"
-                f"**Ignored roles** · {len(settings.ignored_roles)} · **Ignored members** · {len(settings.ignored_users)} · **Command prefixes** · {prefixes}\n"
-                "-# An ignored member stays ignored if they ask WordCounter to delete their data, so they aren't counted again; they can see it with `/kept_data`."
+                f"**Ignored roles** · {summarize_roles(self.guild, settings.ignored_roles)}\n**Ignored members** · {len(settings.ignored_users)} · **Command prefixes** · {prefixes}\n"
+                f"{everyone}-# An ignored member stays ignored if they ask WordCounter to delete their data, so they aren't counted again; they can see it with `/kept_data`."
             )
         )
         for row in self._toggle_rows(PAGE_SETTINGS["who"]):
@@ -634,7 +640,7 @@ class RulesPages:
         shown_users = frozenset() if switching else rule.users
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Picked** · {len(shown_roles)} role(s), {len(shown_users)} member(s)\n"
+                f"### {code_span(rule.keyword)}: people\n**Counts** · {PEOPLE_MODES[mode]}\n**Roles** · {summarize_roles(self.guild, shown_roles)}\n**Members** · {len(shown_users)}\n"
                 "-# Members the server ignores are never counted, whatever this says. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off its list."
             )
         )

@@ -214,12 +214,14 @@ def find_people(guild: discord.Guild, text: str) -> tuple[list[int], list[str]]:
 
 
 def role_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:
-    """The server's roles, highest first and without @everyone, ticked when picked."""
+    """The server's roles, highest first, ticked when picked. @everyone, which can't be picked, is only there when an older version saved it, so it can be unticked."""
     chosen = set(picked)
     roles = sorted(
-        (role for role in guild.roles if not role.is_default()), key=lambda role: role.position, reverse=True
+        (role for role in guild.roles if not role.is_default() or role.id in chosen),
+        key=lambda role: role.position,
+        reverse=True,
     )
-    return [{"id": role.id, "label": f"@{role.name}", "checked": role.id in chosen} for role in roles]
+    return [{"id": role.id, "label": f"@{role.name.lstrip('@')}", "checked": role.id in chosen} for role in roles]
 
 
 def people_options(guild: discord.Guild, picked: Iterable[int]) -> list[dict[str, Any]]:

@@ -653,6 +653,26 @@ async def main() -> None:
         )
         await db.save_settings(GID, {"count_bots": False}, ignored_users=[], ignored_roles=[])
 
+        # @everyone has the server's own ID and is on every member.
+        page = await (await client.get("/dashboard/1/rules/who", headers=boss_h)).text()
+        everyone = await post("/dashboard/1/rules/who", [*sent, ("ignored_role", str(GID))])
+        check(
+            "@everyone" not in page
+            and "@everyone" in (await everyone.json())["message"]
+            and not (await rules()).settings.ignored_roles,
+            f"@everyone isn't offered as an ignored role, and a form that names it is refused ({await everyone.json()})",
+        )
+        await db._write(
+            [("INSERT INTO count_ignored_roles (guild_id, role_id) VALUES (?, ?)", [(GID, GID)])], kept_guild=GID
+        )
+        page = await (await client.get("/dashboard/1/rules/who", headers=boss_h)).text()
+        check(
+            f'name="ignored_role" value="{GID}" checked' in page and "@everyone" in page and "@@" not in page,
+            "one that an older version saved is shown, ticked",
+        )
+        await post("/dashboard/1/rules/who", await form_of("/dashboard/1/rules/who"))
+        check(not (await rules()).settings.ignored_roles, "and unticking it takes it off")
+
         gone = await post("/dashboard/1/keywords", {**base, "keyword": "nope"})
         check("isn't tracked" in (await gone.json())["message"], "a keyword removed meanwhile is reported")
         removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg"})

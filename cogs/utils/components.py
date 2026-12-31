@@ -410,6 +410,14 @@ def summarize_channels(
     return sep.join(shown)
 
 
+def summarize_roles(guild: discord.Guild, role_ids: Iterable[int], *, limit: int = 10) -> str:
+    """The first `limit` roles in text, then how many more there are, or "none". @everyone comes first and as plain text, because its mention shows as "@@everyone"."""
+    ids = sorted(role_ids, key=lambda role_id: (role_id != guild.id, role_id))
+    shown = ["@everyone" if role_id == guild.id else f"<@&{role_id}>" for role_id in ids[:limit]]
+    more = f" and {len(ids) - limit} more" if len(ids) > limit else ""
+    return ", ".join(shown) + more if shown else "none"
+
+
 def fit_container_text(container: discord.ui.Container | discord.ui.LayoutView, budget: int = TEXT_BUDGET) -> None:
     """Clips the text in `container`, or in all of a view, so its total stays within Discord's 4,000-character Components v2 ceiling. Only the longest parts are cut, all to the same length, so headings and footers stay whole."""
     displays = [item for item in container.walk_children() if isinstance(item, discord.ui.TextDisplay)]

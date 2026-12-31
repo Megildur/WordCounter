@@ -621,6 +621,11 @@ SETTING_LISTS: dict[str, str] = {
 }
 
 
+# Why the server's @everyone role, which has the server's own ID and is on every member, is refused where roles are picked. A list saved with it by an older version can still be changed, and it can be taken off.
+EVERYONE_IGNORED = "@everyone is every member, so ignoring it would count nobody. Nothing was changed. To stop counting, turn tracking off instead."
+EVERYONE_PICKED = "@everyone is every member, so it can't be picked for a keyword. Nothing was changed. Pick the roles or members you mean, or have the keyword count everyone."
+
+
 def with_lists(now: GuildRules, lists: Mapping[str, frozenset[int]]) -> GuildRules:
     """A copy of the settings with the given SETTING_LISTS. Raises ValueError, with a sentence for the person, for a value that can't be an ID, and for more than MAX_RULE_TARGETS, the most the menus in Discord can show. A list that is longer already may stay so and get shorter."""
     for name, picked in lists.items():

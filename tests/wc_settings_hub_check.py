@@ -583,6 +583,56 @@ async def pressed_before_the_redraw():
     )
 
 
+async def everyone_role():
+    """@everyone, which Discord offers among the roles, has the server's own ID and is on every member, so ignoring it would count nobody."""
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+    menu = await on_page(db, "who")
+    await find(menu, discord.ui.RoleSelect, "Roles whose").callback(interaction([111, GUILD_ID]))
+    settings = (await db.get_rules(GUILD_ID)).settings
+    said, color = menu.status_banner
+    check(
+        not settings.ignored_roles and "@everyone" in said and color == P.WARNING_COLOR,
+        f"@everyone can't be ignored ({sorted(settings.ignored_roles)}, {said})",
+    )
+    for mode in ("ignore", "only"):
+        menu = await on_page(
+            db, "keyword", keyword_name="bruh", keyword_page="people", waiting_mode={"people_mode": mode}
+        )
+        await find(menu, discord.ui.RoleSelect, "Roles").callback(interaction([GUILD_ID]))
+        rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        check(
+            rule.people_mode == "everyone" and not rule.roles and "@everyone" in menu.status_banner[0],
+            f"nor picked for a keyword under {mode} ({rule.people_mode}, {sorted(rule.roles)}, {menu.status_banner[0]})",
+        )
+
+    # Saved by a version that took it.
+    await db._write(
+        [
+            ("INSERT INTO count_ignored_roles (guild_id, role_id) VALUES (?, ?)", [(GUILD_ID, GUILD_ID)]),
+            ("INSERT INTO keyword_roles (guild_id, keyword, role_id) VALUES (?, 'bruh', ?)", [(GUILD_ID, GUILD_ID)]),
+            ("UPDATE keyword SET people_mode = 'ignore' WHERE guild_id = ?", [(GUILD_ID,)]),
+        ],
+        kept_guild=GUILD_ID,
+    )
+    menu = await on_page(db, "keyword", keyword_name="bruh", keyword_page="people")
+    check("@everyone" in text_of(menu.children[0]), "a keyword's page says that @everyone is on its list")
+    menu = await on_page(db, "who")
+    text = text_of(menu.children[0])
+    check("@everyone" in text and "nobody" in text.lower(), "and Who & where that nobody is counted because of it")
+    await find(menu, discord.ui.RoleSelect, "Roles whose").callback(interaction([GUILD_ID, 111]))
+    check(
+        (await db.get_rules(GUILD_ID)).settings.ignored_roles == {GUILD_ID, 111},
+        "with it saved the list can still be changed",
+    )
+    await find(menu, discord.ui.RoleSelect, "Roles whose").callback(interaction([111]))
+    check((await db.get_rules(GUILD_ID)).settings.ignored_roles == {111}, "and @everyone taken off it")
+    await db.save_settings(GUILD_ID, {}, ignored_roles=range(111, 131))
+    menu = await on_page(db, "who")
+    text = text_of(menu.children[0])
+    check("<@&111>" in text and "10 more" in text, "Who & where names the ignored roles, and counts the ones past ten")
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -592,6 +642,7 @@ async def main():
     await lists_changed_elsewhere(db)
     await keyword_list_changed_elsewhere(db)
     await pressed_before_the_redraw()
+    await everyone_role()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

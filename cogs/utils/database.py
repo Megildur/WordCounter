@@ -25,6 +25,8 @@ from cogs.utils import background, config, list_history, resilience, sql_batch
 from cogs.utils.keep_warm import keep_warm
 from cogs.utils.rules import (
     CHANNEL_MODES,
+    EVERYONE_IGNORED,
+    EVERYONE_PICKED,
     KEYWORD_LIMIT,
     KEYWORDS_PER_SERVER,
     PRESETS,
@@ -2504,7 +2506,7 @@ class WordCounterDatabase(
         command_channels: Iterable[int] | None = None,
         base: GuildRules | None = None,
     ) -> GuildRules:
-        """Saves setting changes ({setting name: value}) and, when given, the ignored roles, ignored members and command channels: with `base`, the settings as the caller showed them, what was added to and taken off a list is done to the list as it is saved now (`merged`), and without it the list is replaced. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, or for a list `with_lists` refuses, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved."""
+        """Saves setting changes ({setting name: value}) and, when given, the ignored roles, ignored members and command channels: with `base`, the settings as the caller showed them, what was added to and taken off a list is done to the list as it is saved now (`merged`), and without it the list is replaced. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, for a list `with_lists` refuses, or for @everyone put on the ignored roles, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved."""
         lists = {
             name: frozenset(values)
             for name, values in (
@@ -2539,6 +2541,8 @@ class WordCounterDatabase(
                         name: merged(getattr(current, name), getattr(base, name), picked)
                         for name, picked in lists.items()
                     }
+                if guild_id in lists.get("ignored_roles", frozenset()) - current.ignored_roles:
+                    raise ValueError(EVERYONE_IGNORED)
                 updated = with_lists(with_settings(current, changes), lists)
                 if counting_changed(current, updated):
                     # Never earlier than the last change, even when the clock was set back in between.
@@ -2606,7 +2610,7 @@ class WordCounterDatabase(
         return statements
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule, base: KeywordRule | None = None) -> str | None:
-        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, or the rule isn't valid), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu or website page), only what was changed from it is written, onto the rule as it is saved now (`merge_keyword_rule`), so a change saved meanwhile elsewhere isn't undone; a list picked under a mode that was changed meanwhile is refused. Without it the whole rule is written."""
+        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, the rule isn't valid, or @everyone was put among its roles), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu or website page), only what was changed from it is written, onto the rule as it is saved now (`merge_keyword_rule`), so a change saved meanwhile elsewhere isn't undone; a list picked under a mode that was changed meanwhile is refused. Without it the whole rule is written."""
         problems = validate_keyword_rule(rule)
         if problems:
             return " ".join(problems)
@@ -2645,6 +2649,8 @@ class WordCounterDatabase(
                 return " ".join(problems)
         # A caller's copy may be older than a matching change saved since; writing its `rules_at` back would date the rule too early, and edits and deletes of messages from between would be counted against it.
         rule = without_unused_lists(replace(rule, rules_at=current.rules_at, added_at=current.added_at))
+        if guild_id in rule.roles - current.roles:
+            return EVERYONE_PICKED
         # A member kept on a keyword's "leave out" list (stored_data.KEPT_ROWS) must never be carried straight into an "only these members" list when switching modes.
         if current.people_mode == "ignore" and rule.people_mode == "only" and (rule.users & current.users):
             return "Someone this keyword leaves out can't be moved straight onto its list of members it only counts. Pick other members, or set it to count everyone, save, and then pick them."
