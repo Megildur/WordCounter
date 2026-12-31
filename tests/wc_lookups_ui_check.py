@@ -33,7 +33,7 @@ from live_message import Message, words  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import count as C  # noqa: E402
-from cogs.counter_cmds import Counter_Cmds  # noqa: E402
+from cogs.counter_cmds import Counter_Cmds, SettingsMenuView  # noqa: E402
 from cogs.keyword import Keyword  # noqa: E402
 from cogs.utils import cards, components, discord_shims  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
@@ -307,12 +307,39 @@ async def bypasses():
     )
 
 
+async def raw_text():
+    """WC-C11-03: what a server typed (a keyword, a reaction, a category's name) shows as it was typed, never as a link or as bold text."""
+    world = World()
+    link = "[Click](https://evil.test)"
+    await world.track(link, "a*b*c")
+    world.guild.get_channel(CHAT).name = f"General {link} @everyone"
+    await world.said(ADA, LOBBY, 3, keywords={link: 2, "a*b*c": 1})
+    for keyword in (link, "a*b*c"):
+        asked = await world.count(what=keyword)
+        check(f"### `{keyword}` · All time" in asked.text, f"/count shows a keyword as typed ({asked.text!r})")
+    for asked in (await world.count(channel=CHAT), await world.leaderboard(channel=CHAT)):
+        check(link not in asked.text and "General" in asked.text, f"and a category's name ({asked.text!r})")
+    rule = (await world.db.get_rules(GUILD)).keyword(link)
+    for reaction, ok in (("🔥", True), ("<:pepe:12345678901234567>", True), (link, False), ("**x**", False)):
+        # A row an older version or somebody at the database wrote; a form refuses it.
+        world.conn.execute("UPDATE keyword SET alert_reaction = ? WHERE keyword = ?", (reaction, link))
+        world.conn.commit()
+        world.db.forget_kept()
+        rule = (await world.db.get_rules(GUILD)).keyword(link)
+        asked = await world.ask(lambda asked: Keyword.keyword_list.callback(world.cog, asked))
+        panel = discord.ui.Container()
+        menu = SettingsMenuView(world.client, world.guild, BOSS)
+        menu._keyword_alerts(panel, rule)
+        for where, text in (("/keyword list", asked.text), ("/settings", words(panel))):
+            check((reaction in text.replace(f"`{link}`", "")) == ok, f"{where} shows the reaction {reaction}: {ok}")
+
+
 async def main():
     discord_shims.install_channel_obfuscation_shim()
     with ExitStack() as pictures:
         pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
         pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
-        for part in (private_channels, bypasses):
+        for part in (private_channels, bypasses, raw_text):
             try:
                 await asyncio.wait_for(part(), 30)
             except Exception:

@@ -175,7 +175,8 @@ class CountView(lookup.SeenAtEachPress, AuthorOnlyView):
         pages = max(1, -(-len(result.rows) // PER_PAGE)) if query.view != "total" else 1
         self.page = min(self.page, pages - 1)
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
-        title = f"### {lookup.metric_label(query.metric)} · {result.window.label}"
+        what = code_span(query.keyword) if query.keyword is not None else lookup.metric_label(query.metric)
+        title = f"### {what} · {result.window.label}"
         if query.scope == "global":
             where = "across every server that shares its numbers" + (
                 f" ({result.servers:,} servers)" if result.servers else ""
