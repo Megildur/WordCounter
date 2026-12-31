@@ -139,12 +139,14 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     def pay_handler(sql, params):
         if "SELECT d.user_id" in sql:
             return Outcome(30, [(uid, 0, 1, 2) for uid in range(30)], 0)
+        if "SELECT enabled, processed_day" in sql:
+            return Outcome(1, [(1, 98)], 0)
         return Outcome(1, [], 0)
 
     dbp, lockp = make_db(pay_handler)
     credited = await dbp.jar_credit_day(1, 99, 3, lambda streak: streak)
     sp = lockp.sessions[-1]
-    batch = sp.run_many_batches[0] if sp.run_many_batches else []
+    batch = sp.run_many_batches[-1]
     check(
         sp.round_trips == 2
         and sp.commits == 1

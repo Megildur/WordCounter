@@ -808,6 +808,7 @@ async def what_was_written_meanwhile_goes():
         db, conn = make_db()
         fill(conn)
         conn.execute("INSERT INTO jar_days (guild_id, user_id, day, messages) VALUES (?, ?, 100, 50)", (G, ALICE))
+        conn.execute("REPLACE INTO jar_settings (guild_id, enabled, processed_day) VALUES (?, 1, 99)", (G,))
         conn.commit()
         paying = []
 

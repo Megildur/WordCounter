@@ -1495,12 +1495,16 @@ class SwearJar(commands.Cog):
             self._daily_last.pop(guild_id, None)
 
     async def _run_daily_for(self, guild: discord.Guild, today: int, week: int) -> None:
-        """One server's part of `run_daily`: its finished days, then the Potty Mouth role."""
+        """One server's part of `run_daily`: its finished days, then the Potty Mouth role. It stops as soon as the server's jar is off, which it may be since the pass began."""
         db = self.bot.db
         settings = await db.jar_settings(guild.id)
+        if not settings["enabled"]:
+            return
         # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days.
         for day in range(max(settings["processed_day"] + 1, today - DAY_HISTORY_DAYS), today):
             credited = await db.jar_credit_day(guild.id, day, ACTIVE_DAY_MESSAGES, credit_for)
+            if credited is None:
+                return
             # Anyone credited with a streak of CLEAN_ROLE_STREAK days or more gets the clean streak role, unless they're banned from WordCounter.
             clean = [
                 guild.get_member(uid)
@@ -1511,7 +1515,7 @@ class SwearJar(commands.Cog):
         if settings["rotated_week"] < week:
             await self._rotate_potty_role(guild, settings, today)
             # Saved even when no role is set, so each new week is only looked at once.
-            await db.jar_update(guild.id, rotated_week=week)
+            await db.jar_mark_week(guild.id, week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
         """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role)."""

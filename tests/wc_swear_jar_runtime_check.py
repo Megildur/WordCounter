@@ -97,7 +97,9 @@ class World:
         self.clock = Clock()
         self.db, self.conn = make_db()
         self.cogs = {}
+        self.people = {}
         self.guild = self.server(G)
+        self.guild.get_member.side_effect = self.people.get
         self.bot = SimpleNamespace(
             db=self.db,
             tree=MagicMock(),
@@ -131,6 +133,48 @@ class World:
 
     def rows(self, sql, *args):
         return self.conn.execute(sql, args).fetchall()
+
+    def put(self, sql, *args):
+        self.conn.execute(sql, args)
+        self.conn.commit()
+
+    def behind(self, *, days, week=False, guild_id=G):
+        """Leaves the server's last `days` finished days unpaid, and this week's Potty Mouth role not looked at when `week` is set."""
+        self.put(
+            "UPDATE jar_settings SET processed_day = ?, rotated_week = ? WHERE guild_id = ?",
+            TODAY - 1 - days,
+            SJ.week_index(TODAY) - int(week),
+            guild_id,
+        )
+
+    def day(self, user_id, day, messages, *, fined=0, guild_id=G):
+        self.put("REPLACE INTO jar_days VALUES (?, ?, ?, ?, ?)", guild_id, user_id, day, messages, fined)
+
+    def has(self, user_id, *, balance=0, streak=0, best=0, guild_id=G):
+        self.put(
+            "REPLACE INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)",
+            guild_id,
+            user_id,
+            balance,
+            streak,
+            best,
+        )
+
+    def role(self, role_id, *, potty=False, holders=()):
+        """Makes a role the bot may give and sets it as the Potty Mouth or the clean streak role."""
+        role = MagicMock(spec=discord.Role, id=role_id, members=list(holders))
+        roles = {role.id: role for role in self.guild.roles} | {role_id: role}
+        self.guild.roles = list(roles.values())
+        self.guild.get_role.side_effect = roles.get
+        self.put(f"UPDATE jar_settings SET {'potty' if potty else 'clean'}_role_id = ? WHERE guild_id = ?", role_id, G)
+        return role
+
+    def person(self, user_id, *roles):
+        """A member of the server with these roles, whose `roles` don't change when one is given or taken, as in the moment before Discord's own event comes."""
+        found = MagicMock(spec=discord.Member, id=user_id, bot=False, roles=list(roles), mention=f"<@{user_id}>")
+        self.people[user_id] = found
+        self.guild.members = list(self.people.values())
+        return found
 
     def member(self, user_id=ALICE):
         """(balance, streak, best_streak) as stored, or None."""
@@ -276,12 +320,79 @@ async def spam_rule_follows_the_database():
     )
 
 
+async def daily_pay_against_the_rest():
+    """The daily pass pays each day once, and nothing at all for a jar that was wiped, deleted or turned off since the pass read its settings."""
+
+    async def turned_off(w):
+        await w.db.jar_set_enabled(G, False, TODAY, 0)
+
+    async def wiped(w):
+        assert await resets.wipe_server(w.bot, G, counts=False, jar=True) is None
+
+    async def deleted(w):
+        await stored_data.delete(w.bot, G, "server")
+
+    for name, act, rows_left in (("turned off", turned_off, 1), ("wiped", wiped, 0), ("deleted", deleted, 0)):
+        w = await world()
+        w.behind(days=2, week=True)
+        w.day(ALICE, TODAY - 2, 9)
+        w.day(ALICE, TODAY - 1, 9)
+        # The pass has read the server's settings when the jar goes.
+        real = w.db.jar_credit_day
+
+        async def after(*args, w=w, act=act, real=real):
+            await act(w)
+            return await real(*args)
+
+        with patch.object(w.db, "jar_credit_day", after):
+            await w.jar.run_daily(TODAY)
+        settings = w.rows("SELECT enabled, processed_day, rotated_week FROM jar_settings")
+        check(
+            w.member() is None and len(settings) == rows_left,
+            f"a jar {name} during the daily pass pays nobody and gets no settings row back ({w.member()}, {settings})",
+        )
+        if rows_left:
+            check(
+                settings == [(0, TODAY - 3, SJ.week_index(TODAY) - 1)],
+                f"and its days and week stay as they were ({settings})",
+            )
+
+    w = await world()
+    w.behind(days=1, week=True)
+    w.role(7, potty=True)
+
+    async def wiped_meanwhile(*_):
+        await wiped(w)
+
+    with patch.object(w.db, "jar_top_fined", wiped_meanwhile):
+        await w.jar.run_daily(TODAY)
+    left = w.rows("SELECT * FROM jar_settings")
+    check(not left, f"a jar wiped while the Potty Mouth role is looked at gets no settings row back ({left})")
+
+    w = await world()
+    w.behind(days=1)
+    w.day(ALICE, TODAY - 1, 9)
+    with gate("SELECT d.user_id") as waiting:
+        one = asyncio.create_task(w.db.jar_credit_day(G, TODAY - 1, 5, SJ.credit_for))
+        await asyncio.wait_for(waiting.reached.wait(), 5)
+        two = asyncio.create_task(w.db.jar_credit_day(G, TODAY - 1, 5, SJ.credit_for))
+        await settle()
+        waiting.open()
+        paid = await asyncio.wait_for(asyncio.gather(one, two), 5)
+    check(
+        paid == [[(ALICE, 1)], None] and w.member() == (1, 1, 1),
+        f"a day asked for twice at once is paid once ({paid}, {w.member()})",
+    )
+
+
 async def main():
     logging.disable(logging.CRITICAL)
     with (
         patch.object(SqliteSession, "execute", gated_execute),
         patch.object(SJ, "find_channel", AsyncMock(return_value=True)),
         patch.object(SJ, "jar_checks", lambda *_: (True, CHANNEL)),
+        patch.object(SJ, "left_alone", lambda *_: False),
+        patch.object(SJ, "staff_powers", lambda *_: []),
     ):
         for part in PARTS:
             try:
@@ -290,7 +401,7 @@ async def main():
                 check(False, f"{part.__name__} broke off: {type(error).__name__}: {error}")
 
 
-PARTS = (fines_under_way, spam_rule_follows_the_database)
+PARTS = (fines_under_way, spam_rule_follows_the_database, daily_pay_against_the_rest)
 
 asyncio.run(main())
 print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")

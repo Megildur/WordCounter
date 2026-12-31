@@ -690,7 +690,7 @@ async def the_jars_daily_pass():
 
     async def jar_settings(guild_id):
         passed.append(guild_id)
-        return {"processed_day": 98, "rotated_week": 0, "clean_role_id": 1, "potty_role_id": 2}
+        return {"enabled": 1, "processed_day": 98, "rotated_week": 0, "clean_role_id": 1, "potty_role_id": 2}
 
     cog = J.SwearJar.__new__(J.SwearJar)
     cog._daily_last = {}
@@ -701,7 +701,7 @@ async def the_jars_daily_pass():
             jar_settings=jar_settings,
             jar_credit_day=AsyncMock(return_value=[(ALICE, 1000), (BOB, 1000)]),
             jar_top_fined=AsyncMock(return_value=ALICE),
-            jar_update=AsyncMock(),
+            jar_mark_week=AsyncMock(),
         ),
     )
     with patch.object(J, "left_alone", lambda *_: False), patch.object(J, "staff_powers", lambda *_: []):

@@ -195,7 +195,13 @@ async def daily_pass():
         async def jar_settings(self, guild_id):
             if guild_id == 1:
                 raise mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
-            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+            return {
+                "enabled": 1,
+                "processed_day": 98,
+                "clean_role_id": None,
+                "rotated_week": 10**6,
+                "potty_role_id": None,
+            }
 
         async def jar_credit_day(self, guild_id, day, active, credit_for):
             paid.append((guild_id, day))
@@ -260,7 +266,13 @@ async def daily_pass_outage():
             asked.append(guild_id)
             if failing and guild_id == 2:
                 raise failing[0]
-            return {"processed_day": 0, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+            return {
+                "enabled": 1,
+                "processed_day": 0,
+                "clean_role_id": None,
+                "rotated_week": 10**6,
+                "potty_role_id": None,
+            }
 
         async def jar_credit_day(self, guild_id, day, active, credit_for):
             paid.append(guild_id)
@@ -328,7 +340,13 @@ async def daily_pass_stuck_server():
         async def jar_settings(self, guild_id):
             if guild_id in stuck:
                 raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
-            return {"processed_day": 98, "clean_role_id": None, "rotated_week": 10**6, "potty_role_id": None}
+            return {
+                "enabled": 1,
+                "processed_day": 98,
+                "clean_role_id": None,
+                "rotated_week": 10**6,
+                "potty_role_id": None,
+            }
 
         async def jar_credit_day(self, guild_id, day, active, credit_for):
             paid.add(guild_id)

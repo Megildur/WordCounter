@@ -31,6 +31,8 @@ def answer(sql):
         return [(42,)]
     if text.startswith("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members"):
         return [(-5, 0, 0, 5, 0.0)]
+    if text.startswith("SELECT enabled, processed_day FROM jar_settings"):
+        return [(1, 0)]
     if (
         text.startswith("SELECT swears, amount, units FROM jar_fines")
         or text.startswith("SELECT label, target")

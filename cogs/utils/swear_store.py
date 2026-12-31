@@ -560,22 +560,30 @@ class SwearJarQueries:
 
     async def jar_credit_day(
         self, guild_id: int, day: int, active_messages: int, credit_for: Callable[[int], int]
-    ) -> list[tuple[int, int]]:
-        """Pays one finished day to every member who was active and clean in it. Returns (user_id, new streak) for each.
+    ) -> list[tuple[int, int]] | None:
+        """Pays one finished day to every member who was active and clean in it. Returns (user_id, new streak) for each, or None with nothing written when the server's jar isn't on or the day was processed already, so a reset, a deletion or a second pass that came first is never undone or paid twice.
 
         A member counts if they sent at least `active_messages` messages that day and weren't fined. Their streak goes up by one and `credit_for(streak)` units are added to their balance. Members who didn't qualify keep their streak, because only a fine resets it. The day is also saved as processed and old jar_days rows are deleted. It holds the server's lock and then the flush lock, because it reads and deletes jar day rows, which `jar_add_day_messages`, the resets and data deletions write under the flush lock. The writes go in one round trip, since the flush lock also holds back the waiting counts.
         """
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
-            cursor = await self.db.execute(
-                """SELECT d.user_id, COALESCE(m.balance, 0), COALESCE(m.streak, 0), COALESCE(m.best_streak, 0)
-                FROM jar_days d LEFT JOIN jar_members m ON m.guild_id = d.guild_id AND m.user_id = d.user_id
-                WHERE d.guild_id = ? AND d.day = ? AND d.fined = 0 AND d.messages >= ?""",
-                (guild_id, day, active_messages),
+            jar_out, active_out = await self.db.run_many(
+                [
+                    ("SELECT enabled, processed_day FROM jar_settings WHERE guild_id = ?", (guild_id,)),
+                    (
+                        """SELECT d.user_id, COALESCE(m.balance, 0), COALESCE(m.streak, 0), COALESCE(m.best_streak, 0)
+                        FROM jar_days d LEFT JOIN jar_members m ON m.guild_id = d.guild_id AND m.user_id = d.user_id
+                        WHERE d.guild_id = ? AND d.day = ? AND d.fined = 0 AND d.messages >= ?""",
+                        (guild_id, day, active_messages),
+                    ),
+                ]
             )
+            enabled, processed = jar_out.rows[0] if jar_out.rows else (0, 0)
+            if not enabled or processed >= day:
+                return None
             credited = []
             rows = []
-            for user_id, balance, streak, best in await cursor.fetchall():
+            for user_id, balance, streak, best in active_out.rows:
                 streak += 1
                 rows.append((guild_id, user_id, balance + credit_for(streak), streak, max(best, streak)))
                 credited.append((user_id, streak))
@@ -595,6 +603,13 @@ class SwearJarQueries:
             )
             await self.db.commit()
         return credited
+
+    async def jar_mark_week(self, guild_id: int, week: int) -> None:
+        """Notes that the server's Potty Mouth role was looked at for `week`. Only in a server whose jar is on: one that was wiped meanwhile gets no settings row again."""
+        await self._write(
+            [("UPDATE jar_settings SET rotated_week = ? WHERE guild_id = ? AND enabled = 1", [(week, guild_id)])],
+            guild=guild_id,
+        )
 
     async def jar_top_fined(self, guild_id: int, since: float, until: float) -> int | None:
         """Returns the user id fined the most units from timestamp `since` up to `until`, or None. A tie goes to whoever was fined last."""
