@@ -320,6 +320,15 @@ async def goal(site: Site) -> None:
     await site.post("/swearjar", MANAGER, action="goal_set", label="Bowling", amount="20", channel=str(LOUNGE))
     saved = await db.jar_goal(GUILD)
     check((saved["label"], saved["channel_id"]) == ("Bowling", LOUNGE), f"in a new goal too ({saved})")
+    with mock.patch("web.swearjar.can_ping_everyone", return_value=False):
+        for action in ("goal_update", "goal_set"):
+            status, text = await site.post(
+                "/swearjar", MANAGER, action=action, label="Loud", amount="20", channel=str(LOUNGE), ping="yes"
+            )
+            check(
+                status == 422 and "Mention Everyone" in text and SECRET[1] not in text,
+                f"why it can't ping everyone there doesn't name it ({action}, {status}, {text})",
+            )
     await site.post("/swearjar", MANAGER, action="goal_update", channel=str(DESK))
     check((await db.jar_goal(GUILD))["channel_id"] == DESK, "one they can see can be picked")
     for action in ("goal_update", "goal_set"):

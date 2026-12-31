@@ -564,17 +564,16 @@ def _picked_channel(sent: Sent, goal: dict[str, Any] | None) -> tuple[int | None
     return None, {"channel": problem}
 
 
-def _ping_problem(guild: discord.Guild, channel_id: int | None) -> dict[str, str]:
+def _ping_problem(sent: Sent, channel_id: int | None) -> dict[str, str]:
     """What is in the way of pinging everyone from the goal's channel, by field."""
-    channel = guild.get_channel(channel_id or 0)
-    if not can_announce(guild, channel):
+    channel = sent.guild.get_channel(channel_id or 0)
+    if not can_announce(sent.guild, channel):
         return {
             "ping": "Without an announcement nobody is pinged. Pick a channel WordCounter can post in, or untick this."
         }
-    if not can_ping_everyone(guild, channel):
-        return {
-            "ping": f"WordCounter needs the Mention Everyone permission in #{channel.name} to ping @everyone there."
-        }
+    if not can_ping_everyone(sent.guild, channel):
+        where = channel_label(sent.guild, channel.id, sent.member)
+        return {"ping": f"WordCounter needs the Mention Everyone permission in {where} to ping @everyone there."}
     return {}
 
 
@@ -603,7 +602,7 @@ async def _goal_update(sent: Sent) -> str | Refused:
     changes = _changed(form, picked)
     result = goal | changes
     if changes and result["ping"]:
-        errors = errors or _ping_problem(sent.guild, result["channel_id"])
+        errors = errors or _ping_problem(sent, result["channel_id"])
     if errors:
         return Refused(errors)
     if changes and not await sent.db.jar_update_goal(sent.guild.id, goal["started_at"], **changes):
@@ -620,7 +619,7 @@ async def _goal(sent: Sent) -> str | Refused:
     channel_id, errors = _picked_channel(sent, goal)
     ping = form.get("ping") == "yes"
     if ping and not errors:
-        errors = _ping_problem(sent.guild, channel_id)
+        errors = _ping_problem(sent, channel_id)
     label = typed_name(str(form.get("label", "")), GOAL_LABEL_LIMIT)
     if not label:
         errors["label"] = "Give the goal a name."
