@@ -510,6 +510,79 @@ async def keyword_list_changed_elsewhere(db):
     check(f"Tracking {len(now)} keyword" in said and "somebody else" in said, f"and the answer says so ({said})")
 
 
+async def on_page(db, tab, *, server=None, **keeps):
+    """A menu that shows section `tab`, with no banner and with what `keeps` names set on it."""
+    menu = Shown(SettingsMenuView(SimpleNamespace(db=db, get_cog=lambda name: None), server or guild(), 1))
+    for name, value in keeps.items():
+        setattr(menu, name, value)
+    await render(menu, tab, banner=False)
+    return menu
+
+
+async def pressed_before_the_redraw():
+    """Two controls of one page of a keyword pressed before the first one's redraw is on the screen, and the alert form sent after its keyword was changed: neither takes back what the other saved."""
+
+    async def fresh(page, **rule):
+        db, _ = make_db()
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        now = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        await db.save_keyword_rule(GUILD_ID, R.replace(now, **rule))
+        return db, await on_page(db, "keyword", keyword_name="bruh", keyword_page=page)
+
+    async def saved(db):
+        return (await db.get_rules(GUILD_ID)).keyword("bruh")
+
+    for at_once in (False, True):
+        how = "at the same time" if at_once else "one after the other"
+
+        async def press(*presses, at_once=at_once):
+            if at_once:
+                await asyncio.gather(*(item.callback(interaction(values)) for item, values in presses))
+            else:
+                for item, values in presses:
+                    await item.callback(interaction(values))
+
+        db, menu = await fresh("match")
+        await press(
+            (find(menu, discord.ui.Button, "Exact case"), None),
+            (find(menu, discord.ui.Button, "Once per message"), None),
+        )
+        rule = await saved(db)
+        check(rule.case_sensitive and rule.once_per_message, f"two switches pressed {how} are both saved")
+
+        db, menu = await fresh("people", people_mode="ignore", roles=frozenset({10}))
+        await press(
+            (find(menu, discord.ui.RoleSelect, "Roles"), [10, 11]), (find(menu, discord.ui.UserSelect, "Members"), [20])
+        )
+        rule = await saved(db)
+        check(rule.roles == {10, 11} and rule.users == {20}, f"roles and members picked {how} are both saved ({rule})")
+
+        db, menu = await fresh("alerts")
+        await press(
+            (find(menu, discord.ui.Select, "What happens"), ["every"]),
+            (find(menu, discord.ui.ChannelSelect, "Post alerts in"), [555]),
+        )
+        rule = await saved(db)
+        check(
+            (rule.alert_mode, rule.alert_channel_id) == ("every", 555),
+            f"what an alert does and where it goes, picked {how}, are both saved",
+        )
+
+    db, menu = await fresh("alerts")
+    opened = interaction()
+    await find(menu, discord.ui.Button, "Milestone, cooldown").callback(opened)
+    form = opened.response.send_modal.await_args.args[0]
+    await find(menu, discord.ui.Select, "What happens").callback(interaction(["milestone"]))
+    await find(menu, discord.ui.ChannelSelect, "Post alerts in").callback(interaction([555]))
+    form.step._value, form.cooldown._value, form.reaction._value = "250", "60", ""
+    await form.handle_submit(interaction())
+    rule = await saved(db)
+    check(
+        (rule.alert_mode, rule.alert_channel_id, rule.alert_step) == ("milestone", 555, 250),
+        f"the alert form keeps what was picked on its page while it was open ({rule})",
+    )
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -518,6 +591,7 @@ async def main():
     await handlers(db)
     await lists_changed_elsewhere(db)
     await keyword_list_changed_elsewhere(db)
+    await pressed_before_the_redraw()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 
