@@ -22,6 +22,7 @@ import jinja2
 from aiohttp import web
 from aiohttp.http_exceptions import HttpProcessingError
 from multidict import MultiDict, MultiDictProxy
+from cogs.utils import resilience
 from cogs.utils.config import (
     BOTZILLA_URL,
     CLIENT_IP_HEADER,
@@ -1149,15 +1150,30 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
             response.headers["Allow"] = problem.headers["Allow"]
     except asyncio.CancelledError:
         raise
-    except Exception:
-        # Unhandled errors (such as a transient MySQL or timeout failure) still return a themed 500, without logging visitor IPs. The address is logged as it was sent, so a line break in it can't start a line of its own.
+    except Exception as error:
+        # Logged without the visitor's IP, and with the address as it was sent, so a line break in it can't start a line of its own.
         log.exception("Unhandled error handling %s %s", request.method, request.rel_url.raw_path)
-        response = error_page(
-            request,
-            500,
-            "Something went wrong",
-            "WordCounter couldn't load this page right now. Try refreshing in a moment.",
-        )
+        saving = request.method not in ("GET", "HEAD")
+        if resilience.is_transient_error(error) and resilience.dependency_of(error) == "database":
+            # A form may have been saved all the same: the answer to its COMMIT can be what was lost (LostCommit), or a read after it.
+            response = error_page(
+                request,
+                503,
+                "Your change may not be saved" if saving else "Try again in a moment",
+                "WordCounter's database didn't answer, so we can't tell whether your change was saved. Open the page again to see what is saved before you try again."
+                if saving
+                else "WordCounter's database didn't answer, so this page couldn't load. Try refreshing it in a moment.",
+            )
+            response.headers["Retry-After"] = "30"
+        else:
+            response = error_page(
+                request,
+                500,
+                "Something went wrong",
+                "Something went wrong while saving. Open the page again to see what is saved before you try again."
+                if saving
+                else "WordCounter couldn't load this page right now. Try refreshing in a moment.",
+            )
     if wants_json(request):
         response = json_answer(request, response)
         vary_by(response, "Accept")
