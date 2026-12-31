@@ -81,7 +81,7 @@ A Discord bot that counts **words**, **messages**, **attachments** (including st
 | `/analyze_chat single_user <target>` | Manage Server | Counts one member's past messages. |
 | `/analyze_chat whole_server` | Manage Server | Counts past messages for every member not analyzed yet. |
 | `/analyze_chat swears` | Manage Server | Adds past swears to the Swears leaderboard. Nobody is fined. |
-| `/swearjar wallet [member]` | Everyone | A member's swear jar wallet or debt, clean streak and swears, with their jar drawn full of coins or IOU slips. Needs Attach Files. |
+| `/swearjar wallet [member]` | Everyone | A member's swear jar wallet or debt, clean streak and swears, with their jar drawn full of coins or IOU slips. Needs Attach Files. This and the next two answer only the person who asked where the server keeps lookups private, and outside its command channels. |
 | `/swearjar top` | Everyone | Who swears most, owes most, saved most and has the longest clean streak. |
 | `/swearjar goal` | Everyone | What the swear jar is saving up for. |
 | `/swearjar settings` | Manage Server | Turn the swear jar on, and set fines, words, channels, roles and a goal. |

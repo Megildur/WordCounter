@@ -780,6 +780,108 @@ async def asks_only_what_it_may():
         )
 
 
+class Pressed:
+    """A slash command or a message menu as Discord sends it, keeping what was answered: `said` is (text, private) of each answer."""
+
+    # isinstance goes by this, and the paginator asks whether it was given an interaction.
+    __class__ = discord.Interaction
+
+    def __init__(self, w, *, manager=False, channel=CHANNEL):
+        self.said = []
+        self.deferred = None
+        self.guild, self.guild_id = w.guild, G
+        user = w.person(ALICE)
+        user.is_timed_out.return_value = False
+        user.guild_permissions = discord.Permissions(manage_guild=manager)
+        user.display_name = "Alice"
+        self.user = user
+        self.type = discord.InteractionType.application_command
+        self.app_permissions = discord.Permissions.all()
+        self.channel = MagicMock(spec=discord.TextChannel, id=channel, guild=w.guild, category_id=None)
+        self.response = SimpleNamespace(
+            is_done=lambda: self.deferred is not None, defer=self._defer, send_message=self._first
+        )
+        self.followup = SimpleNamespace(send=self._followup)
+        self.delete_original_response = AsyncMock(side_effect=self._deleted)
+
+    async def _defer(self, ephemeral=False, **_):
+        self.deferred = ephemeral
+        self.loading = True
+
+    async def _first(self, *, view, ephemeral=False, **_):
+        self.deferred = ephemeral
+        self.loading = False
+        self._keep(view, ephemeral)
+
+    async def _deleted(self):
+        self.loading = False
+
+    async def _followup(self, *, view, ephemeral=False, **_):
+        # The first follow-up fills the "thinking" message, which is as private as the defer was.
+        self._keep(view, self.deferred if self.loading else ephemeral)
+        self.loading = False
+        return MagicMock()
+
+    def _keep(self, view, private):
+        text = "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+        self.said.append((text, private))
+
+
+async def run_command(w, name, **pressed):
+    """Uses /swearjar wallet, top or goal, or the message menu, and returns what it answered."""
+    press = Pressed(w, **pressed)
+    await getattr(SJ.SwearJar, name).callback(w.jar, press)
+    return press
+
+
+async def private_answers():
+    """The lookups follow the server's private replies and command channels, as every other lookup does."""
+    commands = ("wallet", "top", "goal")
+    for name in commands:
+        w = await world()
+        press = await run_command(w, name)
+        check(len(press.said) == 1 and not press.said[0][1], f"/swearjar {name} answers in public ({press.said})")
+
+        await w.db.save_settings(G, {"private_replies": True})
+        press = await run_command(w, name)
+        check(
+            len(press.said) == 1 and press.said[0][1],
+            f"/swearjar {name} answers only the person where the server makes lookups private ({press.said})",
+        )
+
+        await w.db.save_settings(G, {"private_replies": False}, command_channels=[CHANNEL + 1])
+        press = await run_command(w, name)
+        check(
+            len(press.said) == 2
+            and all(private for _, private in press.said)
+            and f"<#{CHANNEL + 1}>" in press.said[1][0],
+            f"/swearjar {name} answers privately outside the command channels, and says where to go ({press.said})",
+        )
+        press = await run_command(w, name, channel=CHANNEL + 1)
+        check(len(press.said) == 1 and not press.said[0][1], f"/swearjar {name} answers in public inside them")
+        press = await run_command(w, name, manager=True)
+        check(len(press.said) == 1 and not press.said[0][1], f"/swearjar {name} answers a manager in public anywhere")
+
+        await w.db.jar_set_enabled(G, False, TODAY, 0)
+        for channel in (CHANNEL, CHANNEL + 1):
+            press = await run_command(w, name, channel=channel)
+            check(
+                len(press.said) == 1 and press.said[0][1] and "off" in press.said[0][0],
+                f"/swearjar {name} says privately that the jar is off ({press.said})",
+            )
+
+
+async def the_message_menu():
+    """The Swear Jar message menu is on the command tree while the cog is loaded, and only then."""
+    w = await world()
+    check(not w.bot.tree.add_command.called, "a cog that was only made has put nothing on the command tree")
+    with patch.object(w.jar.upkeep, "start"):
+        await w.jar.cog_load()
+    w.bot.tree.add_command.assert_called_once_with(w.jar.fine_menu)
+    await w.jar.cog_unload()
+    w.bot.tree.remove_command.assert_called_once_with("Swear Jar", type=discord.AppCommandType.message)
+
+
 async def main():
     logging.disable(logging.CRITICAL)
     with (
@@ -788,6 +890,7 @@ async def main():
         patch.object(SJ, "jar_checks", lambda *_: (True, CHANNEL)),
         patch.object(SJ, "left_alone", lambda *_: False),
         patch.object(SJ, "staff_powers", lambda *_: []),
+        patch.object(SJ.cards, "avatar", AsyncMock(return_value=None)),
     ):
         for part in PARTS:
             try:
@@ -805,6 +908,8 @@ PARTS = (
     cached_state,
     roles,
     asks_only_what_it_may,
+    private_answers,
+    the_message_menu,
 )
 
 asyncio.run(main())

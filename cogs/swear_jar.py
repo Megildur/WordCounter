@@ -31,6 +31,7 @@ from cogs.utils.components import (
     create_v2_container,
     create_v2_view,
     error_view,
+    explain_private,
     find_channel,
     format_channel_or_category,
     make_button,
@@ -39,6 +40,7 @@ from cogs.utils.components import (
     own_permissions,
     private_followup,
     rank_prefix,
+    reply_privately,
     safe_name,
     summarize_channels,
     toggle_button,
@@ -1083,7 +1085,7 @@ class SwearJar(commands.Cog):
         self._payday: PayDay | None = None
         # (guild_id, user_id, role_id) of the roles given since the daily pass began, because a member's own `roles` show a new one only once Discord's event has come.
         self._given: set[tuple[int, int, int]] = set()
-        # The Swear Jar message menu is added to the command tree here and removed again in cog_unload.
+        # The Swear Jar message menu, which cog_load adds to the command tree and cog_unload removes again.
         self.fine_menu = app_commands.ContextMenu(
             name="Swear Jar",
             callback=self.message_fine,
@@ -1091,9 +1093,9 @@ class SwearJar(commands.Cog):
                 "details": "Right-click a message, then Apps > Swear Jar, to see what it was fined and for how many swears.",
             },
         )
-        self.bot.tree.add_command(self.fine_menu)
 
     async def cog_load(self) -> None:
+        self.bot.tree.add_command(self.fine_menu)
         self.upkeep.start()
 
     async def cog_unload(self) -> None:
@@ -1694,7 +1696,7 @@ class SwearJar(commands.Cog):
         name="wallet",
         description="See a member's swear jar wallet, debt and clean streak",
         extras={
-            "details": "Shows a member's swear jar on an archive shelf, filled with gold coins for what they've saved or red IOU slips for what they owe, beside their picture, the amount, their clean streak and how many swears they've been fined for. Leave member empty to see your own. It works once staff turn the jar on in /swearjar settings.",
+            "details": "Shows a member's swear jar on an archive shelf, filled with gold coins for what they've saved or red IOU slips for what they owe, beside their picture, the amount, their clean streak and how many swears they've been fined for. Leave member empty to see your own. It works once staff turn the jar on in /swearjar settings. Only you see the answer where the server makes lookups private, and outside its command channels.",
             "bot_perms": ("Attach Files, for the jar picture"),
         },
     )
@@ -1712,9 +1714,10 @@ class SwearJar(commands.Cog):
             return
         if not await can_attach(interaction, "Can't show the wallet here"):
             return
+        hidden, why = await reply_privately(self.bot, interaction)
         # Reading the settings and the wallet and drawing the card can take longer than the 3 seconds Discord allows for a first reply.
-        await interaction.response.defer()
-        settings = await self._enabled_settings(interaction, deferred=True)
+        await interaction.response.defer(ephemeral=hidden)
+        settings = await self._enabled_settings(interaction, deferred=not hidden)
         if settings is None:
             return
         data = await self._member_data(interaction.guild.id, member.id)
@@ -1758,33 +1761,37 @@ class SwearJar(commands.Cog):
             )
         )
         await interaction.followup.send(view=view, file=cards.picture_file(picture, cards.JAR_FILE))
+        await explain_private(interaction, why)
 
     @jar.command(
         name="top",
         description="Who swears most, owes most, saved most and has the longest clean streak",
         extras={
-            "details": "Four rankings: who swears most, who owes most, who has saved most and who has the longest clean streak, with buttons to switch between them and pages of ten. Members who left show by name, and nobody is pinged.",
+            "details": "Four rankings: who swears most, who owes most, who has saved most and who has the longest clean streak, with buttons to switch between them and pages of ten. Members who left show by name, and nobody is pinged. Only you see the answer where the server makes lookups private, and outside its command channels.",
         },
     )
     async def top(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        settings = await self._enabled_settings(interaction, deferred=True)
+        hidden, why = await reply_privately(self.bot, interaction)
+        await interaction.response.defer(ephemeral=hidden)
+        settings = await self._enabled_settings(interaction, deferred=not hidden)
         if settings is None:
             return
         paginator = JarTopPaginator(self.bot, interaction.guild, interaction.user.id, settings)
         await paginator.load("swears")
         await paginator.start(interaction)
+        await explain_private(interaction, why)
 
     @jar.command(
         name="goal",
         description="See what the swear jar is saving up for",
         extras={
-            "details": "What the swear jar is saving up for, like a movie night, and how close it is. When the jar collects enough, WordCounter posts once in the goal's channel, and pings @everyone there only if staff chose that.",
+            "details": "What the swear jar is saving up for, like a movie night, and how close it is. When the jar collects enough, WordCounter posts once in the goal's channel, and pings @everyone there only if staff chose that. Only you see the answer where the server makes lookups private, and outside its command channels.",
         },
     )
     async def goal(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        settings = await self._enabled_settings(interaction, deferred=True)
+        hidden, why = await reply_privately(self.bot, interaction)
+        await interaction.response.defer(ephemeral=hidden)
+        settings = await self._enabled_settings(interaction, deferred=not hidden)
         if settings is None:
             return
         goal = await self.bot.db.jar_goal(interaction.guild.id)
@@ -1811,6 +1818,7 @@ class SwearJar(commands.Cog):
                 color=BRAND_COLOR,
             )
         await interaction.followup.send(view=view)
+        await explain_private(interaction, why)
 
     @jar.command(
         name="settings",
