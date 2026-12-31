@@ -13,6 +13,8 @@
   const tracked = new Map();
   let sending = false;
   let leaving = false;
+  // The address, without its #part, of what the page shows now.
+  let shown = "";
 
   const csrf = () => document.querySelector('input[name="csrf"]')?.value || "";
   const mainArea = () => document.querySelector("main#main");
@@ -105,9 +107,10 @@
     };
   }
 
-  // One form is sent at a time, because its answer redraws the page under the others.
+  // One form is sent at a time, because its answer redraws the page under the others. A button the page drew switched off stays off.
   function setBusy(form, on) {
     for (const button of [...form.querySelectorAll('button[type="submit"], button:not([type])'), saveButton]) {
+      if (on ? button.disabled : !button.hasAttribute("aria-busy")) continue;
       button.disabled = on;
       if (on) button.setAttribute("aria-busy", "true");
       else button.removeAttribute("aria-busy");
@@ -124,7 +127,7 @@
     for (const input of form.querySelectorAll('[aria-invalid="true"]')) input.removeAttribute("aria-invalid");
   }
 
-  // Each problem goes next to its field; a problem with no field goes in the form's own slot. `fields` are values of the form that are out of date by now, with what they are for its next try: a box is ticked only when it is given its own value.
+  // Each problem goes next to its field; one without a field, or whose field has no place for it, goes in the form's own slot. `fields` are values of the form that are out of date by now, with what they are for its next try: a box is ticked only when it is given its own value.
   function showErrors(form, reply) {
     const errors = reply.errors || {};
     for (const [name, value] of Object.entries(reply.fields || {})) {
@@ -135,26 +138,29 @@
       }
     }
     let first = null;
+    const elsewhere = Object.keys(errors).length ? [] : [reply.message];
     for (const [name, text] of Object.entries(errors)) {
       const field = form.querySelector(`[data-field="${CSS.escape(name)}"]`);
+      const slot = field?.querySelector(`#err-${CSS.escape(name)}`) || field?.querySelector(".form-error");
+      if (slot) {
+        slot.textContent = text;
+        slot.hidden = false;
+      } else {
+        elsewhere.push(text);
+      }
       if (!field) continue;
       // A question that is only asked once there is something to ask about.
       field.hidden = false;
       field.classList.add("has-error");
-      const slot = field.querySelector(`#err-${CSS.escape(name)}`) || field.querySelector(".form-error");
-      if (slot) {
-        slot.textContent = text;
-        slot.hidden = false;
-      }
-      for (const input of field.querySelectorAll("input, select, textarea")) input.setAttribute("aria-invalid", "true");
-      first = first || field.querySelector("input:not([type=hidden]), select, textarea");
+      const inputs = [...field.querySelectorAll("input:not([type=hidden]), select, textarea")];
+      // In a list to tick, the list as a whole is wrong and not each of its boxes.
+      for (const wrong of field.tagName === "FIELDSET" ? [field] : inputs) wrong.setAttribute("aria-invalid", "true");
+      first = first || inputs[0];
     }
-    if (!Object.keys(errors).length) {
-      const general = form.querySelector('[data-field="_"]');
-      if (general) {
-        general.textContent = reply.message;
-        general.hidden = false;
-      }
+    const general = form.querySelector('[data-field="_"]');
+    if (general && elsewhere.length) {
+      general.textContent = elsewhere.join(" ");
+      general.hidden = false;
     }
     first?.focus({ preventScroll: false });
   }
@@ -274,6 +280,12 @@
     }
   }
 
+  // Leaves only the rows of a list that hold what is typed in its filter.
+  function filterRows(filter) {
+    const words = filter.value.trim().toLowerCase();
+    for (const row of document.querySelectorAll(`${filter.dataset.filter} [data-filter-text]`)) row.hidden = !row.dataset.filterText.includes(words);
+  }
+
   const onScreen = (element) => {
     const box = element.getBoundingClientRect();
     return box.bottom > 0 && box.top < window.innerHeight;
@@ -305,13 +317,24 @@
     }
     const waiting = dirtyForms();
     const refocus = here.contains(document.activeElement) ? holdFocus() : null;
+    const filters = [...here.querySelectorAll("[data-filter]")].map((filter) => [filter.id, filter.value]);
     here.replaceChildren(...doc.querySelector("main#main").childNodes);
     document.title = doc.title;
     for (const alert of document.querySelectorAll(".alert")) {
       if (!here.contains(alert)) alert.closest(".wrap")?.remove();
     }
-    const changedPlace = target.pathname + target.search !== window.location.pathname + window.location.search;
-    window.history.replaceState(null, "", target.pathname + target.search + target.hash);
+    const changedPlace = target.pathname + target.search !== shown;
+    // Another address is another page to the browser's Back, such as the keyword list before an added keyword's rule.
+    window.history[changedPlace ? "pushState" : "replaceState"](null, "", target.pathname + target.search + target.hash);
+    shown = target.pathname + target.search;
+    if (!changedPlace) {
+      for (const [id, text] of filters) {
+        const filter = document.getElementById(id);
+        if (!filter) continue;
+        filter.value = text;
+        filterRows(filter);
+      }
+    }
     tracked.clear();
     setUp(here);
     for (const form of waiting) {
@@ -330,8 +353,8 @@
     return moved;
   }
 
-  // Saves every changed form, up to the first that can't be. The page is redrawn once, at the end: a redraw in between would take the forms still to be sent off the page.
-  async function saveAll() {
+  // Saves every changed form, up to the first that can't be. The page is redrawn once, at the end: a redraw in between would take the forms still to be sent off the page. With `redraw` off, for a page that is left next, it isn't redrawn once everything is saved.
+  async function saveAll(redraw = true) {
     if (sending) {
       toast(STILL_SAVING, "error");
       return false;
@@ -354,7 +377,7 @@
         }
         shows = reply.location || shows;
       }
-      if (shows) await swap(shows);
+      if (shows && redraw) await swap(shows);
       return !leaving;
     } finally {
       for (const form of forms) setBusy(form, false);
@@ -380,6 +403,7 @@
   // The question before unsaved changes would be lost by leaving the page: save them first, throw them away, or stay. Items that were only ticked can't be saved, so with nothing else changed it offers the other two.
   let dialog = null;
   function askToLeave(href) {
+    if (dialog?.open) return;
     if (!dialog) {
       dialog = document.createElement("dialog");
       dialog.className = "leave-dialog";
@@ -395,11 +419,15 @@
     dialog.onclose = async () => {
       const choice = dialog.returnValue;
       if (choice === "save") {
-        if (!(await saveAll())) return;
-        const ticks = dirtyForms()[0];
-        if (ticks) {
-          toast(TICKS_WAIT, "error");
-          ticks.scrollIntoView({ block: "nearest" });
+        if (!(await saveAll(false))) return;
+        if (dirtyForms().length) {
+          // Something is left that can't be saved for them, or was typed during the save, so the page stays.
+          await swap(window.location.href);
+          const ticks = dirtyForms().find((form) => !savable(form));
+          if (ticks) {
+            toast(TICKS_WAIT, "error");
+            ticks.scrollIntoView({ block: "nearest" });
+          }
           return;
         }
       } else if (choice !== "discard") {
@@ -412,19 +440,21 @@
     dialog.querySelector(`[value="${save.hidden ? "stay" : "save"}"]`).focus();
   }
 
-  // Shows the lists a choice needs (the channels for "Only the channels picked") and hides the rest; without the script they all show.
+  // Shows the lists a choice needs (the channels for "Only the channels picked") and hides the rest; without the script they all show. A hidden part with `data-unsent` is left out of what is sent, so nothing in it can hold up the save.
   function showWhen(scope) {
     for (const part of scope.querySelectorAll("[data-show-when]")) {
       const [name, values] = part.dataset.showWhen.split("=");
       const form = part.closest("form");
       const picked = form?.querySelector(`input[name="${CSS.escape(name)}"]:checked`)?.value;
       part.hidden = !values.split(",").includes(picked);
+      if (part.dataset.unsent === undefined) continue;
+      for (const input of part.querySelectorAll("input, select, textarea")) input.disabled = part.hidden;
     }
   }
 
   function setUp(scope) {
-    for (const form of scope.querySelectorAll("form[data-track]")) tracked.set(form, snapshot(form));
     showWhen(scope);
+    for (const form of scope.querySelectorAll("form[data-track]")) tracked.set(form, snapshot(form));
     for (const box of scope.querySelectorAll("[data-filter-box]")) box.hidden = false;
     refreshBar();
   }
@@ -444,10 +474,7 @@
     }
     if (form && tracked.has(form)) refreshBar();
     const filter = event.target.closest?.("[data-filter]");
-    if (filter) {
-      const words = filter.value.trim().toLowerCase();
-      for (const row of document.querySelectorAll(`${filter.dataset.filter} [data-filter-text]`)) row.hidden = words !== "" && !row.dataset.filterText.includes(words);
-    }
+    if (filter) filterRows(filter);
   });
   // A keyword's mode turned around, from leaving its list out to counting only its list or back, unticks that list, so what was left out doesn't become the only thing counted.
   function syncSwitch(target) {
@@ -515,6 +542,20 @@
     address.searchParams.delete("msg");
     window.history.replaceState(null, "", address.pathname + address.search + address.hash);
   }
+  shown = address.pathname + address.search;
+
+  // Back or Forward between addresses this page has shown: what belongs to the address is loaded, and changes that would be lost are asked about first.
+  window.addEventListener("popstate", () => {
+    const { pathname, search, href } = window.location;
+    if (pathname + search === shown) return;
+    if (!dirtyForms().length) {
+      leaving = true;
+      window.location.reload();
+      return;
+    }
+    window.history.pushState(null, "", shown);
+    askToLeave(href);
+  });
 
   setUp(document);
 })();

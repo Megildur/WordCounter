@@ -448,7 +448,43 @@ async def without_the_script() -> None:
         check("has-error" not in page and "aria-invalid" not in page, "a page with nothing wrong marks nothing")
 
 
+def within(source: str, start: str, end: str) -> str:
+    return source[source.index(start) : source.index(end, source.index(start))]
+
+
+async def what_the_script_goes_by() -> None:
+    """What the pages give the dashboard's script to go by, and the parts of it no other check runs."""
+    async with site() as s:
+        await s.script("/rules/who", {**WHO, "add_users": str(SAM)})
+        await s.db.add_keywords(GUILD, ["bruh"])
+        await s.script("/keywords", {**IGNORING, "add_users": str(SAM)})
+        for path, listed in (("/rules/who", "ignored_user"), ("/keywords?keyword=bruh", "user")):
+            page = await s.get(path)
+            field = within(page, 'data-field="add_users"', 'id="err-add_users"')
+            check(f'name="{listed}"' in page and f'name="{listed}"' not in field, f"{path}: the box has its own field")
+        for name in ("channel_mode", "people_mode"):
+            check(
+                re.search(rf'data-show-when="{name}=[^"]*" data-unsent', page) is not None, f"{name}: unsent if hidden"
+            )
+        source = await (await s.client.get("/static/js/dashboard.js")).text()
+        busy = within(source, "function setBusy(", "function clearErrors(")
+        check(
+            'on ? button.disabled : !button.hasAttribute("aria-busy")' in busy, "a button drawn switched off stays off"
+        )
+        errors = within(source, "function showErrors(", "function formBody(")
+        check("elsewhere.push(text)" in errors, "a problem that has no place of its own goes in the form's")
+        check('field.tagName === "FIELDSET" ? [field] : inputs' in errors, "a list is marked as wrong, not its boxes")
+        swap = within(source, "async function swap(", "async function saveAll(")
+        check('changedPlace ? "pushState" : "replaceState"' in swap, "Back goes to the address shown before")
+        check('addEventListener("popstate"' in source, "and loads what belongs to it")
+        check(
+            "await saveAll(false)" in within(source, "function askToLeave(", "function showWhen("),
+            "one load on leaving",
+        )
+
+
 PARTS = (
+    what_the_script_goes_by,
     who_is_named,
     how_members_are_found,
     picked_lists,

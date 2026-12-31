@@ -71,7 +71,7 @@
         {{ ui.radio_cards("channel_mode", editor.channel_modes, rule.channel_mode, "Where it is counted") }}
         <p class="form-hint">“Every channel” and “Only the channels picked” count the keyword even where the server counts nothing else, as long as tracking is on.</p>
         {{ turned("channel_mode", "Switching between leaving channels out and counting only picked channels clears the previous list. Pick the channels this applies to below.") }}
-        <div data-show-when="channel_mode=only,exclude">
+        <div data-show-when="channel_mode=only,exclude" data-unsent>
           {{ ui.picklist("channel", editor.channels, "Channels and categories picked", hint="For “Only” and “except”. A category covers every channel in it. Up to 25.", error=errors.get("channel")) }}
         </div>
       </fieldset>
@@ -81,10 +81,10 @@
         {{ ui.radio_cards("people_mode", editor.people_modes, rule.people_mode, "Whose messages count") }}
         <p class="form-hint">Members the server ignores are never counted, whatever this says.</p>
         {{ turned("people_mode", "Switching between leaving members out and counting only picked members clears the previous list. Pick who this applies to below.") }}
-        <div data-show-when="people_mode=only,ignore" class="settings-grid">
+        <div data-show-when="people_mode=only,ignore" data-unsent class="settings-grid">
           {{ ui.picklist("role", [{"label": None, "options": editor.roles}], "Roles picked", hint="Up to 25.", error=errors.get("role"), empty="This server has no roles to pick.") }}
+          {% if editor.people %}{{ ui.picklist("user", [{"label": None, "options": editor.people}], "Members picked", hint="Untick someone to take them off.") }}{% endif %}
           <div class="form-row{% if errors.add_users %} has-error{% endif %}" data-field="add_users">
-            {% if editor.people %}{{ ui.picklist("user", [{"label": None, "options": editor.people}], "Members picked", hint="Untick someone to take them off.") }}{% endif %}
             <label for="rule-add-users">Add members</label>
             <input class="input" type="text" id="rule-add-users" name="add_users" value="{{ editor.add_users }}" maxlength="2000" spellcheck="false" autocomplete="off" aria-describedby="help-rule-users err-add_users"{% if errors.add_users %} aria-invalid="true"{% endif %}>
             <p class="form-hint" id="help-rule-users">User IDs, mentions or exact usernames, separated by commas. Up to 25. Members a keyword leaves out stay left out if they ask WordCounter to delete their data; members it only counts are taken off the list.</p>
