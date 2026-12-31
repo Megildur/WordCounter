@@ -159,7 +159,10 @@ def jar_checks(
     effective_id, related = channel_family(guild, channel, thread_parents)
     tracked = family_tracked(related, watched, ignored)
     rules_here = {rules.get(cid) for cid in related}
-    if "exclude" in rules_here or (skip_age_restricted and is_age_restricted(guild, channel)):
+    # An archived thread is known by its id alone, so its parent is asked too.
+    if "exclude" in rules_here or (
+        skip_age_restricted and (is_age_restricted(guild, channel) or is_age_restricted(guild, effective_id))
+    ):
         return False, effective_id
     return tracked or "include" in rules_here, effective_id
 

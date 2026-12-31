@@ -154,6 +154,40 @@ def test_ticked_words() -> None:
     same(changes, ([("yeet", 1, False)], ["hell"]), "ticked words: one back at its own tier needs no row")
 
 
+def test_where_the_jar_listens() -> None:
+    """Tracking decides first, an exception for the channel, its parent or its category next, and an age-restricted channel is left out with everything in it."""
+    channels = {
+        100: SimpleNamespace(id=100, category_id=50, is_nsfw=lambda: False),
+        200: SimpleNamespace(id=200, category_id=50, is_nsfw=lambda: True),
+        300: SimpleNamespace(id=300, category_id=None),
+    }
+    server = SimpleNamespace(id=GUILD, get_channel=channels.get, get_channel_or_thread=channels.get)
+    # Archived threads, which only their ids are known of.
+    parents = {101: 100, 201: 200}
+    # The one entry on the watch list in whole server mode.
+    everywhere = {1}
+    for name, channel, watched, ignored, rules, skip, expected in (
+        ("a channel in whole server mode", 100, everywhere, set(), {}, True, (True, 100)),
+        ("an ignored one", 100, everywhere, {100}, {}, True, (False, 100)),
+        ("one that isn't on the list of watched ones", 100, {300}, set(), {}, True, (False, 100)),
+        ("a watched one", 100, {100}, set(), {}, True, (True, 100)),
+        ("an included one that isn't tracked", 100, {300}, set(), {100: "include"}, True, (True, 100)),
+        ("one in an included category", 100, {300}, set(), {50: "include"}, True, (True, 100)),
+        ("one in an excluded category", 100, everywhere, set(), {100: "include", 50: "exclude"}, True, (False, 100)),
+        ("an age-restricted one", 200, {200}, set(), {200: "include"}, True, (False, 200)),
+        ("an age-restricted one that counts", 200, {200}, set(), {}, False, (True, 200)),
+        ("a channel without an age restriction to ask for", 300, everywhere, set(), {}, True, (True, 300)),
+        ("an archived thread", 101, {100}, set(), {}, True, (True, 100)),
+        ("an archived thread of an excluded channel", 101, everywhere, set(), {100: "exclude"}, True, (False, 100)),
+        ("an archived thread in an age-restricted channel", 201, everywhere, set(), {}, True, (False, 200)),
+        ("the same where they count", 201, everywhere, set(), {}, False, (True, 200)),
+    ):
+        found = jar.jar_checks(server, channel, watched, ignored, rules, skip, parents)
+        same(found, expected, f"{name}: whether the jar listens, and where it counts")
+    found = jar.jar_checks(server, channels[200], everywhere, set(), {}, True)
+    same(found, (False, 200), "an age-restricted channel given as itself is left out too")
+
+
 class FakeDatabase:
     """The parts of the database the settings read and write, for one server."""
 
@@ -271,6 +305,7 @@ async def main() -> None:
     test_word_lists()
     test_typed_words()
     test_ticked_words()
+    test_where_the_jar_listens()
     await test_both_places()
     await test_full_list()
     await test_damaged_rows()
