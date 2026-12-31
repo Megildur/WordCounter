@@ -37,7 +37,8 @@ class Keyword(commands.Cog):
         },
     )
     async def keyword_list(self, interaction: discord.Interaction) -> None:
-        if interaction.guild_id is None:
+        # Also when only the server's ID is known: its private answers and command channels go by the server.
+        if interaction.guild is None:
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
         hidden, why = await reply_privately(self.bot, interaction)

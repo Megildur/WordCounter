@@ -37,7 +37,9 @@ from cogs.utils.components import (
     private_followup,
     rank_prefix,
     reply_privately,
+    rules_in_time,
     safe_name,
+    send_ephemeral,
 )
 from cogs.utils.counting import NOTHING
 from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, folded, not_counted_reason
@@ -258,6 +260,10 @@ class CountView(lookup.SeenAtEachPress, AuthorOnlyView):
     async def _redraw(self, interaction: discord.Interaction, query: lookup.Query | None = None) -> None:
         await acknowledge(interaction, "a press on a /count card")
         if query is not None:
+            # A card with global numbers opens while tracking is off here, and its buttons lead to this server's counts.
+            if query.scope == "server" and not await self.bot.db.has_tracking_enabled(self.guild.id):
+                await send_ephemeral(interaction, error_view(TRACKING_OFF_MESSAGE))
+                return
             self.query = query
             try:
                 await self.load()
@@ -677,10 +683,8 @@ class Count(commands.Cog):
             await interaction.response.send_message(view=error_view(SERVER_ONLY_MESSAGE), ephemeral=True)
             return
         guild = interaction.guild
-        try:
-            rules = await self.bot.db.get_rules(guild.id)
-        except Exception:
-            rules = ServerRules()
+        # Read once, for the keywords and for whether the answer is private. Without them there is no answer: defaults in their place would deny a keyword or answer in public.
+        rules = await rules_in_time(self.bot, guild.id)
         metric = resolve_metric(rules, what)
         if metric is None:
             await interaction.response.send_message(
@@ -699,7 +703,7 @@ class Count(commands.Cog):
         if channel is not None and not lookup.can_ask_about(interaction.user, channel):
             await interaction.response.send_message(view=error_view(lookup.CANT_ASK), ephemeral=True)
             return
-        hidden, why = await lookup.answer_privately(self.bot, interaction, private, channel)
+        hidden, why = await lookup.answer_privately(self.bot, interaction, private, channel, rules)
         await interaction.response.defer(ephemeral=hidden, thinking=True)
         if scope != "global" and not await self.bot.db.has_tracking_enabled(guild.id):
             await private_followup(interaction, error_view(TRACKING_OFF_MESSAGE), public_defer=not hidden)

@@ -25,7 +25,7 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.discord_shims import is_obfuscated_channel
-from cogs.utils.rules import TIMEFRAMES, folded
+from cogs.utils.rules import TIMEFRAMES, ServerRules, folded
 from cogs.utils.voice_time import duration
 
 # The same filter as database.SHARING_SERVERS, written out so this module doesn't import the database layer.
@@ -620,10 +620,10 @@ def open_to_readers(guild: Any, channel: Any, posted_in: Any) -> bool:
 
 
 async def answer_privately(
-    bot: Any, interaction: discord.Interaction, private: bool | None, channel: Any
+    bot: Any, interaction: discord.Interaction, private: bool | None, channel: Any, rules: ServerRules | None = None
 ) -> tuple[bool, str]:
     """`reply_privately` for an answer about `channel` (None for the whole server): one that not everybody who would read it can see is only answered about privately, whatever the person or the server chose."""
-    hidden, why = await reply_privately(bot, interaction, private)
+    hidden, why = await reply_privately(bot, interaction, private, rules)
     if hidden or channel is None or open_to_readers(interaction.guild, channel, interaction.channel):
         return hidden, why
     return True, KEPT_PRIVATE

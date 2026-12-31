@@ -8,6 +8,7 @@ import asyncio
 import itertools
 import os
 import sys
+import time
 import traceback
 import types
 from contextlib import ExitStack
@@ -33,7 +34,8 @@ from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import count as C  # noqa: E402
 from cogs.counter_cmds import Counter_Cmds  # noqa: E402
-from cogs.utils import cards, discord_shims  # noqa: E402
+from cogs.keyword import Keyword  # noqa: E402
+from cogs.utils import cards, components, discord_shims  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 
 FAILS = []
@@ -174,6 +176,24 @@ class Asked:
     async def edit_original_response(self, *, view, **kwargs):
         await self.on.edit(view, kwargs)
 
+    async def press(self, label, **how):
+        """Presses a button on the message and waits until that is done."""
+        press = self.on.press(label, **how)
+        await press.done()
+        return press
+
+    def menu(self, placeholder):
+        """The menu with these words on the message."""
+        return next(
+            item
+            for item in self.on.on_screen.walk_children()
+            if isinstance(item, discord.ui.Select) and item.placeholder == placeholder
+        )
+
+    async def pick(self, placeholder, *values, **how):
+        """Picks from a menu on the message and waits until that is done."""
+        return await self.press("", custom_id=self.menu(placeholder).custom_id, values=values, **how)
+
 
 def shown(asked):
     """The words on the message now."""
@@ -211,11 +231,7 @@ async def private_channels():
         before = shown(asked)
         world.guild.get_channel(LOBBY)._overwrites = list(world.guild.get_channel(STAFF)._overwrites)
         await world.said(ADA, LOBBY, 5)
-        if ask == world.count:
-            press = asked.on.press(values=("members",), custom_id=menu_id(asked, "Show"))
-        else:
-            press = asked.on.press("Messages")
-        await press.done()
+        press = await (asked.pick("Show", "members") if ask == world.count else asked.press("Messages"))
         check(
             shown(asked) == before and any("can see that channel" in told for told in press.told),
             f"a public {ask.__name__} answer stops once its channel isn't open to everyone ({press.told})",
@@ -223,12 +239,71 @@ async def private_channels():
         world.guild.get_channel(LOBBY)._overwrites = []
 
 
-def menu_id(asked, placeholder):
-    """The id of the menu with these words on the message."""
-    return next(
-        item.custom_id
-        for item in asked.on.on_screen.walk_children()
-        if isinstance(item, discord.ui.Select) and item.placeholder == placeholder
+async def bypasses():
+    """WC-C11-02: tracking that is off, a database that doesn't answer and a server that isn't in memory never lead to an answer the server doesn't allow."""
+    world = World()
+    await world.track("bruh")
+    await world.said(ADA, LOBBY, 420)
+    await world.db.disable_server_tracking(GUILD)
+    asked = await world.count(scope="global")
+    check("420" in asked.text, "global numbers are there while tracking is off here")
+    for label in ("Whole server", "This channel"):
+        before = shown(asked)
+        press = await asked.press(label)
+        check(
+            shown(asked) == before and any("Tracking is off" in told for told in press.told),
+            f"but {label} on that answer says that tracking is off ({press.told}, {shown(asked)!r})",
+        )
+    await world.track()
+    press = await asked.press("Whole server")
+    check("in the whole server" in shown(asked) and not press.told, "and opens once it is on")
+
+    world = World()
+    await world.track("bruh", private_replies=True)
+    reads = []
+
+    async def failing(guild_id, read=world.db.get_rules):
+        reads.append(guild_id)
+        if len(reads) == 1:
+            raise ConnectionError("the database is away")
+        return await read(guild_id)
+
+    for what in ("bruh", "words"):
+        reads.clear()
+        asked = Asked(world, ADA, LOBBY)
+        came = None
+        with mock.patch.object(world.db, "get_rules", failing):
+            try:
+                await C.Count.count.callback(world.cog, asked, what)
+            except ConnectionError as error:
+                came = error
+        check(
+            came is not None and not asked.answers and asked.deferred is None,
+            f"/count {what} without the server's rules is an outage, not an answer ({asked.answers}, {asked.deferred})",
+        )
+
+    async def hanging(guild_id):
+        await asyncio.sleep(30)
+
+    asked, came, began = Asked(world, ADA, LOBBY), None, time.monotonic()
+    with mock.patch.object(world.db, "get_rules", hanging), mock.patch.object(components, "RULES_WAIT", 0.05):
+        try:
+            await asyncio.wait_for(C.Count.count.callback(world.cog, asked, "words"), 2)
+        except Exception as error:
+            came = error
+        check(
+            isinstance(came, TimeoutError) and time.monotonic() - began < 1.5 and not asked.response.is_done(),
+            "a database that doesn't answer is given up on while the command can still be answered",
+        )
+    asked = await world.count()
+    check(asked.private and "words" in asked.text, "with the rules read, the private answers setting holds")
+
+    asked = Asked(world, ADA, LOBBY)
+    asked.guild = None
+    await Keyword.keyword_list.callback(world.cog, asked)
+    check(
+        asked.private and "bruh" not in asked.text and "only works in a server" in asked.text,
+        f"/keyword list says nothing of a server that isn't in memory ({asked.answers})",
     )
 
 
@@ -237,7 +312,7 @@ async def main():
     with ExitStack() as pictures:
         pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
         pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
-        for part in (private_channels,):
+        for part in (private_channels, bypasses):
             try:
                 await asyncio.wait_for(part(), 30)
             except Exception:
