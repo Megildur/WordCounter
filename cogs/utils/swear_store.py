@@ -557,19 +557,25 @@ class SwearJarQueries:
                 on_saved(now)
         return dict(zip(("balance", "streak", "best_streak", "fines", "spam_until"), row)), reached, delta_amount, spam
 
-    async def jar_add_day_messages(self, rows: Iterable[tuple[int, int, int, int]]) -> None:
-        """Adds message counts to jar_days. `rows` are (guild_id, user_id, day, messages). A new row starts unfined, and an existing row keeps its fined flag."""
-        await self._write(
-            [
-                (
+    async def jar_add_day_messages(self, counts: Mapping[tuple[int, int, int], int]) -> None:
+        """Adds message counts, {(guild_id, user_id, day): messages}, to jar_days. A new row starts unfined, and an existing row keeps its fined flag.
+
+        `counts` is read under the flush lock, which resets and deletions hold too: what the caller takes out of it for one of them isn't written after it, and what was written before goes with the rest.
+        """
+        await self.ensure_connected()
+        async with self._flush_lock, self.db_session:
+            rows = [(guild_id, user_id, day, messages, 0) for (guild_id, user_id, day), messages in counts.items()]
+            if not rows:
+                return
+            await self.db.run_many(
+                sql_batch.many_rows(
                     """INSERT INTO jar_days (guild_id, user_id, day, messages, fined) VALUES (?, ?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE messages = messages + VALUES(messages)""",
-                    # Not turned into a list here: `_write` reads it just before it queues for `_flush_lock`, with no await in between, so the caller can leave rows out up to that moment and a reset or deletion queued later (they hold the flush lock too) runs after this write.
-                    ((guild_id, user_id, day, messages, 0) for guild_id, user_id, day, messages in rows),
+                    ON DUPLICATE KEY UPDATE messages = messages + VALUES(messages)""",
+                    rows,
+                    mark="?",
                 )
-            ],
-            drain=True,
-        )
+            )
+            await self.db.commit()
 
     async def jar_credit_day(
         self, guild_id: int, day: int, active_messages: int, credit_for: Callable[[int], int]

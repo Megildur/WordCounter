@@ -473,6 +473,50 @@ async def swears_around_midnight():
     check(w.member()[1:] == (0, 6), f"a jar turned off before the pay ends the streaks its fines ended ({w.member()})")
 
 
+async def day_counts():
+    """The unsaved messages of a day against a reset, and what saving them writes."""
+
+    def stored(w):
+        return w.rows("SELECT user_id, messages FROM jar_days ORDER BY user_id")
+
+    # The resets forget the member in every server or in this one; what they write afterwards counts at once.
+    for name, wipe in (
+        ("a member's reset", lambda w: resets.reset_jar_member(w.bot, G, ALICE)),
+        ("a deletion", lambda w: stored_data.delete(w.bot, ALICE, "user")),
+    ):
+        w = await world()
+        await w.jar.on_message(w.message(1, "hello"))
+        await wipe(w)
+        for number in range(2, 5):
+            await w.jar.on_message(w.message(number, "hello"))
+        await w.jar._flush_days()
+        check(stored(w) == [(ALICE, 3)], f"messages sent right after {name} count toward the day ({stored(w)})")
+
+    # A save is cut off while a reset waits behind it.
+    w = await world()
+    w.jar.day_counts.update({(G, ALICE, TODAY): 5, (G, BOB, TODAY): 3})
+    with gate("INSERT INTO jar_days") as waiting:
+        flush = asyncio.create_task(w.jar._flush_days())
+        await asyncio.wait_for(waiting.reached.wait(), 5)
+        reset = asyncio.create_task(resets.reset_jar_member(w.bot, G, ALICE))
+        await settle()
+        flush.cancel()
+        await asyncio.wait([flush, reset], timeout=5)
+    await w.jar._flush_days()
+    check(stored(w) == [(BOB, 3)], f"a save cut off during a reset puts back only what the reset left ({stored(w)})")
+
+    # The counts of an outage wait to be written; the day counts don't write them on the way.
+    w = await world()
+    w.db._hold([("server", (G, ALICE), 3)])
+    w.jar.day_counts[(G, ALICE, TODAY)] = 2
+    statements.clear()
+    await w.jar._flush_days()
+    check(
+        stored(w) == [(ALICE, 2)] and all("jar_days" in text for text in statements) and len(statements) == 1,
+        f"saving the day counts writes only them ({statements})",
+    )
+
+
 async def cached_state():
     """The cached settings: one read of the past never replaces a newer one, and the cache holds only servers WordCounter is in."""
     # The settings change after a read was asked for and before it took its first step.
@@ -757,6 +801,7 @@ PARTS = (
     spam_rule_follows_the_database,
     daily_pay_against_the_rest,
     swears_around_midnight,
+    day_counts,
     cached_state,
     roles,
     asks_only_what_it_may,

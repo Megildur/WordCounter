@@ -1041,9 +1041,9 @@ async def write_in_the_way():
             await asyncio.sleep(30)
         last.extend(db._activity.take())
 
-    async def jar_write(rows):
+    async def jar_write(counts):
         async with db._flush_lock:
-            saved.extend(rows)
+            saved.extend(counts.items())
 
     db._flush_held, db.jar_add_day_messages = flush_held, jar_write
     with (
@@ -1059,7 +1059,7 @@ async def write_in_the_way():
             db._hold([("server", (1, 2), 3)])
             await asyncio.wait_for(hung.wait(), 5)
     check(
-        saved == [(1, 2, 20000, 4)] and last == [("server", (1, 2))] and not lost.call_count,
+        saved == [((1, 2, 20000), 4)] and last == [("server", (1, 2))] and not lost.call_count,
         f"a write of the waiting counts that hangs doesn't keep the swear jar from its last save ({saved}, last write {last}, {lost.call_count} errors)",
     )
 
@@ -1158,9 +1158,8 @@ async def full_close():
         tables = sorted({table for (table, _key) in db._activity.take()})
         order.append(("flush", tables))
 
-    async def jar_write(rows):
-        rows = list(rows)
-        order.append(("jar", len(rows), db._closed))
+    async def jar_write(counts):
+        order.append(("jar", len(counts), db._closed))
 
     db._flush_held = flush_held
     db.jar_add_day_messages = jar_write

@@ -121,9 +121,7 @@ SPAM_EMOJI = "🚫"
 NOTICE_SECONDS = 5
 # Seconds a server's cached JarState is reused before it is rebuilt from the database.
 STATE_TTL = 300.0
-# How long a forgotten ID stays refused for day counts, so a flush that starts while its delete waits for the database's flush lock leaves the ID out.
-FORGET_SECONDS = 60.0
-# How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a few round trips (it writes the waiting counts first, then its own), so a database that stopped answering reaches it, and so can a very slow one or a long queue of waiting counts after an outage. The day counts are then lost and the log says how many; the waiting counts go back for the database's last write.
+# How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a round trip or two once the database's flush lock is free, so a database that stopped answering reaches it, and so can a very slow one. The day counts are then lost and the log says how many.
 UNLOAD_SAVE_SECONDS = 1.5
 # Seconds between daily credit checks. The upkeep loop itself runs every minute.
 DAILY_INTERVAL = 600.0
@@ -1070,10 +1068,10 @@ class SwearJar(commands.Cog):
         self._working: set[MessageWork] = set()
         # Messages per (guild, user, UTC day) that aren't saved yet. upkeep writes them to jar_days every minute, so counting a message doesn't touch the database.
         self.day_counts: dict[tuple[int, int, int], int] = defaultdict(int)
-        # IDs whose data was just deleted by the owner commands, with the monotonic time their refusal ends.
-        self._forgotten: dict[int, float] = {}
-        # (guild_id, user_id) pairs whose jar was just reset for that member in one server, with the monotonic time their refusal ends.
-        self._forgotten_pairs: dict[tuple[int, int], float] = {}
+        # The day counts being saved right now, which a reset or deletion takes its counts out of as well (`_flush_days`).
+        self._saving: dict[tuple[int, int, int], int] = {}
+        # The oldest day in `day_counts`, looked up once it's full and kept while no new count is added.
+        self._oldest_day: int | None = None
         # When the daily pass last finished (time.monotonic()); -inf, so the first upkeep runs it.
         self.last_daily = float("-inf")
         self._pruned_day = 0
@@ -1143,7 +1141,7 @@ class SwearJar(commands.Cog):
         self._building.pop(guild_id, None)
 
     def forget(self, target_id: int) -> None:
-        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-jar and whole-server resets (resets.py) and the data deletions (through `forget_target`) call it before their delete and again after: a flush that takes its counts after the first call leaves the ID out, one that took them earlier is already queued for the database's flush lock ahead of the delete, which takes that lock too (`_write` reads its rows and queues with no await in between), and the second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a flush that started meanwhile write the counts back."""
+        """Drops everything held in memory for a user or server id: its cached state, spam tracking and unsaved day counts. The whole-jar and whole-server resets (resets.py) and the data deletions (through `forget_target`) call it before their delete and again after: a save reads its counts once it has the database's flush lock, which the delete takes too, so one that gets it after the delete finds the ID's counts gone, and the delete removes what an earlier one wrote. The second call drops counts that came in while the delete waited. A caller that only forgot after its delete would let a save that got the lock right after it write the counts back."""
         self.invalidate(target_id)
         for work in self._working:
             if target_id in (work.guild_id, work.user_id):
@@ -1152,11 +1150,12 @@ class SwearJar(commands.Cog):
             self._payday.lost.add(target_id)
             self._payday.dropped |= self._payday.guild_id == target_id
         self._given = {given for given in self._given if target_id not in given[:2]}
-        for store in (self.recent, self.spam_until, self.day_counts):
+        for store in (self.recent, self.spam_until):
             for key in [key for key in store if target_id in key]:
                 del store[key]
-        # For the next FORGET_SECONDS this ID's day counts are refused by any flush that takes its counts in that time, and by a failed flush putting its counts back.
-        self._forgotten[target_id] = time.monotonic() + FORGET_SECONDS
+        for counts in (self.day_counts, self._saving):
+            for key in [key for key in counts if target_id in key[:2]]:
+                del counts[key]
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
         """`forget`, for a data deletion (`stored_data.delete`)."""
@@ -1171,9 +1170,9 @@ class SwearJar(commands.Cog):
         self._lose_streak(guild_id, user_id)
         self.recent.pop(pair, None)
         self.spam_until.pop(pair, None)
-        for key in [k for k in self.day_counts if k[0] == guild_id and k[1] == user_id]:
-            del self.day_counts[key]
-        self._forgotten_pairs[pair] = time.monotonic() + FORGET_SECONDS
+        for counts in (self.day_counts, self._saving):
+            for key in [key for key in counts if key[:2] == pair]:
+                del counts[key]
 
     def _lose_streak(self, guild_id: int, user_id: int) -> None:
         """Tells a daily pay under way in the server that this member's streak is over."""
@@ -1192,16 +1191,6 @@ class SwearJar(commands.Cog):
                 await self._set_role(guild, role_id, remove=[member])
         except Exception as error:
             log.warning("Couldn't take the clean streak role after a jar reset in guild %s", guild_id, exc_info=error)
-
-    def _is_forgotten(self, guild_id: int, user_id: int) -> bool:
-        now = time.monotonic()
-        if self._forgotten:
-            for target_id in [target_id for target_id, until in self._forgotten.items() if until <= now]:
-                del self._forgotten[target_id]
-        if self._forgotten_pairs:
-            for pair in [pair for pair, until in self._forgotten_pairs.items() if until <= now]:
-                del self._forgotten_pairs[pair]
-        return guild_id in self._forgotten or user_id in self._forgotten or (guild_id, user_id) in self._forgotten_pairs
 
     async def state(self, guild_id: int) -> JarState:
         """Returns the server's JarState, reused for STATE_TTL seconds and built once for every message that asks while it is built. With the jar off the state has no matcher, which tells the listeners to stop early. While the database can't be reached, the expired state is used instead (resilience.kept_while_down), so swears are still filtered and counted."""
@@ -1310,7 +1299,7 @@ class SwearJar(commands.Cog):
         if not allowed or await self._banned(message, state):
             return
         # Every message that gets this far counts toward the member's active day, whether or not it is fined.
-        if not work.dropped and not self._is_forgotten(message.guild.id, message.author.id):
+        if not work.dropped:
             self._count_day((message.guild.id, message.author.id, utc_day(message.created_at.timestamp())))
         tiers = await _find_swears(state.matcher, message.content)
         if tiers:
@@ -1514,40 +1503,42 @@ class SwearJar(commands.Cog):
 
     def _count_day(self, key: tuple[int, int, int], n: int = 1) -> None:
         """Adds `n` messages to a (guild, user, day) count, keeping at most MAX_DAY_COUNTS of them."""
-        if key not in self.day_counts and len(self.day_counts) >= MAX_DAY_COUNTS:
-            oldest = min(day for _, _, day in self.day_counts)
-            if key[2] <= oldest:
-                # Everything kept is from this day or a later one, so this count is the one left out.
-                return
-            dropped = [k for k in self.day_counts if k[2] == oldest]
-            for k in dropped:
-                del self.day_counts[k]
-            log.warning(
-                "Swear jar day counts couldn't be saved and reached %d; dropped the %d from UTC day %d",
-                MAX_DAY_COUNTS,
-                len(dropped),
-                oldest,
-            )
+        if key not in self.day_counts:
+            if len(self.day_counts) >= MAX_DAY_COUNTS:
+                if self._oldest_day is None:
+                    self._oldest_day = min(day for _, _, day in self.day_counts)
+                oldest = self._oldest_day
+                if key[2] <= oldest:
+                    # Everything kept is from this day or a later one, so this count is the one left out. In an outage that goes for message after message, so none of them walks the counts again.
+                    return
+                dropped = [k for k in self.day_counts if k[2] == oldest]
+                for k in dropped:
+                    del self.day_counts[k]
+                log.warning(
+                    "Swear jar day counts couldn't be saved and reached %d; dropped the %d from UTC day %d",
+                    MAX_DAY_COUNTS,
+                    len(dropped),
+                    oldest,
+                )
+            # Counts that were taken out leave room, so it can only be full again after a new one, which may be of any day.
+            self._oldest_day = None
         self.day_counts[key] += n
 
     async def _flush_days(self) -> None:
         if not self.day_counts:
             return
-        # Swap in a new dict before the write, so messages that arrive during it are counted in the new one.
+        # A new dict takes the messages that arrive during the write. `forget` and `forget_member` reach the counts being written through `_saving`.
         counts, self.day_counts = self.day_counts, defaultdict(int)
+        self._saving = counts
         try:
-            # The rows are read as the write starts, and `_write` queues for the database's flush lock with no await in between, so an ID forgotten before this is left out and a reset that forgets it afterwards (it takes the flush lock too) deletes after this write.
-            await self.bot.db.jar_add_day_messages(
-                (guild_id, user_id, day, n)
-                for (guild_id, user_id, day), n in counts.items()
-                if not self._is_forgotten(guild_id, user_id)
-            )
+            await self.bot.db.jar_add_day_messages(counts)
         except BaseException:
             # The counts go back, so a failed write (or a cancel while the bot stops) doesn't lose a minute of messages. They are saved with the next flush. If the connection dies around the commit itself they may be saved twice, and for a day count that only means a day can reach its ACTIVE_DAY_MESSAGES a message early, which is better than losing them.
             for key, n in counts.items():
-                if not self._is_forgotten(key[0], key[1]):
-                    self._count_day(key, n)
+                self._count_day(key, n)
             raise
+        finally:
+            self._saving = {}
 
     def _forget_old_spam(self, now: float) -> None:
         """Drops spam tracking that has expired, so the dicts don't grow without limit."""

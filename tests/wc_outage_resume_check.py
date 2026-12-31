@@ -7,6 +7,7 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import collections
 import os
 import sys
 from types import SimpleNamespace
@@ -159,9 +160,25 @@ async def day_counts_bounded():
         cog._count_day((1, 9, 9))
         old_day_left_out = (1, 9, 9) not in cog.day_counts
 
+        class Walked(collections.defaultdict):
+            walks = 0
+
+            def __iter__(self):
+                Walked.walks += 1
+                return super().__iter__()
+
+        cog.day_counts = Walked(int, cog.day_counts)
+        for user in range(20, 220):
+            cog._count_day((1, user, 9))
+        late_walks, late_kept = Walked.walks, len(cog.day_counts)
+        # Room is made and filled with an older day than the one looked up before, which is then the day to drop.
+        del cog.day_counts[(1, 1, 11)]
+        cog._count_day((1, 5, 10))
+        cog._count_day((1, 6, 12))
+        oldest_again = sorted({day for _, _, day in cog.day_counts})
+
         class FailingDb:
-            async def jar_add_day_messages(self, rows):
-                list(rows)
+            async def jar_add_day_messages(self, counts):
                 raise mysql_errors.OperationalError(2013, "Lost connection")
 
         cog.bot = SimpleNamespace(db=FailingDb())
@@ -177,6 +194,11 @@ async def day_counts_bounded():
         f"a new count past MAX_DAY_COUNTS drops the oldest day's counts ({after_new})",
     )
     check(old_day_left_out, "a count older than everything kept is the one left out when full")
+    check(
+        late_walks <= 1 and late_kept == 5,
+        f"200 counts left out in a row look for the oldest day at most once ({late_walks} walks, {late_kept} kept)",
+    )
+    check(oldest_again == [12, 13], f"the oldest day is looked up again after a new count ({oldest_again})")
     check(kept <= 5, f"a failed flush puts its counts back within MAX_DAY_COUNTS ({kept})")
 
 
@@ -185,8 +207,8 @@ async def daily_pass():
     paid, pruned = [], []
 
     class Db:
-        async def jar_add_day_messages(self, rows):
-            list(rows)
+        async def jar_add_day_messages(self, counts):
+            pass
 
         async def jar_due_guilds(self, today, week):
             return [1, 2]

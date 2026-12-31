@@ -1175,7 +1175,7 @@ class WordCounterDatabase(
     ) -> None:
         """Plans all (sql, rows) pairs into batched statements and runs them in one transaction (and one round trip up to MAX_BYTES) and commits. It opens its own block, so don't call it from inside one. Pass `sync_tracking_for` when the statements change a server's channels, so its tracking period is opened or closed in the same transaction, and `sync_lists` with `kept_guild` when they change any of `list_history.LISTS`, so the change is noted there. With no rows to write it returns at once, without a connection, unless `drain` asks for the waiting counts to be written.
 
-        The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for statements that write or delete counter or jar day rows, so they are ordered against the counts. Pass `lock_held` when the caller already holds the server's `_guild_lock` (it isn't re-entrant) because it read what it writes under it.
+        The block holds the server's `_guild_lock` when `guild`, `sync_tracking_for` or `kept_guild` names one, and with `drain` also `_flush_lock`, writing the waiting counts first: pass it for a reset, which has to be ordered against the counts. Pass `lock_held` when the caller already holds the server's `_guild_lock` (it isn't re-entrant) because it read what it writes under it.
         """
         planned = _Planned()
         for sql, rows in statements:
@@ -1185,7 +1185,6 @@ class WordCounterDatabase(
         await self.ensure_connected()
         guild_id = next((value for value in (guild, sync_tracking_for, kept_guild) if value is not None), None)
         async with contextlib.AsyncExitStack() as held:
-            # No await that can suspend comes before these locks are asked for, so a write is queued for them in the order it was called (`jar_add_day_messages` depends on it).
             if guild_id is not None and not lock_held:
                 await held.enter_async_context(self._guild_lock(guild_id))
             if drain:
