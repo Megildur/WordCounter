@@ -1459,6 +1459,7 @@ async def small_group_checks() -> None:
         # Voice time, a message that was deleted again and a bot don't make someone the fifth.
         await db.queue_activity(GID, 73, 101, NOW.year, NOW.month, day=TODAY, voice=60)
         await say(db, 74, 101, n=1, hour=10)
+        await settle(db)
         await say(db, 74, 101, n=-1, hour=10)
         world.setting("count_bots", "1")
         await say(db, 45, 101, n=1, hour=10)
@@ -1537,6 +1538,17 @@ async def needless_read_checks() -> None:
             f"and not while keywords are off ({response.status})",
         )
         world.setting("track_keywords", "1")
+        world.setting("track_messages", "0")
+        world.run("DELETE FROM keyword")
+        with Trips() as trips:
+            response, html = await get()
+        check(
+            response.status == 200 and "activity" in trips.read() and "hours" not in trips.read(),
+            f"without counted messages there are no hours to read ({trips.read()})",
+        )
+        world.setting("track_messages", "1")
+        world.run("INSERT INTO keyword (guild_id, keyword, people_mode) VALUES (1, 'hi', 'ignore')")
+        db.forget_kept()
 
         # Asked for while the connection to Discord is gone, discord.py would note the request without sending it, and everyone who asks for that list later would wait for it.
         guild.chunk = mock.AsyncMock(side_effect=AttributeError("'NoneType' object has no attribute 'request_chunks'"))
@@ -1832,14 +1844,19 @@ async def owner_reads_checks() -> None:
 
         # Two at once share the read, and one that a deletion overtakes isn't kept.
         db.forget_global_totals()
-        with Trips() as trips:
+        real_read = db.analytics_read
+
+        async def slowly(*reads):
+            await asyncio.sleep(0.05)
+            return await real_read(*reads)
+
+        with mock.patch.object(db, "analytics_read", slowly), Trips() as trips:
             await asyncio.gather(get(), get())
         check(
             sorted(name for name in trips.read() if name in slow) == slow,
             f"two who open it at once share the slow reads ({trips.read()})",
         )
         db.forget_global_totals()
-        real_read = db.analytics_read
 
         async def overtaken(*reads):
             found = await real_read(*reads)
