@@ -167,8 +167,10 @@ class Message:
         user: Any = None,
         too_late: bool = False,
     ) -> Press:
-        kind = 2 if values is None else 3
-        data: dict[str, Any] = {"custom_id": custom_id or self.id_of(label), "component_type": kind}
+        pressed = custom_id or self.id_of(label)
+        # A select of channels, roles or members is a kind of its own, and the view store looks for the ID together with the kind.
+        kind = next((kind for _, kind, name in self.drawn if name == pressed), 2 if values is None else 3)
+        data: dict[str, Any] = {"custom_id": pressed, "component_type": kind}
         if values is not None:
             data["values"] = list(values)
         press = Press(self, data, user or self.user, too_late=too_late)

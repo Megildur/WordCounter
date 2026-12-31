@@ -343,8 +343,13 @@ class JarSettingsView(SectionMenu):
         self.overrides = bundle["overrides"]
         self.rules = bundle["rules"]
         self.goal = bundle["goal"]
-        # Every change ends in a reload, which drops the cached state so the listeners use the new settings straight away.
-        self.cog.invalidate(self.guild.id)
+
+    async def _saving(self, change: Awaitable[Any]) -> Any:
+        """Waits for a change of what the listeners go by, and has them read it again straight away, also when it failed: one whose answer was lost may have been saved. The goal isn't part of that, and a reset drops the cached state itself (resets.py)."""
+        try:
+            return await change
+        finally:
+            self.cog.invalidate(self.guild.id)
 
     def description(self) -> str:
         return f"Fines for swearing in **{safe_name(self.guild.name)}**, paid back with clean streaks."
@@ -718,12 +723,12 @@ class JarSettingsView(SectionMenu):
     async def _turn_on(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         today = utc_day()
-        await self.bot.db.jar_set_enabled(self.guild.id, True, today, week_index(today))
+        await self._saving(self.bot.db.jar_set_enabled(self.guild.id, True, today, week_index(today)))
         await self.refresh_and_edit(interaction, **self._done("The swear jar is on. Swears are fined from now on."))
 
     async def _turn_off(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        await self.bot.db.jar_set_enabled(self.guild.id, False, utc_day(), 0)
+        await self._saving(self.bot.db.jar_set_enabled(self.guild.id, False, utc_day(), 0))
         await self.refresh_and_edit(interaction, **self._done("The swear jar is off.", WARNING_COLOR))
 
     async def _toggle_delete_mode(self, interaction: discord.Interaction) -> None:
@@ -733,7 +738,7 @@ class JarSettingsView(SectionMenu):
         if turning_on and (me is None or not me.guild_permissions.manage_messages):
             done = self._done("WordCounter needs the Manage Messages permission to delete messages.", WARNING_COLOR)
         else:
-            await self.bot.db.jar_update(self.guild.id, delete_mode=int(turning_on))
+            await self._saving(self.bot.db.jar_update(self.guild.id, delete_mode=int(turning_on)))
             done = self._done(
                 f"Swearing messages are now deleted, with a notice that disappears after {NOTICE_SECONDS} seconds."
                 if turning_on
@@ -744,7 +749,7 @@ class JarSettingsView(SectionMenu):
     async def _on_currency(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         value = (interaction.data.get("values") or ["money"])[0]
-        await self.bot.db.jar_update(self.guild.id, currency=value)
+        await self._saving(self.bot.db.jar_update(self.guild.id, currency=value))
         done = self._done("Fines now show as money." if value == "money" else "Fines now show as tokens.")
         await self.refresh_and_edit(interaction, **done)
 
@@ -774,14 +779,14 @@ class JarSettingsView(SectionMenu):
             if cents is None:
                 done = self._done("Enter a value from 0.01 to 1000, like 0.25.", WARNING_COLOR)
             else:
-                await self.bot.db.jar_update(self.guild.id, unit_cents=cents)
+                await self._saving(self.bot.db.jar_update(self.guild.id, unit_cents=cents))
                 done = self._done(f"One unit is now worth ${cents / 100:,.2f}.")
         else:
             tokens = parse_tokens(*values[:3]) if len(values) >= 3 else None
             if tokens is None:
                 done = self._done("Give both names and a whole number of tokens from 1 to 10000.", WARNING_COLOR)
             else:
-                await self.bot.db.jar_update(self.guild.id, **tokens)
+                await self._saving(self.bot.db.jar_update(self.guild.id, **tokens))
                 done = self._done(f"Fines now show as {safe_name(tokens['token_plural'])}.")
         await self.refresh_and_edit(interaction, **done)
 
@@ -794,7 +799,7 @@ class JarSettingsView(SectionMenu):
         if new_prices is None:
             done = self._done("Each price has to be a whole number of units from 1 to 1000.", WARNING_COLOR)
         else:
-            await self.bot.db.jar_update(self.guild.id, **new_prices)
+            await self._saving(self.bot.db.jar_update(self.guild.id, **new_prices))
             done = self._done("Tier prices saved.")
         await self.refresh_and_edit(interaction, **done)
 
@@ -830,7 +835,7 @@ class JarSettingsView(SectionMenu):
         changes, forget, skipped = word_changes(action, words, tier, overrides, languages)
         if list_full(overrides, changes):
             return WORDS_FULL
-        await self.bot.db.jar_change_words(self.guild.id, changes, forget)
+        await self._saving(self.bot.db.jar_change_words(self.guild.id, changes, forget))
         done = len(changes) + len(forget)
         verb = {"add": "Added", "remove": "Removed", "tier": "Moved"}[action]
         text = f"{verb} {done} word(s)." if done else "Nothing changed."
@@ -841,7 +846,7 @@ class JarSettingsView(SectionMenu):
 
     async def _restore_words(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
-        await self.bot.db.jar_reset_words(self.guild.id)
+        await self._saving(self.bot.db.jar_reset_words(self.guild.id))
         await self.refresh_and_edit(interaction, **self._done("The default word list is back."))
 
     def _toggle_language(self, code: str) -> Callback:
@@ -850,7 +855,7 @@ class JarSettingsView(SectionMenu):
             column = LANGUAGE_COLUMNS[code]
             turning_on = not self.settings.get(column)
             name = LANGUAGES[code][0]
-            changed = await self.bot.db.jar_set_language(self.guild.id, column, turning_on)
+            changed = await self._saving(self.bot.db.jar_set_language(self.guild.id, column, turning_on))
             if not changed:
                 done = self._done(
                     f"Keep at least one language on. Turn the other one on before turning {name} off.", WARNING_COLOR
@@ -894,7 +899,7 @@ class JarSettingsView(SectionMenu):
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
             ids = self._selected_ids(interaction)
-            await self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule)
+            await self._saving(self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule))
             listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in ids)
             done = self._done(
                 {
@@ -910,7 +915,7 @@ class JarSettingsView(SectionMenu):
     async def _toggle_age_restricted(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         skip = not self.settings["skip_age_restricted"]
-        await self.bot.db.jar_update(self.guild.id, skip_age_restricted=int(skip))
+        await self._saving(self.bot.db.jar_update(self.guild.id, skip_age_restricted=int(skip)))
         done = self._done(
             "Age-restricted channels are skipped." if skip else "Age-restricted channels are checked too."
         )
@@ -921,7 +926,7 @@ class JarSettingsView(SectionMenu):
             await interaction.response.defer()
             ids = self._selected_ids(interaction)
             if not ids:
-                await self.bot.db.jar_update(self.guild.id, **{column: None})
+                await self._saving(self.bot.db.jar_update(self.guild.id, **{column: None}))
                 done = self._done("Role cleared.")
             else:
                 role = self.guild.get_role(ids[0])
@@ -929,7 +934,7 @@ class JarSettingsView(SectionMenu):
                 if problem:
                     done = self._done(problem, WARNING_COLOR)
                 else:
-                    await self.bot.db.jar_update(self.guild.id, **{column: role.id})
+                    await self._saving(self.bot.db.jar_update(self.guild.id, **{column: role.id}))
                     done = self._done(f"{role.mention} saved.")
             await self.refresh_and_edit(interaction, **done)
 
@@ -938,7 +943,7 @@ class JarSettingsView(SectionMenu):
     def _clear_role(self, column: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
             await interaction.response.defer()
-            await self.bot.db.jar_update(self.guild.id, **{column: None})
+            await self._saving(self.bot.db.jar_update(self.guild.id, **{column: None}))
             await self.refresh_and_edit(interaction, **self._done("Role cleared."))
 
         return callback

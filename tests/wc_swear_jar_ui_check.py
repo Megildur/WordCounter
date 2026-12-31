@@ -1,0 +1,292 @@
+"""/swearjar settings, its forms and /swearjar top, pressed as people press them: the real panels, cog and database methods on SQLite (tests/helpers/wc_sqlite_db.py), in a server that discord.py read itself (tests/helpers/hidden_channels.py), with the presses sent through discord.py's own view store (tests/helpers/live_message.py).
+
+Run from the WordCounter repo root:
+    .venv\\Scripts\\python.exe tests\\wc_swear_jar_ui_check.py
+"""
+
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+import discord  # noqa: E402
+import hidden_channels as HC  # noqa: E402
+from cogs import swear_jar as SJ  # noqa: E402
+from cogs.utils import mysql  # noqa: E402
+from live_message import Message, controls  # noqa: E402
+from wc_sqlite_db import make_db  # noqa: E402
+
+FAILS = []
+G, ADMIN, ALICE, BOB, ROBOT = HC.GUILD, 42, 20, 21, 22
+GENERAL, NEWS, LOUNGE = 31, 32, 33
+POTTY, CLEAN, HIGH = 401, 402, 403
+EVERYTHING = discord.Permissions.all().value
+
+
+def check(cond, msg):
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+class Room:
+    """A server with WordCounter in it, the swear jar cog and an empty database. `open` puts the settings up on a message, as the person who runs them."""
+
+    def __init__(self, *, permissions=EVERYTHING, channels=(), roles=(), members=()):
+        self.client, self.state, self.guild = HC.server(
+            [
+                HC.channel_payload("text", GENERAL, name="general"),
+                HC.channel_payload("text", NEWS, name="news"),
+                HC.channel_payload("category", LOUNGE, name="Lounge"),
+                *channels,
+            ],
+            permissions,
+            roles=[
+                HC.role_payload(POTTY, 1, name="Potty"),
+                HC.role_payload(CLEAN, 1, name="Clean"),
+                HC.role_payload(HIGH, 90, EVERYTHING, name="High"),
+                *roles,
+            ],
+            members=[
+                HC.member_payload(ADMIN, HIGH, name="Admin"),
+                HC.member_payload(ALICE, name="Alice"),
+                HC.member_payload(BOB, name="Bob"),
+                HC.member_payload(ROBOT, name="Robot", bot=True),
+                *members,
+            ],
+        )
+        self.guild.get_role(HC.ADMIN_ROLE).position = 50
+        self.db, self.conn = make_db()
+        self.cogs = {}
+        self.bot = SimpleNamespace(
+            db=self.db,
+            tree=MagicMock(),
+            cogs=self.cogs,
+            get_cog=self.cogs.get,
+            get_guild={G: self.guild}.get,
+            guilds=[self.guild],
+            blacklisted=set(),
+            get_user=lambda user_id: None,
+        )
+        self.jar = self.cogs["SwearJar"] = SJ.SwearJar(self.bot)
+        self.admin = self.guild.get_member(ADMIN)
+        self.menu = None
+
+    async def open(self, tab="overview", **kept):
+        self.menu = SJ.JarSettingsView(self.jar, self.guild, ADMIN, viewer=self.admin)
+        await self.menu.load_state()
+        self.menu.active_tab = tab
+        for name, value in kept.items():
+            setattr(self.menu, name, value)
+        self.menu.build_ui()
+        message = Message(self.state, self.menu, user=self.admin, client=self.client)
+        message.channel = self.guild.get_channel(GENERAL)
+        self.menu.message = SimpleNamespace(id=message.id, edit=lambda *, view, **kwargs: message.edit(view, kwargs))
+        return message
+
+    @property
+    def shown(self):
+        """The panel the message shows now."""
+        return self.menu.current
+
+    async def settings(self):
+        return await self.db.jar_settings(G)
+
+    async def overrides(self):
+        return {key: (tier, gone) for key, tier, gone in (await self.db.jar_bundle(G))["overrides"]}
+
+    def put(self, sql, *args):
+        self.conn.execute(sql, args)
+        self.conn.commit()
+
+    def rows(self, sql, *args):
+        return self.conn.execute(sql, args).fetchall()
+
+
+def picker(message, placeholder):
+    """The select on the screen with this placeholder, or None."""
+    return next((c for c in controls(message.on_screen) if getattr(c, "placeholder", None) == placeholder), None)
+
+
+def button(message, label):
+    return next((c for c in controls(message.on_screen) if getattr(c, "label", None) == label), None)
+
+
+async def pick(message, placeholder, *values, resolved=None):
+    """Picks `values` in a select, as (kind of select, ids) reach the bot, and waits for what it does."""
+    item = picker(message, placeholder)
+    press = message.press(custom_id=item.custom_id, values=tuple(str(value) for value in values))
+    if resolved is not None:
+        press.data["resolved"] = resolved
+    await press.done()
+    return press
+
+
+async def click(message, label):
+    press = message.press(label)
+    await press.done()
+    return press
+
+
+async def fill(message, label, *answers):
+    """Opens the form behind a button, types `answers` in its fields and sends it."""
+    opened = await click(message, label)
+    for field, answer in zip(opened.response.modal.inputs, answers, strict=True):
+        field._value = answer
+    sent = message.submit(opened)
+    await sent.done()
+    return sent
+
+
+def lost_commit():
+    return mysql.LostCommit(2013, "Lost connection to MySQL server during query")
+
+
+# Every question the panel asks, by section.
+QUESTIONS = {
+    "overview": ("turn_off",),
+    "words": ("restore_words",),
+    "channels": ("clear_exceptions",),
+    "goal": ("end_goal", "replace_goal"),
+    "reset": ("reset_member", "reset_all"),
+}
+
+
+async def questions_need_a_second_look():
+    """A double click on a button that asks never answers the question, and one on a language's switch never reaches the other language."""
+    room = Room()
+    await room.db.jar_set_enabled(G, True, 1, 1)
+    room.put("REPLACE INTO jar_members (guild_id, user_id, balance) VALUES (?, ?, -5)", G, ALICE)
+    for tab, label, kept in (
+        ("overview", "Turn off", {}),
+        ("reset", "Reset the whole jar", {}),
+        ("reset", "Reset this member", {"reset_user_id": ALICE}),
+    ):
+        message = await room.open(tab, **kept)
+        asks = message.id_of(label)
+        await message.press(custom_id=asks).done()
+        await message.press(custom_id=asks).done()
+        check(room.shown.pending_confirmation is not None, f"{label}: a double click leaves the question open")
+    check((await room.settings())["enabled"] == 1, "and the jar on")
+    check(len(room.rows("SELECT 1 FROM jar_members")) == 1, "and the member's jar as it was")
+
+    message = await room.open("words")
+    english, polish = (c.custom_id for c in controls(message.on_screen) if c.custom_id.find("language_") > 0)
+    await message.press(custom_id=polish).done()
+    after = [c.custom_id for c in controls(message.on_screen) if c.custom_id.find("language_") > 0]
+    check(after[0] == english and polish not in after, "a pressed switch gets a new ID, and no other takes its old one")
+
+
+async def cache():
+    """The jar's cached state is dropped by a change, also one that failed or whose page couldn't be shown, and by nothing that only looks."""
+    room = Room()
+    await room.db.jar_set_enabled(G, True, 1, 1)
+    await room.db.jar_set_channel_rule(G, [GENERAL], "exclude")
+    dropped = []
+    real = room.jar.invalidate
+
+    def invalidate(guild_id):
+        dropped.append(guild_id)
+        real(guild_id)
+
+    room.jar.invalidate = invalidate
+    kept = await room.jar.state(G)
+    message = await room.open()
+    for section, _, _ in SJ.SECTIONS:
+        await pick(message, "Go to a section", section)
+    await pick(message, "Pick a member", ALICE)
+    await click(message, "Reset this member")
+    await click(message, "Cancel")
+    await click(message, "Back to overview")
+    await click(message, "Turn off")
+    await click(message, "Cancel")
+    check(room.shown.reset_user_id == ALICE, "the member that was picked is kept through it all")
+    check(not dropped and room.jar.states.get(G) is kept, f"looking around keeps the state ({len(dropped)} drops)")
+
+    async def drops(name, tab, act):
+        await room.jar.state(G)
+        dropped.clear()
+        await act(await room.open(tab))
+        check(len(dropped) == 1 and G not in room.jar.states, f"{name} drops the jar's state once ({len(dropped)})")
+
+    await drops("a new mode", "overview", lambda m: click(m, "Switch to delete and fine"))
+    await drops("another currency", "fines", lambda m: pick(m, "Show fines as", "tokens"))
+    await drops("token names", "fines", lambda m: fill(m, "Set token names", "Pog", "Pogs", "3"))
+    await drops("prices", "fines", lambda m: fill(m, "Set tier prices", "2", "3", "4"))
+    await drops("a new word", "words", lambda m: fill(m, "Add words", "yeet", "2"))
+    await drops("a language", "words", lambda m: click(m, "Turn on"))
+    await drops("a channel exception", "channels", lambda m: pick(m, "Never listen here", NEWS))
+    await drops("age-restricted channels", "channels", lambda m: click(m, "Check age-restricted channels"))
+    await drops("a role", "roles", lambda m: pick(m, "Pick the Potty Mouth role", POTTY))
+    await drops("a cleared role", "roles", lambda m: click(m, "Clear Potty Mouth role"))
+
+    async def turned_off(message):
+        await click(message, "Turn off")
+        await click(message, "Turn off")
+
+    async def restored(message):
+        await click(message, "Restore defaults")
+        await click(message, "Restore defaults")
+
+    await drops("the default list", "words", restored)
+    await drops("turning it off", "overview", turned_off)
+    await drops("turning it on", "overview", lambda m: click(m, "Turn on"))
+
+    # The write went through, and only its answer or its page was lost.
+    jar_update = room.db.jar_update
+
+    async def saved_but_lost(guild_id, **fields):
+        await jar_update(guild_id, **fields)
+        raise lost_commit()
+
+    message = await room.open("channels")
+    await room.jar.state(G)
+    with (
+        patch.object(room.db, "jar_update", saved_but_lost),
+        patch.object(SJ.JarSettingsView, "on_error", quiet),
+    ):
+        await click(message, "Skip age-restricted channels")
+    state = await room.jar.state(G)
+    check(state.settings["skip_age_restricted"] == 1, "a change whose answer was lost reaches the listeners at once")
+
+    message = await room.open("channels")
+    await room.jar.state(G)
+    with (
+        patch.object(SJ.JarSettingsView, "load_state", broken),
+        patch.object(SJ.JarSettingsView, "on_error", quiet),
+    ):
+        await click(message, "Check age-restricted channels")
+    state = await room.jar.state(G)
+    check(state.settings["skip_age_restricted"] == 0, "so does one whose page couldn't be read again")
+
+
+async def quiet(self, interaction, error, item):
+    """Stands in for the error report."""
+
+
+async def broken(self):
+    raise ConnectionError("the database is gone")
+
+
+PARTS = (
+    questions_need_a_second_look,
+    cache,
+)
+
+
+async def main():
+    for part in PARTS:
+        try:
+            async with asyncio.timeout(30):
+                await part()
+        except Exception as error:
+            check(False, f"{part.__name__} ended early: {type(error).__name__}: {error}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+    print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nALL PASS")
+    sys.exit(1 if FAILS else 0)
