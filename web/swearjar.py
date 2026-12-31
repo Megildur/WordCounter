@@ -8,16 +8,20 @@ from typing import Any
 import discord
 from aiohttp import web
 from cogs.utils import resets
-from cogs.utils.components import member_can_see
 from cogs.utils.jar import (
     AMOUNT_LENGTH,
     GOAL_LABEL_LIMIT,
     OWN_WORDS_LIMIT,
     SPAM_NOTE,
+    WORDS_LENGTH,
     WORD_TABS,
     YOURS,
+    can_ping_everyone,
     default_counts,
+    goal_channel_fits,
+    goal_input,
     goal_percent,
+    is_replaced,
     key_changes,
     list_full,
     listed_words,
@@ -125,31 +129,9 @@ def current_role_info(
     return {"id": role_id, "label": label, "problem": problem, "assignable": problem is None}
 
 
-def _can_post(guild: discord.Guild, channel: Any) -> bool:
-    if not isinstance(channel, discord.TextChannel) or guild.me is None:
-        return False
-    perms = channel.permissions_for(guild.me)
-    return perms.view_channel and perms.send_messages
-
-
-def _can_mention(guild: discord.Guild, channel: Any) -> bool:
-    me = guild.me
-    if me is None:
-        return False
-    if isinstance(channel, discord.TextChannel):
-        return channel.permissions_for(me).mention_everyone
-    return me.guild_permissions.mention_everyone
-
-
-def _goal_channel(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None, channel: Any) -> bool:
-    """Whether `member` may leave or put the goal's announcement in this channel: the one that is saved, or one they can see and WordCounter can post in."""
-    saved = goal is not None and channel is not None and channel.id == goal.get("channel_id")
-    return saved or (_can_post(guild, channel) and member_can_see(member, channel))
-
-
 def goal_channels(guild: discord.Guild, member: discord.Member, goal: dict[str, Any] | None) -> list[dict[str, Any]]:
     """The channels `member` can pick for the goal's announcement. The saved one is always listed, by its ID when they or WordCounter can't see it, so the form can keep it."""
-    channels = [channel for channel in guild.text_channels if _goal_channel(guild, member, goal, channel)]
+    channels = [channel for channel in guild.text_channels if goal_channel_fits(guild, member, goal, channel)]
     return [{"id": channel.id, "label": channel_label(guild, channel.id, member)} for channel in channels]
 
 
@@ -160,8 +142,7 @@ def goal_view(settings: dict[str, Any], goal: dict[str, Any] | None) -> dict[str
         **goal,
         "progress_text": money(settings, goal["progress"]),
         "target_text": money(settings, goal["target"]),
-        # The amount box is filled the way an admin would type it: money without the $, tokens without their name, and no thousands commas.
-        "target_input": money(settings, goal["target"]).lstrip("$").split(" ")[0].replace(",", ""),
+        "target_input": goal_input(settings, goal),
         "percent": goal_percent(goal),
     }
 
@@ -211,6 +192,7 @@ async def swearjar(request: web.Request) -> web.Response:
         analysis=analysis,
         spam_note=SPAM_NOTE,
         own_words_limit=OWN_WORDS_LIMIT,
+        words_length=WORDS_LENGTH,
         goal_label_limit=GOAL_LABEL_LIMIT,
         amount_length=AMOUNT_LENGTH,
         **guild_context(guild, can_manage, "swearjar"),
@@ -240,7 +222,7 @@ async def _words(db, guild: discord.Guild, settings: dict[str, Any], action: str
     if action == "add":
         if tier is None:
             return "bad_tier"
-        words = parse_keywords(str(form.get("words", ""))[:2000])
+        words = parse_keywords(str(form.get("words", ""))[:WORDS_LENGTH])
         changes, forget, skipped = word_changes(action, words, tier, overrides, languages_for(settings))
         if list_full(overrides, changes):
             return "words_full"
@@ -291,14 +273,14 @@ async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: d
     raw_channel = form.get("channel")
     if raw_channel not in (None, ""):
         channel = guild.get_channel(whole_number(raw_channel) or 0)
-        if not _goal_channel(guild, member, goal, channel):
+        if not goal_channel_fits(guild, member, goal, channel):
             return "bad_goal_channel"
         channel_id = channel.id
     else:
         channel_id = goal.get("channel_id")
         channel = guild.get_channel(channel_id) if channel_id else None
     ping = form.get("ping") == "yes"
-    if ping and not _can_mention(guild, channel):
+    if ping and not can_ping_everyone(guild, channel):
         return "need_mention_everyone"
     await db.jar_update_goal(guild.id, channel_id=channel_id, ping=ping)
     return "goal_updated"
@@ -311,16 +293,16 @@ async def _goal(
     target = parse_amount(settings, str(form.get("amount", "")))
     if not label or target is None:
         return "bad_goal"
-    if goal and not goal.get("completed_at") and goal.get("progress", 0) > 0 and form.get("confirm") != "yes":
+    if is_replaced(goal) and form.get("confirm") != "yes":
         return "confirm_needed"
     raw_channel = form.get("channel")
     channel = None
     if raw_channel not in (None, ""):
         channel = guild.get_channel(whole_number(raw_channel) or 0)
-        if not _goal_channel(guild, member, goal, channel):
+        if not goal_channel_fits(guild, member, goal, channel):
             return "bad_goal_channel"
     ping = form.get("ping") == "yes"
-    if ping and not _can_mention(guild, channel):
+    if ping and not can_ping_everyone(guild, channel):
         return "need_mention_everyone"
     # Saving a new goal starts from zero progress (explicitly confirmed above when replacing an active goal with progress).
     await db.jar_set_goal(guild.id, label, target, channel.id if channel else None, ping)

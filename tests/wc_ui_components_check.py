@@ -147,7 +147,7 @@ QUESTIONS = {
     JarSettingsView: {
         "overview": ("turn_off",),
         "words": ("restore_words",),
-        "goal": ("end_goal",),
+        "goal": ("end_goal", "replace_goal"),
         "reset": ("reset_member", "reset_all"),
     },
     SettingsMenuView: {
@@ -165,6 +165,8 @@ async def pages(menu):
     for tab, _, _ in menu.sections:
         for question in (None, *QUESTIONS[type(menu)].get(tab, ())):
             menu.active_tab, menu.pending_confirmation = tab, question
+            if question == "replace_goal":
+                menu.new_goal = ("Cake", 20)
             menu.build_ui()
             yield f"{tab} {question or ''}".strip()
 
@@ -277,6 +279,43 @@ async def switches_say_what_they_do(state):
     check(switch().label == "Turn off", "and the second click of a double click doesn't turn it back off")
     await message.press(custom_id=switch().custom_id).done()
     check(switch().custom_id == turn_on, "back off, the switch has its first ID again")
+
+
+async def goal_replaced(state):
+    """A goal that has collected something is only replaced after a question that says what goes, as on the website."""
+
+    async def change(message, *answers):
+        opened = message.press("Change goal")
+        await opened.done()
+        for field, answer in zip(opened.response.modal.inputs, answers, strict=True):
+            field._value = answer
+        await message.submit(opened).done()
+
+    async def saved():
+        goal = await db.jar_goal(GUILD_ID)
+        return goal["label"], goal["target"], goal["progress"], goal["channel_id"], bool(goal["ping"])
+
+    db, conn = make_db()
+    await db.jar_set_goal(GUILD_ID, "Pizza", 1000, 111, True)
+    menu = await jar_menu(db)
+    menu.active_tab = "goal"
+    message = put_up(state, menu, 612)
+    await change(message, "Cake", "50")
+    check(await saved() == ("Cake", 200, 0, 111, True), "a goal with nothing collected is changed at once")
+    # Fined after the panel was drawn.
+    conn.execute("UPDATE jar_goals SET progress = 40")
+    conn.commit()
+    await change(message, "Trip", "1,000")
+    check(await saved() == ("Cake", 200, 40, 111, True), "one that collected something isn't")
+    shown = words(message.on_screen)
+    check(all(part in shown for part in ("Cake", "$10.00", "Trip", "$1,000.00")), f"the question names both ({shown})")
+    await message.press("Cancel").done()
+    check(await saved() == ("Cake", 200, 40, 111, True), "and Cancel keeps it")
+    await change(message, "Trip", "1,000")
+    await message.press("Replace goal").done()
+    check(await saved() == ("Trip", 4000, 0, 111, True), "a yes replaces it, with the same channel and ping")
+    check("Goal set: Trip, $1,000.00." in words(message.on_screen), "and the panel says so")
+    check("Replace goal" not in words(message.on_screen), "and asks nothing more")
 
 
 async def forms_during_a_redraw(state):
@@ -1348,6 +1387,7 @@ async def main():
         question_buttons,
         double_clicks,
         switches_say_what_they_do,
+        goal_replaced,
         forms_during_a_redraw,
         the_list_on_the_screen,
         asking_before_whole_server,

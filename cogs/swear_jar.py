@@ -57,11 +57,17 @@ from cogs.utils.jar import (
     SPAM_PENALTY,
     SPAM_WINDOW,
     WORDS_FULL,
-    credit_for,
+    WORDS_LENGTH,
     YOURS,
+    can_announce,
+    can_ping_everyone,
+    credit_for,
     days_to_clear,
     default_counts,
+    goal_channel_fits,
+    goal_input,
     goal_percent,
+    is_replaced,
     jar_checks,
     left_alone,
     list_full,
@@ -287,6 +293,8 @@ class JarSettingsView(SectionMenu):
         self.overrides: list[tuple[str, int, bool]] = []
         self.rules: dict[int, str] = {}
         self.goal: dict[str, Any] | None = None
+        # The name and amount typed for a goal, while the panel asks whether it may replace the running one.
+        self.new_goal: tuple[str, int] | None = None
         # The first channel exception in the menu that removes them.
         self.exception_offset = 0
         self.reset_user_id: int | None = None
@@ -602,6 +610,16 @@ class JarSettingsView(SectionMenu):
                 self._end_goal,
             )
             return
+        if self.pending_confirmation == "replace_goal" and self.new_goal:
+            label, target = self.new_goal
+            self._confirmation(
+                container,
+                f"**Replace this goal?**\n{safe_name(label)}, for {self._money(target)}, starts from zero. The {self._money(goal['progress'])} collected so far for {safe_name(goal['label'])} is gone.",
+                "Replace goal",
+                discord.ButtonStyle.danger,
+                self._replace_goal,
+            )
+            return
         channel_select = discord.ui.ChannelSelect(
             placeholder="Channel to announce it in",
             channel_types=[discord.ChannelType.text, discord.ChannelType.news],
@@ -753,7 +771,9 @@ class JarSettingsView(SectionMenu):
         titles = {"add": "Add swear words", "remove": "Remove swear words", "tier": "Change tier"}
 
         async def callback(interaction: discord.Interaction) -> None:
-            fields = [("Words, separated by commas", "", "pog, yeet, end a word with * to match its endings", 1000)]
+            fields = [
+                ("Words, separated by commas", "", "pog, yeet, end a word with * to match its endings", WORDS_LENGTH)
+            ]
             if action != "remove":
                 fields.append(("Tier: 1 mild, 2 explicit, 3 slurs and custom", "3" if action == "add" else "", "3", 10))
             await interaction.response.send_modal(FormModal(titles[action], fields, self._words_handler(action)))
@@ -897,13 +917,11 @@ class JarSettingsView(SectionMenu):
 
     async def _open_goal_modal(self, interaction: discord.Interaction) -> None:
         goal = self.goal if self.goal and not self.goal["completed_at"] else None
-        # Fills the amount box the way an admin would type it: money without the $, or the token count without the name.
-        target = money(self.settings, goal["target"]).lstrip("$").split(" ")[0] if goal else ""
         fields = [
             ("What the jar is saving up for", goal["label"] if goal else "", "Movie night", GOAL_LABEL_LIMIT),
             (
                 "Amount to reach",
-                target.replace(",", ""),
+                goal_input(self.settings, goal) if goal else "",
                 "50" if self.settings["currency"] == "money" else "500",
                 AMOUNT_LENGTH,
             ),
@@ -912,51 +930,55 @@ class JarSettingsView(SectionMenu):
 
     def _default_goal_channel_id(self, channel: Any) -> int | None:
         """Returns an announcement text channel ID for `channel` (or its parent text channel when invoked in a thread) if the bot can view and send there."""
-        me = self.guild.me
-        if me is None or channel is None:
-            return None
         candidate = channel.parent if isinstance(channel, discord.Thread) else channel
-        if not isinstance(candidate, discord.TextChannel):
-            return None
-        perms = candidate.permissions_for(me)
-        return candidate.id if perms.view_channel and perms.send_messages else None
+        return candidate.id if can_announce(self.guild, candidate) else None
 
     async def _save_goal(self, interaction: discord.Interaction, values: list[str]) -> None:
-        label, amount = typed_name(values[0], GOAL_LABEL_LIMIT), values[1]
-        target = parse_amount(self.settings, amount)
+        """Sets the goal typed in the form, or asks first when the running one has collected something."""
+        label, target = typed_name(values[0], GOAL_LABEL_LIMIT), parse_amount(self.settings, values[1])
         if not label or target is None:
-            done = self._done(BAD_GOAL, WARNING_COLOR)
+            await self.refresh_and_edit(interaction, **self._done(BAD_GOAL, WARNING_COLOR))
+            return
+        # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
+        goal = await self.bot.db.jar_goal(self.guild.id)
+        if is_replaced(goal):
+            await self.refresh_and_edit(
+                interaction, new_goal=(label, target), pending_confirmation="replace_goal", status_banner=None
+            )
         else:
-            # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
-            goal = await self.bot.db.jar_goal(self.guild.id)
-            current = goal if goal and not goal["completed_at"] else None
-            # Changing a goal keeps its announcement channel. A new goal defaults to the current text channel (or a thread's parent text channel) if WordCounter can post there.
-            channel_id = (
-                current["channel_id"]
-                if current and current["channel_id"]
-                else self._default_goal_channel_id(interaction.channel)
-            )
-            # Saving starts the goal again from zero progress, even when an admin only changes one that is running.
-            await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, bool(current and current["ping"]))
-            where = (
-                f"It's announced in <#{channel_id}>."
-                if channel_id
-                else "Pick a text channel below for its announcement."
-            )
-            done = self._done(f"Goal set: {safe_name(label)}, {self._money(target)}. {where}")
-        await self.refresh_and_edit(interaction, **done)
+            await self._set_goal(interaction, goal, label, target)
+
+    async def _replace_goal(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer()
+        await self._set_goal(interaction, await self.bot.db.jar_goal(self.guild.id), *self.new_goal)
+
+    async def _set_goal(
+        self, interaction: discord.Interaction, goal: dict[str, Any] | None, label: str, target: int
+    ) -> None:
+        """Saves a goal in place of `goal`, the one the server has. It starts from zero, even when an admin only changes one that is running."""
+        current = goal if goal and not goal["completed_at"] else None
+        # Changing a goal keeps its announcement channel. A new goal defaults to the current text channel (or a thread's parent text channel) if WordCounter can post there.
+        channel_id = (
+            current["channel_id"]
+            if current and current["channel_id"]
+            else self._default_goal_channel_id(interaction.channel)
+        )
+        await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, bool(current and current["ping"]))
+        where = (
+            f"It's announced in <#{channel_id}>." if channel_id else "Pick a text channel below for its announcement."
+        )
+        done = self._done(f"Goal set: {safe_name(label)}, {self._money(target)}. {where}")
+        await self.refresh_and_edit(interaction, new_goal=None, **done)
 
     async def _on_goal_channel(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         ids = self._selected_ids(interaction)
         channel = self.guild.get_channel(ids[0]) if ids else None
-        perms = (
-            channel.permissions_for(self.guild.me)
-            if isinstance(channel, discord.TextChannel) and self.guild.me is not None
-            else None
-        )
-        if perms is None or not (perms.view_channel and perms.send_messages):
-            done = self._done("WordCounter can't send messages there. Pick another channel.", WARNING_COLOR)
+        if not goal_channel_fits(self.guild, interaction.user, self.goal, channel):
+            done = self._done(
+                "That channel can't be used. Pick a text channel that you can see and WordCounter can send messages in.",
+                WARNING_COLOR,
+            )
         else:
             await self.bot.db.jar_update_goal(self.guild.id, channel_id=channel.id)
             done = self._done(f"The goal is announced in {channel.mention}.")
@@ -965,18 +987,8 @@ class JarSettingsView(SectionMenu):
     async def _toggle_goal_ping(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
         ping = not (self.goal and self.goal["ping"])
-        me = self.guild.me
         channel = self.guild.get_channel(self.goal["channel_id"]) if self.goal and self.goal.get("channel_id") else None
-        can_mention = (
-            False
-            if me is None
-            else (
-                channel.permissions_for(me).mention_everyone
-                if isinstance(channel, discord.TextChannel)
-                else me.guild_permissions.mention_everyone
-            )
-        )
-        if ping and not can_mention:
+        if ping and not can_ping_everyone(self.guild, channel):
             done = self._done("WordCounter needs the Mention Everyone permission to ping @everyone.", WARNING_COLOR)
         else:
             await self.bot.db.jar_update_goal(self.guild.id, ping=ping)
@@ -1320,13 +1332,10 @@ class SwearJar(commands.Cog):
     async def _announce_goal(self, guild: discord.Guild, settings: dict[str, Any], goal: dict[str, Any]) -> None:
         """Posts the goal reached message in the goal's channel. It stays quiet if there is no channel or the bot can't send in it."""
         channel = guild.get_channel(goal["channel_id"] or 0)
-        if not isinstance(channel, discord.TextChannel) or guild.me is None:
-            return
-        permissions = channel.permissions_for(guild.me)
-        if not (permissions.view_channel and permissions.send_messages):
+        if not can_announce(guild, channel):
             return
         # The bot pings nobody by default, so this message passes its own allowed_mentions: @everyone only if the goal asks for it and the bot may.
-        ping = bool(goal["ping"]) and permissions.mention_everyone
+        ping = bool(goal["ping"]) and can_ping_everyone(guild, channel)
         view = create_v2_view(
             "Swear jar goal reached",
             f"{'@everyone ' if ping else ''}The jar collected **{safe_money(settings, goal['target'])}**, so it's time for: **{safe_name(goal['label'])}**",

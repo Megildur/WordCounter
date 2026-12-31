@@ -21,9 +21,10 @@ import discord  # noqa: E402
 
 import wc_sqlite_db  # noqa: E402
 from cogs import swear_jar  # noqa: E402
-from cogs.utils import jar, swear_filter, swear_store, swear_words  # noqa: E402
+from cogs.utils import jar, rules, swear_filter, swear_store, swear_words  # noqa: E402
 from cogs.utils.server_settings import parse_keywords  # noqa: E402
 from web import core as web_core  # noqa: E402
+from web import dashboard as web_dashboard  # noqa: E402
 from web import swearjar as web_swearjar  # noqa: E402
 
 FAILS: list[str] = []
@@ -217,7 +218,7 @@ def test_where_the_jar_listens() -> None:
     parents = {101: 100, 201: 200}
     # The one entry on the watch list in whole server mode.
     everywhere = {1}
-    for name, channel, watched, ignored, rules, skip, expected in (
+    for name, channel, watched, ignored, picked, skip, expected in (
         ("a channel in whole server mode", 100, everywhere, set(), {}, True, (True, 100)),
         ("an ignored one", 100, everywhere, {100}, {}, True, (False, 100)),
         ("one that isn't on the list of watched ones", 100, {300}, set(), {}, True, (False, 100)),
@@ -233,7 +234,7 @@ def test_where_the_jar_listens() -> None:
         ("an archived thread in an age-restricted channel", 201, everywhere, set(), {}, True, (False, 200)),
         ("the same where they count", 201, everywhere, set(), {}, False, (True, 200)),
     ):
-        found = jar.jar_checks(server, channel, watched, ignored, rules, skip, parents)
+        found = jar.jar_checks(server, channel, watched, ignored, picked, skip, parents)
         same(found, expected, f"{name}: whether the jar listens, and where it counts")
     found = jar.jar_checks(server, channels[200], everywhere, set(), {}, True)
     same(found, (False, 200), "an age-restricted channel given as itself is left out too")
@@ -618,6 +619,103 @@ async def test_goal_forms() -> None:
         same(labels, [saved, saved] if saved else [], f"the website and Discord save a goal called {ascii(label[-9:])}")
 
 
+class Room(discord.TextChannel):
+    """A text channel that knows what each member may do in it."""
+
+    def __init__(self, guild: object, channel_id: int, allowed: dict[int, discord.Permissions]) -> None:
+        self.guild, self.id, self.name, self.allowed = guild, channel_id, "room", allowed
+
+    def permissions_for(self, member: object) -> discord.Permissions:
+        return self.allowed.get(member.id, discord.Permissions())
+
+
+async def test_goal_channels() -> None:
+    """Where a goal can be announced and whether it may ping everyone is the same on Discord and on the website."""
+    see, post = discord.Permissions(view_channel=True), discord.Permissions(view_channel=True, send_messages=True)
+    loud = discord.Permissions(view_channel=True, send_messages=True, mention_everyone=True)
+    server = SimpleNamespace(id=GUILD, name="Server", icon=None)
+    me = SimpleNamespace(id=9, guild=server, guild_permissions=discord.Permissions(mention_everyone=True))
+    admin = SimpleNamespace(id=2, guild=server)
+    channels = {
+        1: Room(server, 1, {9: post, 2: see}),
+        2: Room(server, 2, {9: see, 2: see}),
+        3: Room(server, 3, {9: post}),
+        4: Room(server, 4, {9: loud, 2: see}),
+        5: SimpleNamespace(id=5, guild=server, permissions_for=lambda _member: loud),
+    }
+    server.me, server.get_channel, server.get_member = me, channels.get, {2: admin, 9: me}.get
+    for name, channel_id, fits, pings in (
+        ("a channel both can use", 1, True, False),
+        ("one WordCounter can't write in", 2, False, False),
+        ("one the admin can't see", 3, False, False),
+        ("one WordCounter may ping everyone in", 4, True, True),
+        ("one that isn't a text channel", 5, False, True),
+        ("one that is gone", 6, False, True),
+    ):
+        channel = channels.get(channel_id)
+        same(jar.goal_channel_fits(server, admin, None, channel), fits, f"{name}: can be picked")
+        same(jar.can_ping_everyone(server, channel), pings, f"{name}: can ping everyone")
+        db = FakeDatabase()
+        db.jar_update_goal = mock.AsyncMock()
+        goal = {"label": "Pizza", "target": 5, "progress": 0, "channel_id": None, "ping": 0, "completed_at": None}
+        await web_swearjar._goal_update(db, server, admin, goal, {"channel": str(channel_id)})
+        on_website = db.jar_update_goal.await_count
+        menu = settings_menu(db, server)
+        menu.goal, menu.refresh_and_edit = goal, mock.AsyncMock()
+        press = SimpleNamespace(
+            user=admin, data={"values": [str(channel_id)]}, response=SimpleNamespace(defer=mock.AsyncMock())
+        )
+        await menu._on_goal_channel(press)
+        same(
+            (on_website, db.jar_update_goal.await_count - on_website), (fits, fits), f"{name}: the website and Discord"
+        )
+    kept = {"channel_id": 3}
+    same(jar.goal_channel_fits(server, admin, kept, channels[3]), True, "the saved channel can stay")
+    server.me = None
+    same(jar.can_announce(server, channels[1]), False, "nothing is announced in a server that isn't loaded")
+    same(jar.can_ping_everyone(server, channels[4]), False, "and nobody is pinged")
+
+
+async def test_word_boxes() -> None:
+    """Discord's box for words and the website's take the same amount."""
+    page = web_core.ENV.loader.get_source(web_core.ENV, "server_swearjar.html")[0]
+    menu = settings_menu(FakeDatabase())
+    sent = mock.AsyncMock()
+    await menu._open_words_modal("add")(SimpleNamespace(response=SimpleNamespace(send_modal=sent)))
+    same(sent.await_args.args[0].inputs[0].max_length, jar.WORDS_LENGTH, "Discord's box takes its room from the rules")
+    check('name="words" maxlength="{{ words_length }}"' in page, "and so does the website's")
+    db = FakeDatabase()
+    await typed_on_the_website(db, "a" * 3 + ", " * (jar.WORDS_LENGTH // 2 - 3) + "yeet, zeet", 2)
+    same([key for key, _, _ in db.overrides], ["aaa", "yee"], "the website reads no further than its box is long")
+
+
+def test_numbers() -> None:
+    """One reader takes the numbers that forms, addresses, Discord and the database hand over."""
+    for value, expected in (
+        ("5", 5),
+        (5, 5),
+        ("0", 0),
+        (str(2**63 - 1), 2**63 - 1),
+        (str(2**63), None),
+        (2**63, None),
+        ("5" * 5000, None),
+        ("-5", None),
+        (-5, None),
+        (" 5", None),
+        ("5.0", None),
+        (5.0, None),
+        ("²", None),
+        ("٥", None),
+        ("", None),
+        (None, None),
+        (True, None),
+    ):
+        same(rules.whole_number(value), expected, f"the whole number in {str(value)[:20]!r}")
+    same(rules.whole_number("300", 256), None, "a limit of its own")
+    same([rules.stored_number(raw) for raw in (" 7 ", 7, "x", None)], [7, 7, None, None], "a stored value is trimmed")
+    check(web_dashboard.whole_number is rules.whole_number, "the website reads numbers with the same one")
+
+
 async def test_damaged_rows() -> None:
     """A row with a value no form saves, from a change by hand or an old version, doesn't stop the server's jar, its settings or its members' pages: a setting goes back to its default and a word is left out."""
     db, conn = wc_sqlite_db.make_db()
@@ -668,6 +766,9 @@ async def main() -> None:
     await test_both_places()
     await test_full_list()
     await test_goal_forms()
+    await test_goal_channels()
+    await test_word_boxes()
+    test_numbers()
     await test_damaged_rows()
 
 

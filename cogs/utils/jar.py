@@ -1,6 +1,6 @@
 """The swear jar's rules and helpers that need neither Discord events nor the database.
 
-It holds what a clean day pays and the spam limits, the maths for days and weeks, unit and money conversion, parsing of what admins type, the word lists shown in settings, and the check for where the jar listens. The cog (cogs/swear_jar.py) and the dashboard (web/swearjar.py) both use it, so Discord and the website follow the same rules. Balances, fines and prices are stored in whole units, and money() turns units into dollars or tokens only for display.
+It holds what a clean day pays and the spam limits, the maths for days and weeks, unit and money conversion, parsing of what admins type, the word lists shown in settings, which channels and pings a goal can have, and the check for where the jar listens. The cog (cogs/swear_jar.py) and the dashboard (web/swearjar.py) both use it, so Discord and the website follow the same rules. Balances, fines and prices are stored in whole units, and money() turns units into dollars or tokens only for display.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import time
 from typing import Any
 from collections.abc import Iterable, Mapping, Sequence
 import discord
-from cogs.utils.components import channel_family, family_tracked, one_line
+from cogs.utils.components import channel_family, family_tracked, member_can_see, one_line
 from cogs.utils.swear_filter import (
     ALL_LANGUAGES,
     DEFAULT_ENTRIES,
@@ -66,6 +66,8 @@ JAR_OFF_MESSAGE = (
 )
 # The most words of its own a server can add to its list. A list that is longer already keeps its words.
 OWN_WORDS_LIMIT = 500
+# How many characters of words one form takes.
+WORDS_LENGTH = 2000
 WORDS_FULL = f"Nothing was added, because a server can have at most {OWN_WORDS_LIMIT} words of its own. Take some off the list first."
 SPAM_NOTE = "Spamming swears isn't appreciated. More than 3 fined messages in a minute doubles fines for 10 minutes."
 
@@ -173,6 +175,41 @@ def parse_amount(settings: Mapping[str, Any], text: str) -> int | None:
 def goal_percent(goal: Mapping[str, Any]) -> int:
     """How full a goal is, from 0 to 100."""
     return min(100, max(0, goal["progress"]) * 100 // max(1, goal["target"]))
+
+
+def goal_input(settings: Mapping[str, Any], goal: Mapping[str, Any]) -> str:
+    """A goal's amount the way an admin would type it into its form: money without the $, tokens without their name, and no commas."""
+    return money(settings, goal["target"]).lstrip("$").split(" ")[0].replace(",", "")
+
+
+def is_replaced(goal: Mapping[str, Any] | None) -> bool:
+    """Returns True if saving a new goal would throw away what this one has collected, which has to be asked about first."""
+    return goal is not None and not goal["completed_at"] and goal["progress"] > 0
+
+
+def can_announce(guild: discord.Guild, channel: Any) -> bool:
+    """Returns True if WordCounter can post a goal's announcement in `channel`, which has to be a text channel."""
+    if not isinstance(channel, discord.TextChannel) or guild.me is None:
+        return False
+    perms = channel.permissions_for(guild.me)
+    return perms.view_channel and perms.send_messages
+
+
+def can_ping_everyone(guild: discord.Guild, channel: Any) -> bool:
+    """Returns True if WordCounter may ping everyone in the goal's channel, or in the server while it has none."""
+    if guild.me is None:
+        return False
+    if isinstance(channel, discord.TextChannel):
+        return channel.permissions_for(guild.me).mention_everyone
+    return guild.me.guild_permissions.mention_everyone
+
+
+def goal_channel_fits(
+    guild: discord.Guild, member: discord.Member, goal: Mapping[str, Any] | None, channel: Any
+) -> bool:
+    """Returns True if `member` may leave or put the goal's announcement in `channel`: the one that is saved, or one they can see and WordCounter can post in."""
+    saved = goal is not None and channel is not None and channel.id == goal["channel_id"]
+    return saved or (can_announce(guild, channel) and member_can_see(member, channel))
 
 
 def is_age_restricted(guild: discord.Guild, channel: Channel) -> bool:
