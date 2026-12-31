@@ -40,7 +40,8 @@ async def test_keywords_budget_and_web() -> None:
     guild.name = "TestGuild"
     guild.icon = None
 
-    long_keywords = [f"keyword_{i:03d}" for i in range(250)]  # > 2000 chars joined
+    long_keywords = [f"keyword_{i:03d}" for i in range(350)]  # > 4000 chars joined
+    bot.db.get_keywords = AsyncMock(return_value=long_keywords)
     view = SettingsMenuView(bot, guild, 42)
     view.active_tab = "keywords"
     view.keywords = long_keywords
@@ -53,7 +54,7 @@ async def test_keywords_budget_and_web() -> None:
                 if isinstance(comp, discord.ui.Button) and comp.label == "Edit list":
                     edit_btn = comp
     assert edit_btn is not None and edit_btn.disabled is True
-    assert "over 2,000 characters" in _text_dumps(view)
+    assert "over 4,000 characters" in _text_dumps(view)
 
     inter = MagicMock(spec=discord.Interaction)
     inter.response = AsyncMock()
@@ -63,7 +64,7 @@ async def test_keywords_budget_and_web() -> None:
     await view._open_bulk_keyword_modal(inter)
     inter.response.send_modal.assert_not_awaited()
     view.refresh_and_edit.assert_awaited_once()
-    assert "over 2,000 characters" in view.refresh_and_edit.await_args.kwargs["status_banner"][0]
+    assert "over 4,000 characters" in view.refresh_and_edit.await_args.kwargs["status_banner"][0]
 
     # Web allows > 2000 chars up to 16000 without truncating and rejects > 16000 cleanly.
     db = MagicMock()

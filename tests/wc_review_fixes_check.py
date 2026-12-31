@@ -728,8 +728,8 @@ async def keyword_picker_pages():
     )
     remove = [o.value for o in found["Remove keywords"].options]
     check(
-        remove == [f"word{n:02d}" for n in range(50, 60)],
-        "the remove select shows the same page (without the keyword too long to remove there)",
+        remove == [f"word{n:02d}" for n in range(50, 60)] + [long_one[:100]],
+        "the remove select shows the same page, with the long keyword",
     )
     pick = interaction()
     pick.data = {"values": [long_one[:100]]}

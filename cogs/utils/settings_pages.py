@@ -16,6 +16,7 @@ from cogs.utils.components import (
     WARNING_COLOR,
     Callback,
     ManagerModal,
+    code_list,
     code_span,
     control_rows,
     error_view,
@@ -70,6 +71,8 @@ PAGE_SETTINGS: dict[str, Sequence[str]] = {
 }
 # How many keywords a select lists at once (Discord's limit for a select's options).
 KEYWORDS_PER_SELECT = 25
+# The most characters of names in the line that says what was just done.
+BANNER_LIST = 300
 # The parts of one keyword's page.
 KEYWORD_PAGES = {"match": "Matching", "channels": "Channels", "people": "People", "alerts": "Alerts"}
 PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
@@ -490,12 +493,10 @@ class RulesPages:
             make_button("Next keywords", discord.ButtonStyle.secondary, move(end), disabled=end >= total),
         )
 
-    def keyword_picker(self) -> discord.ui.ActionRow | None:
-        """A select of the keywords on the current page whose rule can be opened. Discord allows 25 options and 100 characters a value (which must be unique), so a keyword over 100 characters gets a unique short key mapped back to its full name."""
+    def _keyword_options(self, *, describe: bool = False) -> tuple[list[discord.SelectOption], dict[str, str]]:
+        """The keywords on the current page as options for a select, and each option's value with the keyword it stands for. Discord allows 25 options and 100 characters a value (which must be unique), so a keyword over 100 characters gets a unique short key. With `describe` an option says what is special about its rule."""
         start, end = self.keyword_window()
         page = self.rules.keywords[start:end]
-        if not page:
-            return None
         used_exact = {rule.keyword for rule in page if len(rule.keyword) <= 100}
         by_value: dict[str, str] = {}
         options: list[discord.SelectOption] = []
@@ -508,11 +509,34 @@ class RulesPages:
                 while value in used_exact or value in by_value:
                     value = f"_{value}"
             by_value[value] = rule.keyword
-            options.append(
-                discord.SelectOption(
-                    label=rule.keyword[:100], value=value, description=", ".join(_badges(rule))[:100] or "Default rule"
-                )
-            )
+            description = (", ".join(_badges(rule))[:100] or "Default rule") if describe else None
+            options.append(discord.SelectOption(label=rule.keyword[:100], value=value, description=description))
+        return options, by_value
+
+    def keyword_remover(self) -> discord.ui.ActionRow | None:
+        """A select of the keywords on the current page to stop counting."""
+        options, by_value = self._keyword_options()
+        if not options:
+            return None
+        select = discord.ui.Select(
+            placeholder="Remove keywords", options=options, min_values=1, max_values=len(options)
+        )
+
+        async def on_pick(interaction: discord.Interaction) -> None:
+            await interaction.response.defer()
+            removed = [by_value.get(value, value) for value in interaction.data.get("values", [])]
+            await self.bot.db.remove_keywords(self.guild.id, removed)
+            done = f"Removed {len(removed)} keyword(s): {code_list(removed, BANNER_LIST)}"
+            await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
+
+        select.callback = on_pick
+        return discord.ui.ActionRow(select)
+
+    def keyword_picker(self) -> discord.ui.ActionRow | None:
+        """A select of the keywords on the current page whose rule can be opened."""
+        options, by_value = self._keyword_options(describe=True)
+        if not options:
+            return None
         select = discord.ui.Select(placeholder="Change how a keyword is counted", options=options)
 
         async def on_pick(interaction: discord.Interaction) -> None:

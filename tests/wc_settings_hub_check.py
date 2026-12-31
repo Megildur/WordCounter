@@ -16,7 +16,7 @@ sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from live_message import Shown  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
-from cogs.counter_cmds import SECTIONS, SettingsMenuView  # noqa: E402
+from cogs.counter_cmds import SECTIONS, AddKeywordModal, SettingsMenuView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import settings_pages as P  # noqa: E402
 from cogs.utils.components import TEXT_BUDGET, family_tracked  # noqa: E402
@@ -854,6 +854,88 @@ async def resets_and_turning_off():
     check(left == (None, 0, None), f"after the settings were deleted, the menu forgets the keyword it was on ({left})")
 
 
+async def long_keyword_lists():
+    """Every keyword can be removed one by one, however long it is or however many there are, and long lists never push the rest of a page or a banner out."""
+    db, _ = make_db()
+    long_ones = [f"{'z' * 200}{number:02d}" for number in range(10)]
+    await db.add_keywords(GUILD_ID, long_ones)
+    menu = await on_page(db, "keywords")
+    options = find(menu, discord.ui.Select, "Remove keywords").options if shown_select(menu, "Remove keywords") else []
+    check(
+        len({option.value for option in options}) == 10 and all(len(option.value) <= 100 for option in options),
+        f"keywords over 100 characters can be picked to remove ({len(options)})",
+    )
+    if options:
+        await press(menu, "Remove keywords", [options[3].value, options[7].value], discord.ui.Select)
+        left = await db.get_keywords(GUILD_ID)
+        check(set(long_ones) - set(left) == {long_ones[3], long_ones[7]}, f"and exactly those go ({len(left)} left)")
+
+    db, _ = make_db()
+    named = sorted(f"{number:02d} {'word ' * 18}".strip() for number in range(40))
+    await db.add_keywords(GUILD_ID, named)
+    menu = await on_page(db, "keywords")
+    first = "\n".join(text_of(item) for item in menu.children)
+    await press(menu, "Next keywords")
+    second = "\n".join(text_of(item) for item in menu.children)
+    for page, shown in ((first, named[:25]), (second, named[25:])):
+        listed = [name for name in named if f"`{name}`" in page]
+        check(listed == shown, f"the text lists the same keywords as the menus ({len(listed)} of {len(shown)})")
+    menu = await on_page(db, "keywords")
+    values = [option.value for option in find(menu, discord.ui.Select, "Remove keywords").options]
+    await press(menu, "Remove keywords", values, discord.ui.Select)
+    said = menu.status_banner[0]
+    check(len(said) <= 400 and "Removed 25" in said and "more" in said, f"a long answer is cut short ({len(said)})")
+
+    form = AddKeywordModal(menu)
+    form.keywords_input._value = ", ".join(f"new {'word ' * 10}{number}" for number in range(30))
+    sent = interaction()
+    sent.guild_id = GUILD_ID
+    await form.handle_submit(sent)
+    said = menu.status_banner[0]
+    check("Added 30" in said and "more" in said and len(said) <= 700, f"adding many says how many more ({len(said)})")
+
+    db, _ = make_db()
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_keywords(GUILD_ID, [f"{number:02d}{'y' * 200}" for number in range(25)])
+    menu = await on_page(db, "overview")
+    page = "\n".join(text_of(item) for item in menu.children)
+    check(
+        all(part in page for part in ("**Mode:**", "**Keywords (25):**", "**What's counted:**", "**Replies:**")),
+        "long keywords leave the rest of the overview readable",
+    )
+
+    # Discord takes up to 4,000 characters in a form's field.
+    db, _ = make_db()
+    await db.add_keywords(GUILD_ID, [f"keyword {number:03d}" for number in range(250)])
+    menu = await on_page(db, "keywords")
+    check(not find(menu, discord.ui.Button, "Edit list").disabled, "a list of 3,000 characters can be edited here")
+    await db.add_keywords(GUILD_ID, ["added since"])
+    opened = await press(menu, "Edit list")
+    if check_opened := opened.response.send_modal.await_args:
+        field = check_opened.args[0].keywords_input
+        check(field.max_length == 4000 and "added since" in field.default, "the form opens with the list as it is now")
+    else:
+        check(False, "the form opens")
+    await db.add_keywords(GUILD_ID, [f"another keyword {number:03d}" for number in range(100)])
+    late = await press(menu, "Edit list")
+    check(
+        not late.response.send_modal.await_count and "over 4,000 characters" in menu.status_banner[0],
+        "one that has grown past the form's room since isn't opened, and the page says why",
+    )
+    page = "\n".join(text_of(item) for item in menu.children)
+    check(
+        find(menu, discord.ui.Button, "Edit list").disabled and f"/dashboard/{GUILD_ID}/" in page,
+        "Edit list is off then, with a link to the website's",
+    )
+
+
+def shown_select(menu, starts):
+    try:
+        return find(menu, discord.ui.Select, starts)
+    except LookupError:
+        return None
+
+
 async def main():
     time_zones()
     db, _ = make_db()
@@ -867,6 +949,7 @@ async def main():
     await tracking_lists()
     await switching_modes()
     await resets_and_turning_off()
+    await long_keyword_lists()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

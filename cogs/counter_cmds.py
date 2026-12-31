@@ -30,6 +30,8 @@ from cogs.utils.components import (
     manager_check_error,
     acknowledge,
     can_attach,
+    clip_text,
+    code_list,
     code_span,
     private_followup,
     display_names,
@@ -40,9 +42,10 @@ from cogs.utils.components import (
     summarize_channels,
 )
 from cogs.utils import cards, lookup, resets
+from cogs.utils.config import SITE_URL
 from cogs.utils.menus import Banner, SectionMenu
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
-from cogs.utils.settings_pages import RulesPages
+from cogs.utils.settings_pages import BANNER_LIST, RulesPages
 from cogs.utils.server_settings import (
     ANALYSIS_BUSY_MESSAGE,
     LEADERBOARDS,
@@ -57,6 +60,11 @@ from paginator import TabbedPaginator
 log = logging.getLogger(__name__)
 OVERVIEW_CHANNEL_LIMIT = 25
 CHANNELS_TAB_LIMIT = 40
+# The most characters of keywords on the overview, and of one keyword in the list on the Keywords page.
+OVERVIEW_KEYWORDS = 600
+KEYWORD_SHOWN = 100
+# The most characters Discord takes in a form's field, so the longest keyword list that Edit list can hold.
+EDIT_LIST_LIMIT = 4000
 _summarize_channels = summarize_channels
 
 # (key, label, description) per section. Each key has a _populate_<key>_tab method on SettingsMenuView.
@@ -98,9 +106,9 @@ class AddKeywordModal(ManagerModal, title="Add keywords"):
         change = await self.menu_view.bot.db.add_keywords(interaction.guild_id, keywords)
         lines = []
         if change.added:
-            lines.append(f"Added {len(change.added)} keyword(s): {code_span(', '.join(change.added[:10]))}")
+            lines.append(f"Added {len(change.added)} keyword(s): {code_list(change.added, BANNER_LIST)}")
         if change.known:
-            lines.append(f"Already tracked: {code_span(', '.join(change.known[:10]))}")
+            lines.append(f"Already tracked: {code_list(change.known, BANNER_LIST)}")
         if left_out := change.left_out():
             lines.append(left_out)
         await self.menu_view.refresh_and_edit(
@@ -114,13 +122,13 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
         placeholder="Leave empty to remove every keyword",
         style=discord.TextStyle.paragraph,
         required=False,
-        max_length=2000,
+        max_length=EDIT_LIST_LIMIT,
     )
 
     def __init__(self, menu_view: SettingsMenuView, current_keywords: list[str]) -> None:
         super().__init__()
         self.menu_view = menu_view
-        # A list longer than the input's 2,000 characters never gets here (`_open_bulk_keyword_modal`).
+        # A list longer than the input takes never gets here (`_open_bulk_keyword_modal`).
         self.shown = ", ".join(current_keywords)
         self.keywords_input.default = self.shown
 
@@ -213,10 +221,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
                 empty="None picked yet",
             )
 
-        keyword_preview = ", ".join(code_span(k) for k in self.keywords[:20]) or "None"
-        if len(self.keywords) > 20:
-            keyword_preview += f" and {len(self.keywords) - 20} more"
-
+        keyword_preview = code_list(self.keywords, OVERVIEW_KEYWORDS) or "None"
         container.add_item(
             discord.ui.TextDisplay(
                 f"**Mode:** {mode}\n\n**{scope_title}:** {scope_value}\n\n"
@@ -377,46 +382,38 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     def _populate_keywords_tab(self, container: discord.ui.Container) -> None:
-        listed = "\n".join(f"- {code_span(kw)}" for kw in self.keywords[:30]) or "None yet."
-        if len(self.keywords) > 30:
-            listed += f"\n…and {len(self.keywords) - 30} more"
-        too_long_for_modal = len(", ".join(self.keywords)) > 2000
-        note = ""
-        if too_long_for_modal:
-            note = "\n-# Your keyword list is over 2,000 characters, so **Edit list** is disabled here to avoid cutting it short. Use Add, Remove, or the web dashboard."
+        # The same page of keywords as in the two menus below.
+        start, end = self.keyword_window()
+        page = self.keywords[start:end]
+        listed = "\n".join(f"- {code_span(clip_text(kw, KEYWORD_SHOWN))}" for kw in page) or "None yet."
+        total = len(self.keywords)
+        shown = f"{total}, showing {start + 1}–{start + len(page)}" if total > len(page) else total
+        too_long_for_modal = len(", ".join(self.keywords)) > EDIT_LIST_LIMIT
+        note = (
+            f"\n-# Your keyword list is over {EDIT_LIST_LIMIT:,} characters, so **Edit list** is off here. Use Add and Remove, or edit it on [the website]({SITE_URL}/dashboard/{self.guild.id}/settings)."
+            if too_long_for_modal
+            else ""
+        )
         container.add_item(
             discord.ui.TextDisplay(
                 "### Keywords\nA keyword is counted every time someone says it in a tracked channel, unless its own rule says otherwise: pick one below to change how it matches, where and whose messages it counts, and its alerts.\n\n"
-                f"**Tracked ({len(self.keywords)}):**\n{listed}{note}"
+                f"**Tracked ({shown}):**\n{listed}{note}"
             )
         )
 
         if self.pending_confirmation == "clear_keywords" and self.keywords:
             self._confirmation(
                 container,
-                f"**Remove all {len(self.keywords)} keyword(s)?**\nTheir rules and alerts go too, and nothing counts them from then on. It can't be undone.",
+                f"**Remove all {len(self.keywords)} keyword(s)?**\nTheir rules and alerts are deleted, and nothing counts them from then on. What they counted so far stays, and shows again if you add them back.",
                 "Remove them",
                 discord.ButtonStyle.danger,
                 self._clear_all_keywords,
             )
             return
 
-        if self.keywords:
-            # The same page of keywords as the rule picker (25 at a time). A label or value is cut at 100 characters, so a longer keyword is left out here: its cut-off value would match nothing when removed. Edit list and Remove all handle those.
-            start, end = self.keyword_window()
-            options = [discord.SelectOption(label=kw, value=kw) for kw in self.keywords[start:end] if len(kw) <= 100]
-            if options:
-                remove_select = discord.ui.Select(
-                    placeholder="Remove keywords", options=options, min_values=1, max_values=len(options)
-                )
-                remove_select.callback = self._on_keywords_removed
-                container.add_item(discord.ui.ActionRow(remove_select))
-            picker = self.keyword_picker()
-            if picker is not None:
-                container.add_item(picker)
-            pages = self.keyword_pages()
-            if pages is not None:
-                container.add_item(pages)
+        for row in (self.keyword_remover(), self.keyword_picker(), self.keyword_pages()):
+            if row is not None:
+                container.add_item(row)
 
         container.add_item(
             discord.ui.ActionRow(
@@ -627,18 +624,13 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await interaction.response.send_modal(AddKeywordModal(self))
 
     async def _open_bulk_keyword_modal(self, interaction: discord.Interaction) -> None:
-        if len(", ".join(self.keywords)) > 2000:
-            too_long = "Your keyword list is over 2,000 characters, so it can't be edited in a Discord modal. Use Add, Remove, or the web dashboard."
+        # Read now, because keywords may have been added elsewhere since this page was drawn.
+        keywords = await self.bot.db.get_keywords(self.guild.id)
+        if len(", ".join(keywords)) > EDIT_LIST_LIMIT:
+            too_long = f"Your keyword list is over {EDIT_LIST_LIMIT:,} characters, more than a form in Discord takes. Use Add and Remove, or edit it on the website."
             await self.refresh_and_edit(interaction, status_banner=(too_long, WARNING_COLOR))
             return
-        await interaction.response.send_modal(BulkEditKeywordsModal(self, self.keywords))
-
-    async def _on_keywords_removed(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        removed = interaction.data.get("values", [])
-        await self.bot.db.remove_keywords(self.guild.id, removed)
-        done = f"Removed {len(removed)} keyword(s): {code_span(', '.join(removed))}"
-        await self.refresh_and_edit(interaction, status_banner=(done, SUCCESS_COLOR))
+        await interaction.response.send_modal(BulkEditKeywordsModal(self, keywords))
 
     async def _clear_all_keywords(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
