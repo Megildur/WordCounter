@@ -249,9 +249,118 @@ async def deleted_meanwhile():
     )
 
 
+async def deleted_channels():
+    """Only a message that is gone is posted again. A channel that is gone takes its panel's row along, unless what the bot knows of the server can't be trusted right now."""
+    for moment in ("edit", "send"):
+        for label, ready, unavailable, gone in (
+            ("while connected", True, False, True),
+            ("while reconnecting", False, False, False),
+            ("in a server Discord has unavailable", True, True, False),
+        ):
+            world = World()
+            panel, room = world.panel(), world.room()
+            world.ready, world.guilds[G].unavailable = ready, unavailable
+            if moment == "send":
+                room.messages.clear()
+            room.fails[moment] = refusal(404, UNKNOWN_CHANNEL)
+            went_on = await world.refresh(panel)
+            sends, saved, waits = room.count("send"), world.saved(), world.cog._backoff.waits
+            check(
+                went_on
+                and sends == (moment == "send")
+                and saved == ([] if gone else [panel])
+                and bool(waits) == (not gone),
+                f"Unknown Channel to the {moment} {label}: the row {'goes' if gone else 'stays and waits'} ({went_on}, {sends} sent, {saved}, {waits})",
+            )
+
+    world = World()
+    panel, room = world.panel(), world.room()
+    room.fails["edit"] = refusal(404)
+    went_on = await world.refresh(panel)
+    check(
+        went_on and not room.count("send") and world.saved() == [panel] and G in world.cog._backoff.waits,
+        f"another 404 posts nothing and deletes nothing, and the panel waits ({room.asked}, {world.saved()})",
+    )
+
+
+async def discord_down():
+    """While Discord doesn't answer, one panel is asked for and the pass ends. Its own wait is respected, and the first thing that works ends the outage."""
+    third = 700000000000000003
+    now = [1000.0]
+    with mock.patch.object(resilience, "clock", lambda: now[0]):
+        for status in (500, 503):
+            for moment in ("edit", "send"):
+                world = World(G, OTHER, third)
+                for guild_id in (G, OTHER, third):
+                    world.panel(guild_id)
+                    room = world.room(guild_id)
+                    if moment == "send":
+                        room.messages.clear()
+                    room.fails[moment] = refusal(status)
+                await P.StatsPanel.updates.coro(world.cog)
+                tried = [guild_id for guild_id in (G, OTHER, third) if world.room(guild_id).asked]
+                down = resilience.tracker("network")
+                check(
+                    tried == [G] and down.offline and down.failures == 1 and list(world.cog._backoff.waits) == [G],
+                    f"a {status} to the {moment} ends the pass and counts as one outage ({len(tried)} tried, {down.failures} counted)",
+                )
+                for guild_id in (G, OTHER, third):
+                    world.room(guild_id).fails.clear()
+                await P.StatsPanel.updates.coro(world.cog)
+                check(
+                    not down.offline and len(world.cog._backoff.waits) == 1,
+                    f"and the next panel that is updated after a failed {moment} ends it ({down.offline})",
+                )
+
+        for asked, waited in (("3600", 3600), ("5", P.RATE_LIMITED_WAIT), (None, P.RATE_LIMITED_WAIT), ("soon", 1800)):
+            for moment in ("edit", "send"):
+                world = World()
+                panel, room = world.panel(), world.room()
+                if moment == "send":
+                    room.messages.clear()
+                room.fails[moment] = refusal(429, headers={"Retry-After": asked} if asked else {})
+                went_on = await world.refresh(panel)
+                until = world.cog._backoff.waits[G][0] - now[0]
+                check(
+                    not went_on and until == waited,
+                    f"a 429 to the {moment} with Retry-After {asked} ends the pass and waits {waited} s ({went_on}, {until})",
+                )
+
+        world = World()
+        down = resilience.tracker("database")
+        down.record_failure(OSError("gone"))
+        with (
+            mock.patch.object(P.people, "unique_users", lambda bot: (0, True)),
+            mock.patch.object(P, "command_reference", lambda bot: {"slash": []}),
+        ):
+            figures = await world.cog.figures()
+        check(figures.words == 0 and not down.offline, f"totals that can be read end the database's outage ({figures})")
+    resilience._trackers.clear()
+
+
+async def quiet_refusals():
+    """A refusal that lasts, such as a missing permission, is one line at each try, without a traceback."""
+    for moment in ("edit", "send"):
+        world = World()
+        panel, room = world.panel(), world.room()
+        if moment == "send":
+            room.messages.clear()
+        room.fails[moment] = refusal(403, 50013)
+        with mock.patch.object(P.log, "warning") as logged:
+            await world.refresh(panel)
+        lines = [call.args[0] % call.args[1:] for call in logged.call_args_list]
+        check(
+            len(lines) == 1
+            and "50013" in lines[0]
+            and str(room.id) in lines[0]
+            and not logged.call_args.kwargs.get("exc_info"),
+            f"a refused {moment} is logged on one line ({lines}, {logged.call_args and logged.call_args.kwargs})",
+        )
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
-    for part in (the_store, deleted_meanwhile):
+    for part in (the_store, deleted_meanwhile, deleted_channels, discord_down, quiet_refusals):
         try:
             await part()
         except Exception as error:

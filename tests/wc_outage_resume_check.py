@@ -494,8 +494,8 @@ async def stats_panel_backoff():
     panels = [(1, 10, 100), (2, 20, 200)]
     saving, missing = [], []
 
-    def refusal(status, kind=discord.HTTPException):
-        return kind(SimpleNamespace(status=status, reason="x", headers={}), "x")
+    def refusal(status, kind=discord.HTTPException, code=0):
+        return kind(SimpleNamespace(status=status, reason="x", headers={}), {"code": code, "message": "x"})
 
     class Channel:
         def __init__(self, channel_id):
@@ -599,7 +599,7 @@ async def stats_panel_backoff():
             f"a panel that times out every time doesn't keep the ones after it from being updated ({tried}, {edits})",
         )
 
-        gone = refusal(404, discord.NotFound)
+        gone = refusal(404, discord.NotFound, P.UNKNOWN_MESSAGE)
         for label, prepare, posts in (
             ("the permission to post it again is missing", lambda: missing.append("Send Messages"), 0),
             ("posting it again is refused", lambda: failing.update(send=refusal(403)), 2),

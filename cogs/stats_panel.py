@@ -1,6 +1,6 @@
 """The live stats panel: /owner stats_panel posts it in a channel, and a loop edits it every few minutes.
 
-The owner picks the channel (one panel per server). The loop reads every figure from memory and the database totals, draws the card once and edits each panel's message with it, and stops the pass at the first 429 or lost connection. A server whose panel can't be updated is tried again after a wait of its own: RATE_LIMITED_WAIT after a 429, otherwise one that doubles from FIRST_BACKOFF up to MAX_BACKOFF. A panel whose message was deleted is posted again in the same channel. One whose channel is deleted (also while the bot was offline, noticed once it's back, unless Discord has the server unavailable), or whose server the bot has left, is forgotten.
+The owner picks the channel (one panel per server). The loop reads every figure from memory and the database totals, draws the card once and edits each panel's message with it, and stops the pass at the first 429, server error or lost connection. A server whose panel can't be updated is tried again after a wait of its own: RATE_LIMITED_WAIT or what Discord asks for after a 429, otherwise one that doubles from FIRST_BACKOFF up to MAX_BACKOFF. A panel whose message was deleted is posted again in the same channel. One whose channel is deleted (also while the bot was offline, noticed once it's back, unless Discord has the server unavailable), or whose server the bot has left, is forgotten.
 """
 
 from __future__ import annotations
@@ -25,8 +25,11 @@ UPDATE_MINUTES = 5
 # In seconds: the first wait after a failed update, doubled each time up to MAX_BACKOFF. Two updates long, so at least one pass always leaves the panel out.
 FIRST_BACKOFF = 2 * UPDATE_MINUTES * 60
 MAX_BACKOFF = 3600
-# A 429 that reaches the code means Discord is blocking this address for a while, so the panel waits this long.
+# A 429 that reaches the code means Discord is blocking this address for a while, so the panel waits this long, or longer if Discord asks for it.
 RATE_LIMITED_WAIT = 1800
+# Discord's codes on a 404.
+UNKNOWN_CHANNEL = 10003
+UNKNOWN_MESSAGE = 10008
 # The card is a file, so its channel needs Attach Files too.
 PANEL_NEEDS = ("view_channel", "send_messages", "attach_files")
 NEEDS_NAMES = {"view_channel": "View Channel", "send_messages": "Send Messages", "attach_files": "Attach Files"}
@@ -154,6 +157,7 @@ class StatsPanel(commands.Cog):
         count, complete = people.unique_users(self.bot)
         try:
             messages, words = await self.bot.db.get_global_totals()
+            resilience.tracker("database").record_recovery()
         except (DatabaseError, OSError) as error:
             # With the database down the panel still updates, with a dash where the totals go. The outage is counted with the others' failures instead of being logged at every update.
             if resilience.is_transient_error(error):
@@ -193,14 +197,37 @@ class StatsPanel(commands.Cog):
         except DISCORD_REST_ERRORS:
             log.debug("Could not delete the stats panel message %s", message_id, exc_info=True)
 
-    @staticmethod
-    def _retry_after(error: discord.HTTPException) -> str:
-        """The Retry-After header on Discord's refusal, for the log. discord.py waits out an ordinary rate limit by itself, so a 429 that reaches the code is Discord blocking this machine's address for a while, and that header is the only hint how long."""
-        headers = getattr(getattr(error, "response", None), "headers", None) or {}
-        return str(headers.get("Retry-After", "not sent"))
+    async def _refused(self, panel: tuple[int, int, int], error: Exception, doing: str) -> bool:
+        """Handles an edit or a post of a panel that failed (one of DISCORD_REST_ERRORS). A deleted channel takes the panel's row along, and anything else makes the server wait. Returns what `refresh` does: False when Discord is down or out of reach or answered 429, as the other panels would fail too. The server waits then as well, so a panel that times out every time doesn't end every pass before the ones after it."""
+        guild_id, channel_id, _ = panel
+        guild = self.bot.get_guild(guild_id)
+        if getattr(error, "code", None) == UNKNOWN_CHANNEL and self.bot.is_ready() and guild and not guild.unavailable:
+            # The pass came between the channel's deletion and the event about it, or the event was missed.
+            await self.bot.db.delete_stats_panel_channel(guild_id, channel_id)
+            self._backoff.clear(guild_id)
+            return True
+        if isinstance(error, discord.RateLimited) or getattr(error, "status", None) == 429:
+            wait = max(RATE_LIMITED_WAIT, resilience.retry_after(error))
+            log.warning(
+                "Discord turned down %s the stats panel in channel %s, which now waits %.0f s: %s",
+                doing,
+                channel_id,
+                wait,
+                resilience.describe(error),
+            )
+            self._backoff.fail(guild_id, wait)
+            return False
+        self._backoff.fail(guild_id)
+        if isinstance(error, resilience.NETWORK_ERRORS) or resilience.is_transient_error(error):
+            resilience.tracker("network").record_failure(error, f"{doing} a stats panel")
+            return False
+        log.warning(
+            "Discord refused %s the stats panel in channel %s: %s", doing, channel_id, resilience.describe(error)
+        )
+        return True
 
     async def refresh(self, panel: tuple[int, int, int], now: Figures, picture: bytes) -> bool:
-        """Show the current numbers on a panel, posting it again when its message is gone. A failure backs its server off, and an update that worked ends that. False when Discord answered 429 or couldn't be reached, so the pass stops instead of asking again. A database error is raised, after a reposted panel that couldn't be saved is taken down again."""
+        """Show the current numbers on a panel, posting it again when its message is gone. A failure backs its server off, and an update that worked ends that. False when Discord answered 429 or a server error, or couldn't be reached, so the pass stops instead of asking again. A database error is raised, after a reposted panel that couldn't be saved is taken down again."""
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
         if guild is None:
@@ -226,25 +253,13 @@ class StatsPanel(commands.Cog):
                 view=panel_view(now, int(time.time())),
                 attachments=[cards.picture_file(picture, cards.BOT_STATS_FILE)],
             )
+            resilience.tracker("network").record_recovery()
             self._backoff.clear(guild_id)
             return True
-        except discord.NotFound:
-            pass
-        except discord.HTTPException as error:
-            log.warning(
-                "Could not update the stats panel in channel %s (status %s, Retry-After: %s)",
-                channel_id,
-                error.status,
-                self._retry_after(error),
-                exc_info=True,
-            )
-            self._backoff.fail(guild_id, RATE_LIMITED_WAIT if error.status == 429 else None)
-            return error.status != 429
-        except resilience.NETWORK_ERRORS as error:
-            # Discord can't be reached, so the other panels would fail too: this pass stops. The server waits as well, so a panel that times out every time doesn't end every pass before the ones after it.
-            resilience.tracker("network").record_failure(error, "updating a stats panel")
-            self._backoff.fail(guild_id)
-            return False
+        except DISCORD_REST_ERRORS as error:
+            if getattr(error, "code", None) != UNKNOWN_MESSAGE:
+                return await self._refused(panel, error, "updating")
+            # Only the message is gone, so the panel is posted again.
         if guild.me is None:
             # A gap in the member cache, such as while a reconnect fills it: the permissions can't be read, which is no failure, so the next pass looks again.
             return True
@@ -255,20 +270,9 @@ class StatsPanel(commands.Cog):
             return True
         try:
             message = await self._send(channel, now, picture)
-        except discord.HTTPException as error:
-            log.warning(
-                "Could not post the stats panel in channel %s (status %s, Retry-After: %s)",
-                channel_id,
-                error.status,
-                self._retry_after(error),
-                exc_info=True,
-            )
-            self._backoff.fail(guild_id, RATE_LIMITED_WAIT if error.status == 429 else None)
-            return error.status != 429
-        except resilience.NETWORK_ERRORS as error:
-            resilience.tracker("network").record_failure(error, "posting a stats panel")
-            self._backoff.fail(guild_id)
-            return False
+        except DISCORD_REST_ERRORS as error:
+            return await self._refused(panel, error, "posting")
+        resilience.tracker("network").record_recovery()
         try:
             kept = await self.bot.db.set_stats_panel_message(guild_id, channel_id, message.id)
         except Exception as error:
