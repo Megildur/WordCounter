@@ -666,9 +666,84 @@ async def counts_the_commands():
     check(count == listed > 10, f"the panel counts the slash commands the website lists ({count}, {listed})")
 
 
+async def the_command_answers():
+    """Every use of /owner stats_panel that works, or that has nothing to do."""
+    world = World()
+    room, second = world.room(), world.room(G, 2)
+    both = await world.ask(room, remove=True)
+    check("not both" in both and not room.asked, f"a channel with remove is refused before anything is done ({both!r})")
+    nowhere, nothing = await world.ask(), await world.ask(remove=True)
+    check(
+        "No stats panel here" in nowhere and "Nothing to remove" in nothing,
+        f"a server without a panel is told so ({nowhere!r}, {nothing!r})",
+    )
+    posted = await world.ask(room)
+    (panel,) = world.saved()
+    where = await world.ask()
+    link = f"/channels/{G}/{room.id}/{panel[2]}"
+    check(
+        f"Posted in {room.mention}" in posted and panel[1] == room.id and list(room.messages) == [panel[2]],
+        f"a new panel is posted and saved ({posted!r}, {panel})",
+    )
+    check(room.mention in where and link in where, f"without options it says where it is ({where!r})")
+    moved = await world.ask(second)
+    check(
+        f"Moved to {second.mention}" in moved and world.saved()[0][1] == second.id and not room.messages,
+        f"a moved one leaves nothing behind ({moved!r}, {world.saved()}, {room.messages})",
+    )
+    second.permissions = discord.Permissions(view_channel=True, send_messages=True)
+    refused = await world.ask(second)
+    check(
+        "**Attach Files**" in refused and len(second.messages) == 1,
+        f"a channel it can't post in is refused with what's missing ({refused!r})",
+    )
+    removed = await world.ask(remove=True)
+    check(
+        "Stats panel removed" in removed and world.saved() == [] and not second.messages,
+        f"and remove takes the message and the row ({removed!r}, {world.saved()}, {second.messages})",
+    )
+
+
+async def numbers_in_words():
+    for seconds, text in (
+        (0, "1 minute"),
+        (89, "1 minute"),
+        (90, "2 minutes"),
+        (3 * 3600 + 4 * 60, "3 hours 4 minutes"),
+        (86400, "1 day"),
+        (8 * 86400 + 5 * 3600, "1 week 1 day"),
+        (86400 + 120, "1 day 2 minutes"),
+    ):
+        check(P.up_for(seconds) == text, f"{seconds} s is {text} ({P.up_for(seconds)})")
+    for number, text in ((None, "–"), (0, "0"), (999_999_999, "999,999,999"), (10**9, "1.0B"), (25 * 10**11, "2.5T")):
+        check(P.short(number) == text, f"{number} is written {text} ({P.short(number)})")
+
+    figures = P.Figures(1234, 567890, False, 16, None, 10**10, None, 1000)
+    tiles = P.tiles_of(figures)
+    check(
+        [value for _, value, _ in tiles] == ["1,234", "567,890", "16", "–", "10.0B", "offline"]
+        and tiles[1][2] == "each person, at least",
+        f"the card's plaques show the numbers there are, and a dash for one that can't be read ({tiles})",
+    )
+    view = P.panel_view(figures, 1000 + 3600)
+    text = "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+    check(
+        all(
+            part in text
+            for part in ("at least 567,890", "**Latency:** offline", "1 hour, since <t:1000:F>", "<t:4600:R>")
+        ),
+        f"and so does the text under it ({text!r})",
+    )
+    late = P.panel_view(dataclasses.replace(figures, started_at=None), 4600)
+    text = "\n".join(item.content for item in late.walk_children() if isinstance(item, discord.ui.TextDisplay))
+    check("Online for" not in text, "without a start time the line about it is left out")
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
     for part in (
+        the_command_answers,
+        numbers_in_words,
         other_servers_cost_nothing,
         same_card_once,
         counts_the_commands,

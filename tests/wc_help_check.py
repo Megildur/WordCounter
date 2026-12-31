@@ -27,7 +27,7 @@ from cogs.analyze_chat import NOTHING_COUNTED_MESSAGE  # noqa: E402
 from cogs.counter_cmds import SECTIONS  # noqa: E402
 from cogs.swear_jar import earning_footer  # noqa: E402
 from cogs.utils import jar  # noqa: E402
-from cogs.utils.components import TRACKING_OFF_MESSAGE  # noqa: E402
+from cogs.utils.components import TEXT_BUDGET, TRACKING_OFF_MESSAGE  # noqa: E402
 from cogs.utils.jar import JAR_OFF_MESSAGE  # noqa: E402
 from cogs.utils.swear_store import JAR_DEFAULTS  # noqa: E402
 
@@ -626,9 +626,57 @@ async def clickable_commands():
     check(start.call_count == 1 and stop.await_count == 1, "the read starts with the cog and stops with it")
 
 
+def past_limits(view):
+    """What of a message breaks Discord's limits, or was cut to fit them: 4,000 characters of text, 40 components, 1,024 characters of alt text and 512 of a link."""
+    items = list(view.walk_children())
+    text = sum(len(item.content) for item in items if isinstance(item, discord.ui.TextDisplay))
+    problems = []
+    if text >= TEXT_BUDGET:
+        problems.append(f"{text} characters")
+    if len(items) > 40:
+        problems.append(f"{len(items)} components")
+    for item in items:
+        if isinstance(item, discord.ui.MediaGallery):
+            problems += [
+                f"alt text {len(m.description or '')}" for m in item.items if not 1 <= len(m.description) <= 1024
+            ]
+        url = getattr(item, "url", None)
+        if url is not None and not (url.startswith("https://") and len(url) <= 512):
+            problems.append(f"link {url}")
+    return problems
+
+
+async def everything_fits():
+    """Every page of the guide, the welcome and the /ad card fit in a message whole, with IDs as long as Discord's get."""
+    bot = await load_bot()
+    bot._connection.user = SimpleNamespace(id=2**63)
+    mentions = {name: f"</{name}:{2**63}>" for name in usages(bot)}
+    guide = H.help_paginator(bot, 2, mentions)
+    guide.pages = [*guide.pages]
+    for number, title in enumerate(["Welcome", *(title for title, _, _ in H.HELP_PAGES)]):
+        guide.current_page = number
+        await guide.get_page_kwargs(guide.get_page(number))
+        problems = past_limits(guide)
+        check(not problems and "</" in words(guide), f"the guide's page {title} fits whole ({problems})")
+    for name, view in (("welcome", H.welcome_view(bot, mentions)), ("card", H.AdvertisementView(bot))):
+        problems = past_limits(view)
+        check(not problems, f"the {name} fits whole ({problems})")
+        links = [item.url for item in view.walk_children() if isinstance(item, discord.ui.Button)]
+        check(
+            any(f"client_id={2**63}" in url for url in links) and all(links),
+            f"the {name}'s buttons are links, one of them its own invite ({len(links)})",
+        )
+    too_long = discord.ui.LayoutView()
+    too_long.add_item(
+        discord.ui.Container(discord.ui.TextDisplay("x" * TEXT_BUDGET), H.gallery(("a", "b", "y" * 1025)))
+    )
+    check(past_limits(too_long) == [f"{TEXT_BUDGET} characters"], "mutation: a page that fills its room is noticed")
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
     for part in (
+        everything_fits,
         guide_matches_commands,
         guide_menu,
         clickable_commands,
