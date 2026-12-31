@@ -169,10 +169,17 @@ MESSAGES = {
     "nothing_selected": ("error", "Pick at least one channel first."),
     "jar_on": ("success", "The swear jar is on. Swears are fined from now on."),
     "jar_off": ("success", "The swear jar is off. Wallets, streaks and counts stay."),
-    "jar_reacts": ("success", "Messages with swears stay up and get a reaction from now on."),
-    "jar_deletes": ("success", "Messages with swears are deleted from now on."),
+    "jar_reacts": ("success", "While the jar is on, messages with swears stay up and get a reaction."),
+    "jar_deletes": ("success", "While the jar is on, messages with swears are deleted."),
     "fines_saved": ("success", "Fines saved."),
-    **{f"{code}_on": ("success", f"{name} swears are fined now.") for code, (name, _) in LANGUAGES.items()},
+    "fines_saved_partly": (
+        "success",
+        "Fines saved. The settings of the currency you didn't pick weren't all saved, because something in them can't be used.",
+    ),
+    **{
+        f"{code}_on": ("success", f"{name} swears are fined while the jar is on.")
+        for code, (name, _) in LANGUAGES.items()
+    },
     **{f"{code}_off": ("success", f"{name} swears aren't fined any more.") for code, (name, _) in LANGUAGES.items()},
     "need_language": ("error", "Keep at least one language on. Turn the other one on first."),
     "words_saved": ("success", "Words added."),
@@ -193,7 +200,7 @@ MESSAGES = {
         "That exception is gone. The jar listens there only if WordCounter tracks messages there.",
     ),
     "age_skipped": ("success", "Age-restricted channels are skipped now."),
-    "age_checked": ("success", "Swears in age-restricted channels are fined now."),
+    "age_checked": ("success", "Swears in age-restricted channels are fined while the jar is on."),
     "roles_saved": ("success", "Roles saved."),
     "goal_saved": ("success", "Goal saved."),
     "goal_saved_quiet": (

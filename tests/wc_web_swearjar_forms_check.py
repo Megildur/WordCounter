@@ -577,7 +577,18 @@ async def reactions_and_channels(page: Page) -> None:
         check(status == 400 and 'value="delete" checked' in shown, f"the choice stays on the page ({status})")
     check((await page.settings())["delete_mode"] == 0, "nothing is deleted without it")
 
-    for state, skipped, says in (("check", 0, "are fined now"), ("check", 0, "are fined now"), ("skip", 1, "skipped")):
+    check((await page.settings())["enabled"] == 0, "the jar is off here")
+    for action, form in (
+        ("mode", {"mode": "delete"}),
+        ("mode", {"mode": "react"}),
+        ("age_toggle", {"state": "check"}),
+        ("language", {"lang": "pl", "state": "on"}),
+    ):
+        _, said = await page.send(action, **form)
+        check("while the jar is on" in said["message"].lower(), f"{action} {form} says when it counts ({said})")
+
+    fined = "are fined while the jar is on"
+    for state, skipped, says in (("check", 0, fined), ("check", 0, fined), ("skip", 1, "skipped")):
         status, said = await page.send("age_toggle", state=state)
         saved = (await page.settings())["skip_age_restricted"]
         check(status == 200 and saved == skipped and says in said["message"], f"{state}: {said['message']!r}, {saved}")
@@ -639,12 +650,15 @@ async def fines_forms(page: Page) -> None:
         == (200, "money", 50, "Gem", 10_000),
         f"what is typed for tokens is saved while the fines show as money ({status}, {saved})",
     )
-    status, _ = await page.send("fines", **await page.opened("fines") | {"tier1": "3", "tokens_per_unit": "0"})
+    status, said = await page.send("fines", **await page.opened("fines") | {"tier1": "3", "tokens_per_unit": "0"})
     saved = await page.settings()
     check(
         (status, saved["tier1"], saved["tokens_per_unit"]) == (200, 3, 10_000),
         f"and what can't be is no reason to refuse the rest ({status}, {saved['tier1']}, {saved['tokens_per_unit']})",
     )
+    check("weren't all saved" in said["message"], f"but the answer says it wasn't saved ({said['message']!r})")
+    status, said = await page.send("fines", currency="money", unit="0.50", tier1="3", tier2="2", tier3="4")
+    check(said["message"] == "Fines saved.", f"which it doesn't for fields that weren't sent ({said['message']!r})")
     form = await page.opened("fines")
     await page.db.jar_update(GUILD, currency="tokens", tier3=9)
     await page.send("fines", **form | {"tier1": "2"})

@@ -888,9 +888,9 @@ class JarSettingsView(SectionMenu):
             return
         await self._saving(self.bot.db.jar_update(self.guild.id, delete_mode=int(turning_on)))
         done = self._done(
-            f"Swearing messages are now deleted, with a notice that disappears after {NOTICE_SECONDS} seconds."
+            f"While the jar is on, swearing messages are deleted, with a notice that disappears after {NOTICE_SECONDS} seconds."
             if turning_on
-            else f"Swearing messages now stay up and get a {JAR_EMOJI} reaction."
+            else f"While the jar is on, swearing messages stay up and get a {JAR_EMOJI} reaction."
         )
         await self.refresh_and_edit(interaction, **done)
 
@@ -1046,7 +1046,9 @@ class JarSettingsView(SectionMenu):
                 )
             else:
                 done = self._done(
-                    f"{name} swears are fined now." if turning_on else f"{name} swears aren't fined any more."
+                    f"{name} swears are fined while the jar is on."
+                    if turning_on
+                    else f"{name} swears aren't fined any more."
                 )
             await self.refresh_and_edit(interaction, **done)
 

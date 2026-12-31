@@ -378,13 +378,14 @@ async def _mode(sent: Sent) -> str | Refused:
 
 
 async def _fines(sent: Sent) -> str | Refused:
-    """Saves what was changed of the prices and of what a unit is worth, both in money and in tokens. A field of the one the fines don't show as is saved when it can be, and is no reason to refuse the rest."""
+    """Saves what was changed of the prices and of what a unit is worth, both in money and in tokens. A field of the one the fines don't show as is saved when it can be. When it can't, the rest is saved and the answer says so."""
     form = sent.form
     currency = form.get("currency")
     if currency not in FINE_COLUMNS:
         return Refused({"currency": "Pick money or tokens."})
     picked: dict[str, Any] = {"currency": currency}
     errors = {}
+    code = "fines_saved"
     for shown_as, fields in (*FINE_COLUMNS.items(), (currency, PRICE_COLUMNS)):
         for name, (column, read, problem_text) in fields.items():
             value = read(str(form.get(name, "")))
@@ -392,11 +393,13 @@ async def _fines(sent: Sent) -> str | Refused:
                 picked[column] = value
             elif shown_as == currency:
                 errors[name] = problem_text
+            elif name in form:
+                code = "fines_saved_partly"
     if errors:
         return Refused(errors)
     if changes := _changed(form, picked):
         await sent.saving(sent.db.jar_update(sent.guild.id, **changes))
-    return "fines_saved"
+    return code
 
 
 async def _language(sent: Sent) -> str:
