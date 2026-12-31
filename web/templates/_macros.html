@@ -245,7 +245,7 @@
     {% endif %}
   {% endif %}
   <p class="form-hint" id="help-{{ f.name }}">{{ ticks(f.help) }}</p>
-  <p class="form-error" id="err-{{ f.name }}" role="alert"{% if not f.error %} hidden{% endif %}>{{ f.error or "" }}</p>
+  {{ field_error(f.name, f.error) }}
 </div>
 {% endmacro %}
 
@@ -268,7 +268,7 @@
     <p class="form-hint">{{ empty }}</p>
   {% endif %}
   {% if hint %}<p class="form-hint">{{ hint }}</p>{% endif %}
-  <p class="form-error" id="err-{{ name }}" role="alert"{% if not error %} hidden{% endif %}>{{ error or "" }}</p>
+  {{ field_error(name, error) }}
 </fieldset>
 {% endmacro %}
 
