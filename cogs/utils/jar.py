@@ -35,17 +35,22 @@ REPEAT_BONUS = 10
 CLEAN_ROLE_STREAK = 14
 # Maximum members an existing role may have when picked or rotated as the single-holder Potty Mouth role, stopping mass role stripping.
 POTTY_ROLE_MAX_HOLDERS = 10
-# What a role the jar gives out may not carry: the permissions Discord asks two-factor authentication for, and the others that act on members and their messages, ping everyone or show what only staff see. The Potty Mouth role goes to whoever swears the most.
-STAFF_PERMISSIONS = discord.Permissions.elevated() | discord.Permissions(
-    mention_everyone=True,
-    view_audit_log=True,
-    move_members=True,
-    mute_members=True,
-    deafen_members=True,
-    manage_nicknames=True,
-    manage_events=True,
-    pin_messages=True,
-    view_guild_insights=True,
+# Moderator permissions that Discord doesn't ask two-factor authentication for, so `discord.Permissions.elevated()` leaves them out: they still reach other members or the whole server, and the Potty Mouth role goes to whoever swears the most.
+_WIDER_POWERS = frozenset(
+    {
+        "mention_everyone",
+        "view_audit_log",
+        "move_members",
+        "mute_members",
+        "deafen_members",
+        "manage_nicknames",
+        "manage_events",
+        "create_events",
+        "create_expressions",
+        "view_guild_insights",
+        "pin_messages",
+        "bypass_slowmode",
+    }
 )
 # More than SPAM_LIMIT fined messages within SPAM_WINDOW seconds multiplies that member's fines by SPAM_MULTIPLIER for SPAM_PENALTY seconds, starting with that message.
 SPAM_WINDOW = 60.0
@@ -414,11 +419,17 @@ def list_full(overrides: Iterable[Override], changes: Iterable[Override]) -> boo
 
 
 def staff_powers(role: discord.Role) -> list[str]:
-    """The permissions a role carries that are for a server's staff (STAFF_PERMISSIONS), by name. Roles SwearJar gives out must have none."""
+    """The moderator permissions a role carries, by name. Roles SwearJar gives out must have none.
+
+    One of `_WIDER_POWERS` counts only when @everyone in the server doesn't have it already, because Discord can copy @everyone's permissions into a new role.
+    """
+    elevated = discord.Permissions.elevated()
+    everyone = role.guild.default_role
+    shared = everyone.permissions if everyone is not None else discord.Permissions.none()
     return [
         perm.replace("_", " ").title().replace("Guild", "Server")
         for perm, value in role.permissions
-        if value and getattr(STAFF_PERMISSIONS, perm, False)
+        if value and (getattr(elevated, perm, False) or (perm in _WIDER_POWERS and not getattr(shared, perm)))
     ]
 
 

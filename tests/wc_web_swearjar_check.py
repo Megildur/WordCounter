@@ -51,6 +51,7 @@ class FakeRole:
         self._default = default
         self.members = list(members or [])
         self.permissions = perms or discord.Permissions.none()
+        self.guild = types.SimpleNamespace(default_role=None)
         self.mention = f"<@&{rid}>"
 
     def is_default(self) -> bool:

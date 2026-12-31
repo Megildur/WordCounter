@@ -548,7 +548,7 @@ class JarSettingsView(SectionMenu):
                 "-# Goes to the member fined the most each week. It moves every Monday (UTC).\n"
                 f"**Clean streak:** {role_mention(s['clean_role_id'], 'Not set')}\n{problems.get('clean_role_id', '')}"
                 f"-# Given at a {CLEAN_ROLE_STREAK}-day clean streak and taken away when they swear.\n\n"
-                "WordCounter needs Manage Roles, and roles must be below both WordCounter's and your highest role with no moderator permissions. Pinging everyone, muting in voice and seeing the audit log count as some."
+                "WordCounter needs Manage Roles, and roles must be below both WordCounter's and your highest role with no moderator permissions. Pinging everyone, muting in voice and seeing the audit log count as some, unless @everyone has them too."
             )
         )
         for name, column in (("Potty Mouth", "potty_role_id"), ("clean streak", "clean_role_id")):

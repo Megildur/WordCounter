@@ -246,7 +246,7 @@
 
 <section class="panel" aria-labelledby="jar-roles-title">
   <h2 id="jar-roles-title">Roles</h2>
-  <p>Potty Mouth goes to the member fined the most each week and moves every Monday (UTC). The clean streak role is given at a 14-day clean streak and taken away when they swear. Neither can have moderator permissions, and pinging everyone, muting in voice and seeing the audit log count as some.</p>
+  <p>Potty Mouth goes to the member fined the most each week and moves every Monday (UTC). The clean streak role is given at a 14-day clean streak and taken away when they swear. Neither can have moderator permissions, and pinging everyone, muting in voice and seeing the audit log count as some, unless @everyone has them too.</p>
   {% if not can_manage_roles %}<p class="form-hint">WordCounter needs the Manage Roles permission to hand these out.</p>{% endif %}
   {% if potty_current %}
     <p class="form-hint">Current Potty Mouth role: <strong>{{ potty_current.label }}</strong>{% if potty_current.problem %} &mdash; {{ potty_current.problem }}{% endif %}</p>

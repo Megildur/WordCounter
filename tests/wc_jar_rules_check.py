@@ -410,6 +410,7 @@ class FakeRole:
     def __init__(self, position: int, holders: int = 0, managed: bool = False, **permissions: bool) -> None:
         self.position, self.managed = position, managed
         self.permissions = discord.Permissions(**permissions)
+        self.guild = SimpleNamespace(default_role=SimpleNamespace(permissions=discord.Permissions()))
         self.members = [None] * holders
         self.mention = f"<@&{position}>"
 
@@ -441,8 +442,20 @@ def test_roles() -> None:
         ("manage_events", "Manage Events"),
         ("pin_messages", "Pin Messages"),
         ("view_guild_insights", "View Server Insights"),
+        ("create_events", "Create Events"),
+        ("create_expressions", "Create Expressions"),
+        ("bypass_slowmode", "Bypass Slowmode"),
     ):
         same(jar.staff_powers(FakeRole(1, **{power: True})), [name], f"{power} is a power, by its name")
+    copied = FakeRole(1, mention_everyone=True, mute_members=True, ban_members=True)
+    copied.guild.default_role.permissions = discord.Permissions(mention_everyone=True, ban_members=True)
+    same(
+        jar.staff_powers(copied),
+        ["Ban Members", "Mute Members"],
+        "what @everyone may do already is no power, unless Discord asks moderators two-factor authentication for it",
+    )
+    copied.guild.default_role = None
+    same(len(jar.staff_powers(copied)), 3, "with @everyone not loaded, all of them count")
     bot = SimpleNamespace(guild_permissions=discord.Permissions(manage_roles=True), top_role=FakeRole(10))
     weak = SimpleNamespace(guild_permissions=discord.Permissions(), top_role=FakeRole(10))
     server = SimpleNamespace(id=GUILD, me=bot, owner_id=7)
