@@ -26,7 +26,7 @@ from cogs.utils.components import (
     Callback,
     ManagerModal,
     can_attach,
-    channel_name,
+    channel_option_label,
     create_v2_container,
     create_v2_view,
     error_view,
@@ -78,6 +78,7 @@ from cogs.utils.jar import (
 )
 from cogs.utils import background, blacklist, cards, resets, resilience
 from cogs.utils.menus import PAGE_SIZE, SectionMenu
+from cogs.utils.rules import on_off
 from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES, parse_keywords
 from cogs.utils.swear_filter import (
     DEFAULT_KEYS,
@@ -325,7 +326,7 @@ class JarSettingsView(SectionMenu):
         roles = f"Potty Mouth {role_mention(s['potty_role_id'], 'not set')} · Clean streak {role_mention(s['clean_role_id'], 'not set')}"
         container.add_item(
             discord.ui.TextDisplay(
-                f"**Status:** {'On' if s['enabled'] else 'Off'}\n"
+                f"**Status:** {on_off(s['enabled'])}\n"
                 f"**When someone swears:** {mode}\n"
                 f"**Fines:** {fines}\n"
                 f"**Channels:** {channels}\n"
@@ -417,7 +418,7 @@ class JarSettingsView(SectionMenu):
             note = "" if on or code == "en" else "\n-# Off unless you turn it on"
             container.add_item(
                 discord.ui.Section(
-                    discord.ui.TextDisplay(f"**{name} swears:** {'On' if on else 'Off'}{note}"),
+                    discord.ui.TextDisplay(f"**{name} swears:** {on_off(on)}{note}"),
                     accessory=toggle_button(on, self._toggle_language(code), key=f"language_{code}"),
                 )
             )
@@ -489,7 +490,7 @@ class JarSettingsView(SectionMenu):
             start = self._page_start("exception_offset", len(self.rules))
             options = [
                 discord.SelectOption(
-                    label=channel_name(self.guild, cid, self.viewer)[:100],
+                    label=channel_option_label(self.guild, cid, self.viewer),
                     value=str(cid),
                     description="Also listens" if self.rules[cid] == "include" else "Never listens",
                 )

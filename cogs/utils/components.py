@@ -1125,6 +1125,10 @@ def can_post_in(channel: Any, me: discord.Member | None) -> bool:
     return have.send_messages
 
 
+# What follows a category's name where a channel could stand as well.
+CATEGORY_MARK = " (category)"
+
+
 def channel_name(guild: discord.Guild, channel_id: int, viewer: Any = None) -> str:
     """A channel's or category's name for a menu option or a web page, where a mention can't be used. One that `viewer` or WordCounter can't see, or that is gone, is told by its ID. With no viewer it is named only when everyone in the server sees it."""
     channel = guild.get_channel(channel_id)
@@ -1133,7 +1137,16 @@ def channel_name(guild: discord.Guild, channel_id: int, viewer: Any = None) -> s
     is_category = isinstance(channel, discord.CategoryChannel)
     if not member_can_see(viewer or guild.default_role, channel):
         return f"Hidden {'category' if is_category else 'channel'} {channel_id}"
-    return f"{channel.name} (category)" if is_category else f"#{channel.name}"
+    return f"{channel.name}{CATEGORY_MARK}" if is_category else f"#{channel.name}"
+
+
+def channel_option_label(guild: discord.Guild, channel_id: int, viewer: Any = None) -> str:
+    """`channel_name` within the 100 characters Discord takes in a menu option. A long name is cut, never the words that say it's a category."""
+    name = channel_name(guild, channel_id, viewer)
+    if len(name) <= 100:
+        return name
+    mark = CATEGORY_MARK if name.endswith(CATEGORY_MARK) else ""
+    return clip_text(name.removesuffix(mark), 100 - len(mark)) + mark
 
 
 def format_channel_or_category(guild: discord.Guild, target_id: int, viewer: Any = None) -> str:
@@ -1144,5 +1157,5 @@ def format_channel_or_category(guild: discord.Guild, target_id: int, viewer: Any
     if isinstance(channel, discord.CategoryChannel):
         if not member_can_see(viewer or guild.default_role, channel):
             return f"**Hidden category** ({target_id})"
-        return f"**{safe_name(channel.name)}** (category)"
+        return f"**{safe_name(channel.name)}**{CATEGORY_MARK}"
     return channel.mention if channel is not None else f"<#{target_id}>"

@@ -1202,6 +1202,11 @@ def hour_number(moment: datetime, utc_offset: int = 0) -> int:
     return _local(moment, utc_offset).hour
 
 
+def on_off(value: Any) -> str:
+    """How the menus and the website write a setting that is on or off."""
+    return "On" if value else "Off"
+
+
 def format_utc_offset(minutes: int) -> str:
     """A time zone `minutes` from UTC as people write it: "UTC", "UTC+1", "UTC-5" or "UTC+5:30"."""
     if not minutes:

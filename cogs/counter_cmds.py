@@ -21,7 +21,7 @@ from cogs.utils.components import (
     Callback,
     ManagerModal,
     activity_line,
-    channel_name,
+    channel_option_label,
     AuthorOnlyView,
     create_v2_container,
     error_view,
@@ -65,7 +65,6 @@ OVERVIEW_KEYWORDS = 600
 KEYWORD_SHOWN = 100
 # The most characters Discord takes in a form's field, so the longest keyword list that Edit list can hold.
 EDIT_LIST_LIMIT = 4000
-_summarize_channels = summarize_channels
 
 # (key, label, description) per section. Each key has a _populate_<key>_tab method on SettingsMenuView.
 SECTIONS = (
@@ -210,7 +209,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         elif self.is_whole_server:
             mode = "Whole server. Every channel is counted except ignored ones."
             scope_title = "Ignored"
-            scope_value = _summarize_channels(
+            scope_value = summarize_channels(
                 self.guild,
                 self.ignored_ids,
                 self.viewer,
@@ -222,7 +221,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             mode = "Specific channels. Only the channels and categories you pick are counted."
             scope_title = "Tracked channels and categories"
             specific_ids = [cid for cid in self.watched_ids if cid != 1]
-            scope_value = _summarize_channels(
+            scope_value = summarize_channels(
                 self.guild,
                 specific_ids,
                 self.viewer,
@@ -319,7 +318,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         total = len(active_list)
         start = self._page_start("channel_offset", total)
         page = active_list[start : start + PAGE_SIZE]
-        listed = _summarize_channels(
+        listed = summarize_channels(
             self.guild, page, self.viewer, limit=PAGE_SIZE, sep="\n", prefix="- ", empty="None yet."
         )
         shown = f"{total}, showing {start + 1}–{start + len(page)}" if total > len(page) else total
@@ -351,7 +350,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
 
         if active_list:
             options = [
-                discord.SelectOption(label=channel_name(self.guild, cid, self.viewer)[:100], value=str(cid))
+                discord.SelectOption(label=channel_option_label(self.guild, cid, self.viewer), value=str(cid))
                 for cid in page
             ]
             remove_select = discord.ui.Select(

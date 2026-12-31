@@ -43,6 +43,7 @@ from cogs.utils.rules import (
     KeywordRule,
     ServerRules,
     format_utc_offset,
+    on_off,
     parse_utc_offset,
     preset_changes,
     rule_badges,
@@ -83,10 +84,6 @@ PICKABLE_CHANNELS = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
 
 # For each of a keyword's modes that go by a list, the two that mean the opposite with the same list.
 OPPOSITE_MODES = {"channel_mode": {"only", "exclude"}, "people_mode": {"only", "ignore"}}
-
-
-def on_off(value: bool) -> str:
-    return "On" if value else "Off"
 
 
 def _switched(changes: dict[str, bool]) -> str:

@@ -36,6 +36,7 @@ from cogs.utils.rules import (
     KeywordRule,
     ServerRules,
     format_utc_offset,
+    on_off,
     preset_changes,
     rule_badges,
     setting_value,
@@ -133,10 +134,6 @@ def page_fields(page: str) -> tuple[str, ...]:
 
 # What the keyword rule form edits: everything but the keyword itself and the times the database keeps about it.
 RULE_FIELDS = tuple(item.name for item in fields(KeywordRule) if item.name not in ("keyword", *KEPT_FIELDS))
-
-
-def on_off(value: Any) -> str:
-    return "On" if value else "Off"
 
 
 def shown(name: str, value: Any) -> str:

@@ -105,6 +105,17 @@ async def settings_menu(guild: SimpleNamespace) -> None:
         labels = [option.label for select in selects(view) for option in select.options]
         assert "General (category)" in labels, f"{tracked}: {labels}"
 
+    # A category name as long as Discord allows still says that it is a category, in both menus.
+    category, jar = guild.get_channel(50), SimpleNamespace(bot=bot, invalidate=lambda guild_id: None)
+    with patch.object(category, "name", "G" * 100):
+        jar_view = JarSettingsView(jar, guild, 1)
+        jar_view.active_tab, jar_view.settings, jar_view.rules = "channels", {"skip_age_restricted": False}, {50: "x"}
+        jar_view.build_ui()
+        for view in (await page("channels"), jar_view):
+            (label,) = [o.label for select in selects(view) for o in select.options if o.value == "50"]
+            what = type(view).__name__
+            assert label.startswith("GGG") and label.endswith(" (category)") and len(label) <= 100, f"{what}: {label}"
+
     view = await page("reset", selected_reset_user_id=7, selected_reset_channel_id=8)
     for kind, picked in ((discord.ui.UserSelect, 7), (discord.ui.ChannelSelect, 8)):
         shown = [value.id for value in selects(view, kind)[0].default_values]
