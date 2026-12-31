@@ -23,6 +23,7 @@ from cogs import analyze_chat as A  # noqa: E402
 from cogs import stats_panel as P  # noqa: E402
 from cogs import swear_jar as J  # noqa: E402
 from cogs.utils import resilience  # noqa: E402
+from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils.mysql import LostCommit  # noqa: E402
 
 FAILS = []
@@ -202,36 +203,42 @@ async def day_counts_bounded():
     check(kept <= 5, f"a failed flush puts its counts back within MAX_DAY_COUNTS ({kept})")
 
 
+class DailyDb:
+    """What the daily pass asks of the database, for servers with members to pay for one day: `due` gives their ids, `credit(guild_id, day)` is each payment and may raise, and `pruned` gets an entry for every pruning."""
+
+    def __init__(self, due, credit, pruned):
+        self.due, self.credit, self.pruned = due, credit, pruned
+
+    async def jar_add_day_messages(self, counts):
+        pass
+
+    async def jar_due_guilds(self, today, week):
+        return [S.DueJar(guild_id, today - 2, week, False, False) for guild_id in self.due()]
+
+    async def jar_credit_day(self, guild_id, day, active, credit_for):
+        self.credit(guild_id, day)
+        return []
+
+    async def jar_pass_quiet(self, guild_ids, day, week):
+        pass
+
+    async def jar_prune_fines(self):
+        self.pruned.append(1)
+
+    async def jar_prune_days(self, today):
+        pass
+
+
 async def daily_pass():
     cog = jar()
     paid, pruned = [], []
 
-    class Db:
-        async def jar_add_day_messages(self, counts):
-            pass
+    def credit(guild_id, day):
+        if guild_id == 1:
+            raise mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
+        paid.append((guild_id, day))
 
-        async def jar_due_guilds(self, today, week):
-            return [1, 2]
-
-        async def jar_settings(self, guild_id):
-            if guild_id == 1:
-                raise mysql_errors.OperationalError(1205, "Lock wait timeout exceeded")
-            return {
-                "enabled": 1,
-                "processed_day": 98,
-                "clean_role_id": None,
-                "rotated_week": 10**6,
-                "potty_role_id": None,
-            }
-
-        async def jar_credit_day(self, guild_id, day, active, credit_for):
-            paid.append((guild_id, day))
-            return []
-
-        async def jar_prune_fines(self):
-            pruned.append(1)
-
-    cog.bot = SimpleNamespace(db=Db(), blacklisted=set(), get_guild=jar_server)
+    cog.bot = SimpleNamespace(db=DailyDb(lambda: [1, 2], credit, pruned), blacklisted=set(), get_guild=jar_server)
     with mock.patch.object(J.log, "exception"):
         await cog.run_daily(100)
     check(
@@ -278,31 +285,14 @@ async def daily_pass_outage():
     now, asked, paid, pruned = [0.0], [], [], []
     failing = [mysql_errors.OperationalError(2013, "Lost connection")]
 
-    class Db:
-        async def jar_due_guilds(self, today, week):
-            return [1, 2, 3]
-
-        async def jar_settings(self, guild_id):
-            asked.append(guild_id)
-            if failing and guild_id == 2:
-                raise failing[0]
-            return {
-                "enabled": 1,
-                "processed_day": 0,
-                "clean_role_id": None,
-                "rotated_week": 10**6,
-                "potty_role_id": None,
-            }
-
-        async def jar_credit_day(self, guild_id, day, active, credit_for):
-            paid.append(guild_id)
-            return []
-
-        async def jar_prune_fines(self):
-            pruned.append(1)
+    def credit(guild_id, day):
+        asked.append(guild_id)
+        if failing and guild_id == 2:
+            raise failing[0]
+        paid.append(guild_id)
 
     cog.bot = SimpleNamespace(
-        db=Db(),
+        db=DailyDb(lambda: [1, 2, 3], credit, pruned),
         blacklisted=set(),
         get_guild=jar_server,
     )
@@ -353,30 +343,13 @@ async def daily_pass_stuck_server():
     cog = jar()
     paid, pruned, stuck = set(), [], {1, 2}
 
-    class Db:
-        async def jar_due_guilds(self, today, week):
-            return [guild_id for guild_id in (1, 2, 3, 4) if guild_id not in paid]
-
-        async def jar_settings(self, guild_id):
-            if guild_id in stuck:
-                raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
-            return {
-                "enabled": 1,
-                "processed_day": 98,
-                "clean_role_id": None,
-                "rotated_week": 10**6,
-                "potty_role_id": None,
-            }
-
-        async def jar_credit_day(self, guild_id, day, active, credit_for):
-            paid.add(guild_id)
-            return []
-
-        async def jar_prune_fines(self):
-            pruned.append(1)
+    def credit(guild_id, day):
+        if guild_id in stuck:
+            raise mysql_errors.OperationalError(2013, "Lost connection to MySQL server during query (read timeout)")
+        paid.add(guild_id)
 
     cog.bot = SimpleNamespace(
-        db=Db(),
+        db=DailyDb(lambda: [guild_id for guild_id in (1, 2, 3, 4) if guild_id not in paid], credit, pruned),
         blacklisted=set(),
         get_guild=jar_server,
     )

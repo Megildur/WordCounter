@@ -109,7 +109,7 @@ from cogs.utils.swear_filter import (
     languages_for,
     matcher_for,
 )
-from cogs.utils.swear_store import DAY_HISTORY_DAYS
+from cogs.utils.swear_store import DAY_HISTORY_DAYS, DueJar
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.stored_data import Kind
@@ -125,7 +125,9 @@ NOTICE_SECONDS = 5
 STATE_TTL = 300.0
 # How long unloading waits for the last day counts to be saved; part of main.py's shutdown budget. A save is a round trip or two once the database's flush lock is free, so a database that stopped answering reaches it, and so can a very slow one. The day counts are then lost and the log says how many.
 UNLOAD_SAVE_SECONDS = 1.5
-# Seconds between daily credit checks. The upkeep loop itself runs every minute.
+# Seconds between two runs of the upkeep loop, and of what a longer daily pass does in between (`_every_minute`).
+MINUTE = 60.0
+# Seconds between daily credit checks.
 DAILY_INTERVAL = 600.0
 # How long a server whose part of the daily pass fails by itself waits before its next try, doubled at each failure in a row up to the longest.
 FIRST_DAILY_WAIT = 600.0
@@ -1076,6 +1078,8 @@ class SwearJar(commands.Cog):
         self._oldest_day: int | None = None
         # When the daily pass last finished (time.monotonic()); -inf, so the first upkeep runs it.
         self.last_daily = float("-inf")
+        # When `_every_minute` last finished (time.monotonic()).
+        self._minute_done = float("-inf")
         self._pruned_day = 0
         # Servers an earlier daily pass ended at (the keys, the latest at the end), which the next one takes last.
         self._daily_last: dict[int, None] = {}
@@ -1549,15 +1553,19 @@ class SwearJar(commands.Cog):
         for key in [key for key, until in self.spam_until.items() if until <= now]:
             del self.spam_until[key]
 
+    async def _every_minute(self) -> None:
+        """What can't wait for a daily pass that takes longer than a minute, which calls it between two servers: saving the day counts and forgetting old spam."""
+        await self._flush_days()
+        self._forget_old_spam(time.time())
+        self._minute_done = time.monotonic()
+
     @tasks.loop(minutes=1)
     @resilience.keep_running
     async def upkeep(self) -> None:
-        await self._flush_days()
-        now = time.time()
-        self._forget_old_spam(now)
+        await self._every_minute()
         # Timed on the monotonic clock, which a change of the system clock doesn't move, and only once the pass worked, so one that failed is tried again at the next minute's upkeep instead of DAILY_INTERVAL later.
         if time.monotonic() - self.last_daily >= DAILY_INTERVAL:
-            await self.run_daily(utc_day(now))
+            await self.run_daily(utc_day(time.time()))
             self.last_daily = time.monotonic()
 
     @upkeep.before_loop
@@ -1568,37 +1576,52 @@ class SwearJar(commands.Cog):
     async def run_daily(self, today: int) -> None:
         """Credits every finished day since the last one processed, for each server with the jar on, then moves the Potty Mouth role if a new week has started.
 
-        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again after a wait that grows with each failure (`_daily_waits`); old jar_fines rows are pruned all the same. An outage of the database or of Discord concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
+        `today` is the current UTC day and is never credited itself. Each day is recorded in processed_day, so running this again does nothing new. A server that fails by itself is logged and skipped, so the others are still paid, and is tried again after a wait that grows with each failure (`_daily_waits`); old jar_fines and jar_days rows are pruned all the same. An outage of the database or of Discord concerns every server, so it ends the pass and is raised: the caller counts it and runs the whole pass again. One server's slow statement can look just like an outage, so the server a pass ended at is taken last the next time, after the others and the pruning.
+
+        Most servers have nobody to pay on most days. They cost no round trip of their own: all of them are marked at once (`jar_pass_quiet`).
         """
         db = self.bot.db
         self._given.clear()
         # Save the pending message counts first, so a day that just ended is credited with all its messages.
         await self._flush_days()
         week = week_index(today)
-        guild_ids = (
-            await db.jar_due_guilds(today, week) if hasattr(db, "jar_due_guilds") else await db.jar_enabled_guilds()
-        )
-        last = [guild_id for guild_id in self._daily_last if guild_id in guild_ids]
+        due = {jar.guild_id: jar for jar in await db.jar_due_guilds(today, week)}
+        last = [guild_id for guild_id in self._daily_last if guild_id in due]
         self._daily_last = dict.fromkeys(last)
-        await self._run_daily_each([guild_id for guild_id in guild_ids if guild_id not in last], today, week)
+        first = [guild_id for guild_id in due if guild_id not in self._daily_last]
+        await self._run_daily_each([due[guild_id] for guild_id in first], today, week)
         if self._pruned_day != today:
             await db.jar_prune_fines()
+            await db.jar_prune_days(today)
             self._pruned_day = today
-        await self._run_daily_each(last, today, week)
+        # After the servers with somebody to pay, so trouble with these keeps nobody waiting.
+        await db.jar_pass_quiet([guild_id for guild_id in first if self._payable(guild_id)], today - 1, week)
+        if last:
+            await self._run_daily_each([due[guild_id] for guild_id in last], today, week)
+            await db.jar_pass_quiet([guild_id for guild_id in last if self._payable(guild_id)], today - 1, week)
 
-    async def _run_daily_each(self, guild_ids: Iterable[int], today: int, week: int) -> None:
-        """`run_daily` for these servers, one after another, without the banned ones and those that wait after a failure. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
-        for guild_id in guild_ids:
-            guild = self.bot.get_guild(guild_id)
-            # A server in a Discord outage, or one that isn't fully loaded, has no roles and members to go by. It is paid once it's back.
-            if guild is None or guild.unavailable or guild.me is None or not self._daily_waits.due(guild_id):
+    def _payable(self, guild_id: int) -> discord.Guild | None:
+        """The server when the daily pass may do its part there now. Not for one in a Discord outage or not fully loaded, which has no roles and members to go by and is paid once it's back, for one that waits after a failure, or for a banned one: a ban deletes a server's rows, but one that broke off partway can leave some."""
+        guild = self.bot.get_guild(guild_id)
+        if guild is None or guild.unavailable or guild.me is None or not self._daily_waits.due(guild_id):
+            return None
+        return None if guild_id in self.bot.blacklisted else guild
+
+    async def _run_daily_each(self, jars: Iterable[DueJar], today: int, week: int) -> None:
+        """`run_daily` for those of these servers with a day somebody wrote on or a Potty Mouth role to move, one after another. Raises at the first error that looks like an outage and keeps that server in `_daily_last`."""
+        for jar in jars:
+            guild_id = jar.guild_id
+            if jar.quiet and not (jar.potty and jar.rotated_week < week):
+                self._daily_last.pop(guild_id, None)
                 continue
-            # A ban deletes a server's rows, but one that broke off partway can leave some.
-            if guild_id in self.bot.blacklisted:
+            if time.monotonic() - self._minute_done >= MINUTE:
+                await self._every_minute()
+            guild = self._payable(guild_id)
+            if guild is None:
                 continue
             self._payday = PayDay(guild_id)
             try:
-                await self._run_daily_for(guild, today, week, self._payday)
+                await self._run_daily_for(guild, jar, today, week, self._payday)
             except Exception as error:
                 if resilience.is_transient_error(error):
                     # At the end, also when it was there already, so the servers kept here don't hold each other up either.
@@ -1613,15 +1636,13 @@ class SwearJar(commands.Cog):
                 self._payday = None
             self._daily_last.pop(guild_id, None)
 
-    async def _run_daily_for(self, guild: discord.Guild, today: int, week: int, payday: PayDay) -> None:
+    async def _run_daily_for(self, guild: discord.Guild, jar: DueJar, today: int, week: int, payday: PayDay) -> None:
         """One server's part of `run_daily`: its finished days, then the clean streak and the Potty Mouth role. It stops as soon as the server's jar is off, which it may be since the pass began."""
         db = self.bot.db
-        settings = await db.jar_settings(guild.id)
-        if not settings["enabled"]:
-            return
         streaks: dict[int, int] = {}
-        # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days.
-        for day in range(max(settings["processed_day"] + 1, today - DAY_HISTORY_DAYS), today):
+        # Each finished day is credited on its own, oldest first, going back at most DAY_HISTORY_DAYS days. Days nobody wrote on are left to `jar_pass_quiet`.
+        unpaid = range(max(jar.processed_day + 1, today - DAY_HISTORY_DAYS), today)
+        for day in () if jar.quiet else unpaid:
             credited = await db.jar_credit_day(guild.id, day, ACTIVE_DAY_MESSAGES, credit_for)
             if credited is None:
                 return
@@ -1632,14 +1653,21 @@ class SwearJar(commands.Cog):
             for uid, streak in streaks.items()
             if streak >= CLEAN_ROLE_STREAK and uid not in self.bot.blacklisted
         ]
+        rotate = jar.potty and jar.rotated_week < week
+        if not any(clean) and not rotate:
+            return
+        # The roles as they're set now, which may have changed since the pass began.
+        settings = await db.jar_settings(guild.id)
+        if not settings["enabled"]:
+            return
         outage = await self._set_role(
             guild, settings["clean_role_id"], add=[member for member in clean if member], lost_by=payday.lost_by
         )
         if outage is not None:
             raise outage
-        if settings["rotated_week"] < week:
+        if rotate:
             await self._rotate_potty_role(guild, settings, today)
-            # Saved even when no role is set, so each new week is only looked at once.
+            # Saved whether or not the role moved, so each new week is only looked at once.
             await db.jar_mark_week(guild.id, week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:

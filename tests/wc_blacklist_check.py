@@ -692,7 +692,7 @@ async def the_jars_daily_pass():
 
     async def jar_settings(guild_id):
         passed.append(guild_id)
-        return {"enabled": 1, "processed_day": 98, "rotated_week": 0, "clean_role_id": 1, "potty_role_id": 2}
+        return {"enabled": 1, "clean_role_id": 1, "potty_role_id": 2}
 
     cog = J.SwearJar(
         SimpleNamespace(
@@ -708,7 +708,8 @@ async def the_jars_daily_pass():
         )
     )
     with patch.object(J, "left_alone", lambda *_: False), patch.object(J, "staff_powers", lambda *_: []):
-        await cog._run_daily_each([G, G2], 100, J.week_index(100))
+        due = [J.DueJar(guild_id, 98, 0, True, False) for guild_id in (G, G2)]
+        await cog._run_daily_each(due, 100, J.week_index(100))
     check(passed == [G2], f"the jar's daily pass leaves a banned server out ({passed})")
     check(given == [(1, BOB)], f"someone banned gets neither the clean streak role nor Potty Mouth ({given})")
     check(taken == [(2, CAROL)], f"last week's Potty Mouth still ends ({taken})")

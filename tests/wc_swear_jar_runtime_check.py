@@ -387,6 +387,107 @@ async def daily_pay_against_the_rest():
     )
 
 
+async def many_servers():
+    """The daily pass over many servers: those where nobody wrote are marked together, and the minute's own work goes on during a long pass."""
+    week = SJ.week_index(TODAY)
+    w = await world()
+    others = [w.server(100 + number) for number in range(1, 41)]
+    w.bot.guilds += others
+    for guild in others:
+        await w.turn_on(guild.id)
+        w.behind(days=2, week=True, guild_id=guild.id)
+    w.behind(days=2, week=True)
+    # Two servers with somebody to pay, one with a Potty Mouth role and nobody writing, one that is banned, one in an outage.
+    w.day(ALICE, TODAY - 1, 9)
+    w.day(BOB, TODAY - 2, 9, guild_id=101)
+    w.put("UPDATE jar_settings SET potty_role_id = 7 WHERE guild_id = 102")
+    w.bot.blacklisted.add(103)
+    others[3].unavailable = True
+    # Someone fined today in a server where nobody wrote on the days before.
+    w.has(CAROL, streak=5, best=5, guild_id=105)
+    w.day(CAROL, TODAY, 1, fined=1, guild_id=105)
+    statements.clear()
+    await w.jar.run_daily(TODAY)
+    asked = len(statements)
+    behind = w.rows("SELECT guild_id, processed_day, rotated_week FROM jar_settings WHERE processed_day < ?", TODAY - 1)
+    check(
+        behind == [(103, TODAY - 3, week - 1), (104, TODAY - 3, week - 1)],
+        f"every server is up to date but the banned one and the one in an outage ({behind})",
+    )
+    weeks = w.rows("SELECT COUNT(*) FROM jar_settings WHERE rotated_week = ?", week)
+    check(weeks == [(39,)], f"and so is their week ({weeks})")
+    check(
+        w.rows("SELECT guild_id, user_id, balance, streak FROM jar_members ORDER BY guild_id")
+        == [(G, ALICE, 1, 1), (101, BOB, 1, 1), (105, CAROL, 0, 5)],
+        "the two members who wrote are paid",
+    )
+    check(asked <= 45, f"41 servers two days behind take few statements, not several each ({asked})")
+    shown = await w.db.jar_member(105, CAROL, 0)
+    await w.jar.run_daily(TODAY + 1)
+    left = w.rows("SELECT streak FROM jar_members WHERE guild_id = 105")
+    check(
+        shown["streak"] == 0 and left == [(0,)],
+        f"a streak that ended today stays ended while the quiet days before it are passed ({shown['streak']}, {left})",
+    )
+
+    # Somebody's counts for an unpaid day are saved after the pass read which servers are quiet.
+    w = await world()
+    w.behind(days=1)
+    with gate("UPDATE jar_settings SET processed_day") as waiting:
+        daily = asyncio.create_task(w.jar.run_daily(TODAY))
+        await asyncio.wait_for(waiting.reached.wait(), 5)
+        w.day(ALICE, TODAY - 1, 9)
+        waiting.open()
+        await asyncio.wait_for(daily, 5)
+    still = w.rows("SELECT processed_day FROM jar_settings")
+    await w.jar.run_daily(TODAY)
+    check(
+        still == [(TODAY - 2,)] and w.member() == (1, 1, 1),
+        f"a server that isn't quiet any more stays due and is paid by the next pass ({still}, {w.member()})",
+    )
+
+    # A pass of many minutes: messages counted during it are saved during it.
+    w = await world()
+    w.bot.guilds += [w.server(guild_id) for guild_id in range(101, 106)]
+    saved = []
+    real = w.db.jar_credit_day
+
+    async def slow(guild_id, *args):
+        saved.append(w.rows("SELECT COALESCE(SUM(messages), 0) FROM jar_days WHERE day = ?", TODAY)[0][0])
+        w.jar._count_day((G, ALICE, TODAY))
+        w.clock.now += 25
+        return await real(guild_id, *args)
+
+    for guild_id in range(101, 106):
+        await w.turn_on(guild_id)
+        w.behind(days=1, guild_id=guild_id)
+        w.day(ALICE, TODAY - 1, 9, guild_id=guild_id)
+    with patch.object(w.db, "jar_credit_day", slow):
+        await w.jar.upkeep.coro(w.jar)
+    check(
+        saved == [0, 0, 0, 3, 3],
+        f"day counts are saved about once a minute while a long pass is under way ({saved})",
+    )
+
+
+async def old_days_go():
+    """Day counts are deleted after DAY_HISTORY_DAYS also where no daily pay does it: the jar is off, WordCounter left, or nobody writes."""
+    for name, change in (
+        ("whose jar is off", "UPDATE jar_settings SET enabled = 0"),
+        ("with no settings", "DELETE FROM jar_settings"),
+    ):
+        w = await world()
+        w.put(change)
+        first_kept = TODAY - S.DAY_HISTORY_DAYS
+        for user in range(7):
+            w.day(user + 1, first_kept - 1 - user, 3)
+        w.day(ALICE, first_kept, 3)
+        with patch.object(S, "PRUNE_BATCH", 3, create=True):
+            await w.jar.run_daily(TODAY)
+        left = w.rows("SELECT user_id, day FROM jar_days")
+        check(left == [(ALICE, first_kept)], f"a server {name} keeps no older day counts ({left})")
+
+
 async def swears_around_midnight():
     """A swear on a day whose predecessors aren't paid yet leaves their pay as it was earned, and still ends the streak."""
     for streak, pay, name in ((6, 4, "7-day"), (29, 11, "30-day")):
@@ -732,20 +833,21 @@ async def roles():
     await w.turn_on(H)
     tried = []
 
-    async def broken(guild_id):
+    async def broken(guild_id, *_):
         tried.append(guild_id)
         if guild_id == G:
             raise ValueError("this server's own fault")
-        return {**S.JAR_DEFAULTS, "enabled": 1, "processed_day": TODAY - 1, "rotated_week": SJ.week_index(TODAY)}
+        return []
 
-    now = [0.0]
-    with patch.object(resilience, "clock", lambda: now[0]), patch.object(w.db, "jar_settings", broken):
+    now, week = [0.0], SJ.week_index(TODAY)
+    due = [S.DueJar(guild_id, TODAY - 2, week, False, False) for guild_id in (G, H)]
+    with patch.object(resilience, "clock", lambda: now[0]), patch.object(w.db, "jar_credit_day", broken):
         for _ in range(24):
-            await w.jar._run_daily_each([G, H], TODAY, SJ.week_index(TODAY))
+            await w.jar._run_daily_each(due, TODAY, week)
             now[0] += 600
         by_then = tried.count(G)
         w.jar.invalidate(G)
-        await w.jar._run_daily_each([G, H], TODAY, SJ.week_index(TODAY))
+        await w.jar._run_daily_each(due, TODAY, week)
     check(
         by_then == 5 and tried.count(H) == 25,
         f"a server that keeps failing is tried {by_then} times in four hours and the other every time",
@@ -903,6 +1005,8 @@ PARTS = (
     fines_under_way,
     spam_rule_follows_the_database,
     daily_pay_against_the_rest,
+    many_servers,
+    old_days_go,
     swears_around_midnight,
     day_counts,
     cached_state,

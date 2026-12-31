@@ -567,6 +567,11 @@ ADDED_INDEXES = (
     ("message_channels", "idx_message_channels_channel", "guild_id, channel_id, messages"),
     ("analyzed_users", "idx_analyzed_users_guild", "guild_id, user_id"),
     ("jar_days", "idx_jar_days_day", "guild_id, day"),
+    # `jar_prune_days` deletes old days of every server at once, holding the flush lock.
+    ("jar_days", "idx_jar_days_prune", "day"),
+    # The swear jar's rankings (`/swearjar top`).
+    ("jar_members", "idx_jar_members_balance", "guild_id, balance"),
+    ("jar_members", "idx_jar_members_streak", "guild_id, streak"),
     ("jar_fines", "idx_jar_fines_at", "fined_at"),
     ("jar_fines", "idx_jar_fines_member", "guild_id, user_id, fined_at"),
     ("monthly_user_keywords", "idx_monthly_kw_channel", "guild_id, channel_id"),

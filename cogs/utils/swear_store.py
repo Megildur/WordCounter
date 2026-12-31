@@ -4,8 +4,9 @@ Tables: jar_settings (one row per server), jar_words (a server's changes to the 
 """
 
 from __future__ import annotations
+import itertools
 import time
-from typing import Any
+from typing import Any, NamedTuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from cogs.utils import list_history, sql_batch
 from cogs.utils.list_history import ListHistory
@@ -16,6 +17,8 @@ from cogs.utils.swear_words import TIER_NAMES
 FINE_HISTORY_DAYS = 30
 # How many days back run_daily will still credit missed days, and how long jar_days rows are kept.
 DAY_HISTORY_DAYS = 14
+# The most rows one statement that clears out old ones deletes.
+PRUNE_BATCH = 5000
 
 # Every jar_settings column except guild_id with its default, in the order jar_settings selects them. A server with no row gets these, so its jar is off.
 JAR_DEFAULTS: dict[str, Any] = {
@@ -39,6 +42,16 @@ JAR_DEFAULTS: dict[str, Any] = {
     "lifetime_fines": 0,
 }
 LANGUAGE_SETTING_COLUMNS = ("english", "polish")
+
+
+class DueJar(NamedTuple):
+    """A server the daily pass has something to do in: the last day it was paid for, the last week its Potty Mouth role was looked at, whether it has that role, and whether nobody wrote on any of the days still to pay."""
+
+    guild_id: int
+    processed_day: int
+    rotated_week: int
+    potty: bool
+    quiet: bool
 
 
 def _usable(name: str, value: Any) -> bool:
@@ -88,12 +101,15 @@ JAR_SCHEMA = tuple(
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, balance BIGINT NOT NULL DEFAULT 0,
         streak BIGINT NOT NULL DEFAULT 0, best_streak BIGINT NOT NULL DEFAULT 0, fines BIGINT NOT NULL DEFAULT 0,
         spam_until DOUBLE NOT NULL DEFAULT 0,
-        PRIMARY KEY (guild_id, user_id))""",
+        PRIMARY KEY (guild_id, user_id),
+        INDEX idx_jar_members_balance (guild_id, balance),
+        INDEX idx_jar_members_streak (guild_id, streak))""",
         """CREATE TABLE IF NOT EXISTS jar_days (
         guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL, day BIGINT NOT NULL,
         messages BIGINT NOT NULL DEFAULT 0, fined INT NOT NULL DEFAULT 0,
         PRIMARY KEY (guild_id, user_id, day),
         INDEX idx_jar_days_day (guild_id, day),
+        INDEX idx_jar_days_prune (day),
         INDEX idx_jar_days_user (user_id))""",
         """CREATE TABLE IF NOT EXISTS jar_fines (
         message_id BIGINT PRIMARY KEY, guild_id BIGINT NOT NULL, user_id BIGINT NOT NULL,
@@ -285,21 +301,45 @@ class SwearJarQueries:
         # The jar's lists too: a wipe of the jar takes them without a note, and only a jar that is on needs them.
         await self._write(statements, kept_guild=guild_id, sync_lists=True)
 
-    async def jar_enabled_guilds(self) -> list[int]:
-        await self.ensure_connected()
-        async with self.db_session:
-            cursor = await self.db.execute("SELECT guild_id FROM jar_settings WHERE enabled = 1")
-            return [row[0] for row in await cursor.fetchall()]
-
-    async def jar_due_guilds(self, today: int, current_week: int) -> list[int]:
-        """Returns enabled servers that still have a finished day to credit or this week's Potty Mouth role to move."""
+    async def jar_due_guilds(self, today: int, current_week: int) -> list[DueJar]:
+        """Returns the servers whose jar is on and that still have a finished day to credit or this week's Potty Mouth role to move."""
         await self.ensure_connected()
         async with self.db_session:
             cursor = await self.db.execute(
-                "SELECT guild_id FROM jar_settings WHERE enabled = 1 AND (processed_day < ? OR rotated_week < ?)",
-                (today - 1, current_week),
+                """SELECT guild_id, processed_day, rotated_week, potty_role_id IS NOT NULL,
+                NOT EXISTS (SELECT 1 FROM jar_days d WHERE d.guild_id = jar_settings.guild_id
+                AND d.day > jar_settings.processed_day AND d.day < ?)
+                FROM jar_settings WHERE enabled = 1 AND (processed_day < ? OR rotated_week < ?)""",
+                (today, today - 1, current_week),
             )
-            return [row[0] for row in await cursor.fetchall()]
+            return [
+                DueJar(guild_id, processed_day, rotated_week, bool(potty), bool(quiet))
+                for guild_id, processed_day, rotated_week, potty, quiet in await cursor.fetchall()
+            ]
+
+    async def jar_pass_quiet(self, guild_ids: Sequence[int], day: int, week: int) -> None:
+        """Marks the finished days up to `day` as paid in those of these servers where nobody wrote on any of them, and `week` as looked at in those with no Potty Mouth role, all in one round trip. Each server is asked again as it is written, under the flush lock that every day count and fine is saved under, so one where something came in meanwhile stays due."""
+        if not guild_ids:
+            return
+        statements: list[tuple[str, Sequence[Any]]] = []
+        for chunk in itertools.batched(guild_ids, 500, strict=False):
+            servers = f"guild_id IN ({', '.join('?' * len(chunk))}) AND enabled = 1"
+            statements += [
+                (
+                    f"""UPDATE jar_settings SET processed_day = ? WHERE {servers} AND processed_day < ?
+                    AND NOT EXISTS (SELECT 1 FROM jar_days d WHERE d.guild_id = jar_settings.guild_id
+                    AND d.day > jar_settings.processed_day AND d.day <= ?)""",
+                    (day, *chunk, day, day),
+                ),
+                (
+                    f"UPDATE jar_settings SET rotated_week = ? WHERE {servers} AND rotated_week < ? AND potty_role_id IS NULL",
+                    (week, *chunk, week),
+                ),
+            ]
+        await self.ensure_connected()
+        async with self._flush_lock, self.db_session:
+            await self.db.run_many(statements)
+            await self.db.commit()
 
     async def jar_word_overrides(self, guild_id: int) -> list[tuple[str, int, bool]]:
         """Returns a server's changes to the default word list as (key, tier, removed) rows."""
@@ -661,6 +701,19 @@ class SwearJarQueries:
 
     async def jar_prune_fines(self) -> None:
         await self._write([("DELETE FROM jar_fines WHERE fined_at < ?", [(time.time() - FINE_HISTORY_DAYS * 86400,)])])
+
+    async def jar_prune_days(self, today: int) -> None:
+        """Deletes the day counts no server needs any more, a batch at a time so no statement holds the table long. `jar_credit_day` does so for the server it pays; this is for one whose jar is off, that WordCounter left, or where nobody writes. The first day kept is the oldest one the daily pay on `today` still goes by."""
+        await self.ensure_connected()
+        while True:
+            async with self._flush_lock, self.db_session:
+                cursor = await self.db.execute(
+                    f"DELETE FROM jar_days WHERE day < ? LIMIT {PRUNE_BATCH}", (today - DAY_HISTORY_DAYS,)
+                )
+                gone = cursor.rowcount or 0
+                await self.db.commit()
+            if gone < PRUNE_BATCH:
+                return
 
     async def jar_leaderboard(self, guild_id: int, kind: str) -> list[tuple[int, int]]:
         """Returns (user_id, value) rows, biggest first, for "swears", "debt", "wallet" or "streak". Debt is returned as a positive amount."""
