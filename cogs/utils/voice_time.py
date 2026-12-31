@@ -11,8 +11,8 @@ from collections.abc import Iterable
 
 # How often the open stretches are saved, so the leaderboards stay close to live and a crash loses at most this much.
 CHECKPOINT_SECONDS = 300
-# The longest stretch one credit may hold. Every open stretch is saved each CHECKPOINT_SECONDS, so a longer one means the clock jumped (a suspended machine, a clock set forward) and the excess is not time anyone spent in a call.
-MAX_CREDIT_SECONDS = 3600
+# The longest stretch one credit may hold. Every open stretch is saved each CHECKPOINT_SECONDS, so a longer one means the program stood still (a suspended machine), and nobody knows who was in a call meanwhile.
+MAX_CREDIT_SECONDS = 3 * CHECKPOINT_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +38,7 @@ class Room:
 
 @dataclass(frozen=True, slots=True)
 class Credit:
-    """A finished stretch of counted time: `started` and `ended` are Unix seconds."""
+    """A finished stretch of counted time. `started` and `ended` are on the clock the ledger is given, a steady one (`time.monotonic`), so setting the host's clock never adds or loses voice time."""
 
     guild_id: int
     user_id: int
@@ -221,8 +221,14 @@ def forget_voice(bot: Any, guild_id: int, user_id: int | None = None, channel_id
         cog.forget_where(guild_id, user_id, channel_id)
 
 
+def on_calendar(credit: Credit, now: float, wall: float) -> tuple[int, int]:
+    """When a credit's stretch began and ended in Unix seconds, for `pieces`, from the ledger's clock (`now`) and the host's (`wall`) at this moment. Its whole seconds are counted from the floor of both ends, so stretches that follow each other never lose or double one."""
+    ended = int(wall - (now - credit.ended))
+    return ended - (int(credit.ended) - int(credit.started)), ended
+
+
 def pieces(started: float, ended: float, utc_offset: int = 0) -> list[tuple[int, int, int, int]]:
-    """A stretch as [(year, month, day, seconds)]: cut at each midnight of the server's time zone (`utc_offset` minutes from UTC, the `day` as YYYYMMDD, like the daily message counts) and at the start of each UTC month (the month, like the monthly message counts). Whole seconds are counted from the floor of both ends, so stretches that follow each other never lose or double a second. A stretch longer than MAX_CREDIT_SECONDS is cut to its last MAX_CREDIT_SECONDS."""
+    """A stretch between two Unix times as [(year, month, day, seconds)]: cut at each midnight of the server's time zone (`utc_offset` minutes from UTC, the `day` as YYYYMMDD, like the daily message counts) and at the start of each UTC month (the month, like the monthly message counts). A stretch longer than MAX_CREDIT_SECONDS is cut to its last MAX_CREDIT_SECONDS."""
     end = int(ended)
     start = max(int(started), end - MAX_CREDIT_SECONDS)
     out: list[tuple[int, int, int, int]] = []

@@ -285,7 +285,7 @@ async def voice_ready_and_unload():
         f"on_ready reads nothing for 50 servers with nobody in voice and no open stretch ({db.reads} reads)",
     )
     bot.guilds.append(FakeGuild(99, members=2))
-    cog.ledger.settle_guild(7, {70: {700}}, time.time() - 60)
+    cog.ledger.settle_guild(7, {70: {700}}, time.monotonic() - 60)
     bot.guilds.append(FakeGuild(7))
     await cog.on_ready()
     check(
@@ -306,7 +306,7 @@ async def voice_ready_and_unload():
         db=slow, blacklisted=set(), guilds=[FakeGuild(5, members=1)], wait_until_ready=wait_until_ready
     )
     cog2 = voice.VoiceTime(bot2)
-    cog2.ledger.settle_guild(6, {60: {600}}, time.time() - 120)
+    cog2.ledger.settle_guild(6, {60: {600}}, time.monotonic() - 120)
     seen = {}
     closing = cog2.ledger.close_all
 
@@ -999,7 +999,7 @@ async def hung_database(flush_seconds):
             bot.get_cog("Analytics").answered("home page", 200)
             bot.get_cog("SwearJar").day_counts[(1, 2, 20000)] += 4
             # Forty people in voice: written one after another they would never fit in the bound.
-            bot.get_cog("VoiceTime").ledger.settle_guild(1, {10: set(range(100, 140))}, time.time() - 90)
+            bot.get_cog("VoiceTime").ledger.settle_guild(1, {10: set(range(100, 140))}, time.monotonic() - 90)
             began = time.monotonic()
     took = time.monotonic() - began
     # The jar's save beside the voice time's hand-over, the last write, and with ACTIVITY_FLUSH_SECONDS at 0 the website answers' hand-over.
@@ -1070,7 +1070,7 @@ async def straight_away():
 
     db._flush_held = flush_held
     cog = voice.VoiceTime(types.SimpleNamespace(db=db, blacklisted=set(), guilds=[]))
-    cog.ledger.settle_guild(1, {10: {100, 101, 102}}, time.time() - 90)
+    cog.ledger.settle_guild(1, {10: {100, 101, 102}}, time.monotonic() - 90)
     with mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 0):
         await cog.cog_unload()
     check(
@@ -1098,7 +1098,7 @@ async def cut_off_checkpoint():
     bot = types.SimpleNamespace(db=db, blacklisted=set(), guilds=[], wait_until_ready=mock.AsyncMock())
     cog = voice.VoiceTime(bot)
     cog._settle_all = mock.AsyncMock()
-    cog.ledger.settle_guild(1, {10: set(range(100, 140))}, time.time() - 300)
+    cog.ledger.settle_guild(1, {10: set(range(100, 140))}, time.monotonic() - 300)
     with (
         mock.patch.object(config, "ACTIVITY_FLUSH_SECONDS", 0),
         mock.patch.object(voice.log, "error") as errors,
@@ -1182,7 +1182,7 @@ async def full_close():
         vt = bot.get_cog("VoiceTime")
         analytics.answers[(20000, "pages 2xx")] = 3
         jar.day_counts[(1, 2, 20000)] += 4
-        vt.ledger.settle_guild(1, {10: {2}}, time.time() - 90)
+        vt.ledger.settle_guild(1, {10: {2}}, time.monotonic() - 90)
         real_hand_over = analytics.hand_over
 
         async def hand_over():

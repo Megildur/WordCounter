@@ -14,9 +14,12 @@ from discord.ext import commands, tasks
 from cogs.utils import background, config, resilience
 from cogs.utils.components import place_of
 from cogs.utils.stored_data import Kind
-from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, pieces
+from cogs.utils.voice_time import CHECKPOINT_SECONDS, Credit, Ledger, Listener, Room, counted, on_calendar, pieces
 
 log = logging.getLogger(__name__)
+
+# What stretches are measured with: it only goes forward, at the same pace, whatever happens to the host's clock. A name of its own so the checks can set it.
+clock = time.monotonic
 
 # How many times one settle reads a server's rules when something is deleted or reset while it reads them.
 READ_TRIES = 3
@@ -54,7 +57,7 @@ class VoiceTime(commands.Cog):
     async def cog_unload(self) -> None:
         # The checkpoint cut off mid-run ends first, so the stretches it was settling are in the ledger when they are all closed and queued here.
         await background.cancel_loop(self.checkpoint)
-        await background.hand_over(self._save(self.ledger.close_all(time.time())), "voice time")
+        await background.hand_over(self._save(self.ledger.close_all(clock())), "voice time")
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
         """Drops the open stretches of a user or a server without saving them, for a data deletion (`stored_data.delete`, which calls it before the delete and again after it). A member still in a call starts a new stretch at the next settle, unless they are now banned or no longer counted."""
@@ -129,7 +132,7 @@ class VoiceTime(commands.Cog):
                 if (channel_id, user_id) in present:
                     rooms.setdefault(channel_id, set()).add(user_id)
         # No await between reading the channels and changing the ledger, so two events can't interleave here.
-        await self._save(self.ledger.settle_guild(guild.id, rooms, time.time()))
+        await self._save(self.ledger.settle_guild(guild.id, rooms, clock()))
 
     async def _save(self, credits: list[Credit]) -> None:
         """Puts the time of these stretches with the database's waiting counts, leaving out banned servers and members. With ACTIVITY_FLUSH_SECONDS at 0 nothing writes those soon, so it then writes them itself, every member in one go: a stop or a reload that cuts the write off leaves the time waiting, for the next write or, at shutdown, the database's last one."""
@@ -138,10 +141,10 @@ class VoiceTime(commands.Cog):
         if not credits:
             return
         totals: dict[tuple[int, int, int, int, int, int], int] = defaultdict(int)
+        now, wall = clock(), time.time()
         for credit in credits:
-            for year, month, day, seconds in pieces(
-                credit.started, credit.ended, self._offsets.get(credit.guild_id, 0)
-            ):
+            started, ended = on_calendar(credit, now, wall)
+            for year, month, day, seconds in pieces(started, ended, self._offsets.get(credit.guild_id, 0)):
                 totals[(credit.guild_id, credit.user_id, credit.channel_id, year, month, day)] += seconds
         for (guild_id, user_id, channel_id, year, month, day), seconds in totals.items():
             if seconds > 0:
@@ -175,11 +178,11 @@ class VoiceTime(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
         # An outage hides who leaves, so the stretches close now and start again from on_guild_available.
-        await self._save(self.ledger.close_guild(guild.id, time.time()))
+        await self._save(self.ledger.close_guild(guild.id, clock()))
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        await self._save(self.ledger.close_guild(guild.id, time.time()))
+        await self._save(self.ledger.close_guild(guild.id, clock()))
         self._offsets.pop(guild.id, None)
 
     async def _settle_all(self) -> None:
@@ -189,7 +192,7 @@ class VoiceTime(commands.Cog):
         here = {guild.id for guild in guilds}
         hidden = busy - {guild.id for guild in guilds if not guild.unavailable}
         # All closed before the first await, so a server that comes back meanwhile keeps the stretches it starts again.
-        now = time.time()
+        now = clock()
         await self._save([credit for guild_id in hidden for credit in self.ledger.close_guild(guild_id, now)])
         for guild_id in hidden - here:
             self._offsets.pop(guild_id, None)
@@ -202,7 +205,7 @@ class VoiceTime(commands.Cog):
     async def checkpoint(self) -> None:
         # Settling first applies any change of settings, roles or tracked channels since the last event; then the time so far is saved.
         await self._settle_all()
-        await self._save(self.ledger.checkpoint(time.time()))
+        await self._save(self.ledger.checkpoint(clock()))
 
     @checkpoint.before_loop
     async def _before_checkpoint(self) -> None:

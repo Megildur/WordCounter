@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import contextlib
 import os
 import sys
 import types
@@ -19,13 +20,16 @@ from cogs.utils import lookup as L  # noqa: E402
 from cogs.utils import resets, stored_data  # noqa: E402
 from cogs.utils.rules import GuildRules  # noqa: E402
 from cogs.utils.voice_time import (  # noqa: E402
+    CHECKPOINT_SECONDS,
     MAX_CREDIT_SECONDS,
+    Credit,
     Ledger,
     Listener,
     Room,
     counted,
     duration,
     forget_voice,
+    on_calendar,
     pieces,
 )
 
@@ -124,27 +128,33 @@ def ledger_checks():
 
 
 def pieces_checks():
-    start = stamp(2026, 11, 30, 23, 50)
+    start = stamp(2026, 11, 30, 23, 55)
     check(
-        pieces(start, start + 1200) == [(2026, 11, 20261130, 600), (2026, 12, 20261201, 600)],
+        pieces(start, start + 600) == [(2026, 11, 20261130, 300), (2026, 12, 20261201, 300)],
         "a stretch over UTC midnight at a month's end is cut into its day and its month",
     )
     check(
-        pieces(start, start + 1200, utc_offset=120) == [(2026, 11, 20261201, 600), (2026, 12, 20261201, 600)],
+        pieces(start, start + 600, utc_offset=120) == [(2026, 11, 20261201, 300), (2026, 12, 20261201, 300)],
         "the day follows the server's time zone and the month follows UTC",
     )
-    local = stamp(2026, 12, 5, 21, 0)
+    local = stamp(2026, 12, 5, 21, 25)
     check(
-        pieces(local, local + 3600, utc_offset=150) == [(2026, 12, 20261205, 1800), (2026, 12, 20261206, 1800)],
+        pieces(local, local + 600, utc_offset=150) == [(2026, 12, 20261205, 300), (2026, 12, 20261206, 300)],
         "a stretch over the server's own midnight is cut there",
     )
+    longest = sum(p[3] for p in pieces(start, start + 10 * 3600))
     check(
-        sum(p[3] for p in pieces(start, start + 10 * 3600)) == MAX_CREDIT_SECONDS,
-        "a stretch longer than MAX_CREDIT_SECONDS (a clock jump) is cut to it",
+        longest == MAX_CREDIT_SECONDS == 3 * CHECKPOINT_SECONDS,
+        f"a stretch longer than three checkpoints (the program stood still) is cut to that ({longest} s)",
     )
-    a, b = pieces(1000.4, 1300.7), pieces(1300.7, 1600.2)
+    ends = (1000.4, 1300.7, 1600.2)
+    saved = [
+        pieces(*on_calendar(Credit(1, 100, 10, began, ended), ended + 0.9, start + ended))
+        for began, ended in zip(ends, ends[1:])
+    ]
     check(
-        sum(p[3] for p in a + b) == 1600 - 1000, "stretches that follow each other add up to the whole, no second lost"
+        sum(piece[3] for part in saved for piece in part) == 1600 - 1000,
+        "stretches that follow each other add up to the whole, no second lost",
     )
     check(pieces(50.0, 50.9) == [], "less than a second counts nothing")
     check(
@@ -200,9 +210,9 @@ def fake_guild(channels, afk=None):
 
 
 def voice_payload(user_id, channel_id, **flags):
-    """What Discord sends for someone in a voice or stage channel."""
+    """What Discord sends for someone in a voice or stage channel, or who left it (None)."""
     off = dict.fromkeys(("self_mute", "self_deaf", "self_stream", "self_video", "mute", "deaf", "suppress"), False)
-    return {"user_id": str(user_id), "channel_id": str(channel_id), "session_id": "s", **off, **flags}
+    return {"user_id": str(user_id), "channel_id": channel_id and str(channel_id), "session_id": "s", **off, **flags}
 
 
 def real_server(kind="voice", users=(100, 101)):
@@ -215,6 +225,56 @@ def real_server(kind="voice", users=(100, 101)):
         db=db, blacklisted=set(), guilds=[guild], get_guild=client.get_guild, get_cog=lambda name: None
     )
     return state, guild, db, V.VoiceTime(bot)
+
+
+@contextlib.contextmanager
+def running(clock, jump=(0,)):
+    """The cog at the time clock[0] (Unix seconds), with the host's own clock off by jump[0] and every channel counted. The steady clock it measures with starts from another number, as a real one does."""
+    place = types.SimpleNamespace(tracked=True, server_on=True)
+    with (
+        mock.patch.object(V.time, "time", lambda: clock[0] + jump[0]),
+        mock.patch.object(V, "clock", lambda: clock[0] - 1_700_000_000, create=True),
+        mock.patch.object(V, "place_of", lambda *a: place),
+    ):
+        yield
+
+
+async def clock_checks():
+    """The host sets its clock while two members are in a call."""
+    for what, step, first, then in (
+        ("stays as it is", 0, 240, 50),
+        ("is set back 5 minutes", -300, 240, 50),
+        ("is set back 5 minutes", -300, 240, 400),
+        ("is set 2 hours ahead", 7200, 5, 0),
+        ("is set 2 hours ahead", 7200, 240, 50),
+    ):
+        state, guild, db, cog = real_server()
+        clock, jump = [stamp(2026, 12, 10, 12, 0)], [0]
+        with running(clock, jump):
+            for uid in (100, 101):
+                guild._update_voice_state(voice_payload(uid, 10), 10)
+            await cog.on_guild_available(guild)
+            clock[0] += first
+            jump[0] = step
+            await cog.checkpoint.coro(cog)
+            clock[0] += then
+            guild._update_voice_state(voice_payload(100, None), None)
+            await cog.settle(guild)
+        saved = sum(q[4] for q in db.queued if q[1] == 100)
+        check(saved == first + then, f"a call of {first + then} s is saved whole when the clock {what} ({saved} s)")
+
+    state, guild, db, cog = real_server()
+    clock = [stamp(2026, 12, 31, 23, 58, 30)]
+    with running(clock):
+        for uid in (100, 101):
+            guild._update_voice_state(voice_payload(uid, 10), 10)
+        await cog.on_guild_available(guild)
+        clock[0] += 240
+        await cog.checkpoint.coro(cog)
+    check(
+        [q[3:] for q in db.queued if q[1] == 100] == [(20261231, 90), (20270101, 150)],
+        f"a call over midnight is saved under both days ({db.queued})",
+    )
 
 
 async def outage_ghost_checks():
@@ -281,11 +341,7 @@ async def cog_checks():
     for member in (ann, bob, robo):
         member.guild = guild
     clock = [stamp(2026, 12, 10, 12, 0)]
-    place = types.SimpleNamespace(tracked=True, server_on=True)
-    with (
-        mock.patch.object(V.time, "time", lambda: clock[0]),
-        mock.patch.object(V, "place_of", lambda *a: place),
-    ):
+    with running(clock):
         await cog.on_voice_state_update(ann, None, None)
         check(set(cog.ledger.open_in(1)) == {100, 101}, "a voice event opens a stretch for each person, not the bot")
         clock[0] += 125
@@ -530,11 +586,7 @@ async def wiped_checks():
         )
         cog = cogs["VoiceTime"] = V.VoiceTime(bot)
         clock = [stamp(2026, 12, 10, 12, 0)]
-        place = types.SimpleNamespace(tracked=True, server_on=True)
-        with (
-            mock.patch.object(V.time, "time", lambda clock=clock: clock[0]),
-            mock.patch.object(V, "place_of", lambda *a, place=place: place),
-        ):
+        with running(clock):
             await cog.settle(guild)
             check(set(cog.ledger.open_in(1)) == {100, 101}, "both members count before it")
             db.forget_kept()
@@ -645,6 +697,7 @@ async def main():
     ledger_checks()
     pieces_checks()
     await cog_checks()
+    await clock_checks()
     await outage_ghost_checks()
     await stage_checks()
     await wiped_checks()
