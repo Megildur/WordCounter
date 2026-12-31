@@ -13,6 +13,7 @@ import io
 import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -37,6 +38,7 @@ from cogs.counter_cmds import (  # noqa: E402
 )
 from cogs.swear_jar import FormModal, JarSettingsView  # noqa: E402
 from cogs.utils import background, blacklist, components, lookup, settings_pages, stored_data  # noqa: E402
+from cogs.utils.banner_store import BannerRow  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 from cogs.utils.server_banner import BannerSettings  # noqa: E402
 from cogs.utils.components import (  # noqa: E402
@@ -733,14 +735,20 @@ async def public_or_private(state):
 
 
 def banner_panel(saved, guild):
-    async def save_banner_settings(guild_id, settings):
-        saved.append(settings.title)
-        return settings
+    settings = BannerSettings(enabled=True, title="Before")
 
-    db = SimpleNamespace(save_banner_settings=save_banner_settings)
-    cog = SimpleNamespace(bot=SimpleNamespace(db=db), refresh_soon=lambda guild_id: None)
+    async def change_banner_settings(guild_id, **changes):
+        now = replace(settings, **changes)
+        saved.append(now.title)
+        return BannerRow(guild_id, now)
+
+    db = SimpleNamespace(
+        change_banner_settings=change_banner_settings, has_tracking_enabled=AsyncMock(return_value=True)
+    )
+    bot = SimpleNamespace(db=db, get_guild=lambda guild_id: guild)
+    cog = SimpleNamespace(bot=bot, refresh_soon=lambda guild_id: None)
     guild.features = ["BANNER"]
-    return server_banner.BannerPanel(cog, guild, OWNER_ID, BannerSettings(enabled=True, title="Before"), None)
+    return server_banner.BannerPanel(cog, guild, OWNER_ID, settings, None)
 
 
 async def forms(state):
@@ -953,7 +961,7 @@ class Handle:
 
     def __init__(self, error=None):
         self.edits, self.error, self.extras, self.data = 0, error, {}, {"values": ["all"]}
-        self.guild, self.guild_id = make_guild(), GUILD_ID
+        self.guild, self.guild_id, self.message = make_guild(), GUILD_ID, None
         self.user = SimpleNamespace(
             id=OWNER_ID, guild_permissions=discord.Permissions.all(), is_timed_out=lambda: False
         )
@@ -1216,7 +1224,7 @@ async def last_presses(state):
             await change(press)
             check(view.interaction is press, f"{type(view).__name__} is greyed out through the press it last showed")
     panel, press = banner_panel([], guild), Handle()
-    await panel.save(press, panel.settings, "Saved.")
+    await panel.save(press, "Saved.", accent="cyan")
     check(panel.interaction is press, "the /banner panel is as well")
 
     press = Handle()

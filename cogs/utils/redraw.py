@@ -1,4 +1,4 @@
-"""`RedrawnView`, the base of a message that changes in place when its buttons and menus are used: the paged menus (paginator.py), the /count card, Keyword Counts, Track a Word and the update note."""
+"""`RedrawnView`, the base of a message that changes in place when its buttons and menus are used: the paged menus (paginator.py), the /count card, Keyword Counts, Track a Word, the update note and the /banner settings."""
 
 from __future__ import annotations
 import logging

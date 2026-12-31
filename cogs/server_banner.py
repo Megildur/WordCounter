@@ -9,7 +9,6 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any, NamedTuple
 
 import discord
@@ -18,12 +17,13 @@ from discord.ext import commands, tasks
 
 from cogs.utils import background, cards, lookup, people, resilience
 from cogs.utils.components import (
+    ALREADY_ANSWERED,
     BRAND_COLOR,
     NEUTRAL_COLOR,
-    AuthorOnlyView,
     ManagerModal,
     acknowledge,
     create_v2_view,
+    edit_shown,
     error_view,
     make_button,
     manager_check_error,
@@ -31,6 +31,7 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.mysql import LostCommit
+from cogs.utils.redraw import RedrawnView
 from cogs.utils.resilience import DISCORD_REST_ERRORS
 from cogs.utils.server_banner import (
     ACCENTS,
@@ -363,11 +364,15 @@ class TitleModal(ManagerModal, title="Banner title"):
         self.text.default = panel.settings.title
 
     async def handle_submit(self, interaction: discord.Interaction) -> None:
-        await self.panel.save(interaction, replace(self.panel.settings, title=self.text.value or ""), "Title saved.")
+        await self.panel.save(interaction, "Title saved.", title=self.text.value or "")
 
 
-class BannerPanel(AuthorOnlyView):
-    """The /banner settings: every change is saved at once and the panel redraws with what changed."""
+class BannerPanel(RedrawnView):
+    """The /banner settings: every change is saved at once, over what is saved by then, and the panel redraws with how the banner stands now."""
+
+    SHOWN = ("guild", "settings", "uploaded_at", "tracking", "banner")
+    # Whether a preview is being drawn, which takes a few seconds.
+    _previewing = False
 
     def __init__(
         self,
@@ -410,7 +415,7 @@ class BannerPanel(AuthorOnlyView):
                 make_button(
                     "Turn off" if s.enabled else "Turn on",
                     discord.ButtonStyle.danger if s.enabled else discord.ButtonStyle.success,
-                    self._toggle,
+                    self._turn(not s.enabled),
                 ),
                 make_button("Preview", discord.ButtonStyle.primary, self._preview),
                 make_button("Title", discord.ButtonStyle.secondary, self._title),
@@ -425,7 +430,7 @@ class BannerPanel(AuthorOnlyView):
                 for key, label in BLOCK_LABELS.items()
             ],
         )
-        shows_select.callback = self._shows
+        shows_select.callback = self._choose_shows({key: getattr(s, f"show_{key}") for key in BLOCK_LABELS})
         container.add_item(discord.ui.ActionRow(shows_select))
         for name, options, current, label in (
             ("timeframe", BANNER_TIMEFRAMES, s.timeframe, "Time frame"),
@@ -451,28 +456,46 @@ class BannerPanel(AuthorOnlyView):
         container.add_item(discord.ui.ActionRow(make_button("Close", callback=self._close)))
         self.add_item(container)
 
-    async def save(self, interaction: discord.Interaction, settings: BannerSettings, done: str) -> None:
+    async def save(self, interaction: discord.Interaction, done: str, **changes: Any) -> None:
+        """Saves the settings named and shows the panel as things stand then, with `done` on it. Controls used at the same moment take turns."""
         await acknowledge(interaction, "a banner settings change")
-        try:
-            self.settings = await self.cog.bot.db.save_banner_settings(self.guild.id, settings)
-            self.cog.refresh_soon(self.guild.id)
-            self.banner = done
-        except LostCommit as error:
-            log.warning("The answer to saving banner settings was lost: %s", error)
-            self.cog.refresh_soon(self.guild.id)
-            # Every press saves all the settings this panel holds, so one made from the old ones would undo a change that was saved.
-            self.banner = "The database didn't answer, so that may or may not have been saved. Use /banner again to see before you change anything else."
-        except Exception as error:
-            log.warning("Couldn't save banner settings: %s", error)
-            self.banner = "That couldn't be saved. Try again in a moment."
         async with self._update_lock:
+            shown = await self._saved(changes, done)
             if not self.is_finished():
-                self.build()
-                await interaction.edit_original_response(view=self)
-                self.interaction = interaction
+                await self._put_up(interaction, shown)
                 return
         # A change that finished, or a form that was sent, after the panel ended. Drawing the panel again would put buttons up that nobody listens to.
-        await send_ephemeral(interaction, create_v2_view("Server banner", self.banner))
+        await send_ephemeral(interaction, create_v2_view("Server banner", shown["banner"]))
+
+    async def _saved(self, changes: dict[str, Any], done: str) -> dict[str, Any]:
+        """Saves the changes and returns what the panel shows after it."""
+        db, guild_id = self.cog.bot.db, self.guild.id
+        try:
+            tracking = await db.has_tracking_enabled(guild_id)
+            row = await db.change_banner_settings(guild_id, **changes)
+        except LostCommit as error:
+            log.warning("The answer to saving banner settings was lost: %s", error)
+            self.cog.refresh_soon(guild_id)
+            # The panel goes on showing the settings from before, which may not be the ones that are saved.
+            return {
+                "banner": "The database didn't answer, so that may or may not have been saved. Use /banner again to see before you change anything else."
+            }
+        except Exception:
+            log.warning("Couldn't save banner settings", exc_info=True)
+            return {"banner": "That couldn't be saved. Try again in a moment."}
+        self.cog.refresh_soon(guild_id)
+        return {
+            # A reconnect replaces the server's object, and the old one no longer hears of its boosts and permissions.
+            "guild": self.cog.bot.get_guild(guild_id) or self.guild,
+            "settings": row.settings,
+            "uploaded_at": row.uploaded_at,
+            "tracking": tracking,
+            "banner": done,
+        }
+
+    def not_shown(self, shown: dict[str, Any]) -> discord.ui.LayoutView:
+        text = f"{shown['banner']} Discord didn't accept the change to this panel, though, so it still shows what was set before."
+        return create_v2_view("Server banner", text)
 
     async def _close(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press on Close in the banner settings")
@@ -483,29 +506,38 @@ class BannerPanel(AuthorOnlyView):
                 "Server banner closed", "Run /banner to open its settings again.", color=NEUTRAL_COLOR
             )
             try:
-                await interaction.edit_original_response(view=closed)
+                await edit_shown(interaction, closed, self.message)
             except DISCORD_REST_ERRORS as error:
                 log.warning("Discord refused to close the banner settings: %s", error)
                 await send_ephemeral(interaction, error_view("Discord didn't accept that. Try again in a moment."))
                 return
             self.stop()
 
-    async def _toggle(self, interaction: discord.Interaction) -> None:
-        on = not self.settings.enabled
-        done = "The banner is on." if on else "The banner is off. The last one stays up until someone changes it."
-        await self.save(interaction, replace(self.settings, enabled=on), done)
+    def _turn(self, on: bool):
+        """The button that turns the banner on, or off. It does what it says even when it is pressed twice, because it doesn't go by how the banner stands when the press is heard."""
 
-    async def _shows(self, interaction: discord.Interaction) -> None:
-        picked = set(interaction.data.get("values", []))
-        changes = {f"show_{key}": key in picked for key in BLOCK_LABELS}
-        await self.save(interaction, replace(self.settings, **changes), "Saved what the banner shows.")
+        async def callback(interaction: discord.Interaction) -> None:
+            done = "The banner is on." if on else "The banner is off. The last one stays up until someone changes it."
+            await self.save(interaction, done, enabled=on)
+
+        return callback
+
+    def _choose_shows(self, shown: dict[str, bool]):
+        """The menu of what the banner shows, which stood at `shown` when it was drawn. Only what was picked or taken away in it is saved."""
+
+        async def choose_shows(interaction: discord.Interaction) -> None:
+            picked = set(interaction.data.get("values", []))
+            changes = {f"show_{key}": key in picked for key, was in shown.items() if was != (key in picked)}
+            await self.save(interaction, "Saved what the banner shows.", **changes)
+
+        return choose_shows
 
     def _choose(self, name: str, select: discord.ui.Select):
         async def callback(interaction: discord.Interaction) -> None:
             value: Any = select.values[0]
             if name == "refresh_minutes":
                 value = int(value)
-            await self.save(interaction, replace(self.settings, **{name: value}), "Saved.")
+            await self.save(interaction, "Saved.", **{name: value})
 
         callback.__name__ = f"choose_{name}"
         return callback
@@ -514,16 +546,30 @@ class BannerPanel(AuthorOnlyView):
         await interaction.response.send_modal(TitleModal(self))
 
     async def _preview(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        if self._previewing:
+            await send_ephemeral(interaction, create_v2_view("Server banner", "The preview is already on its way."))
+            return
+        self._previewing = True
+        try:
+            await self._send_preview(interaction)
+        finally:
+            self._previewing = False
+
+    async def _send_preview(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        except discord.HTTPException as error:
+            # Discord heard the answer although it said otherwise, or the press is too old to be answered at all, also with a picture.
+            if error.code != ALREADY_ANSWERED:
+                log.info("Couldn't answer a press on Preview: %s", error)
+                return
         try:
             png = await self.cog.picture(self.guild, self.settings)
-        except Exception as error:
-            log.warning("Couldn't draw a banner preview: %s", error)
-            await interaction.followup.send(
-                view=error_view("The preview couldn't be drawn. Try again in a moment."), ephemeral=True
-            )
+        except Exception:
+            log.warning("Couldn't draw a banner preview", exc_info=True)
+            await send_ephemeral(interaction, error_view("The preview couldn't be drawn. Try again in a moment."))
             return
-        view = discord.ui.LayoutView()
+        view = discord.ui.LayoutView(timeout=None)
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         container.add_item(
             discord.ui.TextDisplay(
@@ -532,7 +578,16 @@ class BannerPanel(AuthorOnlyView):
         )
         container.add_item(cards.gallery(BANNER_FILE, "A preview of the server banner"))
         view.add_item(container)
-        await interaction.followup.send(view=view, file=cards.picture_file(png, BANNER_FILE), ephemeral=True)
+        try:
+            await interaction.followup.send(view=view, file=cards.picture_file(png, BANNER_FILE), ephemeral=True)
+        except DISCORD_REST_ERRORS as error:
+            log.warning("Couldn't send a banner preview: %s", error)
+            why = (
+                "Discord doesn't let WordCounter send pictures here. It needs Attach Files in this channel; the dashboard's Server banner page has the preview too."
+                if isinstance(error, discord.Forbidden)
+                else "Discord didn't accept the preview. Try again in a moment."
+            )
+            await send_ephemeral(interaction, error_view(why))
 
 
 async def setup(bot: commands.Bot) -> None:

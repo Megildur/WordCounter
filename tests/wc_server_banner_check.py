@@ -19,6 +19,7 @@ from PIL import Image
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
+from live_message import Message, controls, http_error as http_error_of, words  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs import server_banner as SB  # noqa: E402
 from cogs.utils import banner_store, cards, lookup  # noqa: E402
@@ -660,13 +661,14 @@ async def title_modal_checks():
         ("someone who lost Manage Server", person(manage=False), Guild()),
         ("a manager in timeout", person(timed_out=True), Guild()),
     ):
-        db = types.SimpleNamespace(save_banner_settings=mock.AsyncMock(side_effect=lambda _guild_id, s: s))
-        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+        db, _ = make_db()
+        before = await db.save_banner_settings(77, B.BannerSettings(enabled=True, title="Before"))
+        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set(), get_guild=lambda _id, guild=guild: guild))
         cog._tried[77] = 1000.0
-        panel = SB.BannerPanel(cog, guild, 5, B.BannerSettings(enabled=True, title="Before"), None)
+        panel = SB.BannerPanel(cog, guild, 5, before, None)
         modal = SB.TitleModal(panel)
         modal.text._value = "After"
-        interaction = mock.MagicMock(guild=guild, user=user, guild_id=77)
+        interaction = mock.MagicMock(guild=guild, user=user, guild_id=77, extras={})
         interaction.response = mock.AsyncMock()
         interaction.response.is_done = mock.Mock(return_value=False)
         interaction.edit_original_response = mock.AsyncMock()
@@ -675,7 +677,7 @@ async def title_modal_checks():
             await modal.on_submit(interaction)
         told = interaction.response.send_message.await_args
         answers[label] = (
-            db.save_banner_settings.await_count,
+            (await db.banner(77)).settings.title,
             panel.settings.title,
             77 in cog._tried,
             told is not None and told.kwargs.get("ephemeral") is True,
@@ -683,26 +685,27 @@ async def title_modal_checks():
     check(
         answers
         == {
-            "a manager": (1, "After", False, False),
-            "someone who lost Manage Server": (0, "Before", True, True),
-            "a manager in timeout": (0, "Before", True, True),
+            "a manager": ("After", "After", False, False),
+            "someone who lost Manage Server": ("Before", "Before", True, True),
+            "a manager in timeout": ("Before", "Before", True, True),
         },
         f"the title modal saves only for someone who can manage the server when it is sent, and tells the others why ({answers})",
     )
 
     told = {}
     for label, error in (("lost", LostCommit(2013, "lost")), ("refused", mysql_errors.OperationalError(1213, "x"))):
-        db = types.SimpleNamespace(save_banner_settings=mock.AsyncMock(side_effect=error))
+        db, _ = make_db()
+        db.save_banner_settings = mock.AsyncMock(side_effect=error)
         panel = SB.BannerPanel(
             SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set())), Guild(), 5, B.BannerSettings(), None
         )
-        interaction = mock.MagicMock()
+        interaction = mock.MagicMock(extras={})
         interaction.response = mock.AsyncMock()
         interaction.response.is_done = mock.Mock(return_value=False)
         interaction.edit_original_response = mock.AsyncMock()
         interaction.created_at = discord.utils.utcnow()
         with mock.patch.object(SB.log, "warning"):
-            await panel.save(interaction, B.BannerSettings(enabled=True), "The banner is on.")
+            await panel.save(interaction, "The banner is on.", enabled=True)
         told[label] = panel.banner
     check(
         "may or may not have been saved" in told["lost"] and "couldn't be saved" in told["refused"],
@@ -959,6 +962,157 @@ async def store_checks():
     )
 
 
+async def panel_checks():
+    """The /banner panel on a message, pressed through discord.py's own view store."""
+    state = discord.Client(intents=discord.Intents.none())._connection
+    guild = Guild()
+    owner = types.SimpleNamespace(id=5, guild=guild, guild_permissions=discord.Permissions.all())
+    numbers = iter(range(900, 1000))
+
+    async def opened(**settings):
+        db, _ = make_db()
+        await db.enable_whole_server(77)
+        await db.save_banner_settings(77, B.BannerSettings(**settings))
+        bot = types.SimpleNamespace(db=db, blacklisted=set(), get_guild=lambda _id: guild)
+        cog = SB.ServerBanner(bot)
+        row = await db.banner(77)
+        panel = SB.BannerPanel(cog, guild, 5, row.settings, row.uploaded_at)
+        message = Message(state, panel, user=owner, message_id=next(numbers))
+
+        async def edit(*, view, **kwargs):
+            await message.edit(view, kwargs)
+
+        panel.message = types.SimpleNamespace(id=message.id, edit=edit)
+        return cog, db, panel, message
+
+    def menu(message, words_on_it):
+        return next(
+            item.custom_id
+            for item in controls(message.on_screen)
+            if words_on_it in (getattr(item, "placeholder", None) or "")
+        )
+
+    def pick(message, words_on_it, *values, **kwargs):
+        return message.press(custom_id=menu(message, words_on_it), values=values, **kwargs)
+
+    _, db, panel, message = await opened()
+    message.gate = asyncio.Event()
+    turned, coloured = message.press("Turn on"), pick(message, "Colour", "cyan")
+    await asyncio.sleep(0.05)
+    message.gate.set()
+    await turned.done()
+    await coloured.done()
+    saved = (await db.banner(77)).settings
+    check(
+        (saved.enabled, saved.accent) == (True, "cyan") and panel.settings == saved,
+        f"two controls used at the same moment are both saved, and the panel shows both ({saved}, {panel.settings})",
+    )
+
+    _, db, panel, message = await opened()
+    message.gate = asyncio.Event()
+    twice = [message.press("Turn on"), message.press("Turn on")]
+    await asyncio.sleep(0.05)
+    message.gate.set()
+    for press in twice:
+        await press.done()
+    check((await db.banner(77)).settings.enabled, "a double click on Turn on leaves the banner on")
+
+    _, db, panel, message = await opened()
+    await db.note_banner_upload(77, "f" * 64, 1700000000.0)
+    await db.save_banner_settings(77, B.BannerSettings(title="From the website", show_voice=False, enabled=True))
+    await pick(message, "Time frame", "30d").done()
+    saved = (await db.banner(77)).settings
+    check(
+        saved == B.BannerSettings(title="From the website", show_voice=False, enabled=True, timeframe="30d"),
+        f"a change saves only what was changed, over what the website saved meanwhile ({saved})",
+    )
+    check(
+        "From the website" in words(message.on_screen) and "<t:1700000000:R>" in words(message.on_screen),
+        "and the panel then shows how the banner stands now",
+    )
+    await db.save_banner_settings(77, B.BannerSettings(show_counters=False))
+    await pick(message, "What it shows", "text", "overall", "counters").done()
+    saved = (await db.banner(77)).settings
+    check(
+        (saved.show_text, saved.show_voice, saved.show_overall, saved.show_counters) == (True, True, True, False),
+        f"and the menu of what it shows changes only what was picked or taken away in it ({saved})",
+    )
+
+    _, db, panel, message = await opened()
+    message.fail = http_error_of(500, 0, "Discord is down")
+    refused = pick(message, "Colour", "pink")
+    await refused.done()
+    check(
+        (await db.banner(77)).settings.accent == "pink"
+        and refused.told
+        and "Saved" in refused.told[0]
+        and all(message.heard(item.custom_id, item.type.value) for item in controls(message.on_screen)),
+        f"when Discord refuses the redraw the person is told that it was saved, and the panel goes on working ({refused.told})",
+    )
+    await message.press("Turn on").done()
+    saved = (await db.banner(77)).settings
+    check((saved.enabled, saved.accent) == (True, "pink"), f"and its next change keeps the one before ({saved})")
+
+    _, db, panel, message = await opened()
+    await message.press("Turn on", too_late=True).done()
+    check(
+        (await db.banner(77)).settings.enabled and "Turn off" in [name for name, *_ in message.drawn],
+        "a press that came too late to answer is saved, and shown through the message",
+    )
+
+    cog, db, panel, message = await opened()
+    drawing, asked = asyncio.Event(), []
+
+    async def slow(_guild, _settings):
+        asked.append(1)
+        await drawing.wait()
+        return b"\x89PNG"
+
+    cog.picture = slow
+    presses = [message.press("Preview") for _ in range(3)]
+    await asyncio.sleep(0.05)
+    told = [list(press.told) for press in presses]
+    drawing.set()
+    for press in presses:
+        await press.done()
+    check(
+        len(asked) == 1 and sum("preview" in " ".join(one).lower() for one in told) == 2,
+        f"one preview is drawn at a time, and a second press meanwhile says so ({len(asked)} drawn, {told})",
+    )
+    check("Banner preview" in " ".join(presses[0].told), f"and the preview comes ({presses[0].told})")
+    late = message.press("Preview", too_late=True)
+    await late.done()
+    check(
+        len(asked) == 1 and not panel._previewing,
+        f"a Preview that came too late to answer draws nothing, and the next one can be pressed ({len(asked)} drawn)",
+    )
+    refused = message.press("Preview")
+
+    async def no_files(*, view=None, file=None, **_kwargs):
+        if file is not None:
+            raise discord.Forbidden(types.SimpleNamespace(status=403, reason="x"), {"code": 50013, "message": "no"})
+        refused.told.append(words(view))
+
+    refused.followup = types.SimpleNamespace(send=no_files)
+    await refused.done()
+    check(
+        "Attach Files" in " ".join(refused.told),
+        f"a preview Discord won't let it send says what is missing ({refused.told})",
+    )
+
+    cog, db, panel, message = await opened()
+    db.change_banner_settings = mock.AsyncMock(side_effect=mysql_errors.OperationalError(2013, "gone"))
+    cog.picture = mock.AsyncMock(side_effect=ValueError("no art"))
+    with mock.patch.object(SB.log, "warning") as logged:
+        await message.press("Turn on").done()
+        await message.press("Preview").done()
+    check(
+        len(logged.call_args_list) == 2 and all(call.kwargs.get("exc_info") for call in logged.call_args_list),
+        f"what went wrong is logged with its error, so an outage is counted and a bug can be found ({logged.call_args_list})",
+    )
+    check("couldn't be saved" in words(message.on_screen), "and the panel says that nothing was saved")
+
+
 def gate_checks():
     check(
         B.gate(Guild(features=())) == B.PAUSED_FEATURE
@@ -1098,6 +1252,7 @@ async def main():
     await collect_checks()
     await public_checks()
     await store_checks()
+    await panel_checks()
     gate_checks()
     await save_form_checks()
     await page_checks()
