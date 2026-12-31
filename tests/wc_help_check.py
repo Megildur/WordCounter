@@ -206,9 +206,59 @@ async def join_failures():
         )
 
 
+async def welcome_places():
+    """The welcome goes to the system channel, or else the first channel by position that takes it, and to an age-restricted one only when there is no other."""
+    without_files = discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+    for label, guild, expected in (
+        ("the system channel, with link previews off there", Guild((1, 5, False, CAN_POST), (2, 0, True, CAN_POST), system=1), [1]),
+        ("the first channel, when there is no system channel", Guild((1, 1, False, CAN_POST), (2, 0, False, CAN_POST)), [2]),
+        ("the first one that isn't age-restricted", Guild((1, 0, True, CAN_POST), (2, 3, False, CAN_POST)), [2]),
+        ("an age-restricted one, when that's all there is", Guild((1, 0, False, without_files), (2, 3, True, CAN_POST)), [2]),
+        ("nowhere, without a channel that takes a picture", Guild((1, 0, False, without_files), system=1), []),
+    ):  # fmt: skip
+        posted, raised = await join(guild)
+        check(posted == expected and raised is None, f"the welcome goes to {label} ({posted}, {raised!r})")
+
+    guild = Guild((1, 0, False, CAN_POST))
+    guild.me = None
+    posted, raised = await join(guild)
+    check(
+        posted == [] and raised is None, f"a server whose own member isn't in memory gets none ({posted}, {raised!r})"
+    )
+    posted, raised = await join(Guild((1, 0, False, discord.Permissions.all())), bot_in(G, blacklisted={G}))
+    check(posted == [] and raised is None, f"a banned server gets none ({posted}, {raised!r})")
+
+
+async def welcome_once():
+    """A server that removes WordCounter and adds it again right away is greeted once, and again after a while. A welcome that didn't go out doesn't count."""
+    now = [1000.0]
+    bot = bot_in(G, blacklisted=set())
+    everything = discord.Permissions.all()
+    cog = H.HelpCog(bot)
+    guild, other = Guild((1, 0, False, everything)), Guild((2, 0, False, everything), guild_id=G + 1)
+    post = guild.text_channels[0].send
+    with mock.patch.object(H, "clock", lambda: now[0], create=True):
+        post.side_effect = refusal(500)
+        await cog.on_guild_join(guild)
+        post.side_effect = None
+        await cog.on_guild_join(guild)
+        first = post.await_count
+        now[0] += 60
+        await cog.on_guild_join(guild)
+        await cog.on_guild_join(other)
+        soon = post.await_count
+        now[0] += 600
+        await cog.on_guild_join(guild)
+        check(
+            (first, soon, post.await_count) == (2, 2, 3) and other.text_channels[0].send.await_count == 1,
+            f"a server that adds WordCounter again within ten minutes isn't greeted twice ({first}, {soon}, {post.await_count})",
+        )
+        check(list(cog._welcomed) == [G], f"and only the last ten minutes are remembered ({cog._welcomed})")
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
-    for part in (ad_failures, join_failures):
+    for part in (ad_failures, join_failures, welcome_places, welcome_once):
         try:
             await part()
         except Exception as error:

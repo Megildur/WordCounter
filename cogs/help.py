@@ -6,6 +6,7 @@ All three are Components v2 with a pixel-art banner from `assets/` attached as a
 from __future__ import annotations
 import asyncio
 import logging
+import time
 from pathlib import Path
 import discord
 from discord import app_commands
@@ -30,11 +31,15 @@ from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
 from paginator import ButtonPaginator
 
 log = logging.getLogger(__name__)
+clock = time.monotonic
 
 ASSETS = Path(__file__).resolve().parent.parent / "assets"
 GAME_URL = f"{BOTZILLA_URL}/game"
 NO_PINGS = discord.AllowedMentions.none()
-WELCOME_NEEDS = ("view_channel", "send_messages", "embed_links", "attach_files")
+# The welcome is Components v2 with a picture, which shows without Embed Links.
+WELCOME_NEEDS = ("view_channel", "send_messages", "attach_files")
+# Seconds in which a server that removes WordCounter and adds it again gets no second welcome.
+WELCOME_COOLDOWN = 600
 # Seconds between two /ad posts in one channel, the same in Botzilla's /ad, so nobody can flood a channel with WordCounter's posts.
 AD_COOLDOWN = 60
 AD_DETAILS = (
@@ -384,11 +389,11 @@ def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
 
 
 def welcome_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Returns where to post the welcome: the system channel, otherwise the first text channel by position, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None. A channel Discord hides from the bot is passed over, because an administrator's cached permissions there say yes to everything."""
+    """Returns where to post the welcome: the system channel, otherwise the first text channel by position, age-restricted ones last, whichever first gives the bot every permission in WELCOME_NEEDS, otherwise None. A channel Discord hides from the bot is passed over, because an administrator's cached permissions there say yes to everything."""
     me = guild.me
     if me is None:
         return None
-    candidates = [guild.system_channel] + sorted(guild.text_channels, key=lambda c: (c.position, c.id))
+    candidates = [guild.system_channel] + sorted(guild.text_channels, key=lambda c: (c.is_nsfw(), c.position, c.id))
     for channel in candidates:
         if channel is None or discord_shims.is_obfuscated_channel(channel):
             continue
@@ -419,6 +424,8 @@ class AdvertisementView(discord.ui.LayoutView):
 class HelpCog(commands.Cog, name="Help"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        # When each server got its welcome (`clock`), for WELCOME_COOLDOWN.
+        self._welcomed: dict[int, float] = {}
 
     @app_commands.command(
         name="help",
@@ -537,15 +544,21 @@ class HelpCog(commands.Cog, name="Help"):
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        channel = welcome_channel(guild)
-        if channel is None:
+        if guild.id in self.bot.blacklisted:
             return
+        now = clock()
+        self._welcomed = {server: at for server, at in self._welcomed.items() if now - at < WELCOME_COOLDOWN}
+        channel = welcome_channel(guild)
+        if channel is None or guild.id in self._welcomed:
+            return
+        self._welcomed[guild.id] = now
         try:
             await channel.send(
                 view=welcome_view(self.bot), file=picture_file(WELCOME_BANNER), allowed_mentions=NO_PINGS
             )
         except DISCORD_REST_ERRORS as error:
             # A failed post is only logged: the welcome is optional, and the permission check above can already be out of date.
+            self._welcomed.pop(guild.id, None)
             log.info("Could not post the welcome in %s: %s", guild.id, describe(error))
 
 
