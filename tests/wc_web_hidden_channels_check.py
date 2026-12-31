@@ -253,7 +253,7 @@ async def added_up(site: Site) -> None:
         ("a manager", MANAGER, 1, 52, 260, 6),
     ):
         _, text = await site.get("/count?view=channels&timeframe=all", user)
-        row = f'<tr><td>{rank}</td><td>Hidden channels</td><td class="num">{everyone}</td></tr>'
+        row = f'<tr><td>{rank}</td><th scope="row">Hidden channels</th><td class="num">{everyone}</td></tr>'
         check(row in text, f"/count ranks {who}'s hidden channels as one")
         check("Hidden channel " not in text, f"and lists none of them ({who})")
         _, text = await site.get(f"/members/{WRITER}", user)

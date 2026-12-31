@@ -493,7 +493,7 @@ def alert_options(guild: discord.Guild, member: discord.Member, saved: int) -> l
     groups = []
     for category, channels in guild.by_category():
         fitting = [
-            {"id": channel.id, "label": f"#{channel.name}"}
+            {"id": channel.id, "label": channel_label(guild, channel.id, member)}
             for channel in channels
             if fits_alerts(guild, member, channel)
         ]
