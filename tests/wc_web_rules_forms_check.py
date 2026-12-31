@@ -258,6 +258,22 @@ async def picked_lists() -> None:
         answer = await s.script("/rules/display", [*[("command_channel", str(ONE))] * 26, ("utc_offset", "0")])
         check("command_channel" not in answer["errors"], f"a channel sent 26 times is one channel ({answer['errors']})")
 
+        more = range(3000, 3026)
+        for n in more:
+            s.guild._add_role(discord.Role(guild=s.guild, state=s.bot._connection, data=role_payload(n)))
+            s.guild._add_channel(
+                discord.TextChannel(guild=s.guild, state=s.bot._connection, data=channel(n + 100, f"room-{n}"))
+            )
+        for path, form, field, first in (
+            ("/rules/who", WHO, "ignored_role", 0),
+            ("/keywords", IGNORING, "role", 0),
+            ("/keywords", {**RULE, "channel_mode": "only"}, "channel", 100),
+            ("/rules/display", {"utc_offset": "0"}, "command_channel", 100),
+        ):
+            answer = await s.script(path, [*form.items(), *((field, str(n + first)) for n in more)])
+            said = answer["errors"].get(field, "")
+            check("at most 25" in said, f"{path}: 26 of {field} are too many, said by the field ({answer['errors']})")
+
         opened = {**WHO, "ignored_role": str(BOTS)}
         rule = {**IGNORING, "role": str(BOTS), "case_sensitive": "1"}
         s.guild._remove_role(BOTS)
