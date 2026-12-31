@@ -1173,7 +1173,6 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   max-width: 40rem;
   max-height: 20rem;
   overflow-y: auto;
-  overscroll-behavior: contain;
   padding: var(--s-2);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -1222,7 +1221,6 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   gap: 0 var(--s-1);
   max-height: 18rem;
   overflow-y: auto;
-  overscroll-behavior: contain;
   padding: var(--s-2);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -1295,6 +1293,8 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   padding-block: var(--s-2);
   border-bottom: 1px solid var(--line-soft);
 }
+.item-list li > span { min-width: 0; overflow-wrap: anywhere; }
+.item-list li > .link { flex: none; }
 .item-list .muted { color: var(--text-3); }
 
 .legal { display: grid; gap: var(--s-6); }

@@ -311,7 +311,7 @@ async def adding_words(page: Page) -> None:
     ):
         status, said = await page.send("words_add", words=typed, tier=tier, tab=tab)
         check(status == 200 and says in said["message"], f"{typed} to tier {tier} ({status}, {said['message']!r})")
-        check(said["location"].endswith(f"lang={opens}"), f"and opens the list it is on ({said['location']})")
+        check(f"lang={opens}#" in said["location"], f"and opens the list it is on ({said['location']})")
     full = [
         (f"own{'abcdefghij'[n // 100]}{'abcdefghij'[n // 10 % 10]}{'abcdefghij'[n % 10]}", 1, False) for n in range(500)
     ]
@@ -714,7 +714,204 @@ async def unsaved_changes(page: Page) -> None:
     check(not {"words en", "removed en"} & other, "ticks in one word list are never put in another")
 
 
+class Outline(HTMLParser):
+    """The page's own part: its title, its headings, every id and what points at one, and the links in it by their text."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.title, self.headings, self.ids, self.points, self.links, self.legends = "", [], [], set(), {}, []
+        self.open, self.main, self.attention = None, False, []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if attrs.get("id"):
+            self.ids.append(attrs["id"])
+        for name in ("for", "aria-describedby", "aria-labelledby", "aria-controls"):
+            self.points |= set((attrs.get(name) or "").split())
+        self.main = self.main or attrs.get("class") == "console__main"
+        if tag in ("title", "h1", "h2", "h3", "h4", "h5", "legend") or (tag == "a" and self.main):
+            self.open = [tag, "", attrs.get("href")]
+
+    def handle_data(self, data):
+        if self.open:
+            self.open[1] += data
+
+    def handle_endtag(self, tag):
+        if tag == "main":
+            self.main = False
+        if not self.open or tag != self.open[0]:
+            return
+        text = " ".join(self.open[1].split())
+        if tag == "title":
+            self.title = text
+        elif tag == "a":
+            self.links.setdefault(text, self.open[2])
+        elif tag == "legend":
+            self.legends.append(text)
+        elif self.main:
+            self.headings.append((int(tag[1]), text))
+        self.open = None
+
+
+async def page_outline(page: Page) -> None:
+    """The page has a title of its own, headings that nest, a link to each of its sections, and no id twice, with everything on it that can be there."""
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    await page.send("words_drop", word=["hell"], tab="en")
+    await page.send("words_add", words="bajaderka", tier="1")
+    for channel in (OPEN, 555):
+        await page.db.jar_set_channel_rule(GUILD, [channel], "exclude")
+    text = await page.read("?lang=en")
+    shown = Outline(text)
+    check(shown.title.startswith("Swear jar, Server 1"), f"the tab is named after the page ({shown.title})")
+    levels = [level for level, _ in shown.headings]
+    check(
+        shown.headings[:1] == [(2, "Swear jar")] and levels.count(2) == 1, f"one title over the rest ({shown.headings})"
+    )
+    check(all(after <= before + 1 for before, after in zip(levels, levels[1:])), f"no level is left out ({levels})")
+    check((3, "Reset the whole jar") in shown.headings, "resetting the jar isn't a part of the goal")
+    twice = {one for one in shown.ids if shown.ids.count(one) > 1}
+    check(not twice, f"no id is on the page twice ({twice})")
+    check(shown.points <= set(shown.ids), f"every label leads to something ({shown.points - set(shown.ids)})")
+    for name in ("Reactions", "Fines", "Words", "Channels", "Roles", "Goal", "Reset"):
+        href = shown.links.get(name, "")
+        check(href[:1] == "#" and href[1:] in shown.ids, f"the page links to {name} ({href!r})")
+    check(
+        shown.links.get("Tracking & channels") == f"/dashboard/{GUILD}/settings" and "Settings tab" not in text,
+        "the tracking settings are a link, by the name the menu has",
+    )
+    check(shown.links.get("Members") == f"/dashboard/{GUILD}/members", "and so is the list of members")
+    asked = [legend for legend in shown.legends if "nnounce" in legend]
+    check(len(asked) == 2 and len(set(asked)) == 2, f"the two goal forms ask by different names ({asked})")
+    check("Deleted channel 555" in text, "a deleted channel is told by its ID")
+
+
+async def own_changes(page: Page) -> None:
+    """What the server changed in the word list is counted for the whole server, whichever list is open."""
+    await page.send("words_drop", word=["hell"], tab="en")
+    await page.send("words_add", words="bajaderka", tier="1")
+    for tab in ("en", "pl", "yours"):
+        text = " ".join((await page.read(f"?lang={tab}")).split())
+        check("Your changes: 1 added, 0 moved, 1 taken off" in text, f"with {tab} open")
+
+
+def attention(text: str) -> str:
+    """What the page says needs attention, or nothing."""
+    start = text.find('aria-labelledby="jar-attention-title"')
+    return "" if start < 0 else " ".join(text[start : text.index("</section>", start)].split())
+
+
+async def needs_attention(page: Page) -> None:
+    """What keeps the jar from doing what it is set to do is listed at the top, and gone once it is put right."""
+    said = attention(await page.read())
+    check("Tracking is off" in said and f"/dashboard/{GUILD}/settings" in said, f"nothing is tracked ({said!r})")
+    text = " ".join((await page.read()).split())
+    check("listens wherever WordCounter tracks messages" not in text, "and the Channels part says the same")
+    check("the jar listens nowhere" in text, "that the jar listens nowhere")
+    await page.db.jar_set_channel_rule(GUILD, [OPEN], "include")
+    text = await page.read()
+    check(
+        "only in the channels picked for it" in text and not attention(text), "a channel picked for the jar is enough"
+    )
+    await page.db.jar_set_channel_rule(GUILD, [OPEN], None)
+    page.bot.conn.execute("INSERT INTO channels (guild_id, channel_id) VALUES (?, 1)", (GUILD,))
+    page.bot.conn.execute("INSERT INTO `ignore` (guild_id, channel_id) VALUES (?, ?)", (GUILD, QUIET))
+    text = await page.read()
+    check(not attention(text), f"nothing is wrong ({attention(text)!r})")
+    check("the whole server except 1 channel or category" in text, "where it listens is told as in Discord")
+
+    await page.db.jar_update(GUILD, delete_mode=1)
+    await page.db.jar_set_roles(GUILD, potty_role_id=STAFF, clean_role_id=HIGH)
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, LOCKED, False)
+    with mock.patch.object(page.guild.get_role(BOT_ROLE), "_permissions", MAY(manage_roles=True).value):
+        said = attention(await page.read())
+    for part, anchor in (
+        ("Manage Messages", "jar-mode-title"),
+        ("@Staff has moderator permissions", "jar-roles-title"),
+        ("@High", "jar-roles-title"),
+        ("Pizza", "jar-goal-title"),
+    ):
+        check(part in said and f"#{anchor}" in said, f"{part}, with the way to {anchor} ({said})")
+    check("<@&" not in said, "with names instead of mentions")
+
+
+# The part of the page each action is in.
+PLACES = {
+    "jar_on": ({}, "status"),
+    "mode": ({"mode": "react"}, "mode"),
+    "fines": (FINES, "fines"),
+    "language": ({"lang": "pl", "state": "on"}, "words"),
+    "words_add": ({"words": "bajaderka", "tier": "2"}, "list"),
+    "words_drop": ({"word": ["hell"]}, "list"),
+    "words_back": ({"word": ["hell"]}, "list"),
+    "words_restore": ({"confirm": "yes"}, "words"),
+    "rule_exclude": ({"channel": [str(OPEN)]}, "channels"),
+    "rule_remove": ({"channel": str(OPEN)}, "channels"),
+    "age_toggle": ({"state": "check"}, "channels"),
+    "roles": ({"potty_role_id": str(POTTY), "clean_role_id": ""}, "roles"),
+    "goal_set": ({"label": "Pizza", "amount": "50", "channel": "", "currency": "money"}, "goal"),
+    "goal_update": ({"channel": str(QUIET)}, "goal"),
+    "goal_end": ({}, "goal"),
+    "jar_reset": ({"confirm": "yes"}, "reset"),
+}
+
+
+async def where_saves_lead(page: Page) -> None:
+    """A saved form leads the script back to its own part of the page. A browser without it gets the top, where the message is."""
+    for action, (fields, part) in PLACES.items():
+        _, said = await page.send(action, **fields)
+        to, _, anchor = (said["location"] or "").partition("#")
+        check(anchor == f"jar-{part}-title" and to.startswith(f"/dashboard/{GUILD}/swearjar?"), f"{action}: {said}")
+        check(f'id="{anchor}"' in await page.read(), f"which is on the page ({anchor})")
+    status, to = await page.send("mode", script=False, mode="react")
+    check(status == 302 and "#" not in to, f"without the script: {to}")
+
+
+async def said_plainly(page: Page) -> None:
+    """The answer says what is so now, not only that something was saved."""
+    for action, fields, says in (
+        ("mode", {"mode": "delete"}, "deleted"),
+        ("mode", {"mode": "react"}, "stay"),
+        ("language", {"lang": "pl", "state": "on"}, "Polish"),
+        ("language", {"lang": "en", "state": "off"}, "English"),
+        ("rule_include", {"channel": [str(OPEN)]}, "also listens"),
+        ("rule_exclude", {"channel": [str(OPEN)]}, "never listens"),
+        ("rule_remove", {"channel": str(OPEN)}, "exception"),
+    ):
+        status, said = await page.send(action, **fields)
+        check(status == 200 and says in said["message"], f"{action} {fields}: {said['message']}")
+
+
+async def member_reset(page: Page) -> None:
+    """A member's own jar can be reset from their page also while the jar is off, when there is something in it."""
+    text = await page.read()
+    check("Members" in text, "the page says where")
+    form = "Reset their swear jar"
+    empty = await page.client.get(f"/dashboard/{GUILD}/members/{OWNER}", headers=page.headers)
+    check(empty.status == 200 and form not in await empty.text(), "nothing to reset, with the jar off")
+    page.bot.conn.execute("INSERT INTO jar_members (guild_id, user_id, balance) VALUES (?, ?, -3)", (GUILD, OWNER))
+    kept = await page.client.get(f"/dashboard/{GUILD}/members/{OWNER}", headers=page.headers)
+    text = await kept.text()
+    check(
+        form in text and "The swear jar is off" in text, "a debt from before is there to reset, and why it isn't shown"
+    )
+    page.cog.take_clean_role = mock.AsyncMock()
+    _, said = await page.send("reset_jar", page=f"members/{OWNER}", confirm="yes")
+    rows = page.bot.conn.execute("SELECT COUNT(*) FROM jar_members").fetchone()[0]
+    check(said["ok"] and rows == 0, f"and is reset ({said}, {rows})")
+    await page.db.jar_update(GUILD, enabled=1)
+    on = await page.client.get(f"/dashboard/{GUILD}/members/{OWNER}", headers=page.headers)
+    text = await on.text()
+    check(form in text and "The swear jar is off" not in text, "with the jar on it is always there")
+
+
 PARTS = (
+    page_outline,
+    own_changes,
+    needs_attention,
+    where_saves_lead,
+    said_plainly,
+    member_reset,
     kept_state,
     kept_channels,
     adding_words,

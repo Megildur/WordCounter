@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import time
 from typing import Any, NamedTuple
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 import discord
 from cogs.utils.components import channel_family, family_tracked, member_can_see, one_line
 from cogs.utils.swear_filter import (
@@ -233,6 +233,20 @@ def goal_problem(guild: discord.Guild, goal: Mapping[str, Any]) -> str | None:
     if goal["ping"] and not can_ping_everyone(guild, channel):
         return "WordCounter doesn't have the Mention Everyone permission in the channel for the announcement, so nobody will be pinged."
     return None
+
+
+def listens_in(watched: Collection[int], ignored: Collection[int], rules: Mapping[int, str]) -> str:
+    """Says where the jar listens before its own exceptions (`rules`), by the server's tracking settings, for both settings pages. A sentence without its full stop, so each can add where those settings are."""
+    if not watched:
+        where = "only in the channels picked for it" if "include" in rules.values() else "nowhere"
+        return f"Tracking is off in this server, so the jar listens {where}"
+    # Channel id 1 stands for the whole server.
+    whole = 1 in watched
+    count = len(ignored if whole else watched)
+    places = f"{count:,} channels and categories" if count != 1 else "1 channel or category"
+    if whole:
+        places = f"the whole server except {places}" if count else "the whole server"
+    return f"The jar listens wherever WordCounter tracks messages: {places}"
 
 
 def is_age_restricted(guild: discord.Guild, channel: Channel) -> bool:

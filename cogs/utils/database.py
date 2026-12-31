@@ -3043,7 +3043,7 @@ class WordCounterDatabase(
         voice = _user_voice(outcomes[voice_at], outcomes[voice_at + 1])
 
         jar_settings = settings_from(outcomes[7].rows)
-        jar_member = member_from(outcomes[8:11]) if jar_settings["enabled"] else None
+        jar_member = member_from(outcomes[8:11])
 
         idx = 11
         tracking = False

@@ -84,6 +84,7 @@ from cogs.utils.jar import (
     jar_checks,
     left_alone,
     listed_words,
+    listens_in,
     money,
     moved_words,
     picked_changes,
@@ -406,14 +407,10 @@ class JarSettingsView(SectionMenu):
 
     def _listens(self) -> str:
         """Where the jar listens before its own exceptions, by the server's tracking settings."""
+        where = listens_in(self.watched, self.ignored, self.rules)
         if not self.watched:
-            where = "only in the channels picked for it" if self._rule_ids("include") else "nowhere"
-            return f"Tracking is off in this server, so the jar listens {where}. Turn it on in `/settings`, or pick channels to listen in under Channels."
-        count = len(self.ignored if 1 in self.watched else self.watched)
-        places = f"{count:,} channels and categories" if count != 1 else "1 channel or category"
-        if 1 in self.watched:
-            places = f"the whole server except {places}" if count else "the whole server"
-        return f"The jar listens wherever WordCounter tracks messages: {places} (see `/settings`)."
+            return f"{where}. Turn it on in `/settings`, or pick channels to listen in under Channels."
+        return f"{where} (see `/settings`)."
 
     def _goal_line(self) -> str:
         goal = self.goal

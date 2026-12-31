@@ -34,6 +34,7 @@ from cogs.utils.jar import (
     in_tab,
     is_replaced,
     listed_words,
+    listens_in,
     money,
     moved_words,
     parse_amount,
@@ -90,6 +91,7 @@ WORD_SHAPE = f"A word has to start with a letter, end with a letter or a digit (
 SKIPPED_NAMED = 10
 PICK_TIER = "Pick a tier first."
 RULE_ACTIONS = {"rule_include": "include", "rule_exclude": "exclude"}
+ROLE_NAMES = {"potty_role_id": "Potty Mouth role", "clean_role_id": "Clean streak role"}
 
 # The fields of the fines form: the setting each one is saved in, what reads it, and what is wrong when that finds nothing. FINE_COLUMNS holds what a unit is worth, by the currency it is for.
 FineFields = dict[str, tuple[str, Callable[[str], Any], str]]
@@ -117,7 +119,7 @@ FINE_SETTINGS = (
 
 
 def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) -> dict[str, Any]:
-    """Builds what the Words tab shows for one language tab: each tier's price and words, the removed words, the tab and language switches, and the totals. `total` counts the words of languages that are on plus the server's own."""
+    """Builds what the Words tab shows for one language tab: each tier's price and words, the removed words, the tab and language switches, and the totals. `added`, `moved` and `taken_off` count the server's changes in every tab, and `total` counts the words of languages that are on plus the server's own."""
     listed = listed_words(overrides, tab)
     tiers = [
         {"tier": tier, "name": TIER_NAMES[tier], "price": price, "money": money(settings, price), "words": listed[tier]}
@@ -132,6 +134,7 @@ def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) ->
         "total": words_in_use(settings, counts),
         "added": sum(not gone and key not in DEFAULT_KEYS for key, _, gone in overrides),
         "moved": len(moved_words(overrides)),
+        "taken_off": len(removed_words(overrides)),
         "tab": tab,
         "tab_name": tab_name(tab),
         "tab_off": tab in LANGUAGES and tab not in on,
@@ -205,6 +208,30 @@ def goal_view(settings: dict[str, Any], goal: dict[str, Any] | None) -> dict[str
     }
 
 
+def needs_attention(guild: discord.Guild, bundle: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """What keeps the jar from doing what it is set to do, for the top of the page: each as (what is wrong, the address of the place to put it right, that place's name). Whether the reader may change it plays no part."""
+    settings, rules, goal = bundle["settings"], bundle["rules"], bundle["goal"]
+    found = []
+    if not bundle["watched"] and "include" not in rules.values():
+        found.append(
+            (
+                f"{listens_in(bundle['watched'], bundle['ignored'], rules)}.",
+                f"/dashboard/{guild.id}/settings",
+                "Tracking & channels",
+            )
+        )
+    if settings["delete_mode"] and guild.me and not guild.me.guild_permissions.manage_messages:
+        lacks = "WordCounter can't delete messages, because it doesn't have the Manage Messages permission."
+        found.append((lacks, "#jar-mode-title", "Reactions"))
+    for column, name in ROLE_NAMES.items():
+        if problem_text := saved_role_problem(guild, settings, column):
+            told = role_named(problem_text, guild.get_role(settings[column]))
+            found.append((f"{name}: {told}", "#jar-roles-title", "Roles"))
+    if goal and not goal["completed_at"] and (trouble := goal_problem(guild, goal)):
+        found.append((f"Goal {goal['label']}: {trouble}", "#jar-goal-title", "Goal"))
+    return found
+
+
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar(request: web.Request) -> web.Response:
     guild, member, can_manage = await member_access(request)
@@ -214,9 +241,9 @@ async def swearjar(request: web.Request) -> web.Response:
 
 
 async def _read(request: web.Request, guild: discord.Guild) -> dict[str, Any]:
-    """What the page shows of the server's jar, read in one round trip: `jar_bundle` with the goal, and with the server's analysis as an `AnalysisState`."""
+    """What the page shows of the server's jar, read in one round trip: `jar_bundle` with the goal and the tracking settings, and with the server's analysis as an `AnalysisState`."""
     bot = request.app["bot"]
-    bundle = await bot.db.jar_bundle(guild.id, include_goal=True, include_analysis=True)
+    bundle = await bot.db.jar_bundle(guild.id, include_goal=True, include_tracking=True, include_analysis=True)
     return bundle | {"analysis": AnalysisState(analysis_running(bot, guild.id), bundle["analysis"])}
 
 
@@ -271,6 +298,9 @@ def _page(
         can_delete=bool(me and me.guild_permissions.manage_messages),
         can_manage_roles=bool(me and me.guild_permissions.manage_roles),
         analysis=bundle["analysis"],
+        attention=needs_attention(guild, bundle),
+        listens_in=listens_in(bundle["watched"], bundle["ignored"], rules),
+        tracking=bool(bundle["watched"]),
         spam_note=SPAM_NOTE,
         own_words_limit=OWN_WORDS_LIMIT,
         words_length=WORDS_LENGTH,
@@ -357,7 +387,7 @@ async def _mode(sent: Sent) -> str | Refused:
     if mode == "delete" and not (sent.guild.me and sent.guild.me.guild_permissions.manage_messages):
         return Refused({"mode": "WordCounter needs the Manage Messages permission to delete messages."})
     await sent.saving(sent.db.jar_update(sent.guild.id, delete_mode=int(mode == "delete")))
-    return "jar_mode_saved"
+    return "jar_deletes" if mode == "delete" else "jar_reacts"
 
 
 async def _fines(sent: Sent) -> str | Refused:
@@ -383,14 +413,15 @@ async def _fines(sent: Sent) -> str | Refused:
 
 
 async def _language(sent: Sent) -> str:
-    column = LANGUAGE_COLUMNS.get(sent.form.get("lang"))
-    if column is None:
+    language, state = sent.form.get("lang"), sent.form.get("state")
+    column = LANGUAGE_COLUMNS.get(language)
+    if column is None or state not in ("on", "off"):
         return "bad_action"
-    turning_on = sent.form.get("state") == "on"
+    turning_on = state == "on"
     # At least one language has to stay on, checked under the server's database lock as in the Discord menu.
     if not await sent.saving(sent.db.jar_set_language(sent.guild.id, column, turning_on), bool):
         return "need_language"
-    return "language_on" if turning_on else "language_off"
+    return f"{language}_{state}"
 
 
 async def _edit_words(sent: Sent, plan: Callable[[list[Override], dict[str, Any]], WordEdit]) -> WordEdit:
@@ -474,8 +505,9 @@ async def _add_rules(sent: Sent) -> str | Refused:
     if None in ids:
         gone = "One of the channels you ticked was deleted, or you can't see it any more. Load the page again."
         return Refused({"channel": gone})
-    await sent.saving(sent.db.jar_set_channel_rule(sent.guild.id, ids, RULE_ACTIONS[sent.form["action"]]))
-    return "rules_saved"
+    rule = RULE_ACTIONS[sent.form["action"]]
+    await sent.saving(sent.db.jar_set_channel_rule(sent.guild.id, ids, rule))
+    return "rule_included" if rule == "include" else "rule_excluded"
 
 
 async def _remove_rule(sent: Sent) -> str:
@@ -484,7 +516,7 @@ async def _remove_rule(sent: Sent) -> str:
     if not channel_id:
         return "bad_action"
     await sent.saving(sent.db.jar_set_channel_rule(sent.guild.id, [channel_id], None))
-    return "rules_saved"
+    return "rule_removed"
 
 
 async def _age_restricted(sent: Sent) -> str:
@@ -642,24 +674,24 @@ async def _reset(sent: Sent) -> str:
     return await run_reset(sent.form, lambda: resets.reset_jar_all(sent.request.app["bot"], sent.guild.id), "jar_reset")
 
 
-# What each form's `action` field does. A plain string is the `msg` code to show.
-ACTIONS: dict[str, Callable[[Sent], Awaitable[str | Saved | Refused]]] = {
-    "jar_on": _switch,
-    "jar_off": _switch,
-    "mode": _mode,
-    "fines": _fines,
-    "language": _language,
-    "words_add": _add_words,
-    **dict.fromkeys(WORD_ACTIONS, _pick_words),
-    "words_restore": _restore_words,
-    **dict.fromkeys(RULE_ACTIONS, _add_rules),
-    "rule_remove": _remove_rule,
-    "age_toggle": _age_restricted,
-    "roles": _roles,
-    "goal_update": _goal_update,
-    "goal_set": _goal,
-    "goal_end": _end_goal,
-    "jar_reset": _reset,
+# What each form's `action` field does, and the part of the page it leads back to (the heading with the ID `jar-<part>-title`). A plain string that a form answers with is the `msg` code to show.
+ACTIONS: dict[str, tuple[Callable[[Sent], Awaitable[str | Saved | Refused]], str]] = {
+    "jar_on": (_switch, "status"),
+    "jar_off": (_switch, "status"),
+    "mode": (_mode, "mode"),
+    "fines": (_fines, "fines"),
+    "language": (_language, "words"),
+    "words_add": (_add_words, "list"),
+    **dict.fromkeys(WORD_ACTIONS, (_pick_words, "list")),
+    "words_restore": (_restore_words, "words"),
+    **dict.fromkeys(RULE_ACTIONS, (_add_rules, "channels")),
+    "rule_remove": (_remove_rule, "channels"),
+    "age_toggle": (_age_restricted, "channels"),
+    "roles": (_roles, "roles"),
+    "goal_update": (_goal_update, "goal"),
+    "goal_set": (_goal, "goal"),
+    "goal_end": (_end_goal, "goal"),
+    "jar_reset": (_reset, "reset"),
 }
 
 
@@ -671,8 +703,10 @@ async def swearjar_action(request: web.Request) -> web.Response:
         return manager_only(request)
     form, csrf_ok = await read_form(request)
     result: str | Saved | Refused = "expired_form"
+    anchor = ""
     if csrf_ok:
-        action = ACTIONS.get(form.get("action"))
+        action, part = ACTIONS.get(form.get("action"), (None, ""))
+        anchor = f"jar-{part}-title" if part else ""
         result = "bad_action" if action is None else await action(Sent(request, guild, member, form))
     tab = word_tab(form.get("tab") if csrf_ok else None)
     if isinstance(result, Refused):
@@ -687,4 +721,4 @@ async def swearjar_action(request: web.Request) -> web.Response:
         )
     if isinstance(result, Saved):
         result, tab = result
-    return done(request, guild.id, "swearjar", result, lang=tab)
+    return done(request, guild.id, "swearjar", result, anchor=anchor, lang=tab)

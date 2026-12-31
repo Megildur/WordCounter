@@ -221,6 +221,11 @@
     }
   }
 
+  const onScreen = (element) => {
+    const box = element.getBoundingClientRect();
+    return box.bottom > 0 && box.top < window.innerHeight;
+  };
+
   // Loads a page of the dashboard and puts its main part in place of this one's, keeping the scroll position and the changes waiting in other forms, so a save never reloads the page or loses any. Returns which form of the new page each of those forms became.
   async function swap(url) {
     const moved = new Map();
@@ -264,8 +269,9 @@
     showWhen(here);
     refreshBar();
     const anchor = target.hash ? document.getElementById(decodeURIComponent(target.hash.slice(1))) : null;
-    if (changedPlace && anchor) anchor.scrollIntoView({ block: "start" });
-    else window.scrollTo(0, scroll);
+    if (!changedPlace || !anchor) window.scrollTo({ top: scroll, behavior: "instant" });
+    // The page stays where it was, unless it got so much shorter that the form's part of it is off the screen.
+    if (anchor && (changedPlace || !onScreen(anchor.closest("section") || anchor))) anchor.scrollIntoView({ block: "start" });
     return moved;
   }
 

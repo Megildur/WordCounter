@@ -1,5 +1,6 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
+{% block title %}Swear jar, {{ guild.name }}, WordCounter{% endblock %}
 
 {# A text field of the form `f`, with what is wrong with it below. `saved` is what it holds until something is typed. #}
 {% macro box(f, name, id, label, saved, maxlength, inputmode="text", hint=None) %}
@@ -11,10 +12,10 @@
 </div>
 {% endmacro %}
 
-{# Where a goal is announced and whether that pings everyone, in the form `f`. `id` tells the page's two goal forms apart. #}
-{% macro announcement(f, id, channel_id, ping) %}
+{# Where a goal is announced and whether that pings everyone, in the form `f`. `id` and `asks`, the question above the channels, tell the page's two goal forms apart. #}
+{% macro announcement(f, id, channel_id, ping, asks) %}
 {% if goal_channels %}
-  {{ ui.checklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], "Announce it in", kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
+  {{ ui.checklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], asks, kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
 {% else %}
   <p class="form-hint">WordCounter can't send messages in any text channel you can see, so there is nowhere to announce it.</p>
 {% endif %}
@@ -40,13 +41,36 @@
 {% endmacro %}
 
 {% block server_content %}
+<div class="page-intro">
+  <h2 class="subhead display">Swear jar</h2>
+  <p>Fines members for swearing, lets them pay it back with clean days, and saves the fines up for a goal.</p>
+</div>
 {% if analysis.refuses_jar %}{{ ui.analysis_notice(analysis) }}{% endif %}
+{% if attention %}
+  <section class="panel panel--note" aria-labelledby="jar-attention-title">
+    <h3 id="jar-attention-title">Needs attention</h3>
+    <ul class="item-list">
+      {% for text, href, place in attention %}
+        <li><span>{{ text }}</span> <a class="link" href="{{ href }}">Go to {{ place }}</a></li>
+      {% endfor %}
+    </ul>
+  </section>
+{% endif %}
+<nav class="tabs" aria-label="On this page">
+  <a href="#jar-mode-title">Reactions</a>
+  <a href="#jar-fines-title">Fines</a>
+  <a href="#jar-words-title">Words</a>
+  <a href="#jar-channels-title">Channels</a>
+  <a href="#jar-roles-title">Roles</a>
+  <a href="#jar-goal-title">Goal</a>
+  <a href="#jar-reset-title">Reset</a>
+</nav>
 <section class="panel" aria-labelledby="jar-status-title">
-  <h2 id="jar-status-title">Swear jar</h2>
+  <h3 id="jar-status-title">The jar is {{ "on" if jar.enabled else "off" }}</h3>
   {% if jar.enabled %}
-    <p>On. Every swear costs, and debt is only paid back by not swearing: each clean active day (5 or more messages, no swears) pays back {{ unit }}.</p>
+    <p>Every swear costs, and debt is only paid back by not swearing: each clean active day (5 or more messages, no swears) pays back {{ unit }}.</p>
   {% else %}
-    <p>Off. Turn it on to start fining swears in this server.</p>
+    <p>Turn it on to start fining swears in this server.</p>
   {% endif %}
   <p class="form-hint">{{ spam_note }} Run <code>/analyze_chat swears</code> in Discord to add past swears to the Swears leaderboard. Past swears aren't fined.</p>
   <form method="post" class="form">
@@ -64,7 +88,7 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-mode-title">
-  <h2 id="jar-mode-title">When someone swears</h2>
+  <h3 id="jar-mode-title">When someone swears</h3>
   <form method="post" class="form" data-track="mode">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="mode">
@@ -87,7 +111,7 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-fines-title">
-  <h2 id="jar-fines-title">Fines</h2>
+  <h3 id="jar-fines-title">Fines</h3>
   <p>Each swear costs its tier's price in units, and a message is fined for at most its 3 priciest swears. One unit is worth {{ unit }} right now.</p>
   <form method="post" class="form" data-track="fines">
     {{ ui.csrf_field() }}
@@ -125,7 +149,7 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-words-title">
-  <h2 id="jar-words-title">Words</h2>
+  <h3 id="jar-words-title">Words</h3>
   <p>The default list has {% for lang in words.languages %}{{ lang.size|num }} {{ lang.name }}{% if not loop.last %} and {% endif %}{% endfor %} swears and slurs in three tiers. Turn on the languages your server speaks: words in a language that's off aren't fined. Add your own words, move words to another tier, or take them off. Matching ignores case and accents, and catches leetspeak like <code>sh!t</code>, stretched letters and spaced-out letters like <code>f u c k</code>.</p>
   {% for lang in words.languages %}
     <form method="post" class="form">
@@ -140,12 +164,12 @@
       </div>
     </form>
   {% endfor %}
-  {% if has_overrides %}<p class="form-hint">Your changes: {{ words.added|num }} added, {{ words.moved|num }} moved, {{ words.removed|length|num }} taken off in {{ words.tab_name }}. The jar fines {{ words.total|num }} words now.</p>{% endif %}
+  {% if has_overrides %}<p class="form-hint">Your changes: {{ words.added|num }} added, {{ words.moved|num }} moved, {{ words.taken_off|num }} taken off. The jar fines {{ words.total|num }} words now.</p>{% endif %}
 
-  <h3 class="panel__sub">On the list</h3>
+  <h4 class="panel__sub" id="jar-list-title">On the list</h4>
   <nav class="segmented" aria-label="Word lists">
     {% for item in words.tabs %}
-      <a href="?lang={{ item.key }}#jar-words-title" {% if item.key == words.tab %}aria-current="true"{% endif %}>{{ item.name }} ({{ item.count|num }}){% if item.off %} &middot; off{% endif %}</a>
+      <a href="?lang={{ item.key }}#jar-list-title" {% if item.key == words.tab %}aria-current="true"{% endif %}>{{ item.name }} ({{ item.count|num }}){% if item.off %} &middot; off{% endif %}</a>
     {% endfor %}
   </nav>
   {% if words.tab_off %}<p class="form-hint">{{ words.tab_name }} is off, so these words aren't fined. You can still change them, ready for when it's on.</p>{% endif %}
@@ -186,7 +210,7 @@
   </form>
 
   {% if words.removed %}
-    <h3 class="panel__sub">Taken off the list</h3>
+    <h4 class="panel__sub">Taken off the list</h4>
     <form method="post" class="form" data-track="removed {{ words.tab }}" data-picks>
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="words_back">
@@ -206,7 +230,7 @@
     </form>
   {% endif %}
 
-  <h3 class="panel__sub">Add words</h3>
+  <h4 class="panel__sub">Add words</h4>
   <form method="post" class="form" data-track="add words">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="words_add">
@@ -242,8 +266,9 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-channels-title">
-  <h2 id="jar-channels-title">Channels</h2>
-  <p>The jar listens wherever WordCounter tracks messages (see the Settings tab), with these exceptions.</p>
+  <h3 id="jar-channels-title">Channels</h3>
+  {% set tracking_link %}<a class="link" href="/dashboard/{{ guild.id }}/settings">Tracking &amp; channels</a>{% endset %}
+  <p>{{ listens_in }}. {% if tracking %}Change that in {{ tracking_link }}.{% else %}Turn tracking on in {{ tracking_link }}, or tick channels to listen in below.{% endif %} The exceptions here come first.</p>
   {% if rules %}
     <ul class="item-list">
       {% for item in rules %}
@@ -287,7 +312,7 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-roles-title">
-  <h2 id="jar-roles-title">Roles</h2>
+  <h3 id="jar-roles-title">Roles</h3>
   <p>Potty Mouth goes to the member fined the most each week and moves every Monday (UTC). The clean streak role is given at a 14-day clean streak and taken away when they swear. Neither can have moderator permissions, and pinging everyone, muting in voice and seeing the audit log count as some, unless @everyone has them too.</p>
   {% if not can_manage_roles %}<p class="form-hint">WordCounter needs the Manage Roles permission to hand these out.</p>{% endif %}
   {% if potty_current %}
@@ -315,7 +340,7 @@
 </section>
 
 <section class="panel" aria-labelledby="jar-goal-title">
-  <h2 id="jar-goal-title">Goal</h2>
+  <h3 id="jar-goal-title">Goal</h3>
   {% if goal and not goal.completed_at %}
     <p>Saving up for <strong>{{ goal.label }}</strong>: {{ goal.progress_text }} of {{ goal.target_text }} ({{ goal.percent }}%).</p>
     <progress class="jar-progress" value="{{ goal.progress }}" max="{{ goal.target }}">{{ goal.percent }}%</progress>
@@ -331,7 +356,7 @@
     {% elif not goal.channel_id %}
       <p class="form-hint">This goal has no channel, so nothing is posted when it's reached.</p>
     {% endif %}
-    <h3 class="panel__sub">Announcement settings</h3>
+    <h4 class="panel__sub">Announcement settings</h4>
     <p class="form-hint">Change where the goal is announced or whether it pings @everyone without resetting progress.</p>
     <form method="post" class="form" data-track="goal announcement">
       {{ ui.csrf_field() }}
@@ -340,11 +365,11 @@
       <input type="hidden" name="tab" value="{{ words.tab }}">
       <input type="hidden" name="started_at" value="{{ goal.started_at }}">
       <input type="hidden" name="seen" value="{{ f.text('seen', goal.opened) }}">
-      {{ announcement(f, "jar-goal-update", goal.channel_id, goal.ping) }}
+      {{ announcement(f, "jar-goal-update", goal.channel_id, goal.ping, "Announce this goal in") }}
       {{ ui.form_problem(f.errors) }}
       <div class="form-actions"><button type="submit" class="btn btn--primary">Save announcement settings</button></div>
     </form>
-    <h3 class="panel__sub">Start a new goal</h3>
+    <h4 class="panel__sub">Start a new goal</h4>
     {% if goal.progress > 0 %}
       <p class="form-hint">Saving a new goal replaces <strong>{{ goal.label }}</strong> and resets collected progress back to zero.</p>
     {% endif %}
@@ -367,7 +392,7 @@
         {{ ui.field_error("jar-goal-amount", f.errors.amount) }}
       </div>
     </div>
-    {{ announcement(f, "jar-goal", goal.channel_id if active else None, active and goal.ping) }}
+    {{ announcement(f, "jar-goal", goal.channel_id if active else None, active and goal.ping, "Announce the new goal in") }}
     {{ agree(f, "jar-goal-replace-confirm", "Replace the active goal and reset its progress to zero.", goal and goal.asks) }}
     <div class="form-actions"><button type="submit" class="btn {{ 'btn--ghost' if active else 'btn--primary' }}">{{ "Replace goal" if active else "Set goal" }}</button></div>
   </form>
@@ -384,7 +409,7 @@
 
 <section class="panel panel--danger" aria-labelledby="jar-reset-title">
   <h3 id="jar-reset-title">Reset the whole jar</h3>
-  <p>Deletes every member's swear counts, fines, wallet and streak, and starts a running goal again from zero. Settings, words and a goal that was reached stay. Members keep the clean streak role until they swear, and the Potty Mouth role until it moves on Monday (UTC). To reset one member, open them from Members.</p>
+  <p>Deletes every member's swear counts, fines, wallet and streak, and starts a running goal again from zero. Settings, words and a goal that was reached stay. Members keep the clean streak role until they swear, and the Potty Mouth role until it moves on Monday (UTC). To reset one member, open them from <a class="link" href="/dashboard/{{ guild.id }}/members">Members</a>.</p>
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="action" value="jar_reset">

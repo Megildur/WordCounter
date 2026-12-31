@@ -38,6 +38,7 @@ from cogs.utils.config import (
 from cogs.utils.jar import NO_GOAL
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
+from cogs.utils.swear_words import LANGUAGES
 from cogs.utils.voice_time import duration
 from web import auth, link_preview
 from web.pictures import cdn_picture
@@ -168,10 +169,11 @@ MESSAGES = {
     "nothing_selected": ("error", "Pick at least one channel first."),
     "jar_on": ("success", "The swear jar is on. Swears are fined from now on."),
     "jar_off": ("success", "The swear jar is off. Wallets, streaks and counts stay."),
-    "jar_mode_saved": ("success", "Saved what happens when someone swears."),
+    "jar_reacts": ("success", "Messages with swears stay up and get a reaction from now on."),
+    "jar_deletes": ("success", "Messages with swears are deleted from now on."),
     "fines_saved": ("success", "Fines saved."),
-    "language_on": ("success", "That language's swears are fined now."),
-    "language_off": ("success", "That language's swears aren't fined any more."),
+    **{f"{code}_on": ("success", f"{name} swears are fined now.") for code, (name, _) in LANGUAGES.items()},
+    **{f"{code}_off": ("success", f"{name} swears aren't fined any more.") for code, (name, _) in LANGUAGES.items()},
     "need_language": ("error", "Keep at least one language on. Turn the other one on first."),
     "words_saved": ("success", "Words added."),
     "words_saved_moved": (
@@ -184,7 +186,12 @@ MESSAGES = {
     "words_dropped": ("success", "Took the ticked words off the list."),
     "words_back": ("success", "Put the ticked words back on the list."),
     "words_restored": ("success", "The default word list is back."),
-    "rules_saved": ("success", "Swear jar channels saved."),
+    "rule_included": ("success", "The jar also listens in what you ticked now."),
+    "rule_excluded": ("success", "The jar never listens in what you ticked now."),
+    "rule_removed": (
+        "success",
+        "That exception is gone. The jar listens there only if WordCounter tracks messages there.",
+    ),
     "age_skipped": ("success", "Age-restricted channels are skipped now."),
     "age_checked": ("success", "Swears in age-restricted channels are fined now."),
     "roles_saved": ("success", "Roles saved."),

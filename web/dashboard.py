@@ -9,7 +9,7 @@ import logging
 import math
 import time
 from datetime import datetime, UTC
-from typing import Any
+from typing import Any, NamedTuple
 from collections.abc import Awaitable, Callable
 from urllib.parse import quote, urlencode
 import discord
@@ -745,16 +745,25 @@ def _member_id(request: web.Request) -> int:
     return member_id
 
 
-async def _member_record(
-    bot: Any, guild: discord.Guild, viewer: discord.Member, member_id: int
-) -> tuple[dict[str, Any], bool, dict[str, Any] | None, discord.Member | None]:
-    """What this server holds on one person: (their stats with channels named for `viewer`, whether they were analyzed, their jar, their member). Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
+class MemberRecord(NamedTuple):
+    """What a server holds on one person: their stats, whether they were analyzed, their jar as the page shows it (None while the jar is off), whether anything is in their jar, on or off, and their member."""
+
+    stats: dict[str, Any]
+    analyzed: bool
+    jar: dict[str, Any] | None
+    in_jar: bool
+    member: discord.Member | None
+
+
+async def _member_record(bot: Any, guild: discord.Guild, viewer: discord.Member, member_id: int) -> MemberRecord:
+    """What this server holds on one person, with the channels in their stats named for `viewer`. Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
     bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
     member = guild.get_member(member_id) if bundle["recorded"] else await find_member(guild, member_id)
     if not bundle["recorded"] and member is None:
         raise web.HTTPNotFound()
     stats = _shape_member_stats(guild, viewer, bundle)
-    return stats, bundle["analyzed"], _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"]), member
+    jar = _shape_jar_summary(bundle["jar_settings"], bundle["jar_member"])
+    return MemberRecord(stats, bundle["analyzed"], jar, any(bundle["jar_member"].values()), member)
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
@@ -765,7 +774,7 @@ async def member_page(request: web.Request) -> web.Response:
     bot = request.app["bot"]
     member_id = _member_id(request)
     analysis = await analysis_state(bot, guild.id)
-    stats, analyzed, jar, member = await _member_record(bot, guild, viewer, member_id)
+    stats, analyzed, jar, in_jar, member = await _member_record(bot, guild, viewer, member_id)
     return render(
         request,
         "server_member.html",
@@ -774,6 +783,7 @@ async def member_page(request: web.Request) -> web.Response:
         stats=stats,
         analyzed=analyzed,
         jar=jar,
+        in_jar=in_jar,
         analysis=analysis,
         reset_menu=channel_menu(
             channel_groups(guild, viewer, include_categories=False),
@@ -795,7 +805,7 @@ async def member_action(request: web.Request) -> web.Response:
     former = guild.get_member(member_id) is None
     if former:
         try:
-            _, _, _, member = await _member_record(request.app["bot"], guild, viewer, member_id)
+            member = (await _member_record(request.app["bot"], guild, viewer, member_id)).member
         except web.HTTPNotFound:
             # A second press of a reset that took the last thing recorded lands here too. The answer is the same for any ID, so it tells nobody who that is.
             return done(request, guild.id, "members", "nothing_recorded", former="1")

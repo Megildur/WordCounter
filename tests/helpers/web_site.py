@@ -111,7 +111,8 @@ async def jar_form(db, guild, member, action: str, **fields):
     for name, value in fields.items():
         sent.extend((name, one) for one in (value if isinstance(value, list) else [value]))
     request = types.SimpleNamespace(app={"bot": types.SimpleNamespace(db=db, get_cog=lambda _: None)})
-    return await swearjar.ACTIONS[action](swearjar.Sent(request, guild, member, sent))
+    act, _ = swearjar.ACTIONS[action]
+    return await act(swearjar.Sent(request, guild, member, sent))
 
 
 async def raw_request(port: int, *lines: str, body: bytes = b"", times: int = 1) -> bytes:
