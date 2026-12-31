@@ -385,7 +385,7 @@ def channel_gone(guild: discord.Guild, member: discord.Member, value: Any, inclu
 
 
 def is_unseen(guild: discord.Guild, channel_id: int, member: discord.Member) -> bool:
-    """Whether a channel something was counted in is one `member` or WordCounter can't see. A list of counts adds all of those up in one row (`HIDDEN_CHANNELS`), so it tells nobody how busy one of them is or what somebody wrote in it."""
+    """Whether a channel something was counted in is one `member` or WordCounter can't see. A list of counts adds all of those up in one row (`HIDDEN_CHANNELS`), so it tells nobody how busy one of them is or what somebody wrote in it. The analytics page, which also says when, leaves them out."""
     channel = guild.get_channel(channel_id)
     return channel is not None and not components.member_can_see(member, channel)
 

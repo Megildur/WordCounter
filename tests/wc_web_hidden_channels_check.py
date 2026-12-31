@@ -241,7 +241,10 @@ async def lists(site: Site) -> None:
             offered = set(re.findall(r'value="(4\d\d)"', text))
             check(str(DESK) in offered or path == "/swearjar", f"{path} offers the channels {who} can see")
         _, text = await site.get("/analytics", user)
-        check("Hidden channels" in text and "Hidden channel " not in text, f"{who} reads one row for the hidden ones")
+        check(
+            "Hidden channel" not in text and "Nothing counted there is on this page" in text,
+            f"the analytics page leaves the hidden ones out for {who}, and says so",
+        )
     _, text = await site.get("/resets", MANAGER)
     check("A category you can't see" in text, "a menu says a channel is in a category the person can't see")
 

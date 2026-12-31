@@ -679,9 +679,11 @@ class Channel:
     def __init__(self, cid, name, kind=discord.ChannelType.text):
         self.id, self.name, self.type, self.category, self.category_id = cid, name, kind, None, None
         self.guild = types.SimpleNamespace(id=GID)
+        # Whether only administrators see it.
+        self.private = False
 
     def permissions_for(self, who):
-        return discord.Permissions(view_channel=True)
+        return discord.Permissions(view_channel=not self.private or who.guild_permissions.administrator)
 
 
 class Guild:
@@ -1304,6 +1306,82 @@ async def server_page_checks() -> None:
     await settle(db)
 
 
+@contextlib.asynccontextmanager
+async def server_page(world: World):
+    """A server's analytics page as `get(user, query)`, which returns the response and its text."""
+    async with TestClient(TestServer(wc_web.create_app(world.bot)), cookie_jar=aiohttp.DummyCookieJar()) as client:
+
+        async def get(uid: int = 42, query: str = "?days=7"):
+            calm()
+            response = await client.get(
+                f"/dashboard/{GID}/analytics{query}", headers=world.cookie(uid), allow_redirects=False
+            )
+            return response, await response.text()
+
+        yield get
+    await settle(world.db)
+
+
+async def hidden_channel_checks() -> None:
+    """Manage Server doesn't show someone every channel, so nothing on the page may tell them what goes on in one they can't see."""
+    world = World()
+    db = world.db
+    world.guild.channels += [
+        Channel(105, "owner-only"),
+        Channel(106, "exec-voice", discord.ChannelType.voice),
+        Channel(107, "exec-forum", discord.ChannelType.forum),
+    ]
+    world.setting("track_voice", "1")
+    world.run("INSERT INTO keyword (guild_id, keyword) VALUES (1, 'hi'), (1, 'layoffs')")
+    # Enough people for the busiest hours to be shown.
+    for uid in range(70, 76):
+        await say(db, uid, 101, n=10, hour=18, words=20, attachments=1, emojis=1, keywords={"hi": 1})
+        await say(db, uid, 105, n=100, hour=3, words=200, attachments=10, emojis=10, keywords={"layoffs": 100})
+        await say(db, uid, 107, n=100, hour=4, words=200)
+        await db.queue_activity(GID, uid, 104, NOW.year, NOW.month, day=TODAY, voice=600)
+        await db.queue_activity(GID, uid, 106, NOW.year, NOW.month, day=TODAY, voice=6000)
+    async with server_page(world) as get:
+
+        def shown(html: str) -> dict[str, int]:
+            return {name: column_total(section(html, f"an-{name}")) for name in ("messages", "words", "attachments")}
+
+        _, html = await get()
+        check(
+            shown(html) == {"messages": 1260, "words": 2520, "attachments": 66},
+            f"a manager who sees every channel gets every channel's counts ({shown(html)})",
+        )
+        check("Nothing counted there is on this page" not in html, "and no note about hidden channels")
+        for channel in world.guild.channels:
+            channel.private = channel.id >= 105
+        response, html = await get()
+        names = re.findall(r"owner-only|exec-voice|exec-forum|[Cc]hannel 10[567]\b", html)
+        check(response.status == 200 and not names, f"a private channel isn't named, by name or by ID ({names})")
+        check(
+            shown(html) == {"messages": 60, "words": 120, "attachments": 6},
+            f"nor is it in the daily totals ({shown(html)})",
+        )
+        check("<dt>Emojis</dt><dd>6</dd>" in html, "nor in the tiles")
+        check("Hidden channels" not in html, "nor in a row of its own, which would say how busy it is")
+        voice = section(html, "an-voice")
+        check("1h 00m" in voice and "11h 00m" not in voice, "nor in the voice time")
+        hours = section(html, "an-hours")
+        check(column_total(hours) == 60 and "18:00 to 19:00" in hours, "nor in the busiest hours, which would say when")
+        keywords = section(html, "an-keywords")
+        check(">6<" in keywords and "layoffs" not in keywords, "nor in the keywords")
+        check("Nothing counted there is on this page" in html, "and the page says that some channels aren't in it")
+        _, html = await get(46)
+        check(
+            shown(html)["messages"] == 1260 and "#owner-only" in html and "layoffs" in html,
+            "an administrator, who sees them, still has all of it",
+        )
+        # A channel WordCounter can't see hides from everyone, since it can't tell who may.
+        with mock.patch.object(dashboard.components, "is_hidden", lambda channel: channel.id == 105):
+            _, html = await get(46)
+        check(
+            shown(html)["messages"] == 660 and "layoffs" not in html, "a channel WordCounter can't see is out for all"
+        )
+
+
 async def owner_page_checks() -> None:
     world = World()
     db = world.db
@@ -1547,6 +1625,7 @@ async def main() -> None:
     await cog_trouble_checks()
     await store_checks()
     chart_checks()
+    await hidden_channel_checks()
     await server_page_checks()
     await owner_page_checks()
 

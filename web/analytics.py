@@ -1,6 +1,6 @@
 """The analytics pages: a server's at /dashboard/<server>/analytics, for anyone with Manage Server in it, and WordCounter's own at /dashboard/owner/analytics, for the bot's owner alone.
 
-Both show daily totals for the last 7, 30 or 90 days. A server's page names channels, keywords and commands, never a member, and shows only what the server counts now: a metric that is turned off, a channel that isn't counted, and the messages of members and roles the server leaves out are not on it, even when they were counted earlier. The owner's page adds every server together and names none of them.
+Both show daily totals for the last 7, 30 or 90 days. A server's page names channels, keywords and commands, never a member, and shows only what the server counts now: a metric that is turned off, a channel that isn't counted, and the messages of members and roles the server leaves out are not on it, even when they were counted earlier. Nor is anything from a channel that the manager who opened it, or WordCounter, can't see: Manage Server doesn't show someone every channel. The owner's page adds every server together and names none of them.
 
 The charts are SVG drawn in templates/_analytics.html with no script, so these pages keep the site's strictest policy (script-src 'none'); each chart's numbers are in a table under it. `dashboard_guard` (web/dashboard.py) checks every request for both pages before anything here runs.
 
@@ -27,10 +27,10 @@ from cogs.utils.analytics_store import COMMAND, GUILD_JOIN, GUILD_LEAVE, WEB
 from cogs.utils.components import author_of, place_of
 from cogs.utils.mysql import DatabaseError
 from cogs.utils.rules import Author, GuildRules, Place, ServerRules, format_utc_offset
+from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES
 from cogs.utils.voice_time import duration
 from web.core import SECURITY_HEADERS, TryAgain, render
 from web.dashboard import (
-    HIDDEN_CHANNELS,
     OWNER_PAGE,
     channel_label,
     guild_context,
@@ -314,11 +314,18 @@ async def server_analytics(request: web.Request) -> web.Response:
     left_out = await left_out_members(bot, guild, rules, members)
     activity = await needed(db.analytics_activity(guild.id, first, last, left_out), "a server's daily counts")
 
+    sight: dict[int, bool] = {}
     places: dict[int, Place | None] = {}
+
+    def in_sight(channel_id: int) -> bool:
+        if channel_id not in sight:
+            sight[channel_id] = not is_unseen(guild, channel_id, member)
+        return sight[channel_id]
 
     def place(channel_id: int) -> Place | None:
         if channel_id not in places:
-            places[channel_id] = shown_place(guild, channel_id, settings, watched, ignored)
+            seen = in_sight(channel_id)
+            places[channel_id] = shown_place(guild, channel_id, settings, watched, ignored) if seen else None
         return places[channel_id]
 
     def counted(channel_id: int) -> bool:
@@ -331,7 +338,7 @@ async def server_analytics(request: web.Request) -> web.Response:
         if metric == "voice":
             # Voice time has its own switch, so it only needs the channel itself to be counted, not its chat. A deleted one may have been in a category that is left out.
             unsure = 1 in watched and ignored and guild.get_channel(channel_id) is None
-            tracked = place_of(guild, channel_id, watched, ignored).tracked and not unsure
+            tracked = in_sight(channel_id) and place_of(guild, channel_id, watched, ignored).tracked and not unsure
         else:
             tracked = counted(channel_id)
         if metric in on and tracked:
@@ -364,17 +371,15 @@ async def server_analytics(request: web.Request) -> web.Response:
         return chart(labels, [(name, [per_day[metric].get(number(day), 0) for day in dates])], text)
 
     def channels(metric: str, text: Callable[[int], str] = _count) -> list[dict]:
-        # By channel and not by name, since channels can share one. The deleted ones, whose names are gone, share a row, and so do the ones this manager or WordCounter can't see.
+        # By channel and not by name, since channels can share one. The deleted ones, whose names are gone, share a row.
         rows = []
-        deleted = hidden = 0
+        deleted = 0
         for channel_id, count in per_channel[metric].items():
             if guild.get_channel(channel_id) is None:
                 deleted += count
-            elif is_unseen(guild, channel_id, member):
-                hidden += count
             else:
                 rows.append((channel_label(guild, channel_id, member), count))
-        return ranking([*rows, (HIDDEN_CHANNELS, hidden), ("Deleted channels", deleted)], text)
+        return ranking([*rows, ("Deleted channels", deleted)], text)
 
     per_command: dict[str, int] = defaultdict(int)
     command_days: dict[int, int] = defaultdict(int)
@@ -402,6 +407,10 @@ async def server_analytics(request: web.Request) -> web.Response:
         f"/dashboard/{guild.id}/analytics",
         zone=format_utc_offset(settings.utc_offset),
         tracking=bool(watched),
+        # Goes by the channels there are and not by what was counted in them, or the note would say that one of them is in use.
+        some_unseen=any(
+            channel.type in TRACKABLE_CHANNEL_TYPES and not in_sight(channel.id) for channel in guild.channels
+        ),
         on=on,
         nothing=not any(totals.values()),
         tiles=tiles,
