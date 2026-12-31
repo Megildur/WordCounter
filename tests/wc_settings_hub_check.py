@@ -8,13 +8,14 @@ import asyncio
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
 from live_message import Shown  # noqa: E402
+import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.counter_cmds import SECTIONS, AddKeywordModal, SettingsMenuView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
@@ -929,6 +930,34 @@ async def long_keyword_lists():
     )
 
 
+async def one_round_trip():
+    """Opening the menu, and every redraw after a change, reads all of the server's settings in one round trip."""
+    trips = []
+
+    class Counted(wc_sqlite_db.SqliteSession):
+        async def execute(self, sql, args=()):
+            trips.append(sql)
+            return await super().execute(sql, args)
+
+        async def run_many(self, statements):
+            before = len(trips)
+            answers = await super().run_many(statements)
+            trips[before:] = ["together"]
+            return answers
+
+    db, _ = make_db()
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_keywords(GUILD_ID, ["bruh", "gg"])
+    menu = await on_page(db, "overview")
+    with patch.object(wc_sqlite_db, "SqliteSession", Counted):
+        db.forget_kept(GUILD_ID)
+        await menu.load_state()
+        check(trips == ["together"], f"the menu's settings are read in one round trip ({trips})")
+        await menu.load_state()
+        check(trips == ["together"], "and going to another page right after asks nothing again")
+    check(menu.keywords == ["bruh", "gg"], f"the keywords are the ones of the rules ({menu.keywords})")
+
+
 def shown_select(menu, starts):
     try:
         return find(menu, discord.ui.Select, starts)
@@ -950,6 +979,7 @@ async def main():
     await switching_modes()
     await resets_and_turning_off()
     await long_keyword_lists()
+    await one_round_trip()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

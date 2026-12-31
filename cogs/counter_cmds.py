@@ -152,7 +152,7 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
 class SettingsMenuView(RulesPages, SectionMenu):
     """The /settings menu, only usable by the admin who opened it.
 
-    `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids`, its keywords and its counting rules (`rules`) on every redraw. The counting-rule pages and each keyword's own page come from `RulesPages` (cogs/utils/settings_pages.py). Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
+    `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids`, and its counting rules (`rules`) with their `keywords` on every redraw. The counting-rule pages and each keyword's own page come from `RulesPages` (cogs/utils/settings_pages.py). Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
     """
 
     sections = SECTIONS
@@ -176,9 +176,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
         self.keywords: list[str] = []
 
     async def load_state(self) -> None:
+        # One round trip: the first read keeps the rules too, and they hold the keywords.
         self.watched_ids, self.ignored_ids = await self.bot.db.get_guild_tracking_config(self.guild.id)
-        self.keywords = await self.bot.db.get_keywords(self.guild.id)
         self.rules = await self.bot.db.get_rules(self.guild.id)
+        self.keywords = [rule.keyword for rule in self.rules.keywords]
 
     @property
     def is_whole_server(self) -> bool:
