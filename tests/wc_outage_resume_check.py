@@ -386,7 +386,10 @@ async def roles_without_discord():
         )
 
     guild = SimpleNamespace(id=1, get_role=lambda role_id: role)
-    with mock.patch.object(J, "role_problem", lambda *_args: None):
+    with (
+        mock.patch.object(J, "left_alone", lambda *_args: False),
+        mock.patch.object(J, "staff_powers", lambda *_args: []),
+    ):
         try:
             await cog._set_role(
                 guild, 5, add=[member(n, []) for n in (1, 2, 3)], remove=[member(n, [role]) for n in (1, 2, 3)]

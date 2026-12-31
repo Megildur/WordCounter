@@ -703,7 +703,7 @@ async def the_jars_daily_pass():
             jar_update=AsyncMock(),
         ),
     )
-    with patch.object(J, "role_problem", lambda *_: None):
+    with patch.object(J, "left_alone", lambda *_: False), patch.object(J, "staff_powers", lambda *_: []):
         await cog._run_daily_each([G, G2], 100, J.week_index(100))
     check(passed == [G2], f"the jar's daily pass leaves a banned server out ({passed})")
     check(given == [(1, BOB)], f"someone banned gets neither the clean streak role nor Potty Mouth ({given})")
