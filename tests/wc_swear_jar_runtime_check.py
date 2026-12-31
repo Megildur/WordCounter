@@ -747,7 +747,7 @@ async def word_changes():
 
     async def on_the_website(w):
         form = MultiDict({"words": "hell, yeet", "tier": "1"})
-        await web_swearjar._words(w.db, w.guild, await w.db.jar_settings(G), "add", form)
+        await web_swearjar._words(w.db, w.guild, "add", form)
 
     for where, save in (("Discord", on_discord), ("the website", on_the_website)):
         for lost in (True, False):

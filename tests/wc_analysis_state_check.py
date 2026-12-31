@@ -28,7 +28,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.counter import Counter  # noqa: E402
-from cogs.utils import database, resets, stored_data, swear_store  # noqa: E402
+from cogs.utils import database, jar, resets, stored_data, swear_store  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 
@@ -513,7 +513,7 @@ async def a_server_that_comes_back_goes_on():
 async def jar_on(world, *words):
     await world.db.enable_whole_server(GUILD)
     await world.db.jar_set_enabled(GUILD, True, 20260101, 202601)
-    await world.db.jar_change_words(GUILD, [(word, 1, False) for word in words])
+    await world.db.jar_edit_words(GUILD, lambda rows, _: jar.word_changes("add", words, 1, rows))
 
 
 @scenario

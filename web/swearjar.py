@@ -22,8 +22,6 @@ from cogs.utils.jar import (
     goal_input,
     goal_percent,
     is_replaced,
-    key_changes,
-    list_full,
     listed_words,
     money,
     moved_words,
@@ -32,6 +30,7 @@ from cogs.utils.jar import (
     parse_tier,
     parse_tokens,
     parse_unit_cents,
+    picked_changes,
     prices,
     removed_words,
     role_problem,
@@ -45,7 +44,7 @@ from cogs.utils.jar import (
 )
 from cogs.utils.rules import whole_number
 from cogs.utils.server_settings import analysis_state, parse_keywords
-from cogs.utils.swear_filter import DEFAULT_KEYS, Override, build_entries, languages_for
+from cogs.utils.swear_filter import DEFAULT_KEYS, Override, languages_for
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from web.core import done, render
 from web.dashboard import (
@@ -205,31 +204,27 @@ async def _fines(db, guild: discord.Guild, settings: dict[str, Any], form) -> st
     return "fines_saved"
 
 
-async def _words(db, guild: discord.Guild, settings: dict[str, Any], action: str, form) -> str:
-    overrides = await db.jar_word_overrides(guild.id)
+async def _words(db, guild: discord.Guild, action: str, form) -> str:
     tier = parse_tier(str(form.get("tier", ""))) if action in ("add", "tier") else None
-    skipped: list[str] = []
     if action == "add":
         if tier is None:
             return "bad_tier"
         words = parse_keywords(str(form.get("words", ""))[:WORDS_LENGTH])
-        changes, forget, skipped = word_changes(action, words, tier, overrides, languages_for(settings))
-        if list_full(overrides, changes):
+        edit = await db.jar_edit_words(
+            guild.id,
+            lambda overrides, settings: word_changes(action, words, tier, overrides, languages_for(settings)),
+        )
+        if edit.full:
             return "words_full"
-    else:
-        # Words arrive as list keys, so only keys that are on the list (or, for back, that were removed) are accepted.
-        if action == "back":
-            allowed = {key for key, _, gone in overrides if gone}
-        else:
-            allowed = {entry.key for entry in build_entries(overrides)}
-        keys = [key for key in dict.fromkeys(form.getall("word", [])) if key in allowed]
-        if not keys:
-            return "no_words_selected"
-        if action == "tier" and tier is None:
-            return "bad_tier"
-        changes, forget = ([], keys) if action == "back" else key_changes(action, keys, tier)
-    await db.jar_change_words(guild.id, changes, forget)
-    return "words_skipped" if skipped else WORD_RESULTS[action]
+        return "words_skipped" if edit.skipped else WORD_RESULTS[action]
+    # Words arrive as list keys.
+    keys = dict.fromkeys(form.getall("word", []))
+    if not keys:
+        return "no_words_selected"
+    if action == "tier" and tier is None:
+        return "bad_tier"
+    edit = await db.jar_edit_words(guild.id, lambda overrides, _: picked_changes(action, keys, tier, overrides))
+    return WORD_RESULTS[action] if len(edit.skipped) < len(keys) else "no_words_selected"
 
 
 async def _roles(db, guild: discord.Guild, settings: dict[str, Any], form, member: discord.Member | None = None) -> str:
@@ -335,7 +330,7 @@ async def swearjar_action(request: web.Request) -> web.Response:
             else:
                 result = "language_on" if turning_on else "language_off"
         elif action in WORD_ACTIONS:
-            result = await _words(db, guild, settings, WORD_ACTIONS[action], form)
+            result = await _words(db, guild, WORD_ACTIONS[action], form)
         elif action == "words_restore":
             result = "words_restored" if form.get("confirm") == "yes" else "confirm_needed"
             if result == "words_restored":

@@ -132,7 +132,7 @@ def test_typed_words() -> None:
             ([("+dupa", 1, False)], [], []),
         ),
     ):
-        found = jar.word_changes(action, words, tier, rows, languages)
+        found = jar.word_changes(action, words, tier, rows, languages)[:3]
         same(found, expected or ([], [], words), f"{action} {name}: {words} with {'+'.join(languages)} on")
 
     # What the change does to the next message.
@@ -150,6 +150,25 @@ def test_typed_words() -> None:
     same(find([("foo'", 3, False)], "foo' foo", ENGLISH), [3, 3], "a saved word with a mark at its end is found")
     same(find([("dupą", 2, False)], "dupą"), [2], "a word that was a default one keeps the tier the server gave it")
     same(find([("dupą", 1, True)], "crap"), [1], "and one the server had removed changes nothing")
+
+
+def test_what_an_edit_did() -> None:
+    """An edit saves only rows that aren't there already, and counts each word once, for what became of it."""
+    rows = [("yeet", 3, False), ("hell", 2, False), ("damn*", 1, True)]
+    for name, edit, saved, counts in (
+        ("new, moved and known words", jar.word_changes("add", ["pog", "yeet", "hell"], 2, rows), 2, (1, 0, 1)),
+        ("words that are there", jar.word_changes("add", ["yeet"], 3, rows), 0, (0, 0, 0)),
+        ("a default word in its own tier", jar.word_changes("add", ["crap"], 1, []), 0, (0, 0, 0)),
+        ("a removed word", jar.word_changes("add", ["damn"], 1, rows), 1, (1, 0, 0)),
+        ("a removed word in another tier", jar.word_changes("add", ["damn"], 2, rows), 1, (1, 0, 0)),
+        ("one word in two forms", jar.word_changes("remove", ["dupa", "dupą", "DUPA"], None, []), 1, (0, 1, 0)),
+        ("a tier it has", jar.word_changes("tier", ["yeet", "hell"], 2, rows), 1, (0, 0, 1)),
+        ("ticked words", jar.picked_changes("tier", ["yeet", "hell", "nope"], 1, rows), 2, (0, 0, 2)),
+        ("ticked words to remove", jar.picked_changes("remove", ["yeet", "hell", "damn*"], None, rows), 2, (0, 2, 0)),
+        ("words put back", jar.picked_changes("back", ["damn*", "yeet", "damn*"], None, rows), 1, (1, 0, 0)),
+    ):
+        found = tuple(map(len, (edit.added, edit.removed, edit.moved)))
+        same((len(edit.changes) + len(edit.forget), found), (saved, counts), f"{name}: rows saved, and what they did")
 
 
 def test_ticked_words() -> None:
@@ -530,11 +549,10 @@ class FakeDatabase:
     async def jar_goal(self, _guild_id: int) -> dict | None:
         return self.goal
 
-    async def jar_word_overrides(self, _guild_id: int) -> list:
-        return list(self.overrides)
-
-    async def jar_change_words(self, _guild_id: int, changes: list, forget: list) -> None:
-        self.overrides = apply(self.overrides, changes, forget)
+    async def jar_edit_words(self, _guild_id: int, plan: object) -> jar.WordEdit:
+        edit = plan(list(self.overrides), dict(self.settings))
+        self.overrides = apply(self.overrides, edit.changes, edit.forget)
+        return edit
 
 
 def settings_menu(db: FakeDatabase, guild: object = None) -> swear_jar.JarSettingsView:
@@ -543,12 +561,12 @@ def settings_menu(db: FakeDatabase, guild: object = None) -> swear_jar.JarSettin
 
 
 async def typed_on_discord(db: FakeDatabase, action: str, words: str, tier: int | None) -> str:
-    return await settings_menu(db)._apply_words(action, parse_keywords(words), tier)
+    return (await settings_menu(db)._apply_words(action, parse_keywords(words), tier))["status_banner"][0]
 
 
 async def typed_on_the_website(db: FakeDatabase, words: str, tier: int) -> str:
     form = {"words": words, "tier": str(tier)}
-    return await web_swearjar._words(db, SimpleNamespace(id=1), await db.jar_settings(1), "add", form)
+    return await web_swearjar._words(db, SimpleNamespace(id=1), "add", form)
 
 
 async def test_both_places() -> None:
@@ -560,7 +578,9 @@ async def test_both_places() -> None:
         expected = [("dupa" if polish else "+dupa", 3, False), ("yeet", 3, False), ("hell", 3, False)]
         same(discord_db.overrides, expected, f"three words added on Discord with Polish {'on' if polish else 'off'}")
         same(web_db.overrides, expected, "and on the website")
-        same((said, code), ("Added 3 word(s).", "words_saved"), "and both say so")
+        moved = 1 + polish
+        done = f"Added {3 - moved} word(s). Moved {moved} word(s) to {swear_words.TIER_NAMES[SLUR]}."
+        same((said, code), (done, "words_saved"), "and both say so")
     db = FakeDatabase([("hell", 1, True)])
     said = await typed_on_discord(db, "tier", "hell", 2)
     same(
@@ -745,7 +765,9 @@ async def test_damaged_rows() -> None:
         same({key: settings[key] for key in expected}, expected, f"{name}: damaged values are the defaults again")
         same(jar.money(settings, -4), "-$1.00", f"{name}: a debt of 4 units is shown as money")
         same(jar.parse_amount(settings, "10"), 40, f"{name}: a goal of $10 is 40 units")
-    for name, words in (("the word list", await db.jar_word_overrides(GUILD)), ("the bundle", bundle["overrides"])):
+    edited = []
+    await db.jar_edit_words(GUILD, lambda rows, _: edited.extend(rows) or jar.WordEdit([], [], []))
+    for name, words in (("an edit of the word list", edited), ("the bundle", bundle["overrides"])):
         same(find(words, "yeet hell damn fine crap", ENGLISH), [MILD, SLUR, EXPLICIT], f"{name}: whole rows still work")
         listed = [key for tier in jar.listed_words(words, jar.YOURS).values() for key, _, _ in tier]
         check(
@@ -763,6 +785,7 @@ async def test_damaged_rows() -> None:
 async def main() -> None:
     test_word_lists()
     test_typed_words()
+    test_what_an_edit_did()
     test_ticked_words()
     test_word_pages()
     test_where_the_jar_listens()

@@ -363,7 +363,7 @@ async def forms_during_a_redraw(state):
     loading.clear()
     with patch.object(JarSettingsView, "load_state", slow_load):
         await fill_in_during(message, message.submit(adding), "Remove words", "fooz")
-    left = [word for word, _, removed in await db.jar_word_overrides(GUILD_ID) if not removed]
+    left = [word for word, _, removed in (await db.jar_bundle(GUILD_ID))["overrides"] if not removed]
     check(left == [], f"a word added a moment ago can be removed while the page redraws ({left})")
     check("Removed 1 word(s)." in words(message.on_screen), "and the page says it was removed")
 

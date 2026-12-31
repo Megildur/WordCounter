@@ -5,6 +5,7 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import contextlib
 import os
 import sys
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ import hidden_channels as HC  # noqa: E402
 from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import mysql  # noqa: E402
 from live_message import Message, controls  # noqa: E402
-from wc_sqlite_db import make_db  # noqa: E402
+from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 FAILS = []
 G, ADMIN, ALICE, BOB, ROBOT = HC.GUILD, 42, 20, 21, 22
@@ -91,6 +92,12 @@ class Room:
     def shown(self):
         """The panel the message shows now."""
         return self.menu.current
+
+    @property
+    def said(self):
+        """The notice on the panel the message shows, and whether it has the colour of a change that was made."""
+        text, color = self.shown.status_banner or ("", None)
+        return text, color == SJ.SUCCESS_COLOR
 
     async def settings(self):
         return await self.db.jar_settings(G)
@@ -263,6 +270,90 @@ async def cache():
     check(state.settings["skip_age_restricted"] == 0, "so does one whose page couldn't be read again")
 
 
+@contextlib.asynccontextmanager
+async def meanwhile(text, act):
+    """Starts `act` as soon as the first statement with `text` in it has its answer, and gives it time to get as far as it can. Waits for it at the end."""
+    real = SqliteSession.execute
+    started = []
+
+    async def execute(session, sql, args=()):
+        answer = await real(session, sql, args)
+        if text in sql and not started:
+            started.append(asyncio.create_task(act()))
+            for _ in range(20):
+                await asyncio.sleep(0)
+        return answer
+
+    with patch.object(SqliteSession, "execute", execute):
+        yield
+        if not started:
+            raise AssertionError(f"nothing sent {text!r}")
+        await started[0]
+
+
+async def word_edits():
+    """What the word forms save is worked out from the list and the languages the server has at that moment, in one go, and the notice says what became of the words."""
+    room = Room()
+    await room.db.jar_set_enabled(G, True, 1, 1)
+
+    for label, answers, text, good in (
+        ("Add words", ("yeet, hell, YEET", "3"), "Added 1 word(s). Moved 1 word(s) to Slurs and custom words.", True),
+        ("Add words", ("yeet", "3"), "Nothing changed, because the list says so already.", False),
+        ("Add words", ("!!!", "3"), "Nothing changed. Skipped (not a word the jar can match): !!!", False),
+        ("Change tier", ("yeet, nope", "1"), "Moved 1 word(s) to Mild. Skipped (not on the list): nope", True),
+        ("Remove words", ("yeet, dupa, dupą, crap",), "Removed 3 word(s).", True),
+        ("Remove words", ("yeet",), "Nothing changed. Skipped (not on the list): yeet", False),
+        ("Add words", ("crap", "1"), "Added 1 word(s).", True),
+    ):
+        message = await room.open("words")
+        await fill(message, label, *answers)
+        check(room.said == (text, good), f"{label} {answers}: {room.said}")
+
+    trips, saves = [], []
+    run_many, commit = SqliteSession.run_many, SqliteSession.commit
+
+    async def counted(session, statements):
+        trips.append([sql for sql, _ in statements])
+        return await run_many(session, statements)
+
+    async def saved(session):
+        saves.append(1)
+        await commit(session)
+
+    with patch.object(SqliteSession, "run_many", counted), patch.object(SqliteSession, "commit", saved):
+        await room.menu._apply_words("add", ["yeet"], 2)
+        check(
+            len(trips) == 2 and len(saves) == 1,
+            f"an edit reads in one trip and saves in one ({len(trips)}, {len(saves)})",
+        )
+        trips.clear()
+        saves.clear()
+        await room.menu._apply_words("add", ["yeet"], 2)
+        check(len(trips) == 1 and not saves, f"one that changes nothing writes nothing ({len(trips)}, {len(saves)})")
+
+    told = []
+
+    async def second():
+        told.append(await room.menu._apply_words("remove", ["yeet"], None))
+
+    async with meanwhile("FROM jar_words", second):
+        told.append(await room.menu._apply_words("remove", ["yeet"], None))
+    texts = [str(done) for done in told]
+    check(
+        "Removed 1 word(s)." in texts[0] and "Nothing changed. Skipped" in texts[1],
+        f"of two people who remove one word at once, one did it ({texts})",
+    )
+
+    room = Room()
+    message = await room.open("words")
+    await room.db.jar_set_language(G, "polish", True)
+    await fill(message, "Add words", "dupa", "3")
+    rows = await room.overrides()
+    check(
+        rows == {"dupa": (3, False)}, f"a language turned on since the panel was drawn has its own word moved ({rows})"
+    )
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -274,6 +365,7 @@ async def broken(self):
 PARTS = (
     questions_need_a_second_look,
     cache,
+    word_edits,
 )
 
 

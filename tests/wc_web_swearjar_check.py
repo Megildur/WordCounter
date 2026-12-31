@@ -217,7 +217,6 @@ async def main() -> None:
         web_session_user=mock.AsyncMock(side_effect=lambda sh: sessions.get(sh)),
         web_servers=lambda uid: [],
         jar_settings=mock.AsyncMock(side_effect=lambda gid: dict(state["settings"])),
-        jar_word_overrides=mock.AsyncMock(return_value=[]),
         jar_bundle=mock.AsyncMock(
             side_effect=lambda gid, include_goal: {
                 "settings": dict(state["settings"]),

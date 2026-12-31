@@ -55,10 +55,10 @@ def typed_lists():
 
 def jar_words():
     """The swear jar's word forms read their lists the same way, and its words are lowercase whatever is typed."""
-    changes, forget, skipped = J.word_changes("add", S.parse_keywords("FooBar, foobar, Baz"), 1, [])
+    changes, forget, skipped = J.word_changes("add", S.parse_keywords("FooBar, foobar, Baz"), 1, [])[:3]
     check(changes == [("foobar", 1, False), ("baz", 1, False)] and not forget and not skipped, f"added: {changes}")
     overrides = [("foobar", 1, False)]
-    changes, forget, skipped = J.word_changes("remove", S.parse_keywords("FOOBAR, Nope"), None, overrides)
+    changes, forget, skipped = J.word_changes("remove", S.parse_keywords("FOOBAR, Nope"), None, overrides)[:3]
     check("foobar" in [*forget, *(key for key, *_ in changes)] and skipped == ["Nope"], f"removed: {forget}, {skipped}")
 
 

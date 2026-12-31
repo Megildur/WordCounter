@@ -63,6 +63,7 @@ from cogs.utils.jar import (
     WORDS_FULL,
     WORDS_LENGTH,
     YOURS,
+    WordEdit,
     can_announce,
     can_ping_everyone,
     credit_for,
@@ -74,7 +75,6 @@ from cogs.utils.jar import (
     is_replaced,
     jar_checks,
     left_alone,
-    list_full,
     listed_words,
     money,
     moved_words,
@@ -822,27 +822,38 @@ class JarSettingsView(SectionMenu):
             if action != "remove" and tier is None:
                 done = self._done("The tier has to be 1, 2 or 3.", WARNING_COLOR)
             else:
-                text = await self._apply_words(action, parse_keywords(values[0]), tier)
-                done = self._done(text, WARNING_COLOR if text == WORDS_FULL else SUCCESS_COLOR)
+                done = await self._apply_words(action, parse_keywords(values[0]), tier)
             await self.refresh_and_edit(interaction, **done)
 
         return handler
 
-    async def _apply_words(self, action: str, words: list[str], tier: int | None) -> str:
-        # Read now, because the list this panel loaded can be out of date by the time its form is sent.
-        overrides = await self.bot.db.jar_word_overrides(self.guild.id)
-        languages = languages_for(await self.bot.db.jar_settings(self.guild.id))
-        changes, forget, skipped = word_changes(action, words, tier, overrides, languages)
-        if list_full(overrides, changes):
-            return WORDS_FULL
-        await self._saving(self.bot.db.jar_change_words(self.guild.id, changes, forget))
-        done = len(changes) + len(forget)
-        verb = {"add": "Added", "remove": "Removed", "tier": "Moved"}[action]
-        text = f"{verb} {done} word(s)." if done else "Nothing changed."
-        if skipped:
-            reason = "not on the list" if action != "add" else "not a word the jar can match"
-            text += f" Skipped ({reason}): {word_list(skipped, 10)}"
-        return text
+    async def _apply_words(self, action: str, words: list[str], tier: int | None) -> dict[str, Any]:
+        """Saves what was typed in one of the word forms over the list the server has by then, and returns what the next panel says about it (`_done`)."""
+        edit = await self._saving(
+            self.bot.db.jar_edit_words(
+                self.guild.id,
+                lambda overrides, settings: word_changes(action, words, tier, overrides, languages_for(settings)),
+            )
+        )
+        return self._words_done(edit, tier, "not a word the jar can match" if action == "add" else "not on the list")
+
+    def _words_done(self, edit: WordEdit, tier: int | None, reason: str) -> dict[str, Any]:
+        """What the next panel says about an edit of the word list. `reason` is why words of it were skipped."""
+        if edit.full:
+            return self._done(WORDS_FULL, WARNING_COLOR)
+        said = []
+        if edit.added:
+            said.append(f"Added {len(edit.added)} word(s).")
+        if edit.removed:
+            said.append(f"Removed {len(edit.removed)} word(s).")
+        if edit.moved:
+            said.append(f"Moved {len(edit.moved)} word(s) to {TIER_NAMES[tier]}.")
+        changed = bool(said)
+        if not changed:
+            said.append("Nothing changed." if edit.skipped else "Nothing changed, because the list says so already.")
+        if edit.skipped:
+            said.append(f"Skipped ({reason}): {word_list(edit.skipped, 10)}")
+        return self._done(" ".join(said), SUCCESS_COLOR if changed else WARNING_COLOR)
 
     async def _restore_words(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()

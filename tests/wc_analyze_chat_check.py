@@ -675,7 +675,6 @@ async def a_swear_run_reads_its_settings_together():
     for name in (
         "get_guild_tracking_config",
         "jar_settings",
-        "jar_word_overrides",
         "jar_bundle",
         "jar_counted",
     ):

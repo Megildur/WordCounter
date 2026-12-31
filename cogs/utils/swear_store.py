@@ -6,12 +6,15 @@ Tables: jar_settings (one row per server), jar_words (a server's changes to the 
 from __future__ import annotations
 import itertools
 import time
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from cogs.utils import list_history, sql_batch
 from cogs.utils.list_history import ListHistory
 from cogs.utils.mysql import TABLE_OPTIONS, now_snowflake
 from cogs.utils.swear_words import TIER_NAMES
+
+if TYPE_CHECKING:
+    from cogs.utils.jar import WordEdit
 
 # jar_prune_fines deletes a message's fine record after this many days. After that the message menu says it can't tell whether the message was fined, and an edit isn't fined any more.
 FINE_HISTORY_DAYS = 30
@@ -233,7 +236,7 @@ SwearCounts = Mapping[int, Mapping[int, int]]
 
 
 class SwearJarQueries:
-    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) turning the jar on or off and the resets also hold `_flush_lock`, after the server's lock. What the daily pass does for every server at once (`jar_pass_quiet`, the pruning) holds `_flush_lock` alone, and changes only rows that still are as it expects."""
+    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, words, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) turning the jar on or off and the resets also hold `_flush_lock`, after the server's lock. What the daily pass does for every server at once (`jar_pass_quiet`, the pruning) holds `_flush_lock` alone, and changes only rows that still are as it expects."""
 
     async def jar_settings(self, guild_id: int) -> dict[str, Any]:
         await self.ensure_connected()
@@ -371,30 +374,34 @@ class SwearJarQueries:
             await self.db.run_many(statements)
             await self.db.commit()
 
-    async def jar_word_overrides(self, guild_id: int) -> list[tuple[str, int, bool]]:
-        """Returns a server's changes to the default word list as (key, tier, removed) rows."""
+    async def jar_edit_words(
+        self, guild_id: int, plan: Callable[[list[tuple[str, int, bool]], dict[str, Any]], WordEdit]
+    ) -> WordEdit:
+        """Edits a server's word list by what it is at that moment, all of it or nothing, and returns the edit. `plan` works it out from the server's (key, tier, removed) rows and its settings while the server's lock is held, so no other change to the list or the languages comes in between."""
         await self.ensure_connected()
-        async with self.db_session:
-            cursor = await self.db.execute(
-                "SELECT word, tier, removed FROM jar_words WHERE guild_id = ? ORDER BY word", (guild_id,)
+        async with self._guild_lock(guild_id), self.db_session:
+            words, jar = await self.db.run_many(
+                [
+                    ("SELECT word, tier, removed FROM jar_words WHERE guild_id = ? ORDER BY word", (guild_id,)),
+                    (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)),
+                ]
             )
-            return word_rows(await cursor.fetchall())
-
-    async def jar_change_words(
-        self, guild_id: int, changes: Iterable[tuple[str, int, bool]], forget: Iterable[str] = ()
-    ) -> None:
-        """Saves one change to a server's word list, all of it or nothing: `changes` are (key, tier, removed) rows to store, and `forget` the keys that go back to the default list."""
-        await self._write(
-            [
-                (
-                    """INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE tier = VALUES(tier), removed = VALUES(removed)""",
-                    [(guild_id, word, tier, int(removed)) for word, tier, removed in changes],
-                ),
-                ("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in forget]),
-            ],
-            guild=guild_id,
-        )
+            edit = plan(word_rows(words.rows), settings_from(jar.rows))
+            statements = sql_batch.many_rows(
+                """INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)
+                ON DUPLICATE KEY UPDATE tier = VALUES(tier), removed = VALUES(removed)""",
+                [(guild_id, word, tier, int(removed)) for word, tier, removed in edit.changes],
+                mark="?",
+            )
+            if edit.forget:
+                marks = ", ".join("?" * len(edit.forget))
+                statements.append(
+                    (f"DELETE FROM jar_words WHERE guild_id = ? AND word IN ({marks})", (guild_id, *edit.forget))
+                )
+            if statements:
+                await self.db.run_many(statements)
+                await self.db.commit()
+        return edit
 
     async def jar_reset_words(self, guild_id: int) -> None:
         await self._write([("DELETE FROM jar_words WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)

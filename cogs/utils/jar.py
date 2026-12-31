@@ -6,7 +6,7 @@ It holds what a clean day pays and the spam limits, the maths for days and weeks
 from __future__ import annotations
 import re
 import time
-from typing import Any
+from typing import Any, NamedTuple
 from collections.abc import Iterable, Mapping, Sequence
 import discord
 from cogs.utils.components import channel_family, family_tracked, member_can_see, one_line
@@ -357,8 +357,23 @@ def default_counts() -> dict[str, int]:
     return counts
 
 
+class WordEdit(NamedTuple):
+    """What an edit of a server's word list saves, and what it comes to for the words somebody typed or picked.
+
+    `changes` and `forget` are as in `key_changes`, without the rows that say so already. `skipped` are the words that couldn't be used. `added`, `removed` and `moved` are the words, as they were written, that the list has now and hadn't, that it had and hasn't, and that are in another tier. A word that was where it was asked to be is in none of them. `full` is set when nothing is saved because the server has no room for more words of its own.
+    """
+
+    changes: list[Override]
+    forget: list[str]
+    skipped: list[str]
+    added: Sequence[str] = ()
+    removed: Sequence[str] = ()
+    moved: Sequence[str] = ()
+    full: bool = False
+
+
 def key_changes(action: str, keys: Iterable[str], tier: int | None) -> tuple[list[Override], list[str]]:
-    """Turns a remove, add or tier change on list keys into database changes. Returns (changes, forget).
+    """Turns a remove, add or tier change on list keys, or putting removed default words "back", into database changes. Returns (changes, forget).
 
     `changes` are (key, tier, removed) rows to save in jar_words. `forget` are keys whose row should be deleted instead: a server's own word that is being removed, or a default word that is back at its default tier.
     """
@@ -371,11 +386,59 @@ def key_changes(action: str, keys: Iterable[str], tier: int | None) -> tuple[lis
                 forget.append(key)
             else:
                 changes.append((key, default, True))
-        elif tier == default:
+        elif action == "back" or tier == default:
             forget.append(key)
         else:
             changes.append((key, tier, False))
     return changes, forget
+
+
+def _word_edit(
+    action: str,
+    found: Mapping[str, Sequence[str]],
+    tier: int | None,
+    overrides: Sequence[Override],
+    skipped: list[str],
+) -> WordEdit:
+    """The edit that does `action` to the list keys in `found`, {word as it was written: its keys}."""
+    stored = {key: (saved_tier, gone) for key, saved_tier, gone in overrides}
+    changes, forget = key_changes(action, dict.fromkeys(key for keys in found.values() for key in keys), tier)
+    changes = [(key, new_tier, gone) for key, new_tier, gone in changes if stored.get(key) != (new_tier, gone)]
+    forget = [key for key in forget if key in stored]
+    if list_full(overrides, changes):
+        return WordEdit([], [], skipped, full=True)
+    before = {entry.key: entry.tier for entry in build_entries(overrides)}
+    for key, new_tier, gone in changes:
+        stored[key] = (new_tier, gone)
+    for key in forget:
+        del stored[key]
+    after = {entry.key: entry.tier for entry in build_entries([(key, *row) for key, row in stored.items()])}
+    added: list[str] = []
+    removed: list[str] = []
+    moved: list[str] = []
+    counted: set[str] = set()
+    for word, keys in found.items():
+        # The same word typed twice, or in two of its forms, is one word.
+        new = [key for key in keys if key not in counted]
+        counted.update(new)
+        if any(key in after and key not in before for key in new):
+            added.append(word)
+        elif any(key in before and key not in after for key in new):
+            removed.append(word)
+        elif any(before.get(key) != after.get(key) for key in new):
+            moved.append(word)
+    return WordEdit(changes, forget, skipped, added, removed, moved)
+
+
+def picked_changes(action: str, keys: Iterable[str], tier: int | None, overrides: Sequence[Override]) -> WordEdit:
+    """Works out what picking words of the list itself changes. `keys` are list keys, and those that aren't on the list any more (or, for "back", that nobody removed) are skipped."""
+    if action == "back":
+        known = {key for key, _, gone in overrides if gone and key in DEFAULT_TIERS}
+    else:
+        known = {entry.key for entry in build_entries(overrides)}
+    keys = list(dict.fromkeys(keys))
+    found = {key: (key,) for key in keys if key in known}
+    return _word_edit(action, found, tier, overrides, [key for key in keys if key not in known])
 
 
 def word_changes(
@@ -384,16 +447,16 @@ def word_changes(
     tier: int | None,
     overrides: Sequence[Override],
     languages: Iterable[str] = ALL_LANGUAGES,
-) -> tuple[list[Override], list[str], list[str]]:
+) -> WordEdit:
     """Works out what typing `words` into the add, remove or tier form changes in a server that has `languages` on.
 
     A word that only a language that's off has is added as one of the server's own, because the default word isn't fined there. Remove and tier look among the server's own words and those of its languages first, and only then in a language that's off.
 
-    Returns (changes, forget, skipped). The first two are as in key_changes. `skipped` are the words that couldn't be used: not on the list (or taken off it already) for remove and tier, or not a word the jar can match for add.
+    The edit skips the words that couldn't be used: not on the list (or taken off it already) for remove and tier, or not a word the jar can match for add.
     """
     languages = tuple(languages)
     listed = {entry.key for entry in build_entries(overrides)}
-    keys: list[str] = []
+    keys: dict[str, list[str]] = {}
     skipped: list[str] = []
     for word in words:
         cleaned = custom_key(word)
@@ -404,11 +467,10 @@ def word_changes(
             found = [key for key in (*own, *default_keys_for(word, languages)) if key in listed]
             found = found or [key for key in default_keys_for(word) if key in listed]
         if found:
-            keys += found
+            keys[word] = found
         else:
             skipped.append(word)
-    changes, forget = key_changes(action, dict.fromkeys(keys), tier)
-    return changes, forget, skipped
+    return _word_edit(action, keys, tier, overrides, skipped)
 
 
 def list_full(overrides: Iterable[Override], changes: Iterable[Override]) -> bool:
