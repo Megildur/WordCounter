@@ -1230,8 +1230,12 @@ class JarSettingsView(SectionMenu):
             said.append(
                 "It won't ping @everyone, because WordCounter doesn't have the Mention Everyone permission there."
             )
-        await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, ping)
-        await self.refresh_and_edit(interaction, new_goal=None, **self._done(" ".join(said)))
+        over = goal["started_at"] if is_replaced(goal) else None
+        if await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, ping, over=over):
+            await self.refresh_and_edit(interaction, new_goal=None, **self._done(" ".join(said)))
+        else:
+            # A goal nobody was asked about has collected something since `goal` was read.
+            await self._ask_to_replace(interaction, label, target)
 
     async def _on_goal_channel(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in the swear jar settings")

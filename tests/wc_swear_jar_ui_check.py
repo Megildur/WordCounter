@@ -1168,6 +1168,21 @@ async def goal_questions():
     await click(message, "End goal")
     check(await saved() is None and room.said[0] == "Goal ended.", f"and a second yes ends it ({room.said})")
 
+    # Somebody else's goal is set, and collects something, between the look at the goal and the write.
+    message = await room.open("goal")
+    real = room.db.jar_set_goal
+
+    async def too_late(*args, **kwargs):
+        goal("Canoe", 3.0)
+        return await real(*args, **kwargs)
+
+    with patch.object(room.db, "jar_set_goal", too_late):
+        await fill(message, "Set a goal", "Cake", "50")
+    check(await saved() == "Canoe", f"a goal nobody was asked about isn't replaced ({await saved()})")
+    check("Canoe" in words(message.on_screen) and button(message, "Replace goal"), "the question is asked about it")
+    await click(message, "Replace goal")
+    check(await saved() == "Cake", f"and a yes replaces it ({await saved()})")
+
 
 async def goal_amounts():
     """A goal is saved for the amount that was typed, or that its question named, in the currency the server has by then."""

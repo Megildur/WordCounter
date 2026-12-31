@@ -17,7 +17,10 @@
 {% if goal_channels %}
   {{ ui.checklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], asks, kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
 {% else %}
-  <p class="form-hint">WordCounter can't send messages in any text channel you can see, so there is nowhere to announce it.</p>
+  <div data-field="channel">
+    <p class="form-hint">WordCounter can't send messages in any text channel you can see, so there is nowhere to announce it.</p>
+    {{ ui.field_error(id ~ "-channel", f.errors.channel) }}
+  </div>
 {% endif %}
 <div data-field="ping">
   <label class="check" for="{{ id }}-ping">
@@ -363,7 +366,7 @@
       {% set f = form("goal_update") %}
       <input type="hidden" name="action" value="goal_update">
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      <input type="hidden" name="started_at" value="{{ goal.started_at }}">
+      <input type="hidden" name="started_at" value="{{ f.text('started_at', goal.started_at) }}">
       <input type="hidden" name="seen" value="{{ f.text('seen', goal.opened) }}">
       {{ announcement(f, "jar-goal-update", goal.channel_id, goal.ping, "Announce this goal in") }}
       {{ ui.form_problem(f.errors) }}

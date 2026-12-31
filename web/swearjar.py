@@ -60,7 +60,7 @@ from cogs.utils.jar import (
 from cogs.utils.rules import whole_number
 from cogs.utils.server_settings import AnalysisState, analysis_running, parse_keywords
 from cogs.utils.swear_filter import DEFAULT_KEYS, WORD_LIMIT, Override, languages_for
-from cogs.utils.swear_store import ROLE_COLUMNS
+from cogs.utils.swear_store import ROLE_COLUMNS, SAME_START
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, TIER_NAMES
 from web.core import done, post_form, problem, render, wants_json
 from web.dashboard import (
@@ -541,7 +541,7 @@ async def _roles(sent: Sent) -> str | Refused:
 def _same_goal(form: Any, goal: dict[str, Any]) -> bool:
     """Whether `goal` is the one the form was opened with, which its `started_at` field says, so a yes to ending or replacing one goal is never taken for another."""
     try:
-        return abs(float(form.get("started_at", "")) - goal["started_at"]) < 0.001
+        return abs(float(form.get("started_at", "")) - goal["started_at"]) < SAME_START
     except ValueError:
         return False
 
@@ -636,7 +636,10 @@ async def _goal(sent: Sent) -> str | Refused:
         fields |= asked.fields or {}
     if errors:
         return Refused(errors, fields)
-    await sent.db.jar_set_goal(sent.guild.id, label, target, channel_id, ping)
+    over = goal["started_at"] if is_replaced(goal) else None
+    if not await sent.db.jar_set_goal(sent.guild.id, label, target, channel_id, ping, over=over):
+        # A goal nobody was asked about has collected something since the look above, so the next look asks about it.
+        return await _goal(sent)
     return _quietly(sent, "goal_saved", channel_id)
 
 

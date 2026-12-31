@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING, Any, NamedTuple
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from cogs.utils import list_history, sql_batch
+from cogs.utils.jar import is_replaced
 from cogs.utils.list_history import ListHistory
 from cogs.utils.mysql import TABLE_OPTIONS, LostCommit, now_snowflake
 from cogs.utils.swear_words import TIER_NAMES
@@ -22,6 +23,8 @@ FINE_HISTORY_DAYS = 30
 DAY_HISTORY_DAYS = 14
 # The most rows one statement that clears out old ones deletes.
 PRUNE_BATCH = 5000
+# Two `started_at` this close, in seconds, are the same goal's, so it doesn't matter how the driver and the server write the last digits of a DOUBLE.
+SAME_START = 0.001
 
 # Every jar_settings column except guild_id with its default, in the order jar_settings selects them. A server with no row gets these, so its jar is off.
 JAR_DEFAULTS: dict[str, Any] = {
@@ -903,21 +906,26 @@ class SwearJarQueries:
             cursor = await self.db.execute(*goal_statement(guild_id))
             return goal_from(await cursor.fetchall())
 
-    async def jar_set_goal(self, guild_id: int, label: str, target: int, channel_id: int | None, ping: bool) -> None:
-        # A server has one goal row. Saving replaces it and starts again from zero progress, even when an admin only changes a goal that is running.
-        await self._write(
-            [
-                (
-                    """INSERT INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at, completed_at)
+    async def jar_set_goal(
+        self, guild_id: int, label: str, target: int, channel_id: int | None, ping: bool, *, over: float | None = None
+    ) -> bool:
+        """Sets the server's one goal, which starts from zero, even when an admin only changes the running one. Returns False and saves nothing when the running goal has collected something by now, unless it is the one set at `over`, whose replacing was agreed to."""
+        await self.ensure_connected()
+        # A fine, and any other goal, is written under the same lock, so nothing comes between the look and the write.
+        async with self._guild_lock(guild_id), self.db_session:
+            goal = goal_from(await (await self.db.execute(*goal_statement(guild_id))).fetchall())
+            if is_replaced(goal) and (over is None or abs(goal["started_at"] - over) > SAME_START):
+                return False
+            await self.db.execute(
+                """INSERT INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at, completed_at)
             VALUES (?, ?, ?, ?, ?, 0, ?, NULL)
             ON DUPLICATE KEY UPDATE label = VALUES(label), target = VALUES(target),
             channel_id = VALUES(channel_id), ping = VALUES(ping), progress = 0, started_at = VALUES(started_at),
             completed_at = NULL""",
-                    [(guild_id, label, target, channel_id, int(ping), time.time())],
-                )
-            ],
-            guild=guild_id,
-        )
+                (guild_id, label, target, channel_id, int(ping), time.time()),
+            )
+            await self.db.commit()
+            return True
 
     async def jar_update_goal(self, guild_id: int, started_at: float | None = None, **fields: int | None) -> bool:
         """Changes where the running goal is announced (`channel_id`, None for no channel) and whether that pings @everyone (`ping`), or with `started_at` only those of the goal that was set then. One that isn't passed stays as it is. Returns False when no such goal is running."""
@@ -938,9 +946,8 @@ class SwearJarQueries:
     ) -> bool:
         where, values = "guild_id = ? AND completed_at IS NULL", [*values, guild_id]
         if started_at is not None:
-            # A millisecond either way, so it doesn't matter how the driver and the server write the last digits of a DOUBLE.
             where += " AND started_at BETWEEN ? AND ?"
-            values += [started_at - 0.001, started_at + 0.001]
+            values += [started_at - SAME_START, started_at + SAME_START]
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
             # MySQL counts the rows a statement matched here (FOUND_ROWS), also those that say so already.

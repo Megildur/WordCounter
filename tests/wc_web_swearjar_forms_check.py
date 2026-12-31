@@ -348,6 +348,7 @@ async def a_yes_to_one_goal(page: Page) -> None:
         await fill(page)
         form = await page.opened(action) | more | {"confirm": "yes"}
         await asyncio.sleep(0.01)
+        await page.db.jar_end_goal(GUILD)
         await page.db.jar_set_goal(GUILD, "Bowling", 80, OPEN, False)
         await fill(page, 8)
         status, said = await page.send(action, **form)
@@ -410,6 +411,48 @@ async def a_yes_to_one_goal(page: Page) -> None:
             status == 422 and goal and (goal["label"], goal["channel_id"]) == ("Bowling", OPEN),
             f"{action} as another goal is set ({status}, {said['message']}, {goal})",
         )
+    # So is one that has collected something by the write, though it hadn't, or wasn't there, at the look.
+    for name, agreed in (("Bowling", {"confirm": "yes"}), ("Pizza", {})):
+        await page.db.jar_end_goal(GUILD)
+        await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+        await fill(page, 3 if agreed else 0)
+        form = await page.opened("goal_set") | {"label": "Mine", "amount": "20"} | agreed
+        real = page.db.jar_lookup
+
+        async def then_filled(*args, **kwargs):
+            found = await real(*args, **kwargs)
+            if name != "Pizza":
+                await page.db.jar_end_goal(GUILD)
+                await page.db.jar_set_goal(GUILD, name, 80, OPEN, False)
+            await fill(page, 8)
+            return found
+
+        await asyncio.sleep(0.01)
+        with mock.patch.object(page.db, "jar_lookup", then_filled):
+            status, said = await page.send("goal_set", **form)
+        goal = await page.db.jar_goal(GUILD)
+        asked = said.get("errors", {}).get("confirm", "")
+        check(
+            status == 422 and (goal["label"], goal["progress"]) == (name, 8) and name in asked,
+            f"goal_set as {name} collects something is asked about it ({status}, {asked!r}, {goal})",
+        )
+    # Without the script a form about a goal that is gone keeps saying so: its ticks were for that one.
+    await page.db.jar_end_goal(GUILD)
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    form = await page.opened("goal_update") | {"ping": "yes"}
+    await page.db.jar_end_goal(GUILD)
+    await asyncio.sleep(0.01)
+    await page.db.jar_set_goal(GUILD, "Bowling", 80, QUIET, False)
+    status, shown = await page.send("goal_update", script=False, **form)
+    again = next(sent for sent in Forms(shown).found if "goal_update" in sent.get("action", ()))
+    again = {field: values for field, values in again.items() if field not in ("csrf", "action")}
+    check(status == 400 and "another goal runs by now" in shown, f"goal_update about another goal ({status})")
+    status, shown = await page.send("goal_update", script=False, **again)
+    goal = await page.db.jar_goal(GUILD)
+    check(
+        status == 400 and (goal["channel_id"], goal["ping"]) == (QUIET, 0),
+        f"and pressing Save on that page again changes nothing either ({status}, {goal})",
+    )
     await page.db.jar_end_goal(GUILD)
     for action, form in (("goal_end", {"confirm": "yes"}), ("goal_update", {})):
         status, said = await page.send(action, started_at="1.5", **form)
@@ -496,6 +539,16 @@ async def goal_forms(page: Page) -> None:
     status, said = await page.send("goal_set", **whole, channel=str(LOCKED))
     check(
         status == 200 and quiet in said["message"], f"it can stay, with what that means ({status}, {said['message']!r})"
+    )
+
+    # WordCounter can't post anywhere any more by the time the form is sent, so the page has no channels to pick from.
+    await page.db.jar_end_goal(GUILD)
+    with mock.patch.object(page.guild.get_role(GUILD), "_permissions", MAY(view_channel=True).value):
+        with mock.patch.object(page.guild.get_role(BOT_ROLE), "_permissions", MAY(view_channel=True).value):
+            status, shown = await page.send("goal_set", script=False, **whole, channel=str(OPEN))
+    check(
+        status == 400 and "nowhere to announce it" in shown and "That channel can't be used" in shown,
+        f"what is wrong with the channel is said without them too ({status})",
     )
 
     # What somebody else changed meanwhile stays.
@@ -673,7 +726,7 @@ def round_trips():
         yield sent
 
 
-# How often a form that is saved asks the database. The ones with two have to know what is saved before they change it.
+# How often a form that is saved asks the database. The ones with two have to know what is saved before they change it, and a new goal looks once more as it is written.
 TRIPS = {
     "jar_on": ({}, 1),
     "mode": ({"mode": "delete"}, 1),
@@ -684,7 +737,7 @@ TRIPS = {
     "rule_exclude": ({"channel": [str(OPEN), str(QUIET)]}, 1),
     "rule_remove": ({"channel": str(OPEN)}, 1),
     "age_toggle": ({"state": "check"}, 1),
-    "goal_set": ({"label": "Pizza", "amount": "50", "channel": "", "currency": "money"}, 2),
+    "goal_set": ({"label": "Pizza", "amount": "50", "channel": "", "currency": "money"}, 3),
     "goal_update": ({"channel": str(QUIET)}, 2),
     "roles": ({"potty_role_id": str(POTTY), "clean_role_id": ""}, 2),
     "jar_reset": ({"confirm": "yes"}, 2),
