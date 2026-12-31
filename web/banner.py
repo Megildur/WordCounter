@@ -1,6 +1,6 @@
 """The dashboard's server banner page (`/banner`) and its preview picture (`/banner.png`): the same settings as /banner in Discord, saved through the same `save_banner_settings`, and the same picture as its Preview (`ServerBanner.picture`).
 
-`dashboard_guard` has already checked that the person may manage the server and, for a POST, its CSRF token; each handler checks Manage Server again from `member_access`, as every dashboard page does. The dashboard's script saves the form and redraws the page in place, and without the script it is an ordinary form post. Either way the preview is asked for again at a new address, so it always shows what was saved.
+`dashboard_guard` has already checked that the person may manage the server and, for a POST, its CSRF token; each handler checks Manage Server again with `manager_access`, as every dashboard page does. The dashboard's script saves the form and redraws the page in place, and without the script it is an ordinary form post. Either way the preview is asked for again at a new address, so it always shows what was saved.
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ from cogs.utils.server_banner import (
     status_text,
     title_note,
 )
-from web.core import RateLimit, done, limit_all, render
-from web.dashboard import guild_context, manager_only, member_access, read_form, require_user
+from web.core import RateLimit, done, limit_all, post_form, render
+from web.dashboard import guild_context, manager_access, require_user
 
 log = logging.getLogger(__name__)
 routes = web.RouteTableDef()
@@ -94,9 +94,7 @@ def banner_fields(settings: BannerSettings) -> list[dict[str, Any]]:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner")
 async def banner_page(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, _ = await manager_access(request)
     bot = request.app["bot"]
     row = await bot.db.banner(guild.id)
     tracking = await bot.db.has_tracking_enabled(guild.id)
@@ -110,19 +108,15 @@ async def banner_page(request: web.Request) -> web.Response:
         preview=bot.get_cog("ServerBanner") is not None,
         # A page redrawn in place keeps showing a picture it already has at the same address, even a no-store one.
         version=secrets.token_hex(4),
-        **guild_context(guild, can_manage, "banner"),
+        **guild_context(guild, True, "banner"),
     )
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/banner")
 async def banner_save(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, _ = await manager_access(request)
     bot = request.app["bot"]
-    form, csrf_ok = await read_form(request)
-    if not csrf_ok:
-        return done(request, guild.id, "banner", "expired_form")
+    form = await post_form(request)
     # Plain ASCII digits only (whole_number): a superscript digit passes str.isdigit() and a very long number is refused by int(), and either was a server error. Saving turns any other number into the nearest choice.
     refresh = whole_number(form.get("refresh_minutes"))
     settings = BannerSettings(
@@ -144,9 +138,7 @@ async def banner_save(request: web.Request) -> web.Response:
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")
 async def banner_preview(request: web.Request) -> web.Response:
     """The banner as it would look now with the saved settings, for the page's preview. Browsers never keep it, as no dashboard address is (`site_middleware`): it shows the server's members. A HEAD request gets the headers without a picture being drawn."""
-    guild, _, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, _ = await manager_access(request)
     bot = request.app["bot"]
     cog = bot.get_cog("ServerBanner")
     if cog is None:

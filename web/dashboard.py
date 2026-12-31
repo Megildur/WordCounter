@@ -41,7 +41,6 @@ from web.core import (
     client_id,
     current_user,
     done,
-    error_page,
     limit_all,
     limit_write,
     post_form,
@@ -112,7 +111,7 @@ def require_user(request: web.Request) -> auth.User:
         opened = request.method in ("GET", "HEAD")
         target = request.path_qs if opened else _csrf_fallback_path(request, _server_named(request))
         raise web.HTTPFound(f"/login?next={quote(target, safe='/')}")
-    # A handler that checks again, such as read_form after member_access, doesn't count the request twice.
+    # Asking again for the same request, as the banner's preview does for its own limit, doesn't count it twice.
     if not request.get("rate_checked"):
         request["rate_checked"] = True
         limit_all((REQUESTS, int(user["id"])))
@@ -158,7 +157,7 @@ def _server_named(request: web.Request) -> int | None:
 async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Member, bool]:
     """Checks the signed-in person may see this server's dashboard, and returns (guild, their member, whether they may use the manager pages).
 
-    The bot not being in the server, or the person not being in it, gives the same 404 as any missing page. A banned server gives a 403, and one Discord has an outage in a 503. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and keeps the answer on the request, so a handler that calls it again gets the same answer without another look-up, and the manager-only pages then check the flag themselves too.
+    The bot not being in the server, or the person not being in it, gives the same 404 as any missing page. A banned server gives a 403, and one Discord has an outage in a 503. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and keeps the answer on the request, so a handler that calls it again, itself or through `manager_access`, gets the same answer without another look-up.
     """
     if "access" in request:
         return request["access"]
@@ -202,17 +201,24 @@ async def is_bot_owner(request: web.Request) -> bool:
         return False
 
 
-def manager_only(request: web.Request) -> web.Response:
+class NotManager(Refused):
+    title = "Managers only"
+
+
+class TimedOut(Refused):
+    title = "Timed out"
+
+
+async def manager_access(request: web.Request) -> tuple[discord.Guild, discord.Member]:
+    """`member_access` for a page that takes Manage Server: returns (guild, their member), and turns anyone else away with a 403. The guard and every manager page's own handler go through it."""
+    guild, member, manager = await member_access(request)
+    if manager:
+        return guild, member
     if request.get("timed_out"):
-        return error_page(
-            request,
-            403,
-            "Timed out",
-            "Discord takes a member's permissions away while they're timed out, so the manager pages open again when your timeout ends.",
+        raise TimedOut(
+            text="Discord takes a member's permissions away while they're timed out, so the manager pages open again when your timeout ends."
         )
-    return error_page(
-        request, 403, "Managers only", "You need the Manage Server permission in this server to see this."
-    )
+    raise NotManager(text="You need the Manage Server permission in this server to see this.")
 
 
 def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
@@ -257,9 +263,7 @@ async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
         raise Refused(text="That form was sent from another site, so it was refused.")
     guild_id = None
     if on_a_server:
-        guild, _, manager = await member_access(request)
-        if not manager and pattern not in MEMBER_PAGES:
-            return manager_only(request)
+        guild, *_ = await (member_access if pattern in MEMBER_PAGES else manager_access)(request)
         guild_id = guild.id
     if mutating and not wrong_method:
         if not auth.check_csrf(user, sent_token(request, await post_form(request))):
@@ -507,13 +511,6 @@ def sent_token(request: web.Request, form) -> str | None:
     return form.get("csrf") or request.headers.get("X-CSRF-Token")
 
 
-async def read_form(request: web.Request) -> tuple[Any, bool]:
-    """Returns the POSTed form and whether its CSRF token (sent_token) is valid for the signed-in user. Handlers must check the flag before changing anything."""
-    user = require_user(request)
-    form = await post_form(request)
-    return form, auth.check_csrf(user, sent_token(request, form))
-
-
 @routes.get("/dashboard")
 async def dashboard(request: web.Request) -> web.Response:
     """The person's servers: the ones they share with the bot, and the ones they manage that the bot isn't in yet, with a link to add it. Signed out, a page that says what the dashboard is for, with a login button.
@@ -585,9 +582,7 @@ async def own_stats(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/leaderboard")
 async def leaderboard(request: web.Request) -> web.Response:
-    guild, viewer, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, viewer = await manager_access(request)
     bot = request.app["bot"]
     metric = request.query.get("metric") if request.query.get("metric") in LEADERBOARDS else "words"
     channel_id = valid_channel(guild, viewer, request.query.get("channel"), include_categories=False)
@@ -678,15 +673,13 @@ async def leaderboard(request: web.Request) -> web.Response:
         "Whole server",
     )
     return render(
-        request, "server_leaderboard.html", "dashboard", **context, **guild_context(guild, can_manage, "leaderboard")
+        request, "server_leaderboard.html", "dashboard", **context, **guild_context(guild, True, "leaderboard")
     )
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members")
 async def members(request: web.Request) -> web.Response:
-    guild, _, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, _ = await manager_access(request)
     bot = request.app["bot"]
     db = bot.db
     query = request.query.get("q", "").strip()[:100]
@@ -760,7 +753,7 @@ async def members(request: web.Request) -> web.Response:
         pages=pages,
         prev_url=link(page - 1) if page > 1 else None,
         next_url=link(page + 1) if page < pages else None,
-        **guild_context(guild, can_manage, "members"),
+        **guild_context(guild, True, "members"),
     )
 
 
@@ -797,9 +790,7 @@ async def _member_record(bot: Any, guild: discord.Guild, viewer: discord.Member,
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
 async def member_page(request: web.Request) -> web.Response:
-    guild, viewer, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, viewer = await manager_access(request)
     bot = request.app["bot"]
     member_id = _member_id(request)
     stats, analyzed, analysis, jar, in_jar, member = await _member_record(bot, guild, viewer, member_id)
@@ -814,15 +805,13 @@ async def member_page(request: web.Request) -> web.Response:
         in_jar=in_jar,
         analysis=analysis,
         reset_groups=channel_groups(guild, viewer, include_categories=False),
-        **guild_context(guild, can_manage, "members"),
+        **guild_context(guild, True, "members"),
     )
 
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/members/{member_id:[0-9]{1,19}}")
 async def member_action(request: web.Request) -> web.Response:
-    guild, viewer, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, viewer = await manager_access(request)
     member_id = _member_id(request)
     former = guild.get_member(member_id) is None
     if former:
@@ -833,12 +822,10 @@ async def member_action(request: web.Request) -> web.Response:
             return done(request, guild.id, "members", "nothing_recorded", former="1")
         former = member is None
     bot = request.app["bot"]
-    form, csrf_ok = await read_form(request)
+    form = await post_form(request)
     action = form.get("action")
-    # Nothing changes unless the CSRF token matches. Every action that ran ends in a redirect with a `?msg=` code, so refreshing the page never repeats it.
-    if not csrf_ok:
-        result = "expired_form"
-    elif action == "reset_member":
+    # Every action ends in a redirect with a `?msg=` code, so refreshing the page never repeats it.
+    if action == "reset_member":
         # "Every channel" sends an empty channel. One that was picked and can't be used (deleted since the page loaded, or hidden from this manager, say) must not become None, which resets the member in the whole server.
         picked = form.get("channel")
         reset_channel = valid_channel(guild, viewer, picked, include_categories=False)
@@ -866,9 +853,7 @@ async def member_action(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
 async def settings(request: web.Request) -> web.Response:
-    guild, viewer, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, viewer = await manager_access(request)
     return await settings_page(request, guild, viewer)
 
 
@@ -950,99 +935,93 @@ async def change_channels(
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/settings")
 async def settings_action(request: web.Request) -> web.Response:
     """What the forms of the "Tracking & channels" page and of the "Data & resets" page do. Each answer leads to the page its form is on, whichever of the two addresses it was sent to."""
-    guild, viewer, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, viewer = await manager_access(request)
     bot = request.app["bot"]
     db = bot.db
-    form, csrf_ok = await read_form(request)
+    form = await post_form(request)
     action = form.get("action")
-    result = "expired_form"
-    # No change without a valid CSRF token, and every outcome redirects with a `?msg=` code, so refreshing the page never repeats the action.
-    if csrf_ok:
-        result = "bad_action"
-        # A yes that is only needed when the change clears a whole list, which the database looks at under the server's lock.
-        sure = form.get("confirm") == "yes"
-        if action == "mode" and form.get("mode") == "whole":
-            try:
-                await save_jar(request, guild.id, db.enable_whole_server(guild.id, sure=sure))
-                result = "mode_saved"
-            except NotConfirmed:
-                result = "confirm_whole"
-        elif action == "mode" and form.get("mode") == "specific":
-            await save_jar(request, guild.id, db.switch_to_specific_mode(guild.id))
-            watched, _ = await db.get_guild_tracking_config(guild.id)
-            result = "mode_saved" if watched else "mode_specific"
-        elif action in ("add_channels", "remove_channel"):
-            result = await change_channels(request, guild, viewer, form, action == "add_channels", sure)
-        elif action == "keywords":
-            # A browser sends every line break of a text box as two characters and counts it as one.
-            raw_keywords = str(form.get("keywords", "")).replace("\r\n", "\n")
-            if len(raw_keywords) > KEYWORDS_LENGTH:
-                errors = {
-                    "keywords": f"That keyword list is over {KEYWORDS_LENGTH:,} characters. Trim it a little and save again."
-                }
-                if wants_json(request):
-                    return problem(request, errors, None)
-                notice = {"type": "error", "message": errors["keywords"]}
-                return await settings_page(request, guild, viewer, typed=form, errors=errors, notice=notice, status=400)
-            # The list the form was opened with. It comes from the browser, so it only tells this person's changes from somebody else's.
-            seen = form.get("seen")
-            try:
-                change = await db.replace_keywords(
-                    guild.id,
-                    parse_keywords(raw_keywords),
-                    None if seen is None else parse_keywords(str(seen)),
-                    sure=sure,
-                )
-            except NotConfirmed:
-                result = "confirm_no_keywords"
+    # Every outcome redirects with a `?msg=` code, so refreshing the page never repeats the action.
+    result = "bad_action"
+    # A yes that is only needed when the change clears a whole list, which the database looks at under the server's lock.
+    sure = form.get("confirm") == "yes"
+    if action == "mode" and form.get("mode") == "whole":
+        try:
+            await save_jar(request, guild.id, db.enable_whole_server(guild.id, sure=sure))
+            result = "mode_saved"
+        except NotConfirmed:
+            result = "confirm_whole"
+    elif action == "mode" and form.get("mode") == "specific":
+        await save_jar(request, guild.id, db.switch_to_specific_mode(guild.id))
+        watched, _ = await db.get_guild_tracking_config(guild.id)
+        result = "mode_saved" if watched else "mode_specific"
+    elif action in ("add_channels", "remove_channel"):
+        result = await change_channels(request, guild, viewer, form, action == "add_channels", sure)
+    elif action == "keywords":
+        # A browser sends every line break of a text box as two characters and counts it as one.
+        raw_keywords = str(form.get("keywords", "")).replace("\r\n", "\n")
+        if len(raw_keywords) > KEYWORDS_LENGTH:
+            errors = {
+                "keywords": f"That keyword list is over {KEYWORDS_LENGTH:,} characters. Trim it a little and save again."
+            }
+            if wants_json(request):
+                return problem(request, errors, None)
+            notice = {"type": "error", "message": errors["keywords"]}
+            return await settings_page(request, guild, viewer, typed=form, errors=errors, notice=notice, status=400)
+        # The list the form was opened with. It comes from the browser, so it only tells this person's changes from somebody else's.
+        seen = form.get("seen")
+        try:
+            change = await db.replace_keywords(
+                guild.id,
+                parse_keywords(raw_keywords),
+                None if seen is None else parse_keywords(str(seen)),
+                sure=sure,
+            )
+        except NotConfirmed:
+            result = "confirm_no_keywords"
+        else:
+            if change.left_out():
+                result = "keywords_saved_some"
             else:
-                if change.left_out():
-                    result = "keywords_saved_some"
-                else:
-                    result = "keywords_merged" if change.meanwhile() else "keywords_saved"
-        elif action == "dismiss_update_notice":
-            await db.dismiss_update_notice(guild.id)
-            result = "update_notice_hidden"
-        elif action == "tracking_off":
-            # Only an analysis that is running now refuses this, as for a reset of the server.
-            if form.get("confirm") != "yes":
-                result = "confirm_needed"
-            elif analysis_running(bot, guild.id):
-                result = "busy"
-            else:
-                await save_jar(request, guild.id, db.disable_server_tracking(guild.id))
-                result = "tracking_off"
-        elif action == "reset_channel":
-            picked = form.get("channel")
-            channel_id = valid_channel(guild, viewer, picked, include_categories=False)
-            if channel_id is None:
-                result = "channels_unusable" if picked else "nothing_selected"
-            else:
-                result = await run_reset(
-                    form, lambda: resets.reset_counts(bot, guild.id, channel_id=channel_id), "counts_reset"
-                )
-        elif action == "reanalyze_all":
-            result = await run_reset(form, lambda: resets.allow_reanalysis(bot, guild.id), "reanalysis_ready")
-        elif action == "reset_server":
-            what = form.get("what")
-            if what in WIPES:
-                counts, jar, _ = WIPES[what]
-                result = await run_reset(
-                    form, lambda: resets.wipe_server(bot, guild.id, counts=counts, jar=jar), f"reset_{what}"
-                )
-            else:
-                result = "bad_reset"
+                result = "keywords_merged" if change.meanwhile() else "keywords_saved"
+    elif action == "dismiss_update_notice":
+        await db.dismiss_update_notice(guild.id)
+        result = "update_notice_hidden"
+    elif action == "tracking_off":
+        # Only an analysis that is running now refuses this, as for a reset of the server.
+        if form.get("confirm") != "yes":
+            result = "confirm_needed"
+        elif analysis_running(bot, guild.id):
+            result = "busy"
+        else:
+            await save_jar(request, guild.id, db.disable_server_tracking(guild.id))
+            result = "tracking_off"
+    elif action == "reset_channel":
+        picked = form.get("channel")
+        channel_id = valid_channel(guild, viewer, picked, include_categories=False)
+        if channel_id is None:
+            result = "channels_unusable" if picked else "nothing_selected"
+        else:
+            result = await run_reset(
+                form, lambda: resets.reset_counts(bot, guild.id, channel_id=channel_id), "counts_reset"
+            )
+    elif action == "reanalyze_all":
+        result = await run_reset(form, lambda: resets.allow_reanalysis(bot, guild.id), "reanalysis_ready")
+    elif action == "reset_server":
+        what = form.get("what")
+        if what in WIPES:
+            counts, jar, _ = WIPES[what]
+            result = await run_reset(
+                form, lambda: resets.wipe_server(bot, guild.id, counts=counts, jar=jar), f"reset_{what}"
+            )
+        else:
+            result = "bad_reset"
     return done(request, guild.id, "resets" if action in RESET_ACTIONS else "settings", result)
 
 
 # A page's GET and POST stand next to each other: aiohttp keeps the two as one address only then, which is how `_csrf_fallback_path` knows that a form's address is a page.
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/resets")
 async def resets_page(request: web.Request) -> web.Response:
-    guild, viewer, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, viewer = await manager_access(request)
     bot = request.app["bot"]
     (watched, _), analysis = await asyncio.gather(
         bot.db.get_guild_tracking_config(guild.id), analysis_state(bot, guild.id)

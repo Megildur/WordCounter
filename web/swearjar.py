@@ -67,8 +67,7 @@ from web.dashboard import (
     channel_groups,
     channel_label,
     guild_context,
-    manager_only,
-    member_access,
+    manager_access,
     role_options,
     run_reset,
     save_jar,
@@ -221,9 +220,7 @@ def needs_attention(guild: discord.Guild, bundle: dict[str, Any]) -> list[tuple[
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar(request: web.Request) -> web.Response:
-    guild, member, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, member = await manager_access(request)
     return _page(request, guild, member, await _read(request, guild), word_tab(request.query.get("lang")))
 
 
@@ -690,9 +687,7 @@ ACTIONS: dict[str, tuple[Callable[[Sent], Awaitable[str | Saved | Refused]], str
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar_action(request: web.Request) -> web.Response:
     """Handles every form on the page, once `dashboard_guard` has checked its CSRF token. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a problem changes nothing: the script gets each problem by its field, and a browser without it the page again with what was typed."""
-    guild, member, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, member = await manager_access(request)
     form = await post_form(request)
     action, part = ACTIONS.get(form.get("action"), (None, ""))
     anchor = f"jar-{part}-title" if part else ""

@@ -35,8 +35,7 @@ from web.dashboard import (
     channel_label,
     guild_context,
     is_unseen,
-    manager_only,
-    member_access,
+    manager_access,
 )
 from web.health import connected
 
@@ -300,9 +299,7 @@ def keyword_totals(
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/analytics")
 async def server_analytics(request: web.Request) -> web.Response:
-    guild, member, can_manage = await member_access(request)
-    if not can_manage:
-        return manager_only(request)
+    guild, member = await manager_access(request)
     bot = request.app["bot"]
     db = bot.db
     days = period(request.query.get("days"))
@@ -425,7 +422,7 @@ async def server_analytics(request: web.Request) -> web.Response:
         commands_read=commands is not None,
         commands_chart=chart(labels, [("Commands", [command_days.get(number(day), 0) for day in dates])]),
         top_commands=ranking(per_command),
-        **guild_context(guild, can_manage, "analytics"),
+        **guild_context(guild, True, "analytics"),
     )
 
 

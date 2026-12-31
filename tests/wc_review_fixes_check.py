@@ -1,4 +1,4 @@
-"""The fixes from the overhaul's review, each held by a check: Message Stats keeps Message Word Count's plain word count whatever the server's rules, settings saves at the same time both land, keyword alerts forget their totals after a reset or deletion, keywords added under the Keyword tracker count everywhere, the keyword picker pages past 25, WordCounter never counts itself, the private-answer reason reaches every lookup, date errors say what is wrong, the website's rule pages recheck Manage Server, a keyword re-added in another case gets its counts back, long keywords can be picked in /count, and an edit or delete after a time zone change never takes a day's counts below zero.
+"""The fixes from the overhaul's review, each held by a check: Message Stats keeps Message Word Count's plain word count whatever the server's rules, settings saves at the same time both land, keyword alerts forget their totals after a reset or deletion, keywords added under the Keyword tracker count everywhere, the keyword picker pages past 25, WordCounter never counts itself, the private-answer reason reaches every lookup, date errors say what is wrong, a keyword re-added in another case gets its counts back, long keywords can be picked in /count, and an edit or delete after a time zone change never takes a day's counts below zero.
 
 Runs the real code on SQLite. Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_review_fixes_check.py
@@ -643,27 +643,6 @@ def dates():
             check("isn't a date" in str(error), f"{typed} is refused with how to write a date")
 
 
-async def web_rechecks():
-    """Every handler of the website's rule pages refuses a person without Manage Server by itself, even if the guard before it let them through."""
-    os.environ.setdefault("API_TOKEN", "test-bot-token")
-    from web import rules_pages as W
-
-    handlers = [route.handler for route in W.routes]
-    refused = 0
-    with (
-        patch.object(W, "member_access", AsyncMock(return_value=(SimpleNamespace(id=GUILD_ID), None, False))),
-        patch.object(W, "manager_only", lambda request: "refused"),
-    ):
-        for handler in handlers:
-            refused += (
-                await handler(SimpleNamespace(match_info={"guild_id": str(GUILD_ID), "page": "counted"})) == "refused"
-            )
-    check(
-        len(handlers) == 8 and refused == 8,
-        f"all {len(handlers)} rule page handlers recheck Manage Server ({refused} refused)",
-    )
-
-
 def long_keywords():
     """A keyword longer than an autocomplete value can hold is still found from its suggestion, also when two keywords start the same."""
     from cogs.utils import lookup as L
@@ -1203,7 +1182,6 @@ async def main():
     await bot_stats()
     await private_reasons()
     dates()
-    await web_rechecks()
     long_keywords()
     await keyword_picker_pages()
     help_time_frames()

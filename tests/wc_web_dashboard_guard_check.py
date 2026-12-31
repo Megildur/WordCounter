@@ -46,6 +46,28 @@ def make_member(uid: int, manage_guild: bool = True, timed_out: bool = False):
     )
 
 
+async def handlers_check_themselves() -> None:
+    """Every page of a server but someone's own stats is shut to a person without Manage Server by its own handler too, should the guard before it ever let them through."""
+    person, server = make_member(5, manage_guild=False), types.SimpleNamespace(id=1, name="Server")
+    pages, opened = 0, []
+    for route in wc_web.create_app(types.SimpleNamespace(blacklisted=set())).router.routes():
+        pattern = route.resource.canonical if route.resource is not None else ""
+        if not pattern.startswith("/dashboard/{guild_id}/") or route.method == "HEAD":
+            continue
+        pages += 1
+        for timed_out, wanted in ((False, dashboard.NotManager), (True, dashboard.TimedOut)):
+            request = {"access": (server, person, False), "timed_out": timed_out}
+            try:
+                await route.handler(request)
+            except wanted:
+                continue
+            except Exception as error:
+                opened.append((pattern, route.method, type(error).__name__))
+            else:
+                opened.append((pattern, route.method, "answered"))
+    check(pages >= 20 and not opened, f"each of the {pages} manager handlers refuses by itself ({opened})")
+
+
 class FakeGuild:
     def __init__(self, gid: int, name: str, members=None, chunked: bool = True, fetch_result=None):
         self.id = gid
@@ -168,6 +190,7 @@ async def unavailable_server(client: TestClient, guild: FakeGuild, login_as) -> 
 
 
 async def main() -> None:
+    await handlers_check_themselves()
     mgr = make_member(42, manage_guild=True)
     allowed_guild = FakeGuild(1, "AllowedServer", {42: mgr, 43: make_member(43, manage_guild=False)}, chunked=True)
     banned_guild = FakeGuild(2, "BannedServer", {42: mgr}, chunked=True)

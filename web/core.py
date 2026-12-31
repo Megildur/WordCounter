@@ -263,7 +263,9 @@ class Banned(web.HTTPForbidden):
 
 
 class Refused(web.HTTPForbidden):
-    """Raised for a 403 that has nothing to do with a ban, such as a form sent from another site. Its text is shown to the person."""
+    """Raised for a 403 that has nothing to do with a ban, such as a form sent from another site. Its text is shown to the person, under `title`."""
+
+    title = "Not allowed"
 
 
 class TryAgain(web.HTTPServiceUnavailable):
@@ -1137,7 +1139,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
     except Banned as banned:
         response = error_page(request, 403, "Banned from WordCounter", banned.text or "You can't use WordCounter.")
     except Refused as refused:
-        response = error_page(request, 403, "Not allowed", refused.text or "You can't do that.")
+        response = error_page(request, 403, refused.title, refused.text or "You can't do that.")
     except web.HTTPForbidden:
         # Raised by aiohttp itself, for example for a folder under /static/. Its text is the framework's, so it isn't shown.
         response = error_page(request, 403, "Not allowed", "You can't open that page.")

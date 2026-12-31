@@ -1311,12 +1311,12 @@ async def save_form_checks():
     for value in ("60", "\u00b2", "\u0663\u0660", "9" * 5000, "-5", ""):
 
         async def form(_request, value=value):
-            return {"refresh_minutes": value}, True
+            return {"refresh_minutes": value}
 
         async def access(_request):
-            return guild, None, True
+            return guild, None
 
-        with mock.patch.object(web_banner, "member_access", access), mock.patch.object(web_banner, "read_form", form):
+        with mock.patch.object(web_banner, "manager_access", access), mock.patch.object(web_banner, "post_form", form):
             answers.append((await web_banner.banner_save(request)).status)
     default = B.BannerSettings().refresh_minutes
     check(
@@ -1382,10 +1382,10 @@ async def page_checks():
     shown = []
 
     async def access(_request):
-        return guild, None, True
+        return guild, None
 
     with (
-        mock.patch.object(web_banner, "member_access", access),
+        mock.patch.object(web_banner, "manager_access", access),
         mock.patch.object(web_banner, "guild_context", lambda *_args: {}),
         mock.patch.object(web_banner, "render", lambda *_args, **context: shown.append(context["version"])),
     ):
