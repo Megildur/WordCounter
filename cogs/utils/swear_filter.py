@@ -52,6 +52,8 @@ SEPARATOR = "[ ._-]"
 CUSTOM_WORD = re.compile(r"[^\W\d_][\w' -]*\*?", re.UNICODE)
 
 Override = tuple[str, int, bool]
+# Where a match starts and ends in the cleaned text, and its tier.
+Span = tuple[int, int, int]
 
 
 @dataclass(frozen=True)
@@ -182,29 +184,37 @@ def _same(part: str, letters: str) -> bool:
     )
 
 
-def _wild_match(token: str, entry: Entry) -> bool:
-    """Matches a censored token such as f*ck against an entry the same way the entry's kind would match plain text."""
+def _wild_match(token: str, entry: Entry) -> int:
+    """Matches a censored token such as f*ck against an entry the same way the entry's kind would match plain text. Returns how many of the token's characters the entry's word stands for, or 0 if it doesn't fit."""
     size = len(entry.letters)
     if entry.kind == "exact":
-        return any(
+        fits = any(
             token.endswith(suffix) and _same(token[: len(token) - len(suffix)], entry.letters)
             for suffix in ("", "s", "es")
         )
+        return len(token) if fits else 0
     if entry.kind == "prefix":
-        return len(token) >= size and _same(token[:size], entry.letters)
-    return any(_same(token[start : start + size], entry.letters) for start in range(len(token) - size + 1))
+        fits = len(token) >= size and _same(token[:size], entry.letters)
+    else:
+        fits = any(_same(token[start : start + size], entry.letters) for start in range(len(token) - size + 1))
+    return size if fits else 0
 
 
-def _without_overlaps(spans: list[tuple[int, int, int]]) -> list[int]:
-    """Takes (start, end, tier) matches and returns the tiers of the ones kept. A match that overlaps the last kept one doesn't count again and only raises its tier if it is higher, so a word caught by two patterns is counted once."""
-    chosen: list[tuple[int, int, int]] = []
+def _harmless(token: str) -> bool:
+    """True for a censored token that a harmless word fits, with its stars left out or standing for its letters."""
+    return token.replace("*", "") in SAFE_WORDS or any(_same(token, word) for word in SAFE_WORDS)
+
+
+def _without_overlaps(spans: Iterable[Span]) -> list[Span]:
+    """Returns the (start, end, tier) matches that count, in order. A match that overlaps the last kept one doesn't count again and only raises its tier if it is higher, so a word caught by two patterns is counted once."""
+    chosen: list[Span] = []
     for start, end, tier in sorted(spans, key=lambda span: (span[0], -span[2])):
         if chosen and start < chosen[-1][1]:
             if tier > chosen[-1][2]:
                 chosen[-1] = (chosen[-1][0], max(end, chosen[-1][1]), tier)
             continue
         chosen.append((start, end, tier))
-    return [tier for _, _, tier in chosen]
+    return chosen
 
 
 class SwearMatcher:
@@ -239,30 +249,56 @@ class SwearMatcher:
             for match in pattern.finditer(normalized)
             if match.group(0) not in SAFE_WORDS
         ]
-        tiers = _without_overlaps(spans)
+        hits = self._with_censored(normalized, _without_overlaps(spans))
+        tiers = [tier for _, _, tier in hits]
         if self.spelled:
+            # A word the patterns found already isn't counted again for its spelling, which only raises its tier if it is higher.
+            found: dict[str, list[int]] = defaultdict(list)
+            for index, (start, end, _) in enumerate(hits):
+                found[normalized[start:end]].append(index)
             raw = _spelling(_visible(text))
             for tier, pattern in self.spelled.items():
-                tiers.extend([tier] * len(pattern.findall(raw)))
-        # Censored words like f*ck are checked token by token, because the patterns don't treat a * as a letter. Deduplicated per message and capped to prevent worst-case event-loop CPU spikes.
-        star_cache: dict[str, int | None] = {}
-        for token in normalized.split():
-            token = token.strip("*")
-            if "*" in token and token.replace("*", "").isalpha():
-                if token in star_cache:
-                    tier = star_cache[token]
-                elif len(star_cache) >= MAX_STAR_TOKENS:
-                    continue
-                else:
-                    tier = self._star_tier(token)
-                    star_cache[token] = tier
-                if tier is not None:
-                    tiers.append(tier)
+                for match in pattern.finditer(raw):
+                    if same := found.get(_apply_leet(fold(match.group()))):
+                        index = same.pop()
+                        tiers[index] = max(tier, tiers[index])
+                    else:
+                        tiers.append(tier)
         return tiers
 
+    def _with_censored(self, normalized: str, hits: list[Span]) -> list[Span]:
+        """Returns the matches with the censored words like f*ck added, which are checked one by one because the patterns don't treat a * as a letter. A word the patterns found a swear in already (fuck*ing) isn't counted again and only gets the higher tier, and a harmless one (piss*rro) doesn't count at all. Each different word is looked up once, and only the first MAX_STAR_TOKENS of them, so a message full of stars is still read quickly."""
+        if "*" not in normalized:
+            return hits
+        kept: list[Span] = []
+        waiting = 0
+        star_cache: dict[str, int | None] = {}
+        for word in re.finditer(r"\S+", normalized):
+            token = word.group().strip("*")
+            if "*" not in token or not token.replace("*", "").isalpha():
+                continue
+            while waiting < len(hits) and hits[waiting][1] <= word.start():
+                kept.append(hits[waiting])
+                waiting += 1
+            inside = []
+            while waiting < len(hits) and hits[waiting][0] < word.end():
+                inside.append(hits[waiting])
+                waiting += 1
+            if _harmless(token):
+                continue
+            if token not in star_cache and len(star_cache) < MAX_STAR_TOKENS:
+                star_cache[token] = self._star_tier(token)
+            tier = star_cache.get(token)
+            if tier is not None:
+                start, end, plain_tier = inside[0] if inside else (word.start(), word.end(), tier)
+                inside[:1] = [(start, end, max(tier, plain_tier))]
+            kept.extend(inside)
+        return kept + hits[waiting:]
+
     def _star_tier(self, token: str) -> int | None:
-        matches = [entry.tier for entry in self.starrable if _wild_match(token, entry)]
-        return min(matches) if matches else None
+        """The tier of the word that fits the most of a censored token, so da**y is darky and not a word that only begins like damn. If several fit it equally well, the mildest one counts."""
+        matches = [(-fits, entry.tier) for entry in self.starrable if (fits := _wild_match(token, entry))]
+        return min(matches)[1] if matches else None
 
 
 def fine_for(tiers: Iterable[int], prices: Mapping[int, int]) -> tuple[int, int]:

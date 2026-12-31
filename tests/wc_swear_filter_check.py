@@ -144,6 +144,69 @@ def test_dressed_up_words() -> None:
     check(own.find("fuck") == [3], "a server's own word typed in another font is found in plain letters")
 
 
+def test_censored_words() -> None:
+    """A word with stars in it counts once, at the tier of the word it stands for, and never when it stands for a harmless one."""
+    english = swear_filter.matcher_for((), ("en",))
+    both = swear_filter.matcher_for(())
+    for matcher, name, cases in (
+        (
+            english,
+            "English",
+            {
+                # The part before or after the star is a swear of its own.
+                "fuck*ing": [2],
+                "a*fuck": [2],
+                "un*fuck*able": [2],
+                "fuck*fuck": [2, 2],
+                "*fuck*": [2],
+                "ass*ole": [2],
+                "fuck f*ck fuck*ing sh*t": [2, 2, 2, 2],
+                # The word that fits from end to end is meant, not one that only begins like it.
+                "p*ssy": [2],
+                "p**sy": [2],
+                "p*ssies": [2],
+                "assh**e": [2],
+                "da**ie": [3],
+                "da**y": [3],
+                "mo**oloid": [3],
+                "pi**aninny": [3],
+                "ji**aboo": [3],
+                "da**ies": [3],
+                "da**ed": [1],
+                # Two words fit equally well (turd and tard), so it counts as the milder one.
+                "t*rd": [1],
+                "t**ds": [1],
+                # Stars around a word are Discord's way to write it in bold.
+                "he**": [],
+                "**damn**": [1],
+                # Harmless words with a star in them.
+                "shiit*ke": [],
+                "cr*ppie": [],
+                "piss*rro": [],
+                "shii*ake f*ck": [2],
+            },
+        ),
+        (
+            both,
+            "English and Polish",
+            {"ch**k": [3], "c*apat": [3], "c*a*nuch": [3], "c**ta": [3], "je**oy": [3], "k*rwa": [2]},
+        ),
+    ):
+        for text, tiers in cases.items():
+            found = matcher.find(text)
+            check(found == tiers, f"{text!r} counts as {tiers} in {name} ({found})")
+    own = swear_filter.matcher_for((("pedal*", 1, False),))
+    for text, tiers in {
+        "pedał": [3],
+        "pedal": [1],
+        "pedał pedal": [1, 3],
+        "pedał pedał": [3, 3],
+        "pedalski": [1],
+    }.items():
+        found = own.find(text)
+        check(sorted(found) == tiers, f"with a word of its own on it too, {text!r} counts as {tiers} ({found})")
+
+
 def test_same_matches_as_written_out() -> None:
     """The patterns only have to be quick where the plain ones aren't: on short texts both must find the same."""
     rnd = random.Random(20261213)
@@ -276,6 +339,7 @@ async def test_loop_keeps_running() -> None:
 async def main() -> None:
     test_known_words()
     test_dressed_up_words()
+    test_censored_words()
     test_same_matches_as_written_out()
     test_own_words()
     test_long_messages()
