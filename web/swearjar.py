@@ -224,16 +224,15 @@ async def _fines(db, guild: discord.Guild, settings: dict[str, Any], form) -> st
     return "fines_saved"
 
 
-async def _words(db, guild: discord.Guild, action: str, form) -> str:
+async def _words(db, guild: discord.Guild, settings: dict[str, Any], action: str, form) -> str:
     overrides = await db.jar_word_overrides(guild.id)
     tier = parse_tier(str(form.get("tier", ""))) if action in ("add", "tier") else None
     skipped: list[str] = []
     if action == "add":
         if tier is None:
             return "bad_tier"
-        changes, forget, skipped = word_changes(
-            action, parse_keywords(str(form.get("words", ""))[:2000]), tier, overrides
-        )
+        words = parse_keywords(str(form.get("words", ""))[:2000])
+        changes, forget, skipped = word_changes(action, words, tier, overrides, languages_for(settings))
     else:
         # Words arrive as list keys, so only keys that are on the list (or, for back, that were removed) are accepted.
         if action == "back":
@@ -355,7 +354,7 @@ async def swearjar_action(request: web.Request) -> web.Response:
             else:
                 result = "language_on" if turning_on else "language_off"
         elif action in WORD_ACTIONS:
-            result = await _words(db, guild, WORD_ACTIONS[action], form)
+            result = await _words(db, guild, settings, WORD_ACTIONS[action], form)
         elif action == "words_restore":
             result = "words_restored" if form.get("confirm") == "yes" else "confirm_needed"
             if result == "words_restored":

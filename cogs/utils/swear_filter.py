@@ -68,7 +68,10 @@ _PHRASES = re.compile(
 _JAPANESE = re.compile(
     r"(?!shi+t+([aeiou])\1*s?\Z)(?!.*shi+t+i)(?:[aeiou]|n(?![aeiouy])|([kstp])(?=\2)|(?:[kgsztdnhbpmrywfj]y?|sh|ch|ts)[aeiou])++"
 )
-CUSTOM_WORD = re.compile(r"[^\W\d_][\w' -]*\*?", re.UNICODE)
+# A server's own word: it starts with a letter and ends with a letter or digit, and a * may follow that.
+CUSTOM_WORD = re.compile(r"[^\W\d_](?:[\w' -]*[^\W_])?\*?")
+# The marker in front of a server's own word that is also a key of a default list, which `own_key` adds.
+OWN = "+"
 
 Override = tuple[str, int, bool]
 # Where a match starts and ends in the cleaned text, and its tier.
@@ -149,19 +152,21 @@ def parse_entry(raw: str, tier: int) -> Entry:
 
     - A leading ~ matches inside longer words.
     - A leading = matches that exact spelling, accents included.
-    - A trailing * matches the word and anything that continues it.
-    - A plain word matches itself, with an optional s or es.
+    - A trailing * matches the word and anything that continues it. After a space it would match every word with those first letters, so there it says nothing.
+    - A plain word matches itself, with an optional s or es. The SPELLING_ONLY words match as if they had a =.
+    - A leading + only tells a server's own word from a default one with the same key (`own_key`).
     """
     key = raw.strip().lower()
-    if key.startswith("~"):
-        kind, word = "anywhere", key[1:]
-    elif key.startswith("="):
-        kind, word = "spelling", key[1:]
-    elif key.endswith("*"):
-        kind, word = "prefix", key[:-1]
+    word = key.removeprefix(OWN)
+    if word.startswith("~"):
+        kind, word = "anywhere", word[1:]
+    elif word.startswith("=") or word in SPELLING_ONLY:
+        kind, word = "spelling", word.removeprefix("=")
+    elif word.endswith("*") and not word.endswith(" *"):
+        kind, word = "prefix", word[:-1]
     else:
-        kind, word = "exact", key
-    letters = _spelling(word) if kind == "spelling" else _apply_leet(fold(word))
+        kind, word = "exact", word.removesuffix(" *")
+    letters = _spelling(word) if kind == "spelling" else _apply_leet(fold(word)).strip(EDGE)
     return Entry(key, word, kind, letters, tier)
 
 
@@ -383,13 +388,8 @@ def fine_for(tiers: Iterable[int], prices: Mapping[int, int]) -> tuple[int, int]
     return len(counted), sum(counted)
 
 
-def _default_entry(raw: str, tier: int, language: str) -> Entry:
-    entry = replace(parse_entry(raw, tier), language=language)
-    return replace(entry, kind="spelling", letters=_spelling(entry.word)) if raw in SPELLING_ONLY else entry
-
-
 DEFAULT_ENTRIES: tuple[Entry, ...] = tuple(
-    _default_entry(raw, tier, code)
+    replace(parse_entry(raw, tier), language=code)
     for code, (_, words) in LANGUAGES.items()
     for tier, raws in words.items()
     for raw in raws
@@ -428,17 +428,28 @@ def matcher_for(overrides: tuple[Override, ...], languages: tuple[str, ...] = AL
     return SwearMatcher(build_entries(overrides, languages))
 
 
-def default_keys_for(word: str) -> list[str]:
-    """Returns the keys of the default entries that spell the same as `word`, ignoring accents, leetspeak and the ~ = * markers. Empty if it isn't a default word."""
-    folded = _apply_leet(fold(word.strip().lstrip("~=").rstrip("*")))
-    return [entry.key for entry in DEFAULT_ENTRIES if _apply_leet(fold(entry.word)) == folded]
+def default_keys_for(word: str, languages: Iterable[str] = ALL_LANGUAGES) -> list[str]:
+    """Returns the keys of the default entries of `languages` that spell the same as `word`, ignoring accents, leetspeak and the ~ = * markers. An entry that matches one exact spelling only counts for that spelling. Empty if it isn't a default word."""
+    bare = word.strip().lstrip("~=*").rstrip("*")
+    exact, folded = _spelling(bare), _apply_leet(fold(bare))
+    allowed = set(languages)
+    return [
+        entry.key
+        for entry in DEFAULT_ENTRIES
+        if entry.language in allowed and entry.letters == (exact if entry.kind == "spelling" else folded)
+    ]
 
 
 def custom_key(word: str) -> str | None:
     """Returns a server's own word cleaned up as a list key, or None if it is empty, longer than WORD_LIMIT, has characters a word can't have, or has only letters that fold to nothing (a lone accent, say), which leaves nothing to match."""
-    cleaned = " ".join(word.strip().lower().split())
+    cleaned = " ".join(unicodedata.normalize("NFC", word).lower().split())
     if not cleaned or len(cleaned) > WORD_LIMIT or not CUSTOM_WORD.fullmatch(cleaned):
         return None
     if not parse_entry(cleaned, 0).letters.strip():
         return None
     return cleaned
+
+
+def own_key(key: str) -> str:
+    """The key jar_words stores for a server's own word. One that is a default word too, of a language the server has off, gets a + in front, or its row would change the default word instead."""
+    return OWN + key if key in DEFAULT_KEYS else key

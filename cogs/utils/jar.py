@@ -11,13 +11,15 @@ from collections.abc import Iterable, Mapping, Sequence
 import discord
 from cogs.utils.components import channel_family, family_tracked
 from cogs.utils.swear_filter import (
+    ALL_LANGUAGES,
     DEFAULT_ENTRIES,
-    DEFAULT_KEYS,
     DEFAULT_LANGUAGE,
+    OWN,
     build_entries,
     custom_key,
     default_keys_for,
     fold,
+    own_key,
 )
 from cogs.utils.swear_words import EXPLICIT, LANGUAGES, MILD, SLUR
 
@@ -199,8 +201,8 @@ def parse_prices(values: Iterable[str]) -> dict[str, int] | None:
 
 
 def shown_word(key: str) -> str:
-    """Returns a list key as people read it: ~word becomes *word*, a leading = is dropped, and anything else is unchanged."""
-    return f"*{key[1:]}*" if key.startswith("~") else key.lstrip("=")
+    """Returns a list key as people read it: ~word becomes *word*, a leading = or + is dropped, and anything else is unchanged."""
+    return f"*{key[1:]}*" if key.startswith("~") else key.removeprefix(OWN).removeprefix("=")
 
 
 def moved_words(overrides: Iterable[Override]) -> dict[str, int]:
@@ -296,23 +298,35 @@ def key_changes(action: str, keys: Iterable[str], tier: int | None) -> tuple[lis
 
 
 def word_changes(
-    action: str, words: Iterable[str], tier: int | None, overrides: Iterable[Override]
+    action: str,
+    words: Iterable[str],
+    tier: int | None,
+    overrides: Sequence[Override],
+    languages: Iterable[str] = ALL_LANGUAGES,
 ) -> tuple[list[Override], list[str], list[str]]:
-    """Works out what typing `words` into the add, remove or tier form changes.
+    """Works out what typing `words` into the add, remove or tier form changes in a server that has `languages` on.
 
-    Returns (changes, forget, skipped). The first two are as in key_changes. `skipped` are the words that couldn't be used: not on the list for remove and tier, or not a word the jar can match for add.
+    A word that only a language that's off has is added as one of the server's own, because the default word isn't fined there. Remove and tier look among the server's own words and those of its languages first, and only then in a language that's off.
+
+    Returns (changes, forget, skipped). The first two are as in key_changes. `skipped` are the words that couldn't be used: not on the list (or taken off it already) for remove and tier, or not a word the jar can match for add.
     """
-    custom = {key for key, _, gone in overrides if not gone and key not in DEFAULT_KEYS}
+    languages = tuple(languages)
+    listed = {entry.key for entry in build_entries(overrides)}
     keys: list[str] = []
     skipped: list[str] = []
     for word in words:
-        key = custom_key(word)
-        found = default_keys_for(word) or ([key] if key and (action == "add" or key in custom) else [])
+        cleaned = custom_key(word)
+        own = [own_key(cleaned)] if cleaned else []
+        if action == "add":
+            found = default_keys_for(word, languages) or own
+        else:
+            found = [key for key in (*own, *default_keys_for(word, languages)) if key in listed]
+            found = found or [key for key in default_keys_for(word) if key in listed]
         if found:
             keys += found
         else:
             skipped.append(word)
-    changes, forget = key_changes(action, keys, tier)
+    changes, forget = key_changes(action, dict.fromkeys(keys), tier)
     return changes, forget, skipped
 
 

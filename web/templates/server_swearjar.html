@@ -123,7 +123,7 @@
   <form method="post" class="form">
     {{ ui.csrf_field() }}
     <input type="hidden" name="tab" value="{{ words.tab }}">
-    <p class="form-hint">A * means endings count too, so <code>yeet*</code> also catches yeeted. A word between stars, like <code>*yeet*</code>, also counts inside longer words. Tick words, then move them or take them off the list.</p>
+    <p class="form-hint">A * means endings count too, so <code>yeet*</code> also catches yeeted. Default words shown between stars also count inside longer words. Tick words, then move them or take them off the list.</p>
     {% for tier in tiers %}
       <fieldset class="word-tier">
         <legend><b>{{ tier.name }}</b> <span>{{ ui.counted(tier.words|length, "word") }} &middot; {{ tier.money }} per swear</span></legend>

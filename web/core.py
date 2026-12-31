@@ -180,7 +180,7 @@ MESSAGES = {
     "words_saved": ("success", "Words added."),
     "words_skipped": (
         "error",
-        "Some words were skipped. A word has to start with a letter and be 40 characters or less.",
+        "Some words were skipped. A word has to start with a letter, end with a letter or a digit (with or without a * after it) and be 40 characters or less.",
     ),
     "words_moved": ("success", "Moved the ticked words."),
     "words_dropped": ("success", "Took the ticked words off the list."),

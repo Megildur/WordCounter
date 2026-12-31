@@ -1,6 +1,6 @@
 """The default swear word lists and the tier constants.
 
-Words are grouped by language (English, Polish) and by tier: 1 mild, 2 explicit, 3 slurs. The markers in front of or behind a word, like a trailing *, are explained on parse_entry in swear_filter.py, which turns these entries into patterns. jar.py and the settings pages show them, and a server's own changes are stored in jar_words.
+Words are grouped by language (English, Polish) and by tier: 1 mild, 2 explicit, 3 slurs. The markers in front of or behind a word, like a trailing *, are explained on parse_entry in swear_filter.py, which turns these entries into patterns. Accents don't count there, so a word that differs from another one only by its accent (dupą from dupa) isn't listed again. jar.py and the settings pages show them, and a server's own changes are stored in jar_words.
 """
 
 from __future__ import annotations
@@ -49,8 +49,6 @@ ENGLISH: dict[int, tuple[str, ...]] = {
         "fuk",
         "fukin",
         "fuking",
-        "fukked",
-        "fukker",
         "fck*",
         "fcuk*",
         "phuck*",
@@ -99,7 +97,6 @@ ENGLISH: dict[int, tuple[str, ...]] = {
     SLUR: (
         "nigger*",
         "nigga*",
-        "niggah*",
         "nigguh*",
         "niglet*",
         "sandnigger*",
@@ -175,7 +172,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "cholera",
         "cholery",
         "cholerę",
-        "cholerą",
         "cholerny",
         "cholerna",
         "cholerne",
@@ -186,7 +182,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "dupa",
         "dupy",
         "dupie",
-        "dupą",
         "dupę",
         "dupek",
         "dupka",
@@ -258,7 +253,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "cipa",
         "cipy",
         "cipę",
-        "cipą",
         "cipie",
         "cipka",
         "cipki",
@@ -267,7 +261,6 @@ POLISH: dict[int, tuple[str, ...]] = {
         "kutas*",
         "fiut*",
         "suka",
-        "suką",
         "sukę",
         "suce",
         "sukinsyn*",
@@ -299,11 +292,9 @@ POLISH: dict[int, tuple[str, ...]] = {
         "ciota",
         "cioty",
         "ciotę",
-        "ciotą",
         "cwel*",
         "lesba",
         "lesby",
-        "lesbą",
         "żydek",
         "żydki",
         "kacap*",

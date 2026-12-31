@@ -405,7 +405,9 @@ class JarSettingsView(SectionMenu):
         removed = [word for _, word, _ in removed_words(self.overrides)]
         moved = [f"{shown_word(key)} → {TIER_NAMES[tier]}" for key, tier in moved_words(self.overrides).items()]
         custom = [
-            f"{key} ({TIER_NAMES[tier]})" for key, tier, gone in self.overrides if not gone and key not in DEFAULT_KEYS
+            f"{shown_word(key)} ({TIER_NAMES[tier]})"
+            for key, tier, gone in self.overrides
+            if not gone and key not in DEFAULT_KEYS
         ]
         counts = default_counts()
         sizes = " and ".join(f"**{counts[code]}** {name}" for code, (name, _) in LANGUAGES.items())
@@ -757,7 +759,8 @@ class JarSettingsView(SectionMenu):
     async def _apply_words(self, action: str, words: list[str], tier: int | None) -> str:
         # Read now, because the list this panel loaded can be out of date by the time its form is sent.
         overrides = await self.bot.db.jar_word_overrides(self.guild.id)
-        changes, forget, skipped = word_changes(action, words, tier, overrides)
+        languages = languages_for(await self.bot.db.jar_settings(self.guild.id))
+        changes, forget, skipped = word_changes(action, words, tier, overrides, languages)
         if changes:
             await self.bot.db.jar_set_words(self.guild.id, changes)
         if forget:
@@ -804,7 +807,9 @@ class JarSettingsView(SectionMenu):
                     chunk = [
                         f"{word} ({note})" if note else word for _, word, note in words[start : start + WORDS_PER_PAGE]
                     ]
-                    footer = f"{len(words)} word(s) in this tier · a * means endings count too, and *word* also counts inside longer words"
+                    footer = f"{len(words)} word(s) in this tier · a * at the end means endings count too"
+                    if tab != YOURS:
+                        footer += ", and a default word between stars also counts inside longer words"
                     if off:
                         footer = f"{name} is off, so these aren't fined · " + footer
                     pages.append(
