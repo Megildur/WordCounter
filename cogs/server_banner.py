@@ -1,6 +1,6 @@
 """The server banner: a 960 x 540 picture of the server's top members and totals that WordCounter keeps as the server's Discord banner, where the server turns it on with /banner or on the dashboard.
 
-Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both and, without them, marks the banner paused and sends nothing; it starts again by itself once both are back. Every UPDATE_SECONDS the loop looks at each enabled banner whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off: a 5xx or a network error waits longer each time, from FIRST_BACKOFF up to MAX_BACKOFF, a 429 waits RATE_LIMITED_WAIT, and a 403 pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar.
+Discord shows a server banner only from Server Boost Level 2 (the BANNER feature), and changing it needs Manage Server, so each update first checks both, and that the server's tracking is on, and otherwise marks the banner paused and sends nothing; it starts again by itself once everything is back. Every UPDATE_SECONDS the loop looks at each enabled banner whose refresh time has come, reads the numbers (cogs/utils/lookup.py, the same as /count), and sends a new picture only when its fingerprint differs from the last one sent. A refusal backs off: a 5xx or a network error waits longer each time, from FIRST_BACKOFF up to MAX_BACKOFF, a 429 waits RATE_LIMITED_WAIT, and a 403 pauses it like a lost permission. An error over one server's banner is logged, backs off the same way and leaves the other servers' banners alone. The preview draws the same picture without the checks, so a server below Level 2 can see it. Only members still in the server whom it counts are shown, by their server display name and avatar, and only what they did in channels that everyone in the server can see.
 """
 
 from __future__ import annotations
@@ -36,7 +36,9 @@ from cogs.utils.server_banner import (
     ACCENTS,
     BANNER_TIMEFRAMES,
     PAUSED_PERMISSION,
+    PAUSED_TRACKING,
     PER_BLOCK,
+    PUBLIC_NOTE,
     REFRESH_CHOICES,
     TEXT_METRICS,
     TITLE_MAX,
@@ -127,13 +129,14 @@ class ServerBanner(commands.Cog):
         return face
 
     async def collect(self, guild: discord.Guild, settings: BannerSettings) -> tuple[BannerData, Faces]:
-        """What the banner shows now, from the same lookups as /count, over the banner's time frame (its days in the server's time zone, its month in UTC). Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time only where the server counts it. The Members total counts people, bots left out."""
+        """What the banner shows now, from the same lookups as /count, over the banner's time frame (its days in the server's time zone, its month in UTC). Anyone can see a server's banner, so only the channels everybody in the server can see count. Members who left, bots, members and roles the server doesn't count and banned users aren't shown; voice time, also in the overall points, only where the server counts it. The Members total counts people, bots left out."""
         rules = (await self.bot.db.get_rules(guild.id)).settings
         voice_on = rules.track_voice
+        channels = lookup.public_channels(guild)
 
         def query(metric: str, view: str = "members") -> lookup.Query:
             return lookup.Query(
-                guild.id, metric, (), timeframe=settings.timeframe, view=view, utc_offset=rules.utc_offset
+                guild.id, metric, channels, timeframe=settings.timeframe, view=view, utc_offset=rules.utc_offset
             )
 
         members: dict[int, discord.Member] = {}
@@ -166,7 +169,8 @@ class ServerBanner(commands.Cog):
             result = await lookup.run(self.bot.db, query("voice"))
             blocks.append(Block("Voice time", top(result.rows, "voice")))
         if settings.show_overall:
-            result = await lookup.overall(self.bot.db, query("messages"))
+            # Without voice time a member's points are their messages.
+            result = await (lookup.overall if voice_on else lookup.run)(self.bot.db, query("messages"))
             blocks.append(Block("Overall", top(result.rows, lookup.OVERALL)))
         counters: list[tuple[str, str]] = []
         if settings.show_counters:
@@ -236,6 +240,8 @@ class ServerBanner(commands.Cog):
         now = time.time()
         self._tried[guild.id] = now
         reason = gate(guild)
+        if not reason and not await self.bot.db.has_tracking_enabled(guild.id):
+            reason = PAUSED_TRACKING
         if reason:
             if row.paused != reason:
                 await self.bot.db.note_banner_paused(guild.id, reason)
@@ -275,6 +281,7 @@ class ServerBanner(commands.Cog):
     @resilience.keep_running
     async def updates(self) -> None:
         now = time.time()
+        self._drop_old_previews()
         for row in await self.bot.db.enabled_banners():
             guild = self.bot.get_guild(row.guild_id)
             if guild is None or guild.unavailable or row.guild_id in self.bot.blacklisted or row.guild_id in self._busy:
@@ -307,7 +314,7 @@ class ServerBanner(commands.Cog):
         name="banner",
         description="Show the server's top members and totals as its Discord banner, updated by itself",
         extras={
-            "details": "Opens the server banner's settings privately. WordCounter draws a picture of the server's top members (by messages or words, by voice time and overall, each with their avatar and display name) and its totals, over a time frame you pick, and keeps it as the server's banner, updated every 15 minutes to once a day when the numbers change. Choose what it shows, the time frame, how often it updates, a colour and the title. Preview shows the picture now, even before the server can have a banner. Discord shows banners from Server Boost Level 2 (7 boosts); below it, or without Manage Server, the banner waits and starts again by itself. Members who left and the members and roles the server doesn't count aren't shown. Turning it on replaces the server's banner, and turning it off leaves the last one up. Only the person who opened it can press its buttons.",
+            "details": "Opens the server banner's settings privately. WordCounter draws a picture of the server's top members (by messages or words, by voice time and overall, each with their avatar and display name) and its totals, over a time frame you pick, and keeps it as the server's banner, updated every 15 minutes to once a day when the numbers change. Choose what it shows, the time frame, how often it updates, a colour and the title. Preview shows the picture now, even before the server can have a banner. Discord shows banners from Server Boost Level 2 (7 boosts); below it, without Manage Server or while the server's tracking is off, the banner waits and starts again by itself. Only channels that @everyone can see count, because anyone can see the banner. Members who left and the members and roles the server doesn't count aren't shown. Turning it on replaces the server's banner, and turning it off leaves the last one up. Only the person who opened it can press its buttons.",
             "user_perms": ("Manage Server"),
             "bot_perms": "Manage Server, to change the banner (from Server Boost Level 2)",
         },
@@ -320,7 +327,8 @@ class ServerBanner(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True)
         row = await self.bot.db.banner(interaction.guild.id)
-        panel = BannerPanel(self, interaction.guild, interaction.user.id, row.settings, row.uploaded_at)
+        tracking = await self.bot.db.has_tracking_enabled(interaction.guild.id)
+        panel = BannerPanel(self, interaction.guild, interaction.user.id, row.settings, row.uploaded_at, tracking)
         panel.message = await interaction.followup.send(view=panel, ephemeral=True, wait=True)
 
 
@@ -351,9 +359,11 @@ class BannerPanel(AuthorOnlyView):
         author_id: int,
         settings: BannerSettings,
         uploaded_at: float | None,
+        tracking: bool = True,
     ) -> None:
         super().__init__(author_id=author_id, needs_manager=True)
         self.cog, self.guild, self.settings, self.uploaded_at = cog, guild, settings, uploaded_at
+        self.tracking = tracking
         self.banner = ""
         self.build()
 
@@ -363,11 +373,12 @@ class BannerPanel(AuthorOnlyView):
         shows = [label for key, label in BLOCK_LABELS.items() if getattr(s, f"show_{key}")]
         lines = [
             "### Server banner",
-            status_text(self.guild, s, self.uploaded_at),
+            status_text(self.guild, s, self.uploaded_at, tracking=self.tracking),
             "",
             f"**Shows:** {', '.join(shows) or 'only the title'} · **Time frame:** {BANNER_TIMEFRAMES[s.timeframe]}",
             f"**Text leaderboard:** {TEXT_METRICS[s.text_metric]} · **Updates:** every {refresh_label(s.refresh_minutes)} · **Colour:** {ACCENTS[s.accent][0]}",
             f"**Title:** {safe_name(s.heading())}",
+            f"-# {PUBLIC_NOTE}",
         ]
         if s.show_voice:
             lines.append("-# Voice time shows once the server counts it (/settings > Voice Time).")

@@ -125,5 +125,5 @@ class BannerQueries:
         )
 
     async def note_banner_paused(self, guild_id: int, reason: str) -> None:
-        """Records why the banner isn't being updated (server_banner.PAUSED_FEATURE or PAUSED_PERMISSION), or '' once it can be again."""
+        """Records why the banner isn't being updated (a key of server_banner.PAUSE_TEXT)."""
         await self._write([("UPDATE server_banners SET paused = ? WHERE guild_id = ?", [(reason, guild_id)])])

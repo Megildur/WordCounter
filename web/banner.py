@@ -15,6 +15,7 @@ from cogs.utils.server_banner import (
     ACCENTS,
     BANNER_TIMEFRAMES,
     LEVEL_TWO,
+    PUBLIC_NOTE,
     REFRESH_CHOICES,
     TEXT_METRICS,
     TITLE_MAX,
@@ -97,12 +98,14 @@ async def banner_page(request: web.Request) -> web.Response:
         return manager_only(request)
     bot = request.app["bot"]
     row = await bot.db.banner(guild.id)
+    tracking = await bot.db.has_tracking_enabled(guild.id)
     return render(
         request,
         "server_banner.html",
         "dashboard",
         fields=banner_fields(row.settings),
-        banner_status=status_text(guild, row.settings, row.uploaded_at, discord_time=False),
+        banner_status=status_text(guild, row.settings, row.uploaded_at, discord_time=False, tracking=tracking),
+        public_note=PUBLIC_NOTE,
         level_two=LEVEL_TWO if "BANNER" not in guild.features else "",
         preview=bot.get_cog("ServerBanner") is not None,
         # A page redrawn in place keeps showing a picture it already has at the same address, even a no-store one.
@@ -134,7 +137,8 @@ async def banner_save(request: web.Request) -> web.Response:
     cog = bot.get_cog("ServerBanner")
     if cog is not None:
         cog.refresh_soon(guild.id)
-    return done(request, guild.id, "banner", "banner_saved" if settings.enabled and not gate(guild) else "banner_kept")
+    updating = settings.enabled and not gate(guild) and await bot.db.has_tracking_enabled(guild.id)
+    return done(request, guild.id, "banner", "banner_saved" if updating else "banner_kept")
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")

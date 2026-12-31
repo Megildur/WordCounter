@@ -146,6 +146,10 @@ class Guild:
 class Db:
     def __init__(self):
         self.paused, self.uploads = [], []
+        self.tracking = True
+
+    async def has_tracking_enabled(self, guild_id):
+        return self.tracking
 
     async def note_banner_paused(self, guild_id, reason):
         self.paused.append(reason)
@@ -546,7 +550,14 @@ async def collect_checks():
     db.get_rules.return_value = types.SimpleNamespace(settings=rules)
     bot.blacklisted.add(5)
     # Seven members, one of them a bot, and Discord's count agrees.
-    guild = types.SimpleNamespace(id=77, member_count=7, members=list(present.values()), get_member=present.get)
+    guild = types.SimpleNamespace(
+        id=77,
+        member_count=7,
+        members=list(present.values()),
+        get_member=present.get,
+        channels=[],
+        default_role=types.SimpleNamespace(id=77),
+    )
     asked = []
 
     async def fake_run(db_, query):
@@ -592,6 +603,119 @@ async def collect_checks():
             and found.counters[-1] == ("Voice time", "3h 25m"),
             "with voice time counted it gets a panel and a total, as durations",
         )
+
+
+def counted_server(open_channels=(11, 12), closed_channels=(21, 22)):
+    """A server of three members on a real database, with 7 days of counts in channels everyone sees (11, and voice 12) and in staff channels (21, and voice 22)."""
+    db, conn = make_db()
+    guild = types.SimpleNamespace(id=77, member_count=3)
+    guild.default_role = types.SimpleNamespace(id=77, guild=guild)
+    guild.channels = [
+        types.SimpleNamespace(
+            id=number, guild=guild, permissions_for=lambda _who, sees=sees: discord.Permissions(view_channel=sees)
+        )
+        for numbers, sees in ((open_channels, True), (closed_channels, False))
+        for number in numbers
+    ]
+    people_here = {
+        number: types.SimpleNamespace(
+            id=number, bot=False, display_name=f"M{number}", display_avatar=types.SimpleNamespace(key=f"k{number}")
+        )
+        for number in (1, 2, 3)
+    }
+    guild.members, guild.get_member = list(people_here.values()), people_here.get
+    day = lookup.window("7d", 0).high
+    for user, channel, metric, count in (
+        (1, 11, "messages", 10),
+        (2, 11, "messages", 20),
+        (3, 21, "messages", 5000),
+        (1, 21, "messages", 700),
+        (1, 12, "voice", 3600),
+        (3, 22, "voice", 360000),
+    ):
+        conn.execute(
+            "INSERT INTO daily_counts (guild_id, user_id, channel_id, day, metric, count) VALUES (77, ?, ?, ?, ?, ?)",
+            (user, channel, day, metric, count),
+        )
+    conn.commit()
+    return db, conn, guild
+
+
+def shown_by(found):
+    """What a collected banner says: each panel's names with their values, and the totals."""
+    return (
+        {block.heading: [(entry.name, entry.value) for entry in block.entries] for block in found.blocks},
+        dict(found.counters),
+    )
+
+
+async def public_checks():
+    """Anyone can see a server's banner, so it counts only what happens where everyone can look, and only while the server counts it."""
+
+    async def no_face(user):
+        return None
+
+    async def collected(guild, voice):
+        db.get_rules = mock.AsyncMock(
+            return_value=types.SimpleNamespace(settings=GuildRules(track_messages=True, track_voice=voice))
+        )
+        cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+        with mock.patch.object(cards, "avatar", no_face):
+            return shown_by((await cog.collect(guild, B.BannerSettings()))[0])
+
+    db, _, guild = counted_server()
+    found = await collected(guild, True)
+    check(
+        found
+        == (
+            {
+                "Messages": [("M2", "20 messages"), ("M1", "10 messages")],
+                "Voice time": [("M1", "1h 00m")],
+                "Overall": [("M1", "70 points"), ("M2", "20 points")],
+            },
+            {"Members": "3", "Messages": "30", "Voice time": "1h 00m"},
+        ),
+        f"messages and voice time in channels that not everyone can see are on no panel and in no total ({found})",
+    )
+    found = await collected(guild, False)
+    check(
+        found
+        == (
+            {
+                "Messages": [("M2", "20 messages"), ("M1", "10 messages")],
+                "Overall": [("M2", "20 points"), ("M1", "10 points")],
+            },
+            {"Members": "3", "Messages": "30"},
+        ),
+        f"a server that stopped counting voice time has none in its overall points either ({found})",
+    )
+    db, _, guild = counted_server(open_channels=(), closed_channels=(11, 12, 21, 22))
+    found = await collected(guild, True)
+    check(
+        not any(found[0].values()) and found[1] == {"Members": "3", "Messages": "0", "Voice time": "0s"},
+        f"a server where everyone sees no channel at all gets an empty banner, not the whole server's numbers ({found})",
+    )
+
+    guild, on = Guild(), B.BannerSettings(enabled=True)
+    db = Db()
+    db.tracking = False
+    cog = SB.ServerBanner(types.SimpleNamespace(db=db, blacklisted=set()))
+    cog.collect = mock.AsyncMock(return_value=(data(), B.Faces()))
+    await cog.update(guild, BannerRow(77, on))
+    check(
+        guild.edits == [] and db.paused == [B.PAUSED_TRACKING] and cog.collect.await_count == 0,
+        f"with the server's tracking off the banner is paused, and no old numbers are sent ({db.paused})",
+    )
+    await cog.update(guild, BannerRow(77, on, paused=B.PAUSED_TRACKING))
+    check(db.paused == [B.PAUSED_TRACKING], "which is noted once")
+    db.tracking = True
+    await cog.update(guild, BannerRow(77, on, fingerprint=data().fingerprint(), paused=B.PAUSED_TRACKING))
+    check(len(guild.edits) == 1, "and it goes up again once tracking is back on")
+    said = B.status_text(guild, on, None, tracking=False)
+    check(
+        "tracking" in said and "On." not in said and B.status_text(guild, on, None).startswith("On."),
+        f"the status says that tracking is off ({said})",
+    )
 
 
 async def store_checks():
@@ -725,7 +849,9 @@ async def page_checks():
 
     guild = types.SimpleNamespace(id=1, features=["BANNER"], me=None)
     row = BannerRow(1)
-    db = types.SimpleNamespace(banner=mock.AsyncMock(return_value=row))
+    db = types.SimpleNamespace(
+        banner=mock.AsyncMock(return_value=row), has_tracking_enabled=mock.AsyncMock(return_value=True)
+    )
     bot = types.SimpleNamespace(db=db, get_cog=lambda _name: object())
     shown = []
 
@@ -755,6 +881,7 @@ async def main():
     await preview_checks()
     await title_modal_checks()
     await collect_checks()
+    await public_checks()
     await store_checks()
     gate_checks()
     await save_form_checks()

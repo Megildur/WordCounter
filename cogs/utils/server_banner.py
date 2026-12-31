@@ -41,13 +41,16 @@ REFRESH_CHOICES = (15, 30, 60, 180, 360, 720, 1440)
 TITLE_MAX = 40
 # The name drawn for someone whose name has nothing the font can draw (only emoji, say).
 NO_NAME = "Member"
-# Why an enabled banner isn't being updated: the server lost Discord's BANNER feature (Server Boost Level 2), or WordCounter lost Manage Server.
+# Why an enabled banner isn't being updated: the server lost Discord's BANNER feature (Server Boost Level 2), WordCounter lost Manage Server, or the server's tracking is off.
 PAUSED_FEATURE = "feature"
 PAUSED_PERMISSION = "permission"
+PAUSED_TRACKING = "tracking"
 PAUSE_TEXT = {
     PAUSED_FEATURE: "Paused: this server can't have a banner right now. Discord gives banners to servers at Server Boost Level 2 (7 boosts); it starts again by itself once the server is back at Level 2.",
     PAUSED_PERMISSION: "Paused: WordCounter doesn't have the Manage Server permission, which Discord asks for to change the banner. It starts again by itself once the permission is back.",
+    PAUSED_TRACKING: "Paused: tracking is off in this server, so there are no new numbers to show. It starts again by itself once tracking is back on.",
 }
+PUBLIC_NOTE = "Anyone can see a server's banner, so it only counts messages and voice time in channels that @everyone can see. In a server that shows its channels only to a role, that leaves it empty."
 LEVEL_TWO = "Discord only lets a server show a banner from Server Boost Level 2 (7 boosts). You can set it up and preview it now; it goes up once the server reaches Level 2."
 TURN_ON_NOTE = "Turning it on replaces the server's banner with WordCounter's; turning it off leaves the last one up until someone changes it."
 
@@ -69,11 +72,18 @@ def refresh_label(minutes: int) -> str:
     return "hour" if hours == 1 else f"{hours} hours"
 
 
-def status_text(guild: Any, settings: BannerSettings, uploaded_at: float | None, *, discord_time: bool = True) -> str:
-    """One paragraph on where the banner stands, for /banner (with a Discord timestamp) and the dashboard (without one)."""
+def status_text(
+    guild: Any,
+    settings: BannerSettings,
+    uploaded_at: float | None,
+    *,
+    discord_time: bool = True,
+    tracking: bool = True,
+) -> str:
+    """One paragraph on where the banner stands, for /banner (with a Discord timestamp) and the dashboard (without one). `tracking` is whether the server counts anything now."""
     if not settings.enabled:
         return "Off." + (f" {LEVEL_TWO}" if "BANNER" not in guild.features else "")
-    reason = gate(guild)
+    reason = gate(guild) or ("" if tracking else PAUSED_TRACKING)
     if reason:
         return PAUSE_TEXT[reason]
     if not uploaded_at:

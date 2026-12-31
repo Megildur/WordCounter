@@ -55,6 +55,8 @@ METRIC_LABELS = {
 # The overall ranking adds one point per message and one per whole minute in voice, so chatting and talking count alike.
 OVERALL = "overall"
 OVERALL_LABEL = "Overall"
+# The channels of a lookup that may read none. No channel has this ID.
+NO_CHANNEL = (0,)
 # Under a line that adds up the channels a list doesn't name: for an answer everybody can read, and for one only the person who asked sees.
 OTHERS_PUBLIC = "Deleted channels and ones not everyone in this server can see."
 OTHERS_PRIVATE = "Deleted channels and ones you can't see."
@@ -677,6 +679,18 @@ def expand_channels(
         # With no channel left the category's own ID stands in: nothing is counted under it, while no ID at all would read the whole server.
         return tuple(child.id for child in children) or (channel_id,), label
     return (channel_id,), f"<#{channel_id}>"
+
+
+def public_channels(guild: Any) -> tuple[int, ...]:
+    """The channels everybody in the server can see, for an answer that anyone may see. With none, an ID nothing is counted under stands in, while no ID at all would read the whole server."""
+    return (
+        tuple(
+            channel.id
+            for channel in guild.channels
+            if not isinstance(channel, discord.CategoryChannel) and member_can_see(guild.default_role, channel)
+        )
+        or NO_CHANNEL
+    )
 
 
 def leaves_out(channel: Any, viewer: Any) -> bool:

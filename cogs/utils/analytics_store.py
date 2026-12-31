@@ -100,7 +100,7 @@ ADOPTION: tuple[tuple[str, str], ...] = (
         "voice",
         "guild_settings WHERE name = 'track_voice' AND value = '1' AND guild_id IN (SELECT guild_id FROM channels)",
     ),
-    # A paused banner (no Level 2, or no Manage Server) is switched on but not showing, so it isn't counted as used.
+    # A paused banner (no Level 2, no Manage Server, or tracking off) is switched on but not updated, so it isn't counted as used.
     ("banner", "server_banners WHERE enabled = 1 AND paused = ''"),
     ("history", "analyzed_users WHERE 1 = 1"),
     ("jar", "jar_settings WHERE enabled = 1"),
