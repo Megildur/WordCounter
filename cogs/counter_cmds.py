@@ -524,7 +524,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _dismiss_update_notice(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         await self.bot.db.dismiss_update_notice(self.guild.id)
         await self.refresh_and_edit(
             interaction,
@@ -532,7 +532,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _btn_enable_whole_server(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         # Whole server replaces a list of picked channels, so ask first. With no picked channels there is nothing to lose. The list is read now, because channels may have been picked elsewhere since this page was drawn.
         watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
         if any(cid != 1 for cid in watched_ids):
@@ -560,7 +560,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _switch_to_specific_mode(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         await self.bot.db.switch_to_specific_mode(self.guild.id)
         self._invalidate_jar()
         await self.refresh_and_edit(
@@ -568,7 +568,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _confirm_disable_server(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         # As on the website, only an analysis that is running now refuses this.
         if analysis_running(self.bot, self.guild.id):
             said = ANALYSIS_BUSY_MESSAGE
@@ -579,7 +579,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=(said, WARNING_COLOR))
 
     async def _on_channels_added(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         selected = self._selected_ids(interaction)
         listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         # In whole server mode the picked channels go on the ignore list, otherwise on the watch list.
@@ -600,7 +600,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         )
 
     async def _on_channels_removed(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         selected = self._selected_ids(interaction)
         listed = ", ".join(format_channel_or_category(self.guild, cid, interaction.user) for cid in selected)
         if self.is_whole_server:
@@ -612,7 +612,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
 
     async def _clear_all_channels(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         if self.is_whole_server:
             saved = await self.bot.db.clear_ignored_channels(self.guild.id)
             banner = ("Ignore list cleared. Every channel is counted now.", SUCCESS_COLOR)
@@ -622,7 +622,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await self._list_changed(interaction, saved, banner)
 
     async def _open_add_keyword_modal(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(AddKeywordModal(self))
+        await self.open_form(interaction, AddKeywordModal(self))
 
     async def _open_bulk_keyword_modal(self, interaction: discord.Interaction) -> None:
         # Read now, because keywords may have been added elsewhere since this page was drawn.
@@ -631,10 +631,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
             too_long = f"Your keyword list is over {EDIT_LIST_LIMIT:,} characters, more than a form in Discord takes. Use Add and Remove, or edit it on the website."
             await self.refresh_and_edit(interaction, status_banner=(too_long, WARNING_COLOR))
             return
-        await interaction.response.send_modal(BulkEditKeywordsModal(self, keywords))
+        await self.open_form(interaction, BulkEditKeywordsModal(self, keywords))
 
     async def _clear_all_keywords(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         await self.bot.db.clear_keywords(self.guild.id)
         await self.refresh_and_edit(
             interaction, pending_confirmation=None, status_banner=("All keywords removed.", WARNING_COLOR)
@@ -661,7 +661,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         return f"everyone in <#{cid}>"
 
     async def _execute_scoped_reset(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         uid, cid = self.selected_reset_user_id, self.selected_reset_channel_id
         if uid is None and cid is None:
             # The picks can be cleared just before the question is asked.
@@ -675,7 +675,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
     async def _execute_reanalysis(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         uid = self.selected_reset_user_id
         refused = await resets.allow_reanalysis(self.bot, self.guild.id, user_id=uid)
         if refused:
@@ -694,7 +694,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         counts, jar, result = WIPES[what]
 
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in /settings")
             refused = await resets.wipe_server(self.bot, self.guild.id, counts=counts, jar=jar)
             if refused:
                 await self.refresh_and_edit(

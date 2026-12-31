@@ -12,9 +12,11 @@ from typing import Any, Self
 import discord
 from discord.ext import commands
 from cogs.utils.components import (
+    ALREADY_ANSWERED,
     BRAND_COLOR,
     ERROR_COLOR,
     NEUTRAL_COLOR,
+    WARNING_COLOR,
     AuthorOnlyView,
     Callback,
     acknowledge,
@@ -36,8 +38,10 @@ log = logging.getLogger(__name__)
 Section = tuple[str, str, str]
 Banner = tuple[str, discord.Colour]
 CANCELLED: Banner = ("Cancelled.", NEUTRAL_COLOR)
-# Discord's code for a message that was deleted.
+FORM_TOO_LATE: Banner = ("That press was too late to open the form. Press the button again.", WARNING_COLOR)
+# Discord's codes for a message that was deleted, and for a press whose 3 seconds are over.
 UNKNOWN_MESSAGE = 10008
+TOO_LATE = 10062
 
 
 class _Lineage:
@@ -223,6 +227,19 @@ class SectionMenu(AuthorOnlyView):
         """Returns the ids picked in a channel, user or role select, taken from the raw interaction data because the select itself is out of reach of the view's callbacks."""
         return [int(value) for value in interaction.data.get("values", [])]
 
+    async def open_form(self, interaction: discord.Interaction, form: discord.ui.Modal) -> None:
+        """Opens a form. Only the first answer to a press can, within Discord's 3 seconds, so after one that came too late the menu asks for another press."""
+        try:
+            await interaction.response.send_modal(form)
+            return
+        except discord.InteractionResponded:
+            pass
+        except discord.HTTPException as error:
+            if error.code not in (ALREADY_ANSWERED, TOO_LATE):
+                raise
+        log.warning("%s couldn't open %r, because its press was too late", self.title or "A settings menu", form.title)
+        await self.refresh_and_edit(interaction, status_banner=FORM_TOO_LATE)
+
     def _next_panel(self, guild: discord.Guild | None, viewer: discord.Member | None, changes: dict[str, Any]) -> Self:
         """A new panel that has everything this one keeps, with `changes` made. It isn't built with the subclass's constructor, so a subclass can take whatever arguments it likes."""
         panel = type(self).__new__(type(self))
@@ -245,7 +262,7 @@ class SectionMenu(AuthorOnlyView):
     async def refresh_and_edit(self, interaction: discord.Interaction, **changes: Any) -> None:
         """Puts up a new panel with `changes` made: answers the press if the handler hasn't, reloads the state from the database, builds the panel and edits the message.
 
-        Handlers that write to the database defer first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. The panel on the message answers presses until the new one is there. If Discord refuses the new one, the old one stays as it was and the person is told.
+        Handlers that write to the database call `acknowledge` first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. The panel on the message answers presses until the new one is there. If Discord refuses the new one, the old one stays as it was and the person is told.
         """
         await acknowledge(interaction, f"a press on {self.title or 'a settings menu'}")
         lineage = self._lineage

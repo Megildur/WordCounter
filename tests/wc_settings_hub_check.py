@@ -14,7 +14,7 @@ import discord
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
-from live_message import Shown  # noqa: E402
+from live_message import Shown, http_error  # noqa: E402
 import wc_sqlite_db  # noqa: E402
 from wc_sqlite_db import make_db  # noqa: E402
 from cogs.counter_cmds import SECTIONS, AddKeywordModal, SettingsMenuView  # noqa: E402
@@ -635,9 +635,13 @@ async def everyone_role():
     check("<@&111>" in text and "10 more" in text, "Who & where names the ignored roles, and counts the ones past ten")
 
 
-async def press(menu, starts, values=None, kind=discord.ui.Button):
-    """Presses a control, and fails a check when the page doesn't have it. Returns the interaction."""
+async def press(menu, starts, values=None, kind=discord.ui.Button, late=False):
+    """Presses a control, and fails a check when the page doesn't have it. Returns the interaction. Discord takes no answer to a `late` one."""
     pressed = interaction(values)
+    if late:
+        gone = http_error(404, 10062, "Unknown interaction")
+        for answer in ("defer", "send_modal", "send_message"):
+            getattr(pressed.response, answer).side_effect = gone
     try:
         control = find(menu, kind, starts)
     except LookupError:
@@ -958,6 +962,73 @@ async def one_round_trip():
     check(menu.keywords == ["bruh", "gg"], f"the keywords are the ones of the rules ({menu.keywords})")
 
 
+async def presses_too_late():
+    """A press that reaches the bot after Discord's 3 seconds still saves and still redraws the menu, and one that can't open its form any more says to press again."""
+    select, button = discord.ui.Select, discord.ui.Button
+    kept = {"keyword_name": "bruh"}
+    for tab, keeps, steps in (
+        ("overview", {}, [("Got it",)]),
+        ("overview", {}, [("Track whole server",)]),
+        ("overview", {"watched": True}, [("Track whole server",), ("Switch",)]),
+        ("overview", {"watched": True}, [("Turn off tracking",), ("Turn off",)]),
+        ("channels", {"whole": True}, [("Switch to specific",)]),
+        ("channels", {}, [("Add channels", [50], discord.ui.ChannelSelect)]),
+        ("channels", {"watched": True}, [("Remove from", [70], select)]),
+        ("channels", {"watched": True}, [("Clear list",), ("Clear the list",)]),
+        ("keywords", {}, [("Remove keywords", ["bruh"], select)]),
+        ("keywords", {}, [("Remove all",), ("Remove them",)]),
+        ("counted", {}, [("Words: On",)]),
+        ("presets", {}, [("Keyword tracker",), ("Use it",)]),
+        ("keyword", kept, [("Exact case",)]),
+        ("reset", {"selected_reset_user_id": 42}, [("Reset all counts",), ("Reset all counts",)]),
+        ("reset", {}, [("Allow re-analysis",), ("Clear and allow",)]),
+        ("reset", {}, [("Reset everything",), ("Reset both",)]),
+    ):
+        db, conn = make_db()
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, 'update_notice', '1')", (GUILD_ID,))
+        conn.execute(
+            "INSERT INTO monthly_user_stats (guild_id, user_id, channel_id, year, month, words) VALUES (?, 42, 70, 2026, 1, 5)",
+            (GUILD_ID,),
+        )
+        keeps = dict(keeps)
+        if keeps.pop("watched", None):
+            await db.add_watched_channels(GUILD_ID, [70])
+        if keeps.pop("whole", None):
+            await db.enable_whole_server(GUILD_ID)
+        menu = await on_page(db, tab, **keeps)
+        before = list(conn.iterdump())
+        what = f"{tab}: {steps[-1][0]}"
+        try:
+            for step in steps:
+                await press(menu, step[0], *step[1:2], kind=step[2] if len(step) > 2 else button, late=True)
+        except discord.HTTPException as error:
+            check(False, f"{what}, pressed too late, is still done ({error})")
+            continue
+        check(
+            list(conn.iterdump()) != before and menu.status_banner is not None,
+            f"{what}, pressed too late, is still done and shown ({menu.status_banner})",
+        )
+
+    for tab, keeps, label in (
+        ("keywords", {}, "Add"),
+        ("keywords", {}, "Edit list"),
+        ("who", {}, "Command prefixes"),
+        ("display", {}, "Time zone"),
+        ("keyword", kept | {"keyword_page": "alerts"}, "Milestone"),
+    ):
+        db, _ = make_db()
+        await db.add_keywords(GUILD_ID, ["bruh"])
+        menu = await on_page(db, tab, **keeps)
+        try:
+            await press(menu, label, late=True)
+        except discord.HTTPException as error:
+            check(False, f"{tab}: a form asked for too late is taken well ({error})")
+            continue
+        said = (menu.status_banner or [""])[0]
+        check("too late" in said, f"{tab}: “{label}” pressed too late to open its form says to press again ({said!r})")
+
+
 def shown_select(menu, starts):
     try:
         return find(menu, discord.ui.Select, starts)
@@ -980,6 +1051,7 @@ async def main():
     await resets_and_turning_off()
     await long_keyword_lists()
     await one_round_trip()
+    await presses_too_late()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

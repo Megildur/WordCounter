@@ -16,6 +16,7 @@ from cogs.utils.components import (
     WARNING_COLOR,
     Callback,
     ManagerModal,
+    acknowledge,
     code_list,
     code_span,
     control_rows,
@@ -224,8 +225,7 @@ class RulesPages:
         **lists: Iterable[int],
     ) -> None:
         """Saves and redraws. `done` is what to say then, or what to make of the settings as they were saved."""
-        if not interaction.response.is_done():
-            await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         try:
             # The settings as this menu last showed them, so a list keeps what was changed on it meanwhile elsewhere.
             saved = await self.bot.db.save_settings(self.guild.id, changes, base=self.rules.settings, **lists)
@@ -339,7 +339,8 @@ class RulesPages:
                 "Command prefixes saved." if text.strip() else "No command prefixes are skipped now.",
             )
 
-        await interaction.response.send_modal(
+        await self.open_form(
+            interaction,
             TextModal(
                 "Command prefixes",
                 "Prefixes, separated by spaces",
@@ -347,7 +348,7 @@ class RulesPages:
                 "! ? . $",
                 on_value,
                 max_length=40,
-            )
+            ),
         )
 
     def _populate_display_tab(self, container: discord.ui.Container) -> None:
@@ -405,7 +406,8 @@ class RulesPages:
                 return
             await self._save(inner, {"utc_offset": minutes}, f"Time zone set to {format_utc_offset(minutes)}.")
 
-        await interaction.response.send_modal(
+        await self.open_form(
+            interaction,
             TextModal(
                 "Time zone",
                 "Hours from UTC, like +1, -5 or +5:30",
@@ -413,7 +415,7 @@ class RulesPages:
                 "+0",
                 on_value,
                 max_length=16,
-            )
+            ),
         )
 
     def _populate_presets_tab(self, container: discord.ui.Container) -> None:
@@ -445,7 +447,7 @@ class RulesPages:
 
     def _apply_preset(self, key: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in /settings")
             await self.bot.db.apply_preset(self.guild.id, key)
             follow_up = (
                 " Pick command channels in Replies and display to keep answers in one place." if key == "silent" else ""
@@ -523,7 +525,7 @@ class RulesPages:
         )
 
         async def on_pick(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in /settings")
             removed = [by_value.get(value, value) for value in interaction.data.get("values", [])]
             await self.bot.db.remove_keywords(self.guild.id, removed)
             done = f"Removed {len(removed)} keyword(s): {code_list(removed, BANNER_LIST)}"
@@ -761,7 +763,7 @@ class RulesPages:
         container.add_item(discord.ui.ActionRow(channel))
 
         async def open_details(interaction: discord.Interaction) -> None:
-            await interaction.response.send_modal(AlertModal(self, rule))
+            await self.open_form(interaction, AlertModal(self, rule))
 
         container.add_item(
             discord.ui.ActionRow(
@@ -770,8 +772,7 @@ class RulesPages:
         )
 
     async def _save_rule(self, interaction: discord.Interaction, rule: KeywordRule) -> None:
-        if not interaction.response.is_done():
-            await interaction.response.defer()
+        await acknowledge(interaction, "a press in /settings")
         # The rule as this menu last showed it, so only what was changed here is saved and a change made meanwhile on the website stays.
         problem = await self.bot.db.save_keyword_rule(self.guild.id, rule, base=self.rules.keyword(rule.keyword))
         if problem:
