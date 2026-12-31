@@ -226,6 +226,9 @@ async def main() -> None:
             }
         ),
         jar_goal=mock.AsyncMock(side_effect=lambda gid: dict(state["goal"]) if state["goal"] else None),
+        jar_lookup=mock.AsyncMock(
+            side_effect=lambda gid, goal: {"settings": dict(state["settings"]), "goal": dict(state["goal"])}
+        ),
         jar_set_roles=jar_set_roles,
         jar_update_goal=jar_update_goal,
         jar_set_goal=jar_set_goal,
@@ -411,7 +414,7 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=need_mention_everyone" in resp.headers.get("Location", ""),
+                resp.status == 400 and "needs the Mention Everyone permission in #quiet" in await resp.text(),
                 "goal_update enforces channel-level mention_everyone",
             )
             check(jar_update_goal.await_count == 0, "goal_update does not write when channel lacks mention_everyone")
@@ -424,8 +427,8 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=bad_goal_channel" in resp.headers.get("Location", ""),
-                "goal_update rejects unpostable channel with bad_goal_channel",
+                resp.status == 400 and "channel can&#39;t be used" in await resp.text(),
+                "goal_update rejects a channel WordCounter can't post in",
             )
 
             # 8. POST goal_set replacing active goal with progress requires confirm=yes
@@ -437,7 +440,7 @@ async def main() -> None:
                 allow_redirects=False,
             )
             check(
-                "msg=confirm_needed" in resp.headers.get("Location", ""),
+                resp.status == 400 and "Tick this to go on: Movie night, " in await resp.text(),
                 "goal_set replacing active goal with progress requires confirmation",
             )
             check(jar_set_goal.await_count == 0, "goal_set does not wipe progress without confirmation")
@@ -451,11 +454,15 @@ async def main() -> None:
                     "label": "Pizza",
                     "amount": "50",
                     "channel": str(ch_no_post.id),
+                    "started_at": str(state["goal"]["started_at"]),
                     "confirm": "yes",
                 },
                 allow_redirects=False,
             )
-            check("msg=bad_goal_channel" in resp.headers.get("Location", ""), "goal_set rejects unpostable channel")
+            check(
+                resp.status == 400 and "channel can&#39;t be used" in await resp.text(),
+                "goal_set rejects unpostable channel",
+            )
 
             resp = await client.post(
                 "/dashboard/1/swearjar",
@@ -466,6 +473,7 @@ async def main() -> None:
                     "label": "Pizza",
                     "amount": "50",
                     "channel": str(ch_ok.id),
+                    "started_at": str(state["goal"]["started_at"]),
                     "confirm": "yes",
                 },
                 allow_redirects=False,

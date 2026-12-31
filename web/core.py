@@ -35,7 +35,7 @@ from cogs.utils.config import (
     TRUSTED_PROXY_CIDRS,
     invite_url,
 )
-from cogs.utils.jar import BAD_GOAL, NO_GOAL, SAME_ROLE
+from cogs.utils.jar import NO_GOAL, SAME_ROLE
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
 from cogs.utils.voice_time import duration
@@ -197,14 +197,16 @@ MESSAGES = {
         "WordCounter can't give that role out. It needs Manage Roles, the role must be below both WordCounter's and your highest role without moderator permissions, and Potty Mouth must be a dedicated role.",
     ),
     "goal_saved": ("success", "Goal saved."),
-    "goal_updated": ("success", "Goal announcement settings saved. Progress kept."),
-    "bad_goal": ("error", BAD_GOAL),
-    "no_goal": ("error", NO_GOAL),
-    "bad_goal_channel": (
-        "error",
-        "That channel can't be used. Pick a text channel that you can see and WordCounter can send messages in.",
+    "goal_saved_quiet": (
+        "success",
+        "Goal saved. Nothing is posted when it's reached, because it has no channel WordCounter can post in.",
     ),
-    "need_mention_everyone": ("error", "WordCounter needs the Mention Everyone permission to ping @everyone."),
+    "goal_updated": ("success", "Goal announcement settings saved. Progress kept."),
+    "goal_updated_quiet": (
+        "success",
+        "Saved, and progress kept. Nothing is posted when the goal is reached, because it has no channel WordCounter can post in.",
+    ),
+    "no_goal": ("error", NO_GOAL),
     "goal_ended": ("success", "Goal ended."),
     "jar_reset": ("success", "Swear jar reset."),
     "bad_action": ("error", "That action isn't supported. Refresh the page and try again."),
@@ -972,8 +974,10 @@ def done(request: web.Request, guild_id: int, path: str, code: str, *, anchor: s
     return redirect(f"{page}?{urlencode({**filled, 'msg': code}, quote_via=quote)}{mark}")
 
 
-def problem(request: web.Request, errors: dict[str, str], show_again) -> web.Response:
-    """Answers a form that had problems: JSON with each problem by its field for the dashboard's script, otherwise the page again (`show_again(notice)`) with what was typed."""
+def problem(
+    request: web.Request, errors: dict[str, str], show_again, fields: dict[str, str] | None = None
+) -> web.Response:
+    """Answers a form that had problems: JSON with each problem by its field for the dashboard's script, otherwise the page again (`show_again(notice)`) with what was typed. `fields` are values the script puts into the form, by name, in place of ones that are out of date by now."""
     general = errors.get("_")
     message = general or ("Check the highlighted setting." if len(errors) == 1 else "Check the highlighted settings.")
     if wants_json(request):
@@ -984,6 +988,7 @@ def problem(request: web.Request, errors: dict[str, str], show_again) -> web.Res
                 "errors": {k: v for k, v in errors.items() if k != "_"},
                 "location": None,
                 "navigate": False,
+                **({"fields": fields} if fields else {}),
             },
             status=422,
         )

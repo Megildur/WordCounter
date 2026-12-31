@@ -78,13 +78,21 @@
     for (const input of form.querySelectorAll('[aria-invalid="true"]')) input.removeAttribute("aria-invalid");
   }
 
-  // Each problem goes next to its field; a problem with no field goes in the form's own slot at the top.
+  // Each problem goes next to its field; a problem with no field goes in the form's own slot. `fields` are values of the form that are out of date by now, with what they are for its next try: a box is ticked only when it is given its own value.
   function showErrors(form, reply) {
     const errors = reply.errors || {};
+    for (const [name, value] of Object.entries(reply.fields || {})) {
+      for (const input of form.querySelectorAll(`input[name="${CSS.escape(name)}"]`)) {
+        if (input.type === "checkbox") input.checked = input.value === value;
+        else input.value = value;
+      }
+    }
     let first = null;
     for (const [name, text] of Object.entries(errors)) {
       const field = form.querySelector(`[data-field="${CSS.escape(name)}"]`);
       if (!field) continue;
+      // A question that is only asked once there is something to ask about.
+      field.hidden = false;
       field.classList.add("has-error");
       const slot = field.querySelector(`#err-${CSS.escape(name)}`) || field.querySelector(".form-error");
       if (slot) {

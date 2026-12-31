@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 from html import unescape
+from html.parser import HTMLParser
 from unittest import mock
 
 import aiohttp
@@ -83,6 +84,34 @@ def server() -> dict:
     return payload
 
 
+class Forms(HTMLParser):
+    """The forms on a page: for each, the values of its fields by name. A box or a choice counts only when it is ticked, and a button's action counts as a field."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.found, self.area = [], None
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self.found.append({})
+        elif "name" in attrs and tag == "textarea":
+            self.area = self.found[-1].setdefault(attrs["name"], [])
+            self.area.append("")
+        elif "name" in attrs and tag in ("input", "button"):
+            if attrs.get("type") not in ("checkbox", "radio") or "checked" in attrs:
+                self.found[-1].setdefault(attrs["name"], []).append(attrs.get("value", ""))
+
+    def handle_data(self, data):
+        if self.area is not None:
+            self.area[-1] += data.removeprefix("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "textarea":
+            self.area = None
+
+
 class Page:
     """The swear jar page of a server whose tables are empty, opened by a manager."""
 
@@ -112,6 +141,13 @@ class Page:
     async def read(self, query: str = "") -> str:
         answer = await self.client.get(f"/dashboard/{GUILD}/swearjar{query}", headers=self.headers)
         return unescape(await answer.text())
+
+    async def opened(self, action: str, query: str = "") -> dict[str, list[str]]:
+        """What the form with this action holds as the page is opened, by field, as a browser would send it back."""
+        answer = await self.client.get(f"/dashboard/{GUILD}/swearjar{query}", headers=self.headers)
+        forms = Forms(await answer.text()).found
+        fields = next(form for form in forms if action in form.get("action", ()))
+        return {name: values for name, values in fields.items() if name not in ("csrf", "action")}
 
     async def settings(self) -> dict:
         return await self.db.jar_settings(GUILD)
@@ -298,7 +334,156 @@ async def adding_words(page: Page) -> None:
     check(status == 422 and "on the list any more" in said["message"], f"a word that is gone ({status}, {said})")
 
 
-PARTS = (kept_state, kept_channels, adding_words)
+async def fill(page: Page, progress: int = 3) -> None:
+    """Puts something into the running goal, as fines do."""
+    async with page.db.db_session:
+        await page.db.db.execute("UPDATE jar_goals SET progress = ?", (progress,))
+        await page.db.db.commit()
+
+
+async def a_yes_to_one_goal(page: Page) -> None:
+    """The yes to ending or replacing a goal counts for the goal the page showed. When another one runs by then, it is asked about by its name, and the next yes is to that one."""
+    for action, more in (("goal_end", {}), ("goal_set", {"label": "Mine", "amount": "20"})):
+        await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+        await fill(page)
+        form = await page.opened(action) | more | {"confirm": "yes"}
+        await asyncio.sleep(0.01)
+        await page.db.jar_set_goal(GUILD, "Bowling", 80, OPEN, False)
+        await fill(page, 8)
+        status, said = await page.send(action, **form)
+        goal = await page.db.jar_goal(GUILD)
+        check(
+            status == 422 and goal and goal["label"] == "Bowling",
+            f"{action}: the newer goal runs on ({status}, {goal})",
+        )
+        asked = said["errors"].get("confirm", "")
+        check("Bowling, $2.00 of $20.00" in asked, f"{action}: and is asked about by its name ({asked!r})")
+        fields = said.get("fields", {})
+        check(fields.get("confirm") == "", f"{action}: with the box unticked ({fields})")
+        status, shown = await page.send(action, script=False, **form)
+        check(status == 400 and "Bowling, $2.00 of $20.00" in shown, f"{action}: also without the script ({status})")
+        status, said = await page.send(action, **form | {"started_at": fields.get("started_at", "")})
+        goal = await page.db.jar_goal(GUILD)
+        check(
+            status == 200 and (goal is None or goal["label"] == "Mine"),
+            f"{action}: a yes to that one is carried out ({status}, {goal})",
+        )
+    # A fine that lands after the page was opened makes the question necessary, and the page has a box for it.
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    form = await page.opened("goal_set") | {"label": "Mine"}
+    await fill(page)
+    status, said = await page.send("goal_set", **form)
+    check(status == 422 and "Pizza" in said["errors"].get("confirm", ""), f"goal_set asks by then ({status}, {said})")
+    check('id="jar-goal-replace-confirm"' in await page.read(), "and the box is on the page")
+    status, _ = await page.send("goal_set", **form, confirm="yes")
+    goal = await page.db.jar_goal(GUILD)
+    check(status == 200 and goal["label"] == "Mine", f"ticking it sets the goal ({status}, {goal['label']})")
+    for started in ("", "nan", "inf", "9" * 400, "x"):
+        await fill(page)
+        status, _ = await page.send("goal_end", started_at=started, confirm="yes")
+        goal = await page.db.jar_goal(GUILD)
+        check(status == 422 and goal is not None, f"goal_end for started_at {started[:9]!r} ends nothing ({status})")
+    status, said = await page.send("goal_end", started_at=repr(goal["started_at"]), confirm="yes")
+    check(status == 200 and await page.db.jar_goal(GUILD) is None, f"and the goal it was opened with ends ({status})")
+    for action, form in (("goal_end", {"confirm": "yes"}), ("goal_update", {})):
+        status, said = await page.send(action, started_at="1.5", **form)
+        check(status == 422 and "no goal is running" in said["message"], f"{action} with no goal ({status}, {said})")
+
+
+async def goal_forms(page: Page) -> None:
+    """A goal's form says what is wrong with each field, keeps what was typed, and never promises an announcement or a ping that won't come."""
+    whole = {"label": "Pizza", "amount": "50", "currency": "money"}
+    for more, wrong in (
+        ({"label": ""}, {"label"}),
+        ({"label": "\u200b"}, {"label"}),
+        ({"amount": "0"}, {"amount"}),
+        ({"amount": "1.234"}, {"amount"}),
+        ({"label": "", "amount": "99999999999999"}, {"label", "amount"}),
+        ({"currency": "tokens"}, {"amount"}),
+        ({"channel": str(LOCKED)}, {"channel"}),
+        ({"channel": "12345"}, {"channel"}),
+        ({"channel": "²"}, {"channel"}),
+        ({"channel": str(QUIET), "ping": "yes"}, {"ping"}),
+        ({"channel": "", "ping": "yes"}, {"ping"}),
+        ({"ping": "yes"}, {"ping"}),
+        ({"channel": str(LOCKED), "label": ""}, {"channel", "label"}),
+    ):
+        status, said = await page.send("goal_set", **whole | more)
+        check(status == 422 and set(said["errors"]) == wrong, f"goal_set with {more}: {wrong} ({status}, {said})")
+        check(await page.db.jar_goal(GUILD) is None, "and no goal is set")
+        status, shown = await page.send("goal_set", script=False, **whole | more)
+        typed = (whole | more)["amount"]
+        texts = [text in shown for text in said["errors"].values()]
+        check(
+            status == 400 and all(texts) and f'name="amount" value="{typed}"' in shown,
+            f"and without the script it is said on the page, with what was typed ({status}, {texts})",
+        )
+    status, said = await page.send("goal_set", **whole | {"currency": "tokens"})
+    check(said.get("fields") == {"currency": "money"}, f"the form learns the currency ({said.get('fields')})")
+
+    quiet = "Nothing is posted"
+    for channel, ping, says in (("", {}, True), (str(OPEN), {"ping": "yes"}, False), (str(QUIET), {}, False)):
+        status, said = await page.send("goal_set", **whole, channel=channel, **ping)
+        goal = await page.db.jar_goal(GUILD)
+        check(
+            status == 200
+            and (quiet in said["message"]) == says
+            and goal["channel_id"] == (int(channel) if channel else None),
+            f"a goal announced in {channel or 'no channel'} ({status}, {said['message']!r}, {goal})",
+        )
+        check(
+            (f"{'has no channel' if says else 'nothing like it'}" in await page.read()) == says, "and the page says so"
+        )
+
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    form = await page.opened("goal_update")
+    check(form["channel"] == [str(OPEN)], f"the saved channel is picked ({form})")
+    for more, status_now, saved in (
+        ({"ping": "yes"}, 200, (OPEN, 1)),
+        ({"channel": str(QUIET), "ping": "yes"}, 422, (OPEN, 1)),
+        ({"channel": str(QUIET)}, 200, (QUIET, 1)),
+        ({"channel": ""}, 200, (None, 1)),
+    ):
+        status, said = await page.send("goal_update", **await page.opened("goal_update") | {"ping": []} | more)
+        goal = await page.db.jar_goal(GUILD)
+        saved = (saved[0], int("ping" in more or status_now == 422))
+        check(
+            status == status_now and (goal["channel_id"], goal["ping"]) == saved,
+            f"goal_update with {more} ({status}, {said['message']!r}, {goal['channel_id']}, {goal['ping']})",
+        )
+
+    # The saved channel was deleted: the page says so, the ping can still be turned off, and another channel can be picked.
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, 98765, True)
+    check("was deleted, so nothing will be posted" in await page.read(), "a deleted channel is named as the problem")
+    form = await page.opened("goal_update")
+    check("channel" not in form, f"and none is picked for them ({form})")
+    status, said = await page.send("goal_update", **form)
+    check(status == 200 and quiet in said["message"], f"a form that changes nothing is taken ({status}, {said})")
+    status, said = await page.send("goal_update", **form | {"ping": []})
+    goal = await page.db.jar_goal(GUILD)
+    check(status == 200 and not goal["ping"], f"the ping can be turned off ({status}, {said['message']!r})")
+    status, said = await page.send("goal_update", **form | {"channel": str(OPEN)})
+    check(status == 200 and quiet not in said["message"], f"and another channel picked ({status}, {said['message']!r})")
+    # A goal whose channel WordCounter can't post in any more.
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, LOCKED, False)
+    check("can't send messages in the channel" in await page.read(), "a locked channel is named as the problem")
+    status, said = await page.send("goal_set", **whole, channel=str(LOCKED))
+    check(
+        status == 200 and quiet in said["message"], f"it can stay, with what that means ({status}, {said['message']!r})"
+    )
+
+    # What somebody else changed meanwhile stays.
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    form = await page.opened("goal_update")
+    await page.db.jar_update_goal(GUILD, channel_id=QUIET)
+    status, _ = await page.send("goal_update", **form)
+    goal = await page.db.jar_goal(GUILD)
+    check(
+        status == 200 and goal["channel_id"] == QUIET, f"a form that changed nothing leaves it ({goal['channel_id']})"
+    )
+
+
+PARTS = (kept_state, kept_channels, adding_words, a_yes_to_one_goal, goal_forms)
 
 
 async def main() -> None:

@@ -4,6 +4,7 @@ The page shows the jar's settings, words, channel rules, roles and goal. One POS
 """
 
 from __future__ import annotations
+import json
 from typing import Any, NamedTuple
 from collections.abc import Awaitable, Callable
 import discord
@@ -11,6 +12,7 @@ from aiohttp import web
 from cogs.utils import resets
 from cogs.utils.jar import (
     AMOUNT_LENGTH,
+    AMOUNT_LIMIT,
     GOAL_LABEL_LIMIT,
     OWN_WORDS_LIMIT,
     SAME_ROLE,
@@ -20,11 +22,13 @@ from cogs.utils.jar import (
     WORD_TABS,
     YOURS,
     WordEdit,
+    can_announce,
     can_ping_everyone,
     default_counts,
     goal_channel_fits,
     goal_input,
     goal_percent,
+    goal_problem,
     in_tab,
     is_replaced,
     listed_words,
@@ -149,11 +153,19 @@ def goal_channels(guild: discord.Guild, member: discord.Member, goal: dict[str, 
     return [{"id": channel.id, "label": channel_label(guild, channel.id, member)} for channel in channels]
 
 
+def counted_in(settings: dict[str, Any]) -> str:
+    """What the jar's amounts are typed in."""
+    return "dollars" if settings["currency"] == "money" else settings["token_plural"]
+
+
 def goal_view(settings: dict[str, Any], goal: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What the page shows of the server's goal. `opened` is what the form for its announcement is opened with."""
     if goal is None:
         return None
     return {
         **goal,
+        "opened": seen_text({"channel_id": goal["channel_id"], "ping": bool(goal["ping"])}),
+        "asks": is_replaced(goal),
         "progress_text": money(settings, goal["progress"]),
         "target_text": money(settings, goal["target"]),
         "target_input": goal_input(settings, goal),
@@ -220,6 +232,8 @@ def _page(
         clean_current=current_role_info(guild, settings, "clean_role_id", member),
         goal=goal_view(settings, goal),
         goal_channels=goal_channels(guild, member, goal),
+        goal_trouble=goal_problem(guild, goal) if goal and not goal["completed_at"] else None,
+        counted_in=counted_in(settings),
         can_delete=bool(me and me.guild_permissions.manage_messages),
         can_manage_roles=bool(me and me.guild_permissions.manage_roles),
         analysis=bundle["analysis"],
@@ -240,9 +254,10 @@ class Saved(NamedTuple):
 
 
 class Refused(NamedTuple):
-    """Why nothing was saved: what is wrong, by the form's field, with "_" for the form as a whole."""
+    """Why nothing was saved: what is wrong, by the form's field, with "_" for the form as a whole. `fields` are what the script puts into the form for its next try: values that are out of date by now, such as which goal runs."""
 
     errors: dict[str, str]
+    fields: dict[str, str] | None = None
 
 
 class FormShown:
@@ -257,6 +272,22 @@ class FormShown:
     def picked(self, name: str, value: Any, saved: bool = False) -> bool:
         """Whether the box or the choice `value` of `name` is ticked."""
         return saved if self.typed is None else str(value) in self.typed.getall(name, [])
+
+
+def seen_text(values: dict[str, Any]) -> str:
+    """The saved values a form is opened with, for its hidden `seen` field. `_changed` reads it."""
+    return json.dumps(values, separators=(",", ":"))
+
+
+def _changed(form: Any, picked: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
+    """What to save of the values a form was sent with: those that were changed on the page, so what somebody else saved meanwhile stays. A form that doesn't say what it was opened with goes by what is saved now. That comes from the browser, so it only tells what was changed, and nothing may be allowed because of it."""
+    try:
+        seen = json.loads(str(form.get("seen", "")))
+    except ValueError, RecursionError:
+        seen = None
+    if not isinstance(seen, dict):
+        seen = {}
+    return {name: value for name, value in picked.items() if value != seen.get(name, saved[name])}
 
 
 class Sent(NamedTuple):
@@ -439,55 +470,122 @@ async def _roles(sent: Sent) -> str:
     return "roles_saved"
 
 
-async def _goal_update(sent: Sent) -> str:
-    """Updates an active goal's announcement channel and @everyone ping without resetting progress."""
-    _, guild, member, form = sent
-    goal = await sent.db.jar_goal(guild.id)
-    if not goal or goal.get("completed_at"):
+def _same_goal(form: Any, goal: dict[str, Any]) -> bool:
+    """Whether `goal` is the one the form was opened with, which its `started_at` field says, so a yes to ending or replacing one goal is never taken for another."""
+    try:
+        return abs(float(form.get("started_at", "")) - goal["started_at"]) < 0.001
+    except ValueError:
+        return False
+
+
+def _ask_about(settings: dict[str, Any], goal: dict[str, Any], question: str) -> Refused:
+    """Asks for the form's yes, naming the goal it is about. The box is unticked, and the form's next send is about this goal."""
+    named = f"{goal['label']}, {money(settings, goal['progress'])} of {money(settings, goal['target'])}"
+    return Refused({"confirm": f"{question}: {named}."}, {"started_at": repr(goal["started_at"]), "confirm": ""})
+
+
+def _picked_channel(sent: Sent, goal: dict[str, Any] | None) -> tuple[int | None, dict[str, str]]:
+    """The channel a goal form picks for the announcement (None for no announcement), and what is wrong with it, by field. The one `goal` has already can always be picked again."""
+    picked = sent.form.get("channel")
+    if picked in (None, ""):
+        return None, {}
+    channel = sent.guild.get_channel(whole_number(picked) or 0)
+    if goal_channel_fits(sent.guild, sent.member, goal, channel):
+        return channel.id, {}
+    problem = "That channel can't be used. Pick a text channel that you can see and WordCounter can send messages in."
+    return None, {"channel": problem}
+
+
+def _ping_problem(guild: discord.Guild, channel_id: int | None) -> dict[str, str]:
+    """What is in the way of pinging everyone from the goal's channel, by field."""
+    channel = guild.get_channel(channel_id or 0)
+    if not can_announce(guild, channel):
+        return {
+            "ping": "Without an announcement nobody is pinged. Pick a channel WordCounter can post in, or untick this."
+        }
+    if not can_ping_everyone(guild, channel):
+        return {
+            "ping": f"WordCounter needs the Mention Everyone permission in #{channel.name} to ping @everyone there."
+        }
+    return {}
+
+
+def _quietly(sent: Sent, code: str, channel_id: int | None) -> str:
+    """The `msg` code for a goal that was saved, which says so when reaching it won't be announced anywhere."""
+    return code if can_announce(sent.guild, sent.guild.get_channel(channel_id or 0)) else f"{code}_quiet"
+
+
+async def _goal_update(sent: Sent) -> str | Refused:
+    """Changes where the running goal is announced and whether that pings everyone. Its progress stays."""
+    form = sent.form
+    goal = await sent.db.jar_goal(sent.guild.id)
+    if not goal or goal["completed_at"]:
         return "no_goal"
-    raw_channel = form.get("channel")
-    # A form without a channel leaves the goal's own as it is.
-    picked: dict[str, int] = {}
-    if raw_channel not in (None, ""):
-        channel = guild.get_channel(whole_number(raw_channel) or 0)
-        if not goal_channel_fits(guild, member, goal, channel):
-            return "bad_goal_channel"
-        picked["channel_id"] = channel.id
-    else:
-        channel = guild.get_channel(goal["channel_id"]) if goal.get("channel_id") else None
+    if "started_at" in form and not _same_goal(form, goal):
+        return Refused(
+            {
+                "_": f"Nothing was saved, because another goal runs by now: {goal['label']}. Load the page again to see it."
+            }
+        )
+    channel_id, errors = _picked_channel(sent, goal)
+    picked: dict[str, Any] = {"ping": form.get("ping") == "yes"}
+    # Without a pick, as when the saved channel was deleted, the goal keeps what it has.
+    if "channel" in form:
+        picked["channel_id"] = channel_id
+    changes = _changed(form, picked, goal)
+    result = goal | changes
+    if changes and result["ping"]:
+        errors = errors or _ping_problem(sent.guild, result["channel_id"])
+    if errors:
+        return Refused(errors)
+    if changes and not await sent.db.jar_update_goal(sent.guild.id, **changes):
+        return "no_goal"
+    return _quietly(sent, "goal_updated", result["channel_id"])
+
+
+async def _goal(sent: Sent) -> str | Refused:
+    """Sets a goal, which starts from zero. Replacing one that has collected something needs a yes to that very goal, as in Discord."""
+    form = sent.form
+    found = await sent.db.jar_lookup(sent.guild.id, goal=True)
+    settings, goal = found["settings"], found["goal"]
+    fields = {}
+    channel_id, errors = _picked_channel(sent, goal)
     ping = form.get("ping") == "yes"
-    if ping and not can_ping_everyone(guild, channel):
-        return "need_mention_everyone"
-    return "goal_updated" if await sent.db.jar_update_goal(guild.id, **picked, ping=ping) else "no_goal"
-
-
-async def _goal(sent: Sent) -> str:
-    _, guild, member, form = sent
-    settings, goal = await sent.db.jar_settings(guild.id), await sent.db.jar_goal(guild.id)
+    if ping and not errors:
+        errors = _ping_problem(sent.guild, channel_id)
     label = typed_name(str(form.get("label", "")), GOAL_LABEL_LIMIT)
+    if not label:
+        errors["label"] = "Give the goal a name."
     target = parse_amount(settings, str(form.get("amount", "")))
-    if not label or target is None:
-        return "bad_goal"
-    if is_replaced(goal) and form.get("confirm") != "yes":
-        return "confirm_needed"
-    raw_channel = form.get("channel")
-    channel = None
-    if raw_channel not in (None, ""):
-        channel = guild.get_channel(whole_number(raw_channel) or 0)
-        if not goal_channel_fits(guild, member, goal, channel):
-            return "bad_goal_channel"
-    ping = form.get("ping") == "yes"
-    if ping and not can_ping_everyone(guild, channel):
-        return "need_mention_everyone"
-    # Saving a new goal starts from zero progress (explicitly confirmed above when replacing an active goal with progress).
-    await sent.db.jar_set_goal(guild.id, label, target, channel.id if channel else None, ping)
-    return "goal_saved"
+    if form.get("currency", settings["currency"]) != settings["currency"]:
+        # The amount was typed for the other currency, where it is worth something else.
+        errors["amount"] = f"The jar counts in {counted_in(settings)} by now. Check the amount."
+        fields["currency"] = settings["currency"]
+    elif target is None:
+        errors["amount"] = f"Type an amount above zero and up to {money(settings, AMOUNT_LIMIT)}, like 50 or 1,000."
+    if is_replaced(goal) and not (form.get("confirm") == "yes" and _same_goal(form, goal)):
+        asked = _ask_about(settings, goal, "Saving this replaces the goal that runs now. Tick this to go on")
+        errors |= asked.errors
+        fields |= asked.fields or {}
+    if errors:
+        return Refused(errors, fields)
+    await sent.db.jar_set_goal(sent.guild.id, label, target, channel_id, ping)
+    return _quietly(sent, "goal_saved", channel_id)
 
 
-async def _end_goal(sent: Sent) -> str:
+async def _end_goal(sent: Sent) -> str | Refused:
+    """Ends the goal the form was opened with. When another one runs by now, it asks about that one instead."""
     if sent.form.get("confirm") != "yes":
         return "confirm_needed"
-    return "goal_ended" if await sent.db.jar_end_goal(sent.guild.id) else "no_goal"
+    found = await sent.db.jar_lookup(sent.guild.id, goal=True)
+    goal = found["goal"]
+    if goal is None or goal["completed_at"]:
+        return "no_goal"
+    if not _same_goal(sent.form, goal):
+        return _ask_about(
+            found["settings"], goal, "Nothing was ended, because another goal runs by now. Tick this to end it"
+        )
+    return "goal_ended" if await sent.db.jar_end_goal(sent.guild.id, goal["started_at"]) else "no_goal"
 
 
 async def _reset(sent: Sent) -> str:
@@ -536,6 +634,7 @@ async def swearjar_action(request: web.Request) -> web.Response:
             lambda notice: _page(
                 request, guild, member, bundle, tab, typed=form, errors=result.errors, notice=notice, status=400
             ),
+            result.fields,
         )
     if isinstance(result, Saved):
         result, tab = result

@@ -553,6 +553,9 @@ class FakeDatabase:
     async def jar_goal(self, _guild_id: int) -> dict | None:
         return self.goal
 
+    async def jar_lookup(self, _guild_id: int, *, goal: bool = False) -> dict:
+        return {"settings": dict(self.settings)} | ({"goal": self.goal} if goal else {})
+
     async def jar_bundle(self, _guild_id: int, *, include_goal: bool = False) -> dict:
         bundle = {"settings": dict(self.settings), "overrides": list(self.overrides), "rules": {}}
         return bundle | ({"goal": self.goal} if include_goal else {})
@@ -629,6 +632,7 @@ async def test_goal_forms() -> None:
     for settings in (priced("money", jar.CENTS_LIMIT), priced("tokens", jar.TOKENS_LIMIT)):
         name = settings["currency"]
         goal = {"label": "Movie night", "target": jar.AMOUNT_LIMIT, "progress": 0, "completed_at": None}
+        goal |= {"channel_id": None, "ping": 0}
         menu = settings_menu(FakeDatabase(goal=goal, **settings))
         menu.settings, menu.goal = settings, goal
         sent = mock.AsyncMock()

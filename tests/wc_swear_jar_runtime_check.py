@@ -719,7 +719,7 @@ async def partial_saves():
     await w.db.jar_update_goal(G, channel_id=CHANNEL, ping=True)
     said = await web_site.jar_form(w.db, w.guild, w.person(ALICE), "goal_update")
     check(
-        said == "goal_updated" and w.rows(goal) == [(CHANNEL, 0)],
+        said == "goal_updated_quiet" and w.rows(goal) == [(CHANNEL, 0)],
         f"a goal form without a channel leaves the goal's own ({said}, {w.rows(goal)})",
     )
 

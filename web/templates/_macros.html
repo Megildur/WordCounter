@@ -68,18 +68,20 @@
 </div>
 {% endmacro %}
 
-{% macro checklist(name, groups, label, hint=None, kind="checkbox", selected=None) %}
-<fieldset class="form-row checklist-field">
+{# Tick boxes, or a choice of one with kind="radio". With an `id` it has a problem slot (field_error). #}
+{% macro checklist(name, groups, label, hint=None, kind="checkbox", selected=None, id=None, error=None) %}
+<fieldset class="form-row checklist-field{% if error %} has-error{% endif %}"{% if id %} data-field="{{ name }}" aria-describedby="err-{{ id }}"{% endif %}>
   <legend class="form-label">{{ label }}</legend>
   <div class="checklist">
     {% for group in groups %}
       {% if group.label %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
       {% for option in group.options %}
-        <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if selected is not none and option.id == selected %} checked{% endif %}><span>{{ option.label }}</span></label>
+        <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if selected is not none and option.id|string == selected|string %} checked{% endif %}><span>{{ option.label }}</span></label>
       {% endfor %}
     {% endfor %}
   </div>
   {% if hint %}<p class="form-hint">{{ hint }}</p>{% endif %}
+  {% if id %}{{ field_error(id, error) }}{% endif %}
 </fieldset>
 {% endmacro %}
 

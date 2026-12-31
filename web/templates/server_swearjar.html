@@ -1,6 +1,34 @@
 {% extends "server_base.html" %}
 {% import "_macros.html" as ui with context %}
 
+{# Where a goal is announced and whether that pings everyone, in the form `f`. `id` tells the page's two goal forms apart. #}
+{% macro announcement(f, id, channel_id, ping) %}
+{% if goal_channels %}
+  {{ ui.checklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], "Announce it in", kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
+{% else %}
+  <p class="form-hint">WordCounter can't send messages in any text channel you can see, so there is nowhere to announce it.</p>
+{% endif %}
+<div data-field="ping">
+  <label class="check" for="{{ id }}-ping">
+    <input type="checkbox" id="{{ id }}-ping" name="ping" value="yes" aria-describedby="err-{{ id }}-ping"{% if f.picked("ping", "yes", ping) %} checked{% endif %}>
+    <span>Ping @everyone when it's reached</span>
+  </label>
+  {{ ui.field_error(id ~ "-ping", f.errors.ping) }}
+</div>
+{% endmacro %}
+
+{# The yes that ending or replacing a goal needs, which is about the goal the form's `started_at` names. #}
+{% macro agree(f, id, text, asks=true) %}
+<input type="hidden" name="started_at" value="{{ goal.started_at if goal and not goal.completed_at else '' }}">
+<div data-field="confirm"{% if not asks and not f.errors.confirm %} hidden{% endif %}>
+  <label class="check" for="{{ id }}">
+    <input type="checkbox" id="{{ id }}" name="confirm" value="yes" aria-describedby="err-{{ id }}"{% if asks %} required{% endif %}>
+    <span>{{ text }}</span>
+  </label>
+  {{ ui.field_error(id, f.errors.confirm) }}
+</div>
+{% endmacro %}
+
 {% block server_content %}
 {% if analysis.refuses_jar %}{{ ui.analysis_notice(analysis) }}{% endif %}
 <section class="panel" aria-labelledby="jar-status-title">
@@ -293,19 +321,22 @@
   {% endif %}
   {% set active = goal and not goal.completed_at %}
   {% if active %}
+    {% if goal_trouble %}
+      <p class="form-hint form-hint--warn">{{ goal_trouble }}</p>
+    {% elif not goal.channel_id %}
+      <p class="form-hint">This goal has no channel, so nothing is posted when it's reached.</p>
+    {% endif %}
     <h3 class="panel__sub">Announcement settings</h3>
     <p class="form-hint">Change where the goal is announced or whether it pings @everyone without resetting progress.</p>
     <form method="post" class="form">
       {{ ui.csrf_field() }}
+      {% set f = form("goal_update") %}
       <input type="hidden" name="action" value="goal_update">
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      {% if goal_channels %}
-        {{ ui.checklist("channel", [{"label": None, "options": goal_channels}], "Announce it in", kind="radio", selected=goal.channel_id) }}
-      {% endif %}
-      <label class="check" for="jar-goal-update-ping">
-        <input type="checkbox" id="jar-goal-update-ping" name="ping" value="yes" {% if goal.ping %}checked{% endif %}>
-        <span>Ping @everyone when it's reached</span>
-      </label>
+      <input type="hidden" name="started_at" value="{{ goal.started_at }}">
+      <input type="hidden" name="seen" value="{{ f.text('seen', goal.opened) }}">
+      {{ announcement(f, "jar-goal-update", goal.channel_id, goal.ping) }}
+      {{ ui.form_problem(f.errors) }}
       <div class="form-actions"><button type="submit" class="btn btn--primary">Save announcement settings</button></div>
     </form>
     <h3 class="panel__sub">Start a new goal</h3>
@@ -315,28 +346,24 @@
   {% endif %}
   <form method="post" class="form">
     {{ ui.csrf_field() }}
+    {% set f = form("goal_set") %}
     <input type="hidden" name="action" value="goal_set">
     <input type="hidden" name="tab" value="{{ words.tab }}">
+    <input type="hidden" name="currency" value="{{ jar.currency }}">
     <div class="form-grid">
-      <div class="form-row">
+      <div class="form-row{% if f.errors.label %} has-error{% endif %}" data-field="label">
         <label for="jar-goal-label">What the jar is saving up for</label>
-        <input class="input" id="jar-goal-label" name="label" value="{{ goal.label if active else '' }}" maxlength="{{ goal_label_limit }}" placeholder="Movie night">
+        <input class="input" id="jar-goal-label" name="label" value="{{ f.text('label', goal.label if active else '') }}" maxlength="{{ goal_label_limit }}" required placeholder="Movie night" aria-describedby="err-jar-goal-label">
+        {{ ui.field_error("jar-goal-label", f.errors.label) }}
       </div>
-      <div class="form-row">
-        <label for="jar-goal-amount">Amount to reach</label>
-        <input class="input" id="jar-goal-amount" name="amount" value="{{ goal.target_input if active else '' }}" inputmode="decimal" maxlength="{{ amount_length }}" placeholder="50">
+      <div class="form-row{% if f.errors.amount %} has-error{% endif %}" data-field="amount">
+        <label for="jar-goal-amount">Amount to reach, in {{ counted_in }}</label>
+        <input class="input" id="jar-goal-amount" name="amount" value="{{ f.text('amount', goal.target_input if active else '') }}" inputmode="decimal" maxlength="{{ amount_length }}" required placeholder="50" aria-describedby="err-jar-goal-amount">
+        {{ ui.field_error("jar-goal-amount", f.errors.amount) }}
       </div>
     </div>
-    {% if goal_channels %}
-      {{ ui.checklist("channel", [{"label": None, "options": goal_channels}], "Announce it in", kind="radio", selected=goal.channel_id if active else None) }}
-    {% endif %}
-    <label class="check" for="jar-goal-ping">
-      <input type="checkbox" id="jar-goal-ping" name="ping" value="yes" {% if active and goal.ping %}checked{% endif %}>
-      <span>Ping @everyone when it's reached</span>
-    </label>
-    {% if active and goal.progress > 0 %}
-      {{ ui.confirm("jar-goal-replace-confirm", "Replace the active goal and reset its progress to zero.") }}
-    {% endif %}
+    {{ announcement(f, "jar-goal", goal.channel_id if active else None, active and goal.ping) }}
+    {{ agree(f, "jar-goal-replace-confirm", "Replace the active goal and reset its progress to zero.", goal and goal.asks) }}
     <div class="form-actions"><button type="submit" class="btn {{ 'btn--ghost' if active else 'btn--primary' }}">{{ "Replace goal" if active else "Set goal" }}</button></div>
   </form>
   {% if active %}
@@ -344,7 +371,7 @@
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="goal_end">
       <input type="hidden" name="tab" value="{{ words.tab }}">
-      {{ ui.confirm("jar-goal-end-confirm", "End this goal and delete its progress.") }}
+      {{ agree(form("goal_end"), "jar-goal-end-confirm", "End this goal and delete its progress.") }}
       <div class="form-actions"><button type="submit" class="btn btn--danger-solid">End goal</button></div>
     </form>
   {% endif %}
