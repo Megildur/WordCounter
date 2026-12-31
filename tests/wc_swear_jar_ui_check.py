@@ -851,6 +851,132 @@ async def trips():
         check(button(message, "Turn on") is not None, "and going to a section shows what changed meanwhile")
 
 
+async def exceptions():
+    """More exceptions than one select holds can be removed page by page, or all of them at once after a question."""
+    room = Room()
+    await room.db.jar_set_channel_rule(G, [NEWS, *range(9000, 9030)], "exclude")
+    message = await room.open("channels")
+    await click(message, "Next exceptions")
+    await pick(message, "Remove exceptions", 9029)
+    check(len(room.rows("SELECT 1 FROM jar_channels")) == 30, "one on the second page is removed")
+    await click(message, "Clear all exceptions")
+    check(len(room.rows("SELECT 1 FROM jar_channels")) == 30, "clearing them all asks first")
+    room.put("INSERT INTO jar_channels (guild_id, channel_id, rule) VALUES (999, 1, 'include')")
+    await room.jar.state(G)
+    await click(message, "Clear all exceptions")
+    check(room.rows("SELECT guild_id FROM jar_channels") == [(999,)], "a yes clears this server's, and no other's")
+    check(room.said[1] and G not in room.jar.states, f"and the jar hears of it at once ({room.said})")
+    check(button(message, "Clear all exceptions").disabled, "with none left there is nothing to clear")
+
+
+async def words_back():
+    """Default words that were taken off can be put back from the Words tab, however many they are, and it says how many words are fined and which language each one is of."""
+    room = Room()
+    await room.db.jar_set_enabled(G, True, 1, 1)
+    english = [key for key, language in jar.DEFAULT_LANGUAGE.items() if language == "en"]
+    polish = next(key for key, language in jar.DEFAULT_LANGUAGE.items() if language == "pl")
+    message = await room.open("words")
+    check(picker(message, "Put default words back") is None, "with nothing taken off there is no menu for it")
+    in_use = f"The jar fines **{len(english)}** words now."
+    check(in_use in words(message.on_screen), "the tab says how many words are fined")
+    for key in (*english[:30], polish):
+        room.put(
+            "INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, 1)", G, key, jar.DEFAULT_TIERS[key]
+        )
+    room.put("INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, 'yeet', 2, 0)", G)
+
+    message = await room.open("words")
+    shown = words(message.on_screen)
+    check(f"The jar fines **{len(english) - 29}** words now." in shown, "it counts what was removed and added")
+    first = picker(message, "Put default words back")
+    check(len(first.options) == 25, f"the menu has the first {len(first.options)}")
+    await click(message, "Next words")
+    second = picker(message, "Put default words back")
+    options = {option.value: option for option in (*first.options, *second.options)}
+    check(set(options) == {*english[:30], polish}, f"and the next page the rest ({len(second.options)})")
+    check(options[polish].description.startswith("Polish"), f"each with its language ({options[polish].description})")
+    back = second.options[0].value
+    await room.jar.state(G)
+    await pick(message, "Put default words back", back, english[40])
+    left = await room.overrides()
+    check(back not in left and len(left) == 31, f"the word that was picked is back at its own tier ({len(left)})")
+    check(
+        room.said[0].startswith("Put 1 word(s) back.") and jar.shown_word(english[40]) in room.said[0],
+        f"and the notice says so, also of one that wasn't off ({room.said})",
+    )
+    check(room.said[1] and G not in room.jar.states, "and the jar fines it at once")
+
+    room = Room()
+    room.put("INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, 3, 1)", G, polish)
+    shown = words((await room.open("words")).on_screen)
+    check(
+        f"{jar.shown_word(polish)} (Polish, off)" in shown.replace("\\", ""), "a word of a language that's off says so"
+    )
+
+
+async def where_it_listens():
+    """Overview and Channels say where the jar listens by the tracking settings, also when that is nowhere, and Overview leads to the sections people come for."""
+    room = Room()
+    await room.db.jar_set_enabled(G, True, 1, 1)
+
+    async def tabs():
+        return [words((await room.open(tab)).on_screen) for tab in ("overview", "channels")]
+
+    check(all("Tracking is off" in shown for shown in await tabs()), "with tracking off both tabs say so")
+    await room.db.jar_set_channel_rule(G, [NEWS], "include")
+    shown = await tabs()
+    check(all("racking is off" in text and "nowhere" not in text for text in shown), "also with a channel of its own")
+    room.put("DELETE FROM jar_channels")
+    await room.db.add_watched_channels(G, [GENERAL, NEWS])
+    check(all("2 channels and categories" in text for text in await tabs()), "with channels picked they say how many")
+    check(all("racking is off" not in text for text in await tabs()), "and that tracking is off no more")
+    await room.db.enable_whole_server(G)
+    check(all("whole server" in text for text in await tabs()), "and with the whole server tracked, that")
+
+    for label, section in (("Fines", "fines"), ("Words", "words"), ("Channels", "channels"), ("Goal", "goal")):
+        message = await room.open()
+        await click(message, label)
+        check(room.shown.active_tab == section, f"Overview's {label} button goes to {room.shown.active_tab}")
+
+    hint = "Manage Messages permission"
+    check(hint not in (await tabs())[0], "no permission is asked for that WordCounter has")
+    room = Room(permissions=discord.Permissions(view_channel=True, send_messages=True).value)
+    check(hint in (await tabs())[0], "a missing Manage Messages is named before anyone picks to delete")
+    await room.db.jar_update(G, delete_mode=1)
+    check("can't delete" in (await tabs())[0], "and when the jar is set to delete")
+    check(
+        room.menu.denied_message == "Only the person who opened these settings can use them.",
+        f"anyone else is told {room.menu.denied_message!r}",
+    )
+
+
+async def resets_during_an_analysis():
+    """The Resets tab says when an analysis keeps resets off, and why, as the website does."""
+    room = Room()
+    running = set()
+    room.cogs["AnalyzeChat"] = SimpleNamespace(running_guilds=running)
+    buttons = ("Reset this member", "Reset the whole jar")
+    for name, now, saved, text in (
+        ("no analysis", False, None, None),
+        ("a running one", True, None, "An analysis is running"),
+        ("a saved one of past swears", False, "swears", "An interrupted analysis is saved"),
+        ("a saved one of messages", False, "server", None),
+    ):
+        (running.add if now else running.discard)(G)
+        room.put("DELETE FROM analysis_runs")
+        if saved:
+            room.put(
+                "INSERT INTO analysis_runs (guild_id, kind, cutoff, started_at, totals) VALUES (?, ?, 1, 1, '{}')",
+                G,
+                saved,
+            )
+        message = await room.open("reset", reset_user_id=ALICE)
+        shown = words(message.on_screen)
+        check([button(message, label).disabled for label in buttons] == [text is not None] * 2, f"{name}: the buttons")
+        found = [part for part in ("An analysis is running", "An interrupted analysis is saved") if part in shown]
+        check(found == ([text] if text else []), f"{name}: the tab says {found}")
+
+
 async def picks():
     """Channels that are gone aren't saved as exceptions, an empty pick changes nothing, and what is said about the currency is so whichever one is shown."""
     room = Room()
@@ -912,6 +1038,10 @@ PARTS = (
     forms,
     trips,
     picks,
+    exceptions,
+    words_back,
+    where_it_listens,
+    resets_during_an_analysis,
 )
 
 

@@ -455,6 +455,11 @@ class SwearJarQueries:
             sync_lists=True,
         )
 
+    async def jar_clear_channel_rules(self, guild_id: int) -> None:
+        await self._write(
+            [("DELETE FROM jar_channels WHERE guild_id = ?", [(guild_id,)])], kept_guild=guild_id, sync_lists=True
+        )
+
     async def jar_member(self, guild_id: int, user_id: int, week_start: float) -> dict[str, Any]:
         """Returns a member's jar as a dict (see `member_from`). `week_start` is the timestamp their week's fines are added up from."""
         await self.ensure_connected()
@@ -468,8 +473,9 @@ class SwearJarQueries:
         include_goal: bool = False,
         include_tracking: bool = False,
         include_coverage: bool = False,
+        include_analysis: bool = False,
     ) -> dict[str, Any]:
-        """Reads a server's swear jar configuration (and optional goal, tracking config, and coverage) in one round trip."""
+        """Reads a server's swear jar configuration in one round trip, with whatever else is asked for: the goal, the tracking settings, the coverage, and the kind of the server's saved analysis ("analysis", as `saved_analysis`)."""
         await self.ensure_connected()
         statements: list[tuple[str, Sequence[Any]]] = [
             (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)),
@@ -483,6 +489,8 @@ class SwearJarQueries:
             statements.append(("SELECT channel_id FROM `ignore` WHERE guild_id = ?", (guild_id,)))
         if include_coverage:
             statements.append(("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,)))
+        if include_analysis:
+            statements.append(("SELECT kind FROM analysis_runs WHERE guild_id = ?", (guild_id,)))
 
         async with self.db_session:
             outcomes = await self.db.run_many(statements)
@@ -508,6 +516,8 @@ class SwearJarQueries:
             cov_rows = outcomes[idx].rows
             idx += 1
             bundle["coverage"] = [(row[0], row[1]) for row in cov_rows]
+        if include_analysis:
+            bundle["analysis"] = next((row[0] for row in outcomes[idx].rows), None)
         return bundle
 
     async def jar_lookup(

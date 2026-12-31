@@ -983,9 +983,8 @@ async def paged_channel_lists():
     check(custom_id(menu, "Keywords 26–50") == before, "the keywords' page buttons keep theirs too")
 
     await db.jar_set_channel_rule(GUILD_ID, tracked[:40], "exclude")
-    jar = Shown(
-        JarSettingsView(SimpleNamespace(bot=SimpleNamespace(db=db), invalidate=lambda guild_id: None), guild(), 1)
-    )
+    bot = SimpleNamespace(db=db, get_cog=lambda name: None)
+    jar = Shown(JarSettingsView(SimpleNamespace(bot=bot, invalidate=lambda guild_id: None), guild(), 1))
     await render(jar, "channels", banner=False)
     await press(jar, "Next exceptions")
     check(shown(jar, "Remove exceptions") == tracked[25:40], "the swear jar's exceptions have pages as well")

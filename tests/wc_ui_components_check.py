@@ -154,6 +154,7 @@ QUESTIONS = {
     JarSettingsView: {
         "overview": ("turn_off",),
         "words": ("restore_words",),
+        "channels": ("clear_exceptions",),
         "goal": ("end_goal", "replace_goal"),
         "reset": ("reset_member", "reset_all"),
     },

@@ -20,6 +20,7 @@ from cogs.utils.swear_filter import (
     custom_key,
     default_keys_for,
     fold,
+    languages_for,
     own_key,
 )
 from cogs.utils.swear_words import EXPLICIT, LANGUAGES, MILD, SLUR
@@ -365,6 +366,11 @@ def tab_counts(overrides: Sequence[Override]) -> dict[str, int]:
     for entry in build_entries(overrides):
         counts[YOURS if entry.key not in DEFAULT_LANGUAGE else DEFAULT_LANGUAGE[entry.key]] += 1
     return counts
+
+
+def words_in_use(settings: Mapping[str, Any], counts: Mapping[str, int]) -> int:
+    """How many words the jar fines: those of the languages that are on and the server's own, out of `tab_counts`."""
+    return sum(counts[tab] for tab in (*languages_for(settings), YOURS))
 
 
 def default_counts() -> dict[str, int]:

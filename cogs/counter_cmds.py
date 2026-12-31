@@ -152,7 +152,7 @@ class BulkEditKeywordsModal(ManagerModal, title="Edit keyword list"):
 
 
 class SettingsMenuView(RulesPages, SectionMenu):
-    """The /settings menu, only usable by the admin who opened it.
+    """The /settings menu, only usable by the person who opened it.
 
     `load_state` reads the server's `channels` rows into `watched_ids`, its `ignore` rows into `ignored_ids`, and its counting rules (`rules`) with their `keywords` on every redraw. The counting-rule pages and each keyword's own page come from `RulesPages` (cogs/utils/settings_pages.py). Channel id 1 in the watched set means the whole server is tracked, and then the channel list manages the ignore list instead of the watch list. An empty watched set means tracking is off.
     """
@@ -168,7 +168,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             bot,
             guild,
             author_id,
-            denied_message="Only the admin who opened these settings can use them.",
+            denied_message="Only the person who opened these settings can use them.",
             viewer=viewer,
         )
         self.selected_reset_user_id: int | None = None

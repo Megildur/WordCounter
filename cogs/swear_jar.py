@@ -30,6 +30,7 @@ from cogs.utils.components import (
     can_attach,
     can_post_in,
     channel_option_label,
+    control_rows,
     create_v2_container,
     create_v2_view,
     error_view,
@@ -83,6 +84,7 @@ from cogs.utils.jar import (
     listed_words,
     money,
     moved_words,
+    picked_changes,
     parse_amount,
     parse_prices,
     parse_tier,
@@ -95,6 +97,7 @@ from cogs.utils.jar import (
     saved_role_problem,
     shown_word,
     staff_powers,
+    tab_counts,
     tab_name,
     typed_name,
     unit_label,
@@ -102,14 +105,23 @@ from cogs.utils.jar import (
     week_index,
     week_start,
     word_changes,
+    words_in_use,
 )
 from cogs.utils import background, blacklist, cards, member_lookup, resets, resilience
 from cogs.utils.database import MAX_KEPT_GUILDS
 from cogs.utils.menus import PAGE_SIZE, SectionMenu
 from cogs.utils.rules import on_off
-from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES, parse_keywords
+from cogs.utils.server_settings import (
+    ANALYSIS_BUSY_MESSAGE,
+    ANALYSIS_SAVED_MESSAGE,
+    TRACKABLE_CHANNEL_TYPES,
+    AnalysisState,
+    analysis_running,
+    parse_keywords,
+)
 from cogs.utils.swear_filter import (
     DEFAULT_KEYS,
+    DEFAULT_LANGUAGE,
     MAX_FINED_PER_MESSAGE,
     WORD_LIMIT,
     SwearMatcher,
@@ -176,6 +188,8 @@ SECTIONS = (
     ("goal", "Goal", "What the jar is saving up for"),
     ("reset", "Resets", "Reset a member's jar or the whole jar"),
 )
+# The sections that have a button on the Overview.
+SHORTCUTS = ("fines", "words", "channels", "goal")
 
 
 @dataclass
@@ -335,7 +349,7 @@ class JarSettingsView(SectionMenu):
             cog.bot,
             guild,
             author_id,
-            denied_message="Only the admin who opened these settings can use them.",
+            denied_message="Only the person who opened these settings can use them.",
             viewer=viewer,
         )
         self.cog = cog
@@ -343,18 +357,27 @@ class JarSettingsView(SectionMenu):
         self.overrides: list[tuple[str, int, bool]] = []
         self.rules: dict[int, str] = {}
         self.goal: dict[str, Any] | None = None
+        # The channels the server tracks and ignores, with id 1 among the tracked ones for the whole server.
+        self.watched: set[int] = set()
+        self.ignored: set[int] = set()
+        self.analysis = AnalysisState(running=False)
         # The name and amount typed for a goal, while the panel asks whether it may replace the running one.
         self.new_goal: tuple[str, int] | None = None
-        # The first channel exception in the menu that removes them.
+        # The first channel exception in the menu that removes them, and the first word in the one that puts default words back.
         self.exception_offset = 0
+        self.removed_offset = 0
         self.reset_user_id: int | None = None
 
     async def load_state(self) -> None:
-        bundle = await self.bot.db.jar_bundle(self.guild.id, include_goal=True)
+        bundle = await self.bot.db.jar_bundle(
+            self.guild.id, include_goal=True, include_tracking=True, include_analysis=True
+        )
         self.settings = bundle["settings"]
         self.overrides = bundle["overrides"]
         self.rules = bundle["rules"]
         self.goal = bundle["goal"]
+        self.watched, self.ignored = bundle["watched"], bundle["ignored"]
+        self.analysis = AnalysisState(analysis_running(self.bot, self.guild.id), bundle["analysis"])
 
     async def _saving(self, change: Awaitable[Any]) -> Any:
         """Waits for a change of what the listeners go by, and has them read it again straight away, also when it failed: one whose answer was lost may have been saved. The goal isn't part of that, and a reset drops the cached state itself (resets.py)."""
@@ -372,6 +395,17 @@ class JarSettingsView(SectionMenu):
     def _rule_ids(self, rule: str) -> list[int]:
         return sorted(cid for cid, value in self.rules.items() if value == rule)
 
+    def _listens(self) -> str:
+        """Where the jar listens before its own exceptions, by the server's tracking settings."""
+        if not self.watched:
+            where = "only in the channels picked for it" if self._rule_ids("include") else "nowhere"
+            return f"Tracking is off in this server, so the jar listens {where}. Turn it on in `/settings`, or pick channels to listen in under Channels."
+        count = len(self.ignored if 1 in self.watched else self.watched)
+        places = f"{count:,} channels and categories" if count != 1 else "1 channel or category"
+        if 1 in self.watched:
+            places = f"the whole server except {places}" if count else "the whole server"
+        return f"The jar listens wherever WordCounter tracks messages: {places} (see `/settings`)."
+
     def _goal_line(self) -> str:
         goal = self.goal
         if goal is None:
@@ -385,10 +419,15 @@ class JarSettingsView(SectionMenu):
         s = self.settings
         mode = "Delete the message and fine it" if s["delete_mode"] else f"Fine it and react with {JAR_EMOJI}"
         fines = " · ".join(f"{TIER_NAMES[tier]} {self._money(price)}" for tier, price in prices(s).items())
-        exceptions = len(self.rules)
-        channels = "Follows your tracking settings" + (f", with {exceptions} exception(s)" if exceptions else "")
+        channels = self._listens()
+        if self.rules:
+            channels += f" {len(self.rules)} exception(s) under Channels."
         if s["skip_age_restricted"]:
-            channels += ", skips age-restricted channels"
+            channels += " Age-restricted channels are skipped."
+        me = self.guild.me
+        cant_delete = me is not None and not me.guild_permissions.manage_messages
+        if s["delete_mode"] and cant_delete:
+            mode += ". WordCounter can't delete it now, because it doesn't have the Manage Messages permission"
         roles = f"Potty Mouth {role_mention(s['potty_role_id'], 'not set')} · Clean streak {role_mention(s['clean_role_id'], 'not set')}"
         container.add_item(
             discord.ui.TextDisplay(
@@ -421,6 +460,21 @@ class JarSettingsView(SectionMenu):
                     discord.ButtonStyle.secondary,
                     self._toggle_delete_mode,
                 ),
+            )
+        )
+        if cant_delete and not s["delete_mode"]:
+            container.add_item(
+                discord.ui.TextDisplay(
+                    "-# WordCounter needs the Manage Messages permission before it can delete messages."
+                )
+            )
+        container.add_item(
+            discord.ui.ActionRow(
+                *(
+                    make_button(label, discord.ButtonStyle.secondary, self._goto(section))
+                    for section, label, _ in SECTIONS
+                    if section in SHORTCUTS
+                )
             )
         )
 
@@ -467,8 +521,12 @@ class JarSettingsView(SectionMenu):
         )
 
     def _populate_words_tab(self, container: discord.ui.Container) -> None:
-        removed = [word for _, word, _ in removed_words(self.overrides)]
-        moved = [f"{shown_word(key)} → {TIER_NAMES[tier]}" for key, tier in moved_words(self.overrides).items()]
+        gone_words = removed_words(self.overrides)
+        removed = [f"{word}{self._off_note(key)}" for key, word, _ in gone_words]
+        moved = [
+            f"{shown_word(key)} → {TIER_NAMES[tier]}{self._off_note(key)}"
+            for key, tier in moved_words(self.overrides).items()
+        ]
         custom = [
             f"{shown_word(key)} ({TIER_NAMES[tier]})"
             for key, tier, gone in self.overrides
@@ -492,6 +550,7 @@ class JarSettingsView(SectionMenu):
             )
         container.add_item(
             discord.ui.TextDisplay(
+                f"The jar fines **{words_in_use(self.settings, tab_counts(self.overrides))}** words {'now' if self.settings['enabled'] else 'when it is on'}.\n"
                 f"**Your words ({len(custom)}):** {word_list(custom, room=WORDS_ROOM)}\n"
                 f"**Removed from the default list ({len(removed)}):** {word_list(removed, room=WORDS_ROOM)}\n"
                 f"**Moved to another tier ({len(moved)}):** {word_list(moved, room=WORDS_ROOM)}"
@@ -513,21 +572,41 @@ class JarSettingsView(SectionMenu):
                 make_button("Change tier", discord.ButtonStyle.secondary, self._open_words_modal("tier")),
             )
         )
-        container.add_item(
-            discord.ui.ActionRow(
-                *(
-                    make_button(f"View {name} words", discord.ButtonStyle.primary, self._view_list(code))
-                    for code, (name, _) in LANGUAGES.items()
-                ),
-                make_button("View your words", discord.ButtonStyle.primary, self._view_list(YOURS)),
-                make_button(
-                    "Restore defaults",
-                    discord.ButtonStyle.danger,
-                    self._ask("restore_words"),
-                    disabled=not self.overrides,
-                ),
+        if gone_words:
+            start = self._page_start("removed_offset", len(gone_words))
+            options = [
+                discord.SelectOption(
+                    label=word, value=key, description=f"{LANGUAGES[DEFAULT_LANGUAGE[key]][0]}, {tier_name}"
+                )
+                for key, word, tier_name in gone_words[start : start + PAGE_SIZE]
+            ]
+            back_select = discord.ui.Select(
+                placeholder="Put default words back", options=options, max_values=len(options)
+            )
+            back_select.callback = self._put_back
+            container.add_item(discord.ui.ActionRow(back_select))
+        if pages := self._pager("removed_offset", len(gone_words), "words"):
+            container.add_item(pages)
+        views = [
+            make_button(f"View {name} words", discord.ButtonStyle.primary, self._view_list(code))
+            for code, (name, _) in LANGUAGES.items()
+        ]
+        views.append(make_button("View your words", discord.ButtonStyle.primary, self._view_list(YOURS)))
+        views.append(
+            make_button(
+                "Restore defaults",
+                discord.ButtonStyle.danger,
+                self._ask("restore_words"),
+                disabled=not self.overrides,
             )
         )
+        for row in control_rows(views):
+            container.add_item(row)
+
+    def _off_note(self, key: str) -> str:
+        """Says that a default word is of a language that's off, and so isn't fined whatever the list says about it."""
+        code = DEFAULT_LANGUAGE[key]
+        return "" if self.settings.get(LANGUAGE_COLUMNS[code]) else f" ({LANGUAGES[code][0]}, off)"
 
     def _populate_channels_tab(self, container: discord.ui.Container) -> None:
         includes, excludes = self._rule_ids("include"), self._rule_ids("exclude")
@@ -539,12 +618,21 @@ class JarSettingsView(SectionMenu):
 
         container.add_item(
             discord.ui.TextDisplay(
-                "### Channels\nThe jar listens wherever WordCounter tracks messages (see `/settings`), with these exceptions.\n\n"
+                f"### Channels\n{self._listens()} The exceptions below come first.\n\n"
                 f"**Also listens in ({len(includes)}):** {listed(includes)}\n"
                 f"**Never listens in ({len(excludes)}):** {listed(excludes)}\n"
                 f"**Age-restricted channels:** {'skipped' if self.settings['skip_age_restricted'] else 'checked'}"
             )
         )
+        if self.pending_confirmation == "clear_exceptions":
+            self._confirmation(
+                container,
+                "**Clear all exceptions?**\nThe jar then listens only where WordCounter tracks messages.",
+                "Clear all exceptions",
+                discord.ButtonStyle.danger,
+                self._clear_exceptions,
+            )
+            return
         channel_types = [*TRACKABLE_CHANNEL_TYPES, discord.ChannelType.category]
         include_select = discord.ui.ChannelSelect(
             placeholder="Also listen here, even if tracking skips it", channel_types=channel_types, max_values=10
@@ -579,7 +667,13 @@ class JarSettingsView(SectionMenu):
                     else "Skip age-restricted channels",
                     discord.ButtonStyle.secondary,
                     self._toggle_age_restricted,
-                )
+                ),
+                make_button(
+                    "Clear all exceptions",
+                    discord.ButtonStyle.danger,
+                    self._ask("clear_exceptions"),
+                    disabled=not self.rules,
+                ),
             )
         )
 
@@ -735,15 +829,23 @@ class JarSettingsView(SectionMenu):
         )
         user_select.callback = self._on_reset_user
         container.add_item(discord.ui.ActionRow(user_select))
+        # The reset itself asks again (resets.py), so this only saves a press that would be refused.
+        refused = self.analysis.refuses_jar
+        if refused:
+            container.add_item(
+                discord.ui.TextDisplay(ANALYSIS_BUSY_MESSAGE if self.analysis.running else ANALYSIS_SAVED_MESSAGE)
+            )
         container.add_item(
             discord.ui.ActionRow(
                 make_button(
                     "Reset this member",
                     discord.ButtonStyle.primary,
                     self._ask("reset_member"),
-                    disabled=self.reset_user_id is None,
+                    disabled=refused or self.reset_user_id is None,
                 ),
-                make_button("Reset the whole jar", discord.ButtonStyle.danger, self._ask("reset_all")),
+                make_button(
+                    "Reset the whole jar", discord.ButtonStyle.danger, self._ask("reset_all"), disabled=refused
+                ),
             )
         )
 
@@ -878,13 +980,29 @@ class JarSettingsView(SectionMenu):
         )
         return self._words_done(edit, tier, "not a word the jar can match" if action == "add" else "not on the list")
 
+    async def _put_back(self, interaction: discord.Interaction) -> None:
+        """Puts the picked default words back at their own tiers."""
+        await acknowledge(interaction, "a press in the swear jar settings")
+        keys = [key for key in interaction.data.get("values") or () if key in DEFAULT_KEYS]
+        if not keys:
+            await self._refuse(interaction, "Nothing changed, because no word was picked.")
+            return
+        edit = await self._saving(
+            self.bot.db.jar_edit_words(
+                self.guild.id, lambda overrides, settings: picked_changes("back", keys, None, overrides)
+            )
+        )
+        edit = edit._replace(skipped=[shown_word(key) for key in edit.skipped])
+        await self.refresh_and_edit(interaction, **self._words_done(edit, None, "on the list already"))
+
     def _words_done(self, edit: WordEdit, tier: int | None, reason: str) -> dict[str, Any]:
-        """What the next panel says about an edit of the word list. `reason` is why words of it were skipped."""
+        """What the next panel says about an edit of the word list. `reason` is why words of it were skipped. Words that are put back have no `tier`: each goes to its own."""
         if edit.full:
             return self._done(WORDS_FULL, WARNING_COLOR)
         said = []
         if edit.added:
-            said.append(f"Added {len(edit.added)} word(s).")
+            count = len(edit.added)
+            said.append(f"Put {count} word(s) back." if tier is None else f"Added {count} word(s).")
         if edit.removed:
             said.append(f"Removed {len(edit.removed)} word(s).")
         if edit.moved:
@@ -971,6 +1089,11 @@ class JarSettingsView(SectionMenu):
             await self.refresh_and_edit(interaction, **self._done(said if ids == picked else f"{said} {gone}"))
 
         return callback
+
+    async def _clear_exceptions(self, interaction: discord.Interaction) -> None:
+        await acknowledge(interaction, "a press in the swear jar settings")
+        await self._saving(self.bot.db.jar_clear_channel_rules(self.guild.id))
+        await self.refresh_and_edit(interaction, **self._done("Cleared all channel exceptions."))
 
     async def _toggle_age_restricted(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in the swear jar settings")

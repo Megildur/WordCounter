@@ -167,6 +167,9 @@ async def panels():
                 "overrides": [],
                 "rules": dict.fromkeys(ids, "exclude"),
                 "goal": None,
+                "watched": set(ids),
+                "ignored": set(),
+                "analysis": None,
             }
         ),
         jar_set_channel_rule=AsyncMock(),

@@ -16,7 +16,6 @@ from cogs.utils.jar import (
     SPAM_NOTE,
     WORDS_LENGTH,
     WORD_TABS,
-    YOURS,
     can_ping_everyone,
     default_counts,
     goal_channel_fits,
@@ -43,6 +42,7 @@ from cogs.utils.jar import (
     week_index,
     word_changes,
     word_tab,
+    words_in_use,
 )
 from cogs.utils.rules import whole_number
 from cogs.utils.server_settings import analysis_state, parse_keywords
@@ -83,7 +83,7 @@ def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) ->
     return {
         "tiers": tiers,
         "removed": removed_words(overrides, tab),
-        "total": sum(counts[code] for code in on) + counts[YOURS],
+        "total": words_in_use(settings, counts),
         "added": sum(not gone and key not in DEFAULT_KEYS for key, _, gone in overrides),
         "moved": len(moved_words(overrides)),
         "tab": tab,
