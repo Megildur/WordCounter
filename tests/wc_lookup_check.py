@@ -154,6 +154,7 @@ async def months():
             "INSERT INTO monthly_user_keywords (guild_id, user_id, channel_id, keyword, year, month, count) VALUES (1, 7, 5, 'bruh', ?, ?, ?)",
             (*divmod(stamp, 100), value),
         )
+    conn.execute("INSERT INTO keyword (guild_id, keyword) VALUES (1, 'bruh')")
     conn.commit()
     wrong, computed, stamps = [], [], sorted(values)
     for low in stamps:
@@ -584,6 +585,9 @@ async def rankings():
         [(uid,) for uid in range(1, 301)],
     )
     conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (1, 1, 'none', 0)")
+    # Taken off the list since, which keeps its counts.
+    conn.execute("INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (1, 1, 'gone', 9)")
+    conn.execute("INSERT INTO keyword (guild_id, keyword) VALUES (1, 'gg'), (1, 'none')")
     conn.commit()
     (keyword, rows, members), *others = (await L.keyword_leaders(db, 1, (), L.Window("all"))).rankings
     check(

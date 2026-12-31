@@ -599,7 +599,6 @@ async def leaderboard(request: web.Request) -> web.Response:
     }
 
     if metric == "keywords":
-        listed = lookup.all_folded(await bot.db.get_keywords(guild.id))
         board = await lookup.keyword_leaders(
             bot.db, guild.id, (channel_id,) if channel_id else (), lookup.window("all")
         )
@@ -613,7 +612,6 @@ async def leaderboard(request: web.Request) -> web.Response:
                 "total": ranking.members,
             }
             for ranking in board.rankings
-            if folded(ranking.keyword) in listed
         ]
     else:
         if metric == lookup.OVERALL:

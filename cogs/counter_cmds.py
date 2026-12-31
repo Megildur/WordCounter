@@ -46,7 +46,7 @@ from cogs.utils import cards, lookup, resets
 from cogs.utils.config import SITE_URL
 from cogs.utils.menus import PAGE_SIZE, Banner, SectionMenu
 from cogs.utils.redraw import RedrawnView
-from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
+from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE
 from cogs.utils.settings_pages import BANNER_LIST, RulesPages
 from cogs.utils.server_settings import (
     ANALYSIS_BUSY_MESSAGE,
@@ -815,10 +815,7 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         notes = []
         if category == "keywords":
             board = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win)
-            listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
-            entries: list = [
-                (ranking.keyword, ranking.rows) for ranking in board.rankings if folded(ranking.keyword) in listed
-            ]
+            entries: list = [(ranking.keyword, ranking.rows) for ranking in board.rankings]
             notes.append(board.note)
             size = 5
         else:

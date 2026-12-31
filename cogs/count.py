@@ -400,8 +400,7 @@ class KeywordCountsView(RedrawnView):
         win = lookup.window(timeframe, self.utc_offset)
         channel_ids = (self.here_id,) if here and self.here_id is not None else ()
         board = await lookup.keyword_leaders(self.bot.db, self.guild.id, channel_ids, win, self.member.id)
-        listed = lookup.all_folded(await self.bot.db.get_keywords(self.guild.id))
-        rows = [(ranking.keyword, ranking.rows) for ranking in board.rankings if folded(ranking.keyword) in listed]
+        rows = [(ranking.keyword, ranking.rows) for ranking in board.rankings]
         return {"here": here, "timeframe": timeframe, "window": win, "rows": rows, "note": board.note}
 
     async def load(self) -> None:

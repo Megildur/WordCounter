@@ -151,6 +151,7 @@ class Result:
 
 
 def metric_label(metric: str) -> str:
+    """A metric's name in plain text, with a keyword in quotation marks. A Discord message writes a keyword with `code_span` instead, or its own symbols would format the message."""
     return (
         f"“{metric[len(KEYWORD_PREFIX) :]}”" if metric.startswith(KEYWORD_PREFIX) else METRIC_LABELS.get(metric, metric)
     )
@@ -609,7 +610,7 @@ class KeywordBoard(NamedTuple):
 async def keyword_leaders(
     db: Any, guild_id: int, channel_ids: Sequence[int], win: Window, user_id: int | None = None
 ) -> KeywordBoard:
-    """Every counted keyword's ranking, also of keywords taken off the server's list since, sorted by keyword, for the leaderboards' keyword tab over any channels and time frame (or with only one member, for the Keyword Counts menu)."""
+    """The ranking of every keyword on the server's list that has a count, sorted by keyword, for the leaderboards' keyword tab over any channels and time frame (or with only one member, for the Keyword Counts menu). A keyword taken off the list keeps its counts but isn't ranked."""
     table = {"days": "daily_keywords", "months": "monthly_user_keywords"}.get(
         win.kind, "keyword_channel" if channel_ids else "keyword_user"
     )
@@ -641,9 +642,12 @@ async def keyword_leaders(
                 *_earliest_statement(guild_id, win, True),
             ]
         )
+    listed = all_folded(await db.get_keywords(guild_id))
     rankings: dict[str, KeywordRanking] = {}
     for keyword, user_id, amount, members in outcomes[0].rows:
-        rankings.setdefault(keyword, KeywordRanking(keyword, [], int(members))).rows.append((int(user_id), int(amount)))
+        if folded(keyword) in listed:
+            ranking = rankings.setdefault(keyword, KeywordRanking(keyword, [], int(members)))
+            ranking.rows.append((int(user_id), int(amount)))
     return KeywordBoard(list(rankings.values()), _window_note(win, outcomes[-1]))
 
 
