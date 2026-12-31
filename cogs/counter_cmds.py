@@ -570,9 +570,13 @@ class SettingsMenuView(RulesPages, SectionMenu):
         await acknowledge(interaction, "a press in /settings")
         await self.bot.db.switch_to_specific_mode(self.guild.id)
         self._invalidate_jar()
-        await self.refresh_and_edit(
-            interaction, status_banner=("Switched to specific channels. Pick what to track below.", SUCCESS_COLOR)
-        )
+        # Read again by the redraw, which then finds it kept.
+        watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
+        if watched_ids:
+            banner = ("Specific channels are tracked now, the ones below.", SUCCESS_COLOR)
+        else:
+            banner = ("Switched to specific channels. Nothing is counted until you pick some below.", WARNING_COLOR)
+        await self.refresh_and_edit(interaction, channel_offset=0, status_banner=banner)
 
     async def _confirm_disable_server(self, interaction: discord.Interaction) -> None:
         await acknowledge(interaction, "a press in /settings")
@@ -616,6 +620,12 @@ class SettingsMenuView(RulesPages, SectionMenu):
         else:
             saved = await self.bot.db.remove_watched_channels(self.guild.id, selected)
             done = f"No longer tracking: {listed}"
+            # Read again by the redraw, which then finds it kept.
+            watched_ids, _ = await self.bot.db.get_guild_tracking_config(self.guild.id)
+            if not watched_ids:
+                gone = f"{done}\nThat was the last one, so tracking is off now and nothing is counted."
+                await self._list_changed(interaction, saved, (gone, WARNING_COLOR))
+                return
         await self._list_changed(interaction, saved, (done, SUCCESS_COLOR))
 
     async def _clear_all_channels(self, interaction: discord.Interaction) -> None:

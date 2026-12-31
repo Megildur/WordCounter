@@ -44,6 +44,7 @@ from cogs.utils.rules import (
     ServerRules,
     format_utc_offset,
     parse_utc_offset,
+    preset_changes,
     rule_badges,
 )
 from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES
@@ -428,7 +429,7 @@ class RulesPages:
             title, text, _, _ = PRESETS[key]
             self._confirmation(
                 container,
-                f"**Use {title}?**\n{text}\nCounts already kept stay as they are.",
+                f"**Use {title}?**\n{text}\nCounts already kept stay as they are.\n\n{self._preset_preview(key)}",
                 "Use it",
                 discord.ButtonStyle.success,
                 self._apply_preset(key),
@@ -449,18 +450,33 @@ class RulesPages:
             )
         )
 
+    def _preset_preview(self, key: str) -> str:
+        """What a quick setup changes from where the server is now. Every setting in one is a switch."""
+        changes, keywords = preset_changes(self.rules, key)
+        lines = [
+            f"**{way}:** {', '.join(SETTING_BY_NAME[name].label for name, value in changes.items() if value is on)}"
+            for way, on in (("Turns on", True), ("Turns off", False))
+            if on in changes.values()
+        ]
+        if keywords:
+            lines.append(keywords)
+        return "\n".join(lines) or "Everything is already set this way."
+
     def _apply_preset(self, key: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
             await acknowledge(interaction, "a press in /settings")
             await self.bot.db.apply_preset(self.guild.id, key)
-            follow_up = (
-                " Pick command channels in Replies and display to keep answers in one place." if key == "silent" else ""
-            )
-            await self.refresh_and_edit(
-                interaction,
-                pending_confirmation=None,
-                status_banner=(f"{PRESETS[key][0]} is set.{follow_up}", SUCCESS_COLOR),
-            )
+            banner = (f"{PRESETS[key][0]} is set.", SUCCESS_COLOR)
+            if key == "silent":
+                hint = "Pick command channels in Replies and display to keep answers in one place."
+                banner = (f"{banner[0]} {hint}", SUCCESS_COLOR)
+            # Read again by the redraw, which then finds it kept.
+            elif not (await self.bot.db.get_guild_tracking_config(self.guild.id))[0]:
+                banner = (
+                    f"{banner[0]} Tracking is off, so nothing is counted until you track the whole server or pick channels.",
+                    WARNING_COLOR,
+                )
+            await self.refresh_and_edit(interaction, pending_confirmation=None, status_banner=banner)
 
         return callback
 

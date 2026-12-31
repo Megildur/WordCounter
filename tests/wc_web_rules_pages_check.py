@@ -706,7 +706,7 @@ async def main() -> None:
         # Quick setups.
         page = await (await client.get("/dashboard/1/presets", headers=boss_h)).text()
         check(
-            "What changes" in page and "Messages" in page and "1 keyword(s) will count every channel" in page,
+            "What changes" in page and "Messages" in page and "1 keyword(s) will be counted in every channel" in page,
             "a quick setup previews what it changes",
         )
         applied = await post("/dashboard/1/presets", {"preset": "keywords_only"})

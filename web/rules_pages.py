@@ -36,6 +36,7 @@ from cogs.utils.rules import (
     KeywordRule,
     ServerRules,
     format_utc_offset,
+    preset_changes,
     rule_badges,
     setting_value,
     validate_keyword_rule,
@@ -677,21 +678,22 @@ async def keywords_post(request: web.Request) -> web.Response:
 
 def preset_preview(rules: ServerRules, key: str) -> dict[str, Any]:
     """What a quick setup would change from where the server is now: each setting's label with its value now and after, and how many keywords move to its channel mode."""
-    title, text, changes, channel_mode = PRESETS[key]
-    settings = rules.settings
-    changed = [
-        {"label": SETTING_BY_NAME[name].label, "now": shown(name, getattr(settings, name)), "after": shown(name, value)}
-        for name, value in changes.items()
-        if getattr(settings, name) != value
-    ]
-    moving = sum(1 for rule in rules.keywords if channel_mode is not None and rule.channel_mode != channel_mode)
+    title, text, _, _ = PRESETS[key]
+    changes, keywords = preset_changes(rules, key)
     return {
         "key": key,
         "title": title,
         "text": text,
-        "changes": changed,
-        "keywords": f"{moving} keyword(s) will count {CHANNEL_MODES[channel_mode].lower()}." if moving else "",
-        "same": not changed and not moving,
+        "changes": [
+            {
+                "label": SETTING_BY_NAME[name].label,
+                "now": shown(name, getattr(rules.settings, name)),
+                "after": shown(name, value),
+            }
+            for name, value in changes.items()
+        ],
+        "keywords": keywords,
+        "same": not changes and not keywords,
     }
 
 

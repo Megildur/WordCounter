@@ -21,7 +21,7 @@ from cogs.counter_cmds import SECTIONS, AddKeywordModal, SettingsMenuView  # noq
 from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import settings_pages as P  # noqa: E402
-from cogs.utils.components import TEXT_BUDGET, family_tracked  # noqa: E402
+from cogs.utils.components import SUCCESS_COLOR, TEXT_BUDGET, WARNING_COLOR, family_tracked  # noqa: E402
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE  # noqa: E402
 
 FAILS = []
@@ -989,6 +989,61 @@ async def paged_channel_lists():
     check(tracked[39] not in await db.jar_channel_rules(GUILD_ID), "so its 40th exception can be taken off")
 
 
+def page_text(menu):
+    return "\n".join(text_of(item) for item in menu.children)
+
+
+async def nothing_counted():
+    """A change that leaves nothing counted, or that changes nothing while tracking is off, says so, and a quick setup lists what it changes before it is used."""
+    db, _ = make_db()
+    await db.add_watched_channels(GUILD_ID, [31, 32])
+    menu = await on_page(db, "channels")
+    await press(menu, "Remove from", [31], discord.ui.Select)
+    check("tracking is off" not in menu.status_banner[0], "taking off one of two channels says nothing about tracking")
+    await press(menu, "Remove from", [32], discord.ui.Select)
+    said, color = menu.status_banner
+    check(
+        "No longer tracking" in said and "tracking is off" in said and color == WARNING_COLOR,
+        f"taking off the last one says that tracking is off now ({said})",
+    )
+    await db.enable_whole_server(GUILD_ID)
+    await db.add_ignored_channels(GUILD_ID, [31])
+    menu = await on_page(db, "channels")
+    await press(menu, "Remove from", [31], discord.ui.Select)
+    check("tracking is off" not in menu.status_banner[0], "an empty ignore list turns nothing off")
+    await press(menu, "Switch to specific channels")
+    said, color = menu.status_banner
+    check(
+        "Nothing is counted until" in said and color == WARNING_COLOR,
+        f"switching to picked channels says that nothing is counted until some are ({said})",
+    )
+
+    await db.add_keywords(GUILD_ID, ["gg", "bruh"])
+    menu = await on_page(db, "presets")
+    await press(menu, "Keyword tracker")
+    text = page_text(menu)
+    off = "**Turns off:** Words, Messages, Uploaded files, Stickers, Links, Standard emojis, Custom emojis"
+    check(off in text and "Turns on" not in text, "the question lists the settings that the quick setup changes")
+    check("2 keyword(s) will be counted in every channel" in text, "and how many keywords move")
+    await press(menu, "Use it")
+    said, color = menu.status_banner
+    check("Tracking is off" in said and color == WARNING_COLOR, f"with tracking off, the answer says so ({said})")
+    await press(menu, "Keyword tracker")
+    check("already set this way" in page_text(menu), "a quick setup that is in use already says so")
+    await press(menu, "Cancel")
+    await press(menu, "Silent tracking")
+    check("**Turns on:** Private replies" in page_text(menu), "one that only changes the answers says that")
+    await press(menu, "Use it")
+    check("racking is off" not in menu.status_banner[0], "and nothing about tracking, which it leaves alone")
+    await db.add_watched_channels(GUILD_ID, [31])
+    await press(menu, "Full analytics")
+    await press(menu, "Use it")
+    said, color = menu.status_banner
+    check(
+        "racking is off" not in said and color == SUCCESS_COLOR, f"with tracking on it is set, and that's all ({said})"
+    )
+
+
 async def one_round_trip():
     """Opening the menu, and every redraw after a change, reads all of the server's settings in one round trip."""
     trips = []
@@ -1187,6 +1242,7 @@ async def main():
     await resets_and_turning_off()
     await long_keyword_lists()
     await paged_channel_lists()
+    await nothing_counted()
     await one_round_trip()
     await presses_too_late()
     await alerts_and_summaries()
