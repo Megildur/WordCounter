@@ -1241,7 +1241,8 @@ class SwearJar(commands.Cog):
             self._count_day((message.guild.id, message.author.id, utc_day(message.created_at.timestamp())))
         tiers = await _find_swears(state.matcher, message.content)
         if tiers:
-            await self._fine(message, channel_id, state, tiers, work)
+            # The day the message was sent, which its count above went to as well, also when midnight passed since.
+            await self._fine(message, channel_id, state, tiers, work, utc_day(message.created_at.timestamp()))
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
@@ -1261,7 +1262,8 @@ class SwearJar(commands.Cog):
             return
         tiers = await _find_swears(state.matcher, after.content)
         if tiers:
-            await self._fine(after, channel_id, state, tiers, work)
+            # A swear edited in counts on the day of the edit, not on the message's own, which may be paid already.
+            await self._fine(after, channel_id, state, tiers, work, utc_day(time.time()))
 
     def _spam_rule(self, key: tuple[int, int], now: float) -> tuple[bool, float]:
         """Returns whether a fine at `now` is doubled and when the member's penalty ends (0 for none), without changing anything. More than SPAM_LIMIT fines within SPAM_WINDOW seconds, this one included, starts a penalty of SPAM_PENALTY seconds, and the message that trips it is already doubled."""
@@ -1286,8 +1288,9 @@ class SwearJar(commands.Cog):
         state: JarState,
         tiers: list[int],
         work: MessageWork,
+        day: int,
     ) -> None:
-        """Charges a swearing message (or the increase from an edit) atomically and replies to it. One whose author or server was banned, reset or deleted since the message arrived is left alone, also when that happened while the fine waited for the database."""
+        """Charges a swearing message (or the increase from an edit) atomically on the UTC day `day` and replies to it. One whose author or server was banned, reset or deleted since the message arrived is left alone, also when that happened while the fine waited for the database."""
         swears, amount = fine_for(tiers, prices(state.settings))
 
         def may_save() -> bool:
@@ -1304,7 +1307,7 @@ class SwearJar(commands.Cog):
             message.id,
             swears=swears,
             amount=amount,
-            day=utc_day(time.time()),
+            day=day,
             spam_multiplier=SPAM_MULTIPLIER,
             may_save=may_save,
             on_fine=lambda now: self._spam_rule(key, now),

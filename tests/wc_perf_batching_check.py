@@ -103,13 +103,15 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
             return Outcome(1, [], 0)
         if "FROM jar_goals" in sql:
             return Outcome(1, [("Trip", 10, 555, 1, 10, 100.0, 200.0)], 0)
-        if "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members" in sql:
+        if "best_streak, fines, spam_until FROM jar_members" in sql:
             return Outcome(1, [(-5, 0, 3, 5, 0.0)], 0)
         if "FROM swears_users" in sql:
             return Outcome(1, [(7,)], 0)
         if "SUM(amount)" in sql:
             return Outcome(1, [(plain(decimal.Decimal("4")),)], 0)
-        if "FROM jar_settings" in sql:
+        if "SELECT enabled, processed_day FROM jar_settings" in sql:
+            return Outcome(1, [(1, 49)], 0)
+        if "FROM jar_settings WHERE" in sql:
             return Outcome(1, [(1, 0, "money", 25, "token", "tokens", 1, 1, 4, 10, 1, 1, 0, None, None, 0, 0, 12)], 0)
         if "FROM jar_words" in sql:
             return Outcome(1, [("heck", 1, 0)], 0)
@@ -150,11 +152,11 @@ async def test_jar_record_fine_and_member_and_bundle() -> None:
     check(
         sp.round_trips == 2
         and sp.commits == 1
-        and len(batch) == 3
-        and batch[0][0].count("(?, ?, ?, ?, ?)") == 30
-        and len(batch[0][1]) == 150
+        and len(batch) == 4
+        and batch[1][0].count("(?, ?, ?, ?, ?)") == 30
+        and len(batch[1][1]) == 150
         and credited[0] == (0, 2),
-        f"jar_credit_day pays 30 members in 2 RTs: the read, then one multi-row upsert with processed_day and the prune ({sp.round_trips} RTs, {len(batch)} statements)",
+        f"jar_credit_day pays 30 members in 2 RTs: the read, then the streaks a fine ended, one multi-row upsert, processed_day and the prune ({sp.round_trips} RTs, {len(batch)} statements)",
     )
 
     db2, lock2 = make_db(handler)

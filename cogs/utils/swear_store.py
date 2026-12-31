@@ -143,12 +143,51 @@ SWEAR_COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
     "swears_users": (("guild_id", "user_id"), "count"),
 }
 
+# True for a jar_members row whose member was fined on a day after the last one paid. Their streak is over, but the row keeps it until the days before that fine are paid, because their bonuses go by it.
+STREAK_ENDED = """EXISTS (SELECT 1 FROM jar_days d JOIN jar_settings s ON s.guild_id = d.guild_id
+    WHERE d.guild_id = jar_members.guild_id AND d.user_id = jar_members.user_id AND d.fined = 1 AND d.day > s.processed_day)"""
+
 # Each query returns (user_id, value), biggest first. The swears board isn't here: jar_leaderboard reads it from the shared swears_users counts.
 JAR_LEADERBOARDS = {
     "debt": "SELECT user_id, -balance FROM jar_members WHERE guild_id = ? AND balance < 0 ORDER BY balance ASC",
     "wallet": "SELECT user_id, balance FROM jar_members WHERE guild_id = ? AND balance > 0 ORDER BY balance DESC",
-    "streak": "SELECT user_id, streak FROM jar_members WHERE guild_id = ? AND streak > 0 ORDER BY streak DESC",
+    "streak": f"SELECT user_id, streak FROM jar_members WHERE guild_id = ? AND streak > 0 AND NOT {STREAK_ENDED} ORDER BY streak DESC",
 }
+
+
+def member_statements(guild_id: int, user_id: int, week_start: float) -> list[tuple[str, Sequence[Any]]]:
+    """The three reads behind one member's jar, for `run_many`. Their answers go to `member_from`."""
+    member = (guild_id, user_id)
+    return [
+        (
+            f"SELECT balance, CASE WHEN {STREAK_ENDED} THEN 0 ELSE streak END, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
+            member,
+        ),
+        ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", member),
+        (
+            "SELECT SUM(amount) FROM jar_fines WHERE guild_id = ? AND user_id = ? AND fined_at >= ?",
+            (*member, week_start),
+        ),
+    ]
+
+
+def member_from(outcomes: Sequence[Any]) -> dict[str, Any]:
+    """A member's jar from the answers to `member_statements`, with zeros for anyone with no rows.
+
+    `balance` is in units and negative is debt. `fines` is all the units they have been fined, `swears` their counted swears, and `spam_until` a timestamp kept for display. `week_fines` is the units fined since the `week_start` asked for.
+    """
+    member_out, swears_out, week_out = outcomes
+    balance, streak, best_streak, fines, spam_until = member_out.rows[0] if member_out.rows else (0, 0, 0, 0, 0.0)
+    return {
+        "balance": balance,
+        "streak": streak,
+        "best_streak": best_streak,
+        "fines": fines,
+        "spam_until": spam_until,
+        "swears": swears_out.rows[0][0] if swears_out.rows else 0,
+        "week_fines": (week_out.rows[0][0] if week_out.rows else None) or 0,
+    }
+
 
 # These add to the stored count and take no placeholders in the update part, so the same text works with execute and executemany.
 SWEAR_CHANNEL_UPSERT = """INSERT INTO swears_channels (guild_id, channel_id, user_id, count) VALUES (?, ?, ?, ?)
@@ -238,6 +277,8 @@ class SwearJarQueries:
             ]
         else:
             statements += [
+                # The days since the last one paid never will be, so the streaks they ended are ended here.
+                (f"UPDATE jar_members SET streak = 0 WHERE guild_id = ? AND {STREAK_ENDED}", [(guild_id,)]),
                 ("UPDATE jar_settings SET enabled = 0 WHERE guild_id = ?", [(guild_id,)]),
                 ("UPDATE jar_coverage SET ended = ? WHERE guild_id = ? AND ended IS NULL", [(stamp, guild_id)]),
             ]
@@ -322,39 +363,10 @@ class SwearJarQueries:
         )
 
     async def jar_member(self, guild_id: int, user_id: int, week_start: float) -> dict[str, Any]:
-        """Returns a member's jar as a dict, with zeros for anyone with no rows.
-
-        `balance` is in units and negative is debt. `fines` is all the units they have been fined, `swears` their counted swears, and `spam_until` a timestamp kept for display. `week_fines` is the units fined since the timestamp `week_start`.
-        """
+        """Returns a member's jar as a dict (see `member_from`). `week_start` is the timestamp their week's fines are added up from."""
         await self.ensure_connected()
-        params = (guild_id, user_id)
         async with self.db_session:
-            member_out, swears_out, week_out = await self.db.run_many(
-                [
-                    (
-                        "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
-                        params,
-                    ),
-                    ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", params),
-                    (
-                        "SELECT SUM(amount) FROM jar_fines WHERE guild_id = ? AND user_id = ? AND fined_at >= ?",
-                        (*params, week_start),
-                    ),
-                ]
-            )
-        row = member_out.rows[0] if member_out.rows else (0, 0, 0, 0, 0.0)
-        swears = swears_out.rows[0][0] if swears_out.rows and swears_out.rows[0][0] is not None else 0
-        week = week_out.rows[0][0] if week_out.rows and week_out.rows[0][0] is not None else 0
-        balance, streak, best_streak, fines, spam_until = row
-        return {
-            "balance": balance,
-            "streak": streak,
-            "best_streak": best_streak,
-            "fines": fines,
-            "spam_until": spam_until,
-            "swears": swears,
-            "week_fines": week,
-        }
+            return member_from(await self.db.run_many(member_statements(guild_id, user_id, week_start)))
 
     async def jar_bundle(
         self,
@@ -443,7 +455,7 @@ class SwearJarQueries:
 
         `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` and changes nothing, and `on_saved(now)` is called once the fine is committed, so a fine that couldn't be saved never counts toward the spam rule. All of it runs while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. The flush lock is held too, because the fine writes the swear counts and a jar day row, so a data deletion or reset that holds it never has a fine land between its count and its delete.
 
-        A fine that waited for those locks behind a reset, a deletion or the jar being turned off must not bring the rows back: `may_save()` is asked once the locks are held, and nothing is written for a server whose jar isn't on. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when nothing new is owed or nothing may be saved.
+        `day` is the UTC day the fine belongs to. A fine that waited for those locks behind a reset, a deletion or the jar being turned off must not bring the rows back: `may_save()` is asked once the locks are held, and nothing is written for a server whose jar isn't on. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when nothing new is owed or nothing may be saved.
         """
         # Everything below is one transaction and uses execute rather than _write, so the update parts can take placeholders of their own.
         member = (guild_id, user_id)
@@ -455,10 +467,11 @@ class SwearJarQueries:
             fine_out, jar_out = await self.db.run_many(
                 [
                     ("SELECT swears, amount, units FROM jar_fines WHERE message_id = ?", (message_id,)),
-                    ("SELECT enabled FROM jar_settings WHERE guild_id = ?", (guild_id,)),
+                    ("SELECT enabled, processed_day FROM jar_settings WHERE guild_id = ?", (guild_id,)),
                 ]
             )
-            if not jar_out.rows or not jar_out.rows[0][0]:
+            enabled, processed = jar_out.rows[0] if jar_out.rows else (0, 0)
+            if not enabled:
                 return None, None, 0, False
             existing = fine_out.rows[0] if fine_out.rows else None
             prev_swears, prev_amount = (existing[0], existing[1]) if existing else (0, 0)
@@ -480,11 +493,11 @@ class SwearJarQueries:
                     ON DUPLICATE KEY UPDATE swears = VALUES(swears), amount = VALUES(amount), units = VALUES(units)""",
                     (message_id, guild_id, user_id, channel_id, total_swears, total_amount, amount, now),
                 ),
-                # A new member starts at minus the fine and an existing one loses it. Either way the streak goes to zero (best_streak stays) and spam_until only moves forward.
+                # A new member starts at minus the fine and an existing one loses it. Either way the streak is over (best_streak stays) and spam_until only moves forward. While an earlier day still waits for its pay, as in the minutes after midnight, the row keeps the streak for that pay, which ends it (see STREAK_ENDED).
                 (
-                    """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak, fines, spam_until)
+                    f"""INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak, fines, spam_until)
                     VALUES (?, ?, ?, 0, 0, ?, ?)
-                    ON DUPLICATE KEY UPDATE balance = balance - ?, streak = 0,
+                    ON DUPLICATE KEY UPDATE balance = balance - ?,{" streak = 0," if day <= processed + 1 else ""}
                     fines = fines + ?, spam_until = GREATEST(spam_until, VALUES(spam_until))""",
                     (*member, -delta_amount, delta_amount, spam_until, delta_amount, delta_amount),
                 ),
@@ -525,7 +538,7 @@ class SwearJarQueries:
             member_select_index = len(statements)
             statements.append(
                 (
-                    "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
+                    "SELECT balance, 0, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
                     member,
                 )
             )
@@ -563,11 +576,11 @@ class SwearJarQueries:
     ) -> list[tuple[int, int]] | None:
         """Pays one finished day to every member who was active and clean in it. Returns (user_id, new streak) for each, or None with nothing written when the server's jar isn't on or the day was processed already, so a reset, a deletion or a second pass that came first is never undone or paid twice.
 
-        A member counts if they sent at least `active_messages` messages that day and weren't fined. Their streak goes up by one and `credit_for(streak)` units are added to their balance. Members who didn't qualify keep their streak, because only a fine resets it. The day is also saved as processed and old jar_days rows are deleted. It holds the server's lock and then the flush lock, because it reads and deletes jar day rows, which `jar_add_day_messages`, the resets and data deletions write under the flush lock. The writes go in one round trip, since the flush lock also holds back the waiting counts.
+        A member counts if they sent at least `active_messages` messages that day and weren't fined. Their streak goes up by one and `credit_for(streak)` units are added to their balance. Members who didn't qualify keep their streak, because only a fine ends it. A fine on this day, on one that was skipped before it or on the next one does so here, after this day's pay, which still goes by the streak it was earned with; anyone fined on a later day is returned with a streak of 0. The day is also saved as processed and old jar_days rows are deleted. It holds the server's lock and then the flush lock, because it reads and deletes jar day rows, which `jar_add_day_messages`, the resets and data deletions write under the flush lock. The writes go in one round trip, since the flush lock also holds back the waiting counts.
         """
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
-            jar_out, active_out = await self.db.run_many(
+            jar_out, active_out, fined_out = await self.db.run_many(
                 [
                     ("SELECT enabled, processed_day FROM jar_settings WHERE guild_id = ?", (guild_id,)),
                     (
@@ -576,20 +589,37 @@ class SwearJarQueries:
                         WHERE d.guild_id = ? AND d.day = ? AND d.fined = 0 AND d.messages >= ?""",
                         (guild_id, day, active_messages),
                     ),
+                    (
+                        """SELECT user_id, day FROM jar_days WHERE guild_id = ? AND fined = 1
+                        AND day > (SELECT processed_day FROM jar_settings WHERE guild_id = ?)""",
+                        (guild_id, guild_id),
+                    ),
                 ]
             )
             enabled, processed = jar_out.rows[0] if jar_out.rows else (0, 0)
             if not enabled or processed >= day:
                 return None
+            fined_days: dict[int, list[int]] = {}
+            for user_id, fined_day in fined_out.rows:
+                fined_days.setdefault(user_id, []).append(fined_day)
             credited = []
             rows = []
             for user_id, balance, streak, best in active_out.rows:
-                streak += 1
-                rows.append((guild_id, user_id, balance + credit_for(streak), streak, max(best, streak)))
-                credited.append((user_id, streak))
+                fines = fined_days.get(user_id, ())
+                # Days further back than DAY_HISTORY_DAYS are skipped, and a fine on one of them ended the streak before this day.
+                streak = 1 if any(fined < day for fined in fines) else streak + 1
+                ended = any(fined > day for fined in fines)
+                kept = 0 if day + 1 in fines else streak
+                rows.append((guild_id, user_id, balance + credit_for(streak), kept, max(best, streak)))
+                credited.append((user_id, 0 if ended else streak))
             # The new totals are worked out above and saved as absolute values, because a multi-row insert can't take placeholders in the update part. The server's lock is held throughout, and every fine and member reset for the server takes it too, so nothing changes the balances in between.
             await self.db.run_many(
                 [
+                    (
+                        """UPDATE jar_members SET streak = 0 WHERE guild_id = ? AND streak > 0 AND user_id IN
+                        (SELECT user_id FROM jar_days WHERE guild_id = ? AND fined = 1 AND day > ? AND day <= ?)""",
+                        (guild_id, guild_id, processed, day + 1),
+                    ),
                     *sql_batch.many_rows(
                         """INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, ?)
                     ON DUPLICATE KEY UPDATE balance = VALUES(balance), streak = VALUES(streak),

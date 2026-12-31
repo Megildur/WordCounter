@@ -84,6 +84,8 @@ from cogs.utils.swear_store import (
     SWEAR_COUNT_TABLES,
     SwearCounts,
     SwearJarQueries,
+    member_from,
+    member_statements,
     settings_from,
 )
 from cogs.utils.web_sessions import WEB_SESSION_SCHEMA, WebSessionQueries
@@ -3015,15 +3017,7 @@ class WordCounterDatabase(
         statements: list[tuple[str, Sequence[Any]]] = [
             *((sql, params) for sql in (*USER_TOTALS_SQL, *USER_MONTHS_SQL)),
             (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,)),
-            (
-                "SELECT balance, streak, best_streak, fines, spam_until FROM jar_members WHERE guild_id = ? AND user_id = ?",
-                params,
-            ),
-            ("SELECT count FROM swears_users WHERE guild_id = ? AND user_id = ?", params),
-            (
-                "SELECT SUM(amount) FROM jar_fines WHERE guild_id = ? AND user_id = ? AND fined_at >= ?",
-                (*params, week_start),
-            ),
+            *member_statements(guild_id, user_id, week_start),
         ]
         if include_tracking:
             statements.append(("SELECT 1 FROM channels WHERE guild_id = ? LIMIT 1", (guild_id,)))
@@ -3040,27 +3034,12 @@ class WordCounterDatabase(
         async with self.db_session:
             outcomes = await self.db.run_many(statements)
 
-        def _val(out) -> int:
-            return out.rows[0][0] if out.rows and out.rows[0][0] is not None else 0
-
         full_stats = _user_totals(outcomes)
         months = self._build_monthly_breakdown(outcomes[5].rows, outcomes[6].rows)
         voice = _user_voice(outcomes[voice_at], outcomes[voice_at + 1])
 
         jar_settings = settings_from(outcomes[7].rows)
-        jar_member = None
-        if jar_settings["enabled"]:
-            row = outcomes[8].rows[0] if outcomes[8].rows else (0, 0, 0, 0, 0.0)
-            balance, streak, best_streak, fines, spam_until = row
-            jar_member = {
-                "balance": balance,
-                "streak": streak,
-                "best_streak": best_streak,
-                "fines": fines,
-                "spam_until": spam_until,
-                "swears": _val(outcomes[9]),
-                "week_fines": _val(outcomes[10]),
-            }
+        jar_member = member_from(outcomes[8:11]) if jar_settings["enabled"] else None
 
         idx = 11
         tracking = False

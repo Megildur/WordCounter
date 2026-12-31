@@ -29,7 +29,7 @@ def answer(sql):
     text = " ".join(sql.split())
     if text.startswith("SELECT user_id FROM web_sessions"):
         return [(42,)]
-    if text.startswith("SELECT balance, streak, best_streak, fines, spam_until FROM jar_members"):
+    if text.startswith("SELECT balance, 0, best_streak, fines, spam_until FROM jar_members"):
         return [(-5, 0, 0, 5, 0.0)]
     if text.startswith("SELECT enabled, processed_day FROM jar_settings"):
         return [(1, 0)]
@@ -37,6 +37,7 @@ def answer(sql):
         text.startswith("SELECT swears, amount, units FROM jar_fines")
         or text.startswith("SELECT label, target")
         or text.startswith("SELECT d.user_id")
+        or text.startswith("SELECT user_id, day FROM jar_days")
         or text.startswith("SELECT 1 FROM analysis_runs")
     ):
         return []

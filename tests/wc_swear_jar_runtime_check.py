@@ -385,6 +385,92 @@ async def daily_pay_against_the_rest():
     )
 
 
+async def swears_around_midnight():
+    """A swear on a day whose predecessors aren't paid yet leaves their pay as it was earned, and still ends the streak."""
+    for streak, pay, name in ((6, 4, "7-day"), (29, 11, "30-day")):
+        w = await world()
+        w.behind(days=1)
+        w.has(ALICE, balance=-10, streak=streak, best=streak)
+        w.day(ALICE, TODAY - 1, 5)
+        await w.jar.on_message(w.message(1, "damn", at=TODAY * DAY + 60))
+        shown = await w.db.jar_member(G, ALICE, 0)
+        page = (await w.db.dashboard_member_bundle(G, ALICE, 0))["jar_member"]
+        board = await w.db.jar_leaderboard(G, "streak")
+        check(
+            shown["streak"] == page["streak"] == 0 and not board,
+            f"a swear a minute after midnight shows as a streak of 0 at once ({shown['streak']}, {page['streak']}, {board})",
+        )
+        paid = await w.db.jar_credit_day(G, TODAY - 1, 5, SJ.credit_for)
+        check(
+            w.member() == (-11 + pay, 0, streak + 1) and paid == [(ALICE, 0)],
+            f"and yesterday still pays its {name} bonus and the best streak, and leaves no streak behind ({w.member()}, {paid})",
+        )
+
+    # Three days behind: clean on the first, fined on the second, clean on the third.
+    w = await world()
+    w.has(ALICE, streak=5, best=5)
+    w.has(BOB, streak=5, best=5)
+    w.behind(days=3)
+    for day in (3, 1):
+        w.day(ALICE, TODAY - day, 5)
+        w.day(BOB, TODAY - day, 5)
+    await w.jar.on_message(w.message(2, "damn", at=(TODAY - 2) * DAY + 60))
+    check(
+        w.member()[1:] == (5, 5),
+        f"a fine two days ahead of the pay keeps the streak for the day between ({w.member()})",
+    )
+    await w.jar.run_daily(TODAY)
+    check(
+        w.member() == (-1 + 1 + 1, 1, 6),
+        f"a day fined in the middle ends the streak there: the day before still pays the 6th, the one after the 1st ({w.member()})",
+    )
+    check(
+        w.member(BOB) == (1 + 4, 7, 7), f"another member's streak goes on over a day without messages ({w.member(BOB)})"
+    )
+
+    # Longer away than DAY_HISTORY_DAYS: the fine was on a day that is never paid.
+    w = await world()
+    w.has(ALICE, streak=9, best=9)
+    w.behind(days=S.DAY_HISTORY_DAYS + 4)
+    w.day(ALICE, TODAY - S.DAY_HISTORY_DAYS - 2, 1, fined=1)
+    w.day(ALICE, TODAY - S.DAY_HISTORY_DAYS, 5)
+    await w.jar.run_daily(TODAY)
+    check(w.member() == (1, 1, 9), f"a fine on a day that is skipped ends the streak too ({w.member()})")
+
+    # Midnight passes while the message waits.
+    w = await world()
+    w.behind(days=1)
+    w.clock.now = TODAY * DAY + 0.05
+    await w.jar.on_message(w.message(3, "damn", at=TODAY * DAY - 0.05))
+    await w.jar._flush_days()
+    days = w.rows("SELECT day, messages, fined FROM jar_days ORDER BY day")
+    check(days == [(TODAY - 1, 1, 1)], f"a swear sent just before midnight is fined on the day it counts for ({days})")
+
+    # An edit counts on the day it is made.
+    w = await world()
+    before, after = w.message(4, "hello", at=NOON - DAY), w.message(4, "damn", at=NOON - DAY)
+    w.jar.states.clear()
+    w.put("UPDATE jar_coverage SET started = 0")
+    await w.jar.on_message_edit(before, after)
+    days = w.rows("SELECT day, fined FROM jar_days")
+    check(days == [(TODAY, 1)], f"a swear edited into yesterday's message counts on today ({days})")
+
+    # The day was paid already: the streak ends at once.
+    w = await world()
+    w.has(ALICE, streak=6, best=6)
+    await w.jar.on_message(w.message(5, "damn", at=TODAY * DAY - 1))
+    check(w.member() == (-1, 0, 6), f"a late swear on a day already paid ends the streak at once ({w.member()})")
+
+    # Turned off before the pay ran: the days will never be paid, and the streak must not come back with the jar.
+    w = await world()
+    w.has(ALICE, streak=6, best=6)
+    w.behind(days=1)
+    await w.jar.on_message(w.message(6, "damn", at=TODAY * DAY + 60))
+    await w.db.jar_set_enabled(G, False, TODAY, 0)
+    await w.db.jar_set_enabled(G, True, TODAY + 1, SJ.week_index(TODAY))
+    check(w.member()[1:] == (0, 6), f"a jar turned off before the pay ends the streaks its fines ended ({w.member()})")
+
+
 async def main():
     logging.disable(logging.CRITICAL)
     with (
@@ -401,7 +487,7 @@ async def main():
                 check(False, f"{part.__name__} broke off: {type(error).__name__}: {error}")
 
 
-PARTS = (fines_under_way, spam_rule_follows_the_database, daily_pay_against_the_rest)
+PARTS = (fines_under_way, spam_rule_follows_the_database, daily_pay_against_the_rest, swears_around_midnight)
 
 asyncio.run(main())
 print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
