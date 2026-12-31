@@ -1,17 +1,19 @@
 """The /help guide, the /ad poster and the welcome message sent when the bot joins a server.
 
-All three are Components v2 with a pixel-art banner from `assets/` attached as a file. The guide's text lives in `HELP_PAGES` and is shown with the shared paginator, with the link buttons on every page. In a server WordCounter is in, /ad's card is a message WordCounter posts in the channel itself, for anyone who could post it there; elsewhere it is the user's own reply. In a server WordCounter is in, both commands read its rules (kept in memory) for where public answers may go: /help is private wherever a lookup would be, and /ad isn't posted outside the command channels.
+All three are Components v2 with a pixel-art banner from `assets/` attached as a file. The guide's text lives in `HELP_PAGES` and is shown with the shared paginator, with a menu of its pages and the link buttons on every page. Command names in the guide and the welcome are mentions that open the command (`read_mentions`). In a server WordCounter is in, /ad's card is a message WordCounter posts in the channel itself, for anyone who could post it there; elsewhere it is the user's own reply. In a server WordCounter is in, both commands read its rules (kept in memory) for where public answers may go: /help is private wherever a lookup would be, and /ad isn't posted outside the command channels.
 """
 
 from __future__ import annotations
 import asyncio
 import logging
+import re
 import time
+from collections.abc import Iterable
 from pathlib import Path
 import discord
 from discord import app_commands
-from discord.ext import commands
-from cogs.utils import cards, discord_shims
+from discord.ext import commands, tasks
+from cogs.utils import background, cards, discord_shims, resilience
 from cogs.utils.components import (
     ATTACH_FILES_NEEDED,
     BRAND_COLOR,
@@ -130,8 +132,8 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         ],
     ),
     (
-        "Settings",
-        "`/settings` controls what gets counted. You need the Manage Server permission.",
+        "Settings: what's counted",
+        "`/settings` controls what gets counted, and these are its first pages. You need the Manage Server permission.",
         [
             (
                 "Channels & Categories",
@@ -150,6 +152,12 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
                 "Who & Where",
                 "Count threads, forum posts, voice channel chats, bots and webhooks or not, follow edits and deletes, ignore roles or members, and skip messages that start with another bot's command prefix.",
             ),
+        ],
+    ),
+    (
+        "Settings: voice, replies and tools",
+        "The other pages of `/settings`, and the server banner. You need the Manage Server permission.",
+        [
             (
                 "Voice Time",
                 "Count how long members spend in voice and stage channels (off until you turn it on; only the time, never audio), and choose whether muted, deafened or lone members count. The AFK channel, bots and anything the server doesn't count are left out.",
@@ -359,25 +367,57 @@ def link_buttons(
     ]
 
 
-def welcome_page() -> discord.ui.Container:
+def mentions_of(fetched: Iterable[app_commands.AppCommand]) -> dict[str, str]:
+    """The mention people can press of each slash command Discord lists, by the command's full name. A group itself can't be run, so only the commands in it have one."""
+    mentions = {}
+    waiting: list[app_commands.AppCommand | app_commands.AppCommandGroup] = [
+        command for command in fetched if command.type is discord.AppCommandType.chat_input
+    ]
+    while waiting:
+        command = waiting.pop()
+        inside = [option for option in command.options if isinstance(option, app_commands.AppCommandGroup)]
+        if not inside:
+            mentions[getattr(command, "qualified_name", command.name)] = command.mention
+        waiting.extend(inside)
+    return mentions
+
+
+def clickable(text: str, mentions: dict[str, str]) -> str:
+    """The text with every `/command` in it as its mention. One that has none, and one written with options, stay as they are."""
+    return re.sub(r"`/([^`]+)`", lambda quoted: mentions.get(quoted[1], quoted[0]), text)
+
+
+def clickable_heading(heading: str, mentions: dict[str, str]) -> str:
+    """The heading of a command's part, `/command <option>`, with the command as its mention."""
+    names = [name for name in mentions if f"{heading} ".startswith(f"/{name} ")]
+    if not names:
+        return heading
+    name = max(names, key=len)
+    return mentions[name] + heading[len(name) + 1 :]
+
+
+def welcome_page(mentions: dict[str, str]) -> discord.ui.Container:
     pages = "\n".join(f"{number}. **{title}**" for number, (title, _, _) in enumerate(HELP_PAGES, start=2))
     return discord.ui.Container(
         gallery(HELP_BANNER),
         discord.ui.TextDisplay(f"# Welcome to WordCounter\n{ABOUT_TEXT}"),
         discord.ui.TextDisplay(
             "### Finding your way\n"
-            "- **Flip through** the pages with Previous and Next.\n"
+            "- **Flip through** the pages with Previous and Next, or jump to one with the menu.\n"
             "- **Everything is a slash command:** type `/` and pick WordCounter.\n"
             "- **Right-click menus** count one message or show a member's stats."
         ),
         discord.ui.TextDisplay(
-            "### Good places to start\n"
-            "**For everyone**\n"
-            "- `/leaderboard` to see who talks the most\n"
-            "- `/stats user` for anyone's totals and monthly history\n"
-            "**With Manage Server**\n"
-            "- `/settings` to choose what gets counted. Nothing is counted until you pick channels or turn on whole server mode.\n"
-            "- `/analyze_chat whole_server` to count messages from before WordCounter joined"
+            clickable(
+                "### Good places to start\n"
+                "**For everyone**\n"
+                "- `/leaderboard` to see who talks the most\n"
+                "- `/stats user` for anyone's totals and monthly history\n"
+                "**With Manage Server**\n"
+                "- `/settings` to choose what gets counted. Nothing is counted until you pick channels or turn on whole server mode.\n"
+                "- `/analyze_chat whole_server` to count messages from before WordCounter joined",
+                mentions,
+            )
         ),
         discord.ui.Separator(),
         discord.ui.TextDisplay(f"### Pages\n{pages}"),
@@ -385,29 +425,52 @@ def welcome_page() -> discord.ui.Container:
     )
 
 
-def help_paginator(bot: commands.Bot, author_id: int) -> ButtonPaginator:
-    pages = [welcome_page()] + [
-        create_v2_container(title=title, description=description, fields=fields, color=BRAND_COLOR)
-        for title, description, fields in HELP_PAGES
-    ]
-    # The paginator draws these link buttons as a row under the page buttons, on every page.
-    paginator = ButtonPaginator(pages, author_id=author_id, custom_buttons=link_buttons(bot))
+class HelpPaginator(ButtonPaginator):
+    """The guide: the welcome page, then one page for each of HELP_PAGES, with a menu that goes straight to any of them and the link buttons under it."""
+
+    def extra_rows(self) -> list[discord.ui.ActionRow]:
+        select = discord.ui.Select(placeholder="Jump to a section")
+        for index, title in enumerate(["Welcome", *(title for title, _, _ in HELP_PAGES)]):
+            select.add_option(label=title, value=str(index), default=index == self.current_page)
+
+        async def on_select(interaction: discord.Interaction) -> None:
+            await self.go_to(interaction, int(select.values[0]))
+
+        select.callback = on_select
+        return [discord.ui.ActionRow(select), *super().extra_rows()]
+
+
+def help_paginator(bot: commands.Bot, author_id: int, mentions: dict[str, str] | None = None) -> HelpPaginator:
+    """The guide as one person opened it, with the commands in `mentions` (`mentions_of`) as mentions."""
+    mentions = mentions or {}
+    pages = [welcome_page(mentions)]
+    for title, description, fields in HELP_PAGES:
+        shown = [(clickable_heading(name, mentions), clickable(text, mentions)) for name, text in fields]
+        pages.append(
+            create_v2_container(
+                title=title, description=clickable(description, mentions), fields=shown, color=BRAND_COLOR
+            )
+        )
+    paginator = HelpPaginator(pages, author_id=author_id, custom_buttons=link_buttons(bot))
     paginator.denied_message = "Only the person who opened this help menu can change pages."
     return paginator
 
 
-def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
+def welcome_view(bot: commands.Bot, mentions: dict[str, str]) -> discord.ui.LayoutView:
     view = discord.ui.LayoutView(timeout=None)
     view.add_item(
         discord.ui.Container(
             discord.ui.TextDisplay("## 👋 Thanks for adding WordCounter"),
             gallery(WELCOME_BANNER),
             discord.ui.TextDisplay(
-                f"{ABOUT_TEXT}\n\n"
-                "- **Turn counting on:** nothing is counted until someone with Manage Server picks channels in `/settings`, or turns on whole server mode there.\n"
-                "- **Count the past:** `/analyze_chat whole_server` adds messages sent before WordCounter joined.\n"
-                "- **See who's on top:** `/leaderboard` and `/stats user`, or sign in on the website.\n"
-                "- **Start here:** `/help` explains every command."
+                clickable(
+                    f"{ABOUT_TEXT}\n\n"
+                    f"- **Turn counting on:** nothing is counted until someone with Manage Server picks channels in `/settings` or on the [dashboard]({SITE_URL}/dashboard), or turns on whole server mode there.\n"
+                    "- **Count the past:** `/analyze_chat whole_server` adds messages sent before WordCounter joined.\n"
+                    "- **See who's on top:** `/leaderboard` and `/stats user`, or sign in on the website.\n"
+                    "- **Start here:** `/help` explains every command.",
+                    mentions,
+                )
             ),
             discord.ui.Separator(),
             discord.ui.Section(
@@ -461,6 +524,24 @@ class HelpCog(commands.Cog, name="Help"):
         self.bot = bot
         # When each server got its welcome (`clock`), for WELCOME_COOLDOWN.
         self._welcomed: dict[int, float] = {}
+        # Each command's mention (`mentions_of`), for the guide and the welcome. Empty until Discord's list has been read once, and then they show plain names.
+        self._mentions: dict[str, str] = {}
+
+    async def cog_load(self) -> None:
+        self.read_mentions.start()
+
+    async def cog_unload(self) -> None:
+        await background.cancel_loop(self.read_mentions)
+
+    @tasks.loop(hours=1)
+    @resilience.keep_running
+    async def read_mentions(self) -> None:
+        """Reads the commands' IDs from Discord by the hour, so /help never waits for them. They change only when a sync adds a command."""
+        self._mentions = mentions_of(await self.bot.tree.fetch_commands())
+
+    @read_mentions.before_loop
+    async def before_read_mentions(self) -> None:
+        await self.bot.wait_until_ready()
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
         """For a data deletion (`stored_data.delete`): drops when a person had cards posted, or when a server got its welcome."""
@@ -482,7 +563,7 @@ class HelpCog(commands.Cog, name="Help"):
         name="help",
         description="How to use WordCounter",
         extras={
-            "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with, for everyone and for members with Manage Server. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately, which it already is where the server keeps lookups private (turn it off there to share it) and outside the server's command channels. When WordCounter joins a server, it posts a welcome with a picture of its own in the server's system channel, or else in the first channel where it can post one (an age-restricted channel only when there is no other), pointing to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
+            "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with, for everyone and for members with Manage Server. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and a menu jumps to any of them. Press a command's name to use it. Every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately, which it already is where the server keeps lookups private (turn it off there to share it) and outside the server's command channels. When WordCounter joins a server, it posts a welcome with a picture of its own in the server's system channel, or else in the first channel where it can post one (an age-restricted channel only when there is no other), pointing to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
             "bot_perms": ("Attach Files, for the banner (a private reply is tried without it)"),
         },
     )
@@ -498,7 +579,7 @@ class HelpCog(commands.Cog, name="Help"):
         if not ephemeral and not await can_attach(interaction, "Can't show the help here"):
             return
         try:
-            await help_paginator(self.bot, interaction.user.id).start(
+            await help_paginator(self.bot, interaction.user.id, self._mentions).start(
                 interaction,
                 ephemeral=ephemeral,
                 file=picture_file(HELP_BANNER),
@@ -621,7 +702,9 @@ class HelpCog(commands.Cog, name="Help"):
         self._welcomed[guild.id] = now
         try:
             await channel.send(
-                view=welcome_view(self.bot), file=picture_file(WELCOME_BANNER), allowed_mentions=NO_PINGS
+                view=welcome_view(self.bot, self._mentions),
+                file=picture_file(WELCOME_BANNER),
+                allowed_mentions=NO_PINGS,
             )
         except DISCORD_REST_ERRORS as error:
             # A failed post is only logged: the welcome is optional, and the permission check above can already be out of date.

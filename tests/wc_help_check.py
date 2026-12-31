@@ -5,6 +5,7 @@ Run from the WordCounter repo root:
 """
 
 import asyncio
+import contextlib
 import datetime
 import logging
 import os
@@ -431,7 +432,7 @@ async def guide_matches_commands():
     fields = [field for _, _, page in H.HELP_PAGES for field in page]
     headings = [name for name, _ in fields if name.startswith("/")]
     guide = "\n".join(f"{t}\n{d}\n" + "\n".join(f"{n}\n{v}" for n, v in f) for t, d, f in H.HELP_PAGES)
-    welcome = words(H.welcome_page()) + "\n" + words(H.welcome_view(bot))
+    welcome = words(H.welcome_page({})) + "\n" + words(H.welcome_view(bot, {}))
     details = bot.tree.get_command("help").extras["details"]
     everything = "\n".join((guide, welcome, H.AD_FEATURES, details))
 
@@ -517,10 +518,120 @@ async def guide_matches_commands():
     )
 
 
+def menu_of(paginator):
+    """The select on the page a guide shows now, or None."""
+    return next((item for item in paginator.walk_children() if isinstance(item, discord.ui.Select)), None)
+
+
+async def guide_menu():
+    """The guide has a menu that goes straight to any page, and no page is a wall of text."""
+    guide = H.help_paginator(bot_in(), 2)
+    titles = ["Welcome", *(title for title, _, _ in H.HELP_PAGES)]
+    await guide.get_page_kwargs(guide.get_page(0))
+    menu = menu_of(guide)
+    options = menu.options if menu else []
+    check(
+        [option.label for option in options] == titles and [o.label for o in options if o.default] == ["Welcome"],
+        f"the menu lists every page and marks the one shown ({[option.label for option in options]})",
+    )
+    if menu:
+        went = []
+        guide.go_to = mock.AsyncMock(side_effect=lambda interaction, page: went.append(page))
+        for index, option in enumerate(options):
+            menu._values = [option.value]
+            with mock.patch.object(discord.ui.Select, "values", [option.value]):
+                await menu.callback(Press())
+            check(went[-1] == index, f"picking {option.label} goes to its page ({went[-1]})")
+    longest = max((sum(len(n) + len(v) for n, v in fields), title) for title, _, fields in H.HELP_PAGES)
+    check(longest[0] <= 1600, f"no page is longer than 1,600 characters ({longest})")
+
+
+async def clickable_commands():
+    """Command names in the guide and the welcome are mentions people can press, as soon as Discord has said what their IDs are, and plain names until then."""
+
+    def fetched(name, number, *subcommands, kind=discord.AppCommandType.chat_input):
+        return discord.app_commands.AppCommand(
+            data={
+                "id": str(number),
+                "application_id": "1",
+                "name": name,
+                "description": "x",
+                "type": kind.value,
+                "options": [{"type": 1, "name": sub, "description": "x", "options": []} for sub in subcommands]
+                or [{"type": 3, "name": "what", "description": "x"}],
+            },
+            state=None,
+        )
+
+    answers = [
+        [
+            fetched("count", 5),
+            fetched("settings", 6),
+            fetched("help", 7),
+            fetched("analyze_chat", 8, "whole_server", "swears"),
+            fetched("Track a Word", 9, kind=discord.AppCommandType.message),
+        ]
+    ]
+    bot = bot_in(G, tree=SimpleNamespace(fetch_commands=mock.AsyncMock(side_effect=answers)))
+    cog = H.HelpCog(bot)
+
+    async def opened():
+        press = Press(Room(600))
+        with (
+            mock.patch.object(discord, "Interaction", (discord.Interaction, Press)),
+            mock.patch.object(H, "reply_privately", mock.AsyncMock(return_value=(False, ""))),
+        ):
+            await H.HelpCog.help_command.callback(cog, press)
+        guide = press.answers[0]["view"]
+        return "\n".join(words(SimpleNamespace(walk_children=page.walk_children)) for page in guide.pages)
+
+    plain = await opened()
+    check(
+        "</" not in plain and "**/count <what>" in plain and not bot.tree.fetch_commands.await_count,
+        "/help doesn't wait for the IDs, and shows plain names while it has none",
+    )
+    await H.HelpCog.read_mentions.coro(cog)
+    text = await opened()
+    check(
+        "**</count:5> <what> [channel]" in text and "**</analyze_chat whole_server:8>**" in text,
+        "a command's part starts with its mention",
+    )
+    check("</settings:6>" in text and "`/settings`" not in text, "and so do the names inside a text")
+    check(
+        "`/analyze_chat`" in text and "`/leaderboard`" in text and "`/count what:bruh channel:#general`" in text,
+        "a group, a command Discord doesn't list and an example with options stay as they are",
+    )
+    check("Track a Word:" not in text and "</Track" not in text, "a right-click menu isn't a mention")
+
+    guild = Guild((1, 0, False, CAN_POST))
+    bot.blacklisted = set()
+    await cog.on_guild_join(guild)
+    welcome = words(guild.text_channels[0].send.await_args.kwargs["view"])
+    check("</help:7>" in welcome and "</settings:6>" in welcome, "the welcome's commands can be pressed too")
+    check(f"{H.SITE_URL}/dashboard" in welcome, "and it links the dashboard beside /settings")
+
+    bot.tree.fetch_commands = mock.AsyncMock(side_effect=TimeoutError())
+    # A timeout is discord.py's own to try again.
+    with contextlib.suppress(TimeoutError):
+        await H.HelpCog.read_mentions.coro(cog)
+    check("</count:5>" in await opened(), "a failed read keeps the ones there are")
+
+    cog = H.HelpCog(bot_in())
+    with (
+        mock.patch.object(H.tasks.Loop, "start") as start,
+        mock.patch.object(H.background, "cancel_loop", mock.AsyncMock()) as stop,
+    ):
+        await cog.cog_load()
+        await cog.cog_unload()
+    check(start.call_count == 1 and stop.await_count == 1, "the read starts with the cog and stops with it")
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
     for part in (
         guide_matches_commands,
+        guide_menu,
+        clickable_commands,
         ad_failures,
         ad_limits,
         ad_in_command_channels,
