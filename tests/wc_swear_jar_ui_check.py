@@ -707,6 +707,143 @@ async def long_lists():
     check(shown.count(" more\n") == 2, "and how many more each list has")
 
 
+async def late_presses():
+    """A press or a form that reaches the bot after Discord's 3 seconds still saves, on every tab, and one that was to open a form asks for another."""
+    room = Room()
+
+    async def reset():
+        room.conn.execute("DELETE FROM jar_settings")
+        room.conn.execute("DELETE FROM jar_words")
+        room.conn.execute("DELETE FROM jar_channels")
+        room.put(
+            "REPLACE INTO jar_goals (guild_id, label, target, channel_id, ping, progress, started_at) VALUES (?, 'Pizza', 400, ?, 0, 0, 1)",
+            G,
+            GENERAL,
+        )
+        await room.db.jar_set_enabled(G, True, 1, 1)
+
+    failed = []
+
+    async def reported(self, interaction, error, item):
+        failed.append(error)
+
+    presses = (
+        ("overview", "Switch to delete and fine", None),
+        ("fines", "Show fines as", ("tokens",)),
+        ("words", "Turn on", None),
+        ("channels", "Never listen here", (NEWS,)),
+        ("channels", "Check age-restricted channels", None),
+        ("roles", "Pick the Potty Mouth role", (POTTY,)),
+        ("goal", "Channel to announce it in", (NEWS,)),
+        ("goal", "Ping @everyone", None),
+    )
+    questions = (
+        ("overview", "turn_off", "Turn off"),
+        ("words", "restore_words", "Restore defaults"),
+        ("goal", "end_goal", "End goal"),
+        ("reset", "reset_all", "Reset the whole jar"),
+    )
+    forms = (
+        ("fines", "Set money value"),
+        ("fines", "Set tier prices"),
+        ("words", "Add words"),
+        ("goal", "Change goal"),
+    )
+    with patch.object(SJ.JarSettingsView, "on_error", reported):
+        for tab, name, values in presses:
+            await reset()
+            message = await room.open(tab)
+            if values is None:
+                press = message.press(name, too_late=True)
+            else:
+                item = picker(message, name)
+                press = message.press(
+                    custom_id=item.custom_id, values=tuple(str(value) for value in values), too_late=True
+                )
+            await press.done()
+            check(room.said[1] and not failed, f"{name}, too late: {room.said} {failed}")
+            failed.clear()
+        for tab, question, answer in questions:
+            await reset()
+            message = await room.open(tab, pending_confirmation=question)
+            await message.press(answer, too_late=True).done()
+            shown = room.shown
+            check(
+                shown.pending_confirmation is None and shown.status_banner and not failed,
+                f"{answer}, too late: {room.said} {failed}",
+            )
+            failed.clear()
+        for tab, label in forms:
+            message = await room.open(tab)
+            await message.press(label, too_late=True).done()
+            check(room.said[0].startswith("That press was too late") and not failed, f"{label}, too late: {room.said}")
+            failed.clear()
+
+
+async def forms():
+    """A form fits Discord's limits whatever is saved, and is refused when the person can't change settings any more."""
+    long_label = "L" * 60
+    form = SJ.FormModal("T" * 60, [(long_label, "d" * 50, "p" * 150, 30), ("Plain", "", "", 1000)], None)
+    first, second = form.inputs
+    sizes = (len(form.title), len(first.label), len(first.placeholder), len(first.default))
+    check(sizes == (45, 45, 100, 30), f"a form's texts are cut to what Discord takes ({sizes})")
+    check(second.default is None and second.placeholder is None, "and empty ones are left out")
+    check(form.timeout, "and it is forgotten after a while")
+
+    room = Room()
+    message = await room.open("fines")
+    opened = await click(message, "Set tier prices")
+    for field, answer in zip(opened.response.modal.inputs, ("2", "3", "4"), strict=True):
+        field._value = answer
+    before = await room.settings()
+    with patch.object(SJ.JarSettingsView, "on_error", quiet):
+        room.admin._roles.remove(HIGH)
+        sent = message.submit(opened)
+        await sent.done()
+    check(any("Manage Server" in text for text in sent.told), f"a form of someone who lost the permission: {sent.told}")
+    check(await room.settings() == before, "saves nothing")
+
+
+async def picks():
+    """Channels that are gone aren't saved as exceptions, an empty pick changes nothing, and what is said about the currency is so whichever one is shown."""
+    room = Room()
+    message = await room.open("channels")
+    await pick(message, "Never listen here", 777)
+    check(
+        not room.rows("SELECT * FROM jar_channels") and not room.said[1], f"a deleted channel isn't saved ({room.said})"
+    )
+    await pick(message, "Never listen here", 777, NEWS)
+    check(room.rows("SELECT channel_id, rule FROM jar_channels") == [(NEWS, "exclude")], "one that is there is")
+    check(f"<#{NEWS}>" in room.said[0] and "777" not in room.said[0], f"and the notice names only that ({room.said})")
+    check("1 channel" in room.said[0], "and says how many couldn't be used")
+    room.put("INSERT INTO jar_channels (guild_id, channel_id, rule) VALUES (?, 777, 'include')", G)
+    message = await room.open("channels")
+    await pick(message, "Remove exceptions", 777)
+    check(
+        room.rows("SELECT channel_id FROM jar_channels") == [(NEWS,)], "an exception for a deleted one can be removed"
+    )
+    for placeholder in ("Never listen here", "Remove exceptions"):
+        await pick(message, placeholder)
+        check(" in ." not in room.said[0] and " for ." not in room.said[0], f"an empty pick says {room.said}")
+
+    message = await room.open("fines")
+    await pick(message, "Show fines as", "shells")
+    check((await room.settings())["currency"] == "money", "a currency there isn't is not saved")
+    opened = await room.open("fines")
+    await pick(opened, "Show fines as", "tokens")
+    form = await click(opened, "Set token names")
+    await room.db.jar_update(G, currency="money")
+    for field, answer in zip(form.response.modal.inputs, ("Coin", "Coins", "5"), strict=True):
+        field._value = answer
+    await opened.submit(form).done()
+    check(
+        room.said == ("Token names saved: Coin / Coins, 5 per unit.", True),
+        f"token names saved while fines show as money: {room.said}",
+    )
+    await fill(opened, "Set money value", "0.3")
+    check(room.said == ("Money value saved: $0.30 per unit.", True), f"a money value: {room.said}")
+
+
 async def quiet(self, interaction, error, item):
     """Stands in for the error report."""
 
@@ -724,6 +861,9 @@ PARTS = (
     roles,
     role_health,
     long_lists,
+    late_presses,
+    forms,
+    picks,
 )
 
 

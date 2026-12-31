@@ -26,6 +26,7 @@ from cogs.utils.components import (
     WARNING_COLOR,
     Callback,
     ManagerModal,
+    acknowledge,
     can_attach,
     can_post_in,
     channel_option_label,
@@ -254,7 +255,7 @@ def earning_footer(settings: dict[str, Any]) -> str:
 
 
 class FormModal(ManagerModal):
-    """A settings form built from (label, default, placeholder, max length) tuples. On submit it hands the stripped answers to `handler` in order. Fields that allow more than 200 characters become paragraph boxes."""
+    """A settings form built from (label, default, placeholder, max length) tuples, each cut to what Discord takes, because it refuses the whole form for one text that is too long. On submit it hands the stripped answers to `handler` in order. Fields that allow more than 200 characters become paragraph boxes."""
 
     def __init__(
         self,
@@ -266,9 +267,9 @@ class FormModal(ManagerModal):
         self.inputs: list[discord.ui.TextInput] = []
         for label, default, placeholder, max_length in fields:
             item = discord.ui.TextInput(
-                label=label,
-                default=default or None,
-                placeholder=placeholder or None,
+                label=label[:45],
+                default=default[:max_length] or None,
+                placeholder=placeholder[:100] or None,
                 max_length=max_length,
                 style=discord.TextStyle.paragraph if max_length > 200 else discord.TextStyle.short,
             )
@@ -752,18 +753,18 @@ class JarSettingsView(SectionMenu):
         return {"pending_confirmation": None, "status_banner": (text, color)}
 
     async def _turn_on(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         today = utc_day()
         await self._saving(self.bot.db.jar_set_enabled(self.guild.id, True, today, week_index(today)))
         await self.refresh_and_edit(interaction, **self._done("The swear jar is on. Swears are fined from now on."))
 
     async def _turn_off(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         await self._saving(self.bot.db.jar_set_enabled(self.guild.id, False, utc_day(), 0))
         await self.refresh_and_edit(interaction, **self._done("The swear jar is off.", WARNING_COLOR))
 
     async def _toggle_delete_mode(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         turning_on = not self.settings["delete_mode"]
         me = self.guild.me
         if turning_on and (me is None or not me.guild_permissions.manage_messages):
@@ -778,11 +779,13 @@ class JarSettingsView(SectionMenu):
         await self.refresh_and_edit(interaction, **done)
 
     async def _on_currency(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        value = (interaction.data.get("values") or ["money"])[0]
+        await acknowledge(interaction, "a press in the swear jar settings")
+        value = next(iter(interaction.data.get("values") or ()), None)
+        if value not in ("money", "tokens"):
+            await self.refresh_and_edit(interaction, status_banner=None)
+            return
         await self._saving(self.bot.db.jar_update(self.guild.id, currency=value))
-        done = self._done("Fines now show as money." if value == "money" else "Fines now show as tokens.")
-        await self.refresh_and_edit(interaction, **done)
+        await self.refresh_and_edit(interaction, **self._done(f"Fines now show as {value}."))
 
     async def _open_currency_modal(self, interaction: discord.Interaction) -> None:
         s = self.settings
@@ -795,35 +798,38 @@ class JarSettingsView(SectionMenu):
                 ("Token name, for more than one", s["token_plural"], "Jar Dimes", 30),
                 ("Tokens per unit", str(s["tokens_per_unit"]), "5", 6),
             ]
-        # A modal has to be the first response to the click, so these openers can't defer first.
-        await interaction.response.send_modal(
+        await self.open_form(
+            interaction,
             FormModal(
                 "Fine currency",
                 fields,
                 lambda inter, values, expected=mode: self._save_currency(inter, values, expected),
-            )
+            ),
         )
 
     async def _save_currency(self, interaction: discord.Interaction, values: list[str], mode: str) -> None:
+        """Saves the form for the money value or the token names. Which of the two fines show as may have been changed since it was opened, so what it says is true of either."""
         if mode == "money":
             cents = parse_unit_cents(values[0]) if values else None
             if cents is None:
                 done = self._done("Enter a value from 0.01 to 1000, like 0.25.", WARNING_COLOR)
             else:
                 await self._saving(self.bot.db.jar_update(self.guild.id, unit_cents=cents))
-                done = self._done(f"One unit is now worth ${cents / 100:,.2f}.")
+                done = self._done(f"Money value saved: ${cents / 100:,.2f} per unit.")
         else:
             tokens = parse_tokens(*values[:3]) if len(values) >= 3 else None
             if tokens is None:
                 done = self._done("Give both names and a whole number of tokens from 1 to 10000.", WARNING_COLOR)
             else:
                 await self._saving(self.bot.db.jar_update(self.guild.id, **tokens))
-                done = self._done(f"Fines now show as {safe_name(tokens['token_plural'])}.")
+                done = self._done(
+                    f"Token names saved: {safe_name(tokens['token_name'])} / {safe_name(tokens['token_plural'])}, {tokens['tokens_per_unit']:,} per unit."
+                )
         await self.refresh_and_edit(interaction, **done)
 
     async def _open_prices_modal(self, interaction: discord.Interaction) -> None:
         fields = [(f"{TIER_NAMES[tier]} (units)", str(price), "", 6) for tier, price in prices(self.settings).items()]
-        await interaction.response.send_modal(FormModal("Tier prices", fields, self._save_prices))
+        await self.open_form(interaction, FormModal("Tier prices", fields, self._save_prices))
 
     async def _save_prices(self, interaction: discord.Interaction, values: list[str]) -> None:
         new_prices = parse_prices(values)
@@ -843,7 +849,7 @@ class JarSettingsView(SectionMenu):
             ]
             if action != "remove":
                 fields.append(("Tier: 1 mild, 2 explicit, 3 slurs and custom", "3" if action == "add" else "", "3", 10))
-            await interaction.response.send_modal(FormModal(titles[action], fields, self._words_handler(action)))
+            await self.open_form(interaction, FormModal(titles[action], fields, self._words_handler(action)))
 
         return callback
 
@@ -889,13 +895,13 @@ class JarSettingsView(SectionMenu):
         return self._done(" ".join(said), SUCCESS_COLOR if changed else WARNING_COLOR)
 
     async def _restore_words(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         await self._saving(self.bot.db.jar_reset_words(self.guild.id))
         await self.refresh_and_edit(interaction, **self._done("The default word list is back."))
 
     def _toggle_language(self, code: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in the swear jar settings")
             column = LANGUAGE_COLUMNS[code]
             turning_on = not self.settings.get(column)
             name = LANGUAGES[code][0]
@@ -941,25 +947,30 @@ class JarSettingsView(SectionMenu):
 
     def _on_rule(self, rule: str | None) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
-            ids = self._selected_ids(interaction)
+            await acknowledge(interaction, "a press in the swear jar settings")
+            picked = self._selected_ids(interaction)
+            # A channel can be deleted while it is being picked. An exception for one that is gone can still be removed.
+            ids = [cid for cid in picked if rule is None or self.guild.get_channel(cid) is not None]
+            gone = f"{len(picked) - len(ids)} channel(s) couldn't be used, because they don't exist any more."
+            if not ids:
+                done = self._done(gone if picked else "Nothing changed, because no channel was picked.", WARNING_COLOR)
+                await self.refresh_and_edit(interaction, **done)
+                return
             await self._saving(self.bot.db.jar_set_channel_rule(self.guild.id, ids, rule))
             listed = summarize_channels(
-                self.guild, ids, interaction.user, limit=PAGE_SIZE, sep=", ", empty="nothing", room=NOTICE_ROOM
+                self.guild, ids, interaction.user, limit=PAGE_SIZE, sep=", ", empty="", room=NOTICE_ROOM
             )
-            done = self._done(
-                {
-                    "include": f"Also listening in {listed}.",
-                    "exclude": f"Never listening in {listed}.",
-                    None: f"Removed exceptions for {listed}.",
-                }[rule]
-            )
-            await self.refresh_and_edit(interaction, **done)
+            said = {
+                "include": f"Also listening in {listed}.",
+                "exclude": f"Never listening in {listed}.",
+                None: f"Removed exceptions for {listed}.",
+            }[rule]
+            await self.refresh_and_edit(interaction, **self._done(said if ids == picked else f"{said} {gone}"))
 
         return callback
 
     async def _toggle_age_restricted(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         skip = not self.settings["skip_age_restricted"]
         await self._saving(self.bot.db.jar_update(self.guild.id, skip_age_restricted=int(skip)))
         done = self._done(
@@ -969,7 +980,7 @@ class JarSettingsView(SectionMenu):
 
     def _on_role(self, column: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in the swear jar settings")
             ids = self._selected_ids(interaction)
             if not ids:
                 done = await self._save_role(column, None)
@@ -983,7 +994,7 @@ class JarSettingsView(SectionMenu):
 
     def _clear_role(self, column: str) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in the swear jar settings")
             await self.refresh_and_edit(interaction, **await self._save_role(column, None))
 
         return callback
@@ -1010,7 +1021,7 @@ class JarSettingsView(SectionMenu):
                 AMOUNT_LENGTH,
             ),
         ]
-        await interaction.response.send_modal(FormModal("Swear jar goal", fields, self._save_goal))
+        await self.open_form(interaction, FormModal("Swear jar goal", fields, self._save_goal))
 
     def _default_goal_channel_id(self, channel: Any) -> int | None:
         """Returns an announcement text channel ID for `channel` (or its parent text channel when invoked in a thread) if the bot can view and send there."""
@@ -1031,7 +1042,7 @@ class JarSettingsView(SectionMenu):
             await self._set_goal(interaction, goal, label, target)
 
     async def _replace_goal(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         goal = await self.bot.db.jar_goal(self.guild.id)
         if is_replaced(goal) and not (self.goal and self.goal["started_at"] == goal["started_at"]):
             # The yes was to replacing another goal than the one that runs by now, so the question is asked about this one.
@@ -1068,7 +1079,7 @@ class JarSettingsView(SectionMenu):
         await self.refresh_and_edit(interaction, new_goal=None, **self._done(" ".join(said)))
 
     async def _on_goal_channel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         ids = self._selected_ids(interaction)
         channel = self.guild.get_channel(ids[0]) if ids else None
         goal = await self.bot.db.jar_goal(self.guild.id)
@@ -1091,7 +1102,7 @@ class JarSettingsView(SectionMenu):
         await self.refresh_and_edit(interaction, **done)
 
     async def _toggle_goal_ping(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         # What was asked for is what the button said, and where it would ping is where the goal is announced by now.
         ping = not (self.goal and self.goal["ping"])
         goal = await self.bot.db.jar_goal(self.guild.id) if ping else None
@@ -1105,7 +1116,7 @@ class JarSettingsView(SectionMenu):
         await self.refresh_and_edit(interaction, **done)
 
     async def _end_goal(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await acknowledge(interaction, "a press in the swear jar settings")
         ended = await self.bot.db.jar_end_goal(self.guild.id)
         await self.refresh_and_edit(interaction, **self._done("Goal ended." if ended else NO_GOAL, WARNING_COLOR))
 
@@ -1121,7 +1132,7 @@ class JarSettingsView(SectionMenu):
 
     def _reset(self, member_only: bool) -> Callback:
         async def callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
+            await acknowledge(interaction, "a press in the swear jar settings")
             uid = self.reset_user_id
             result = f"<@{uid}>'s jar was reset." if member_only else "The whole jar was reset."
             if not member_only:

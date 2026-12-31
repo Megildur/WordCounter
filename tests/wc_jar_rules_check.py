@@ -695,7 +695,9 @@ async def test_goal_channels() -> None:
         menu = settings_menu(db, server)
         menu.goal, menu.refresh_and_edit = goal, mock.AsyncMock()
         press = SimpleNamespace(
-            user=admin, data={"values": [str(channel_id)]}, response=SimpleNamespace(defer=mock.AsyncMock())
+            user=admin,
+            data={"values": [str(channel_id)]},
+            response=SimpleNamespace(defer=mock.AsyncMock(), is_done=lambda: False),
         )
         await menu._on_goal_channel(press)
         same(
