@@ -8,7 +8,7 @@ import asyncio
 import os
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
@@ -92,6 +92,8 @@ def guild():
         name="Test Guild",
         icon=SimpleNamespace(url="https://cdn.example/icon.png"),
         get_channel=lambda cid: None,
+        get_channel_or_thread=lambda cid: None,
+        me=None,
         roles=[],
         text_channels=[],
     )
@@ -1029,6 +1031,80 @@ async def presses_too_late():
         check("too late" in said, f"{tab}: “{label}” pressed too late to open its form says to press again ({said!r})")
 
 
+async def alerts_and_summaries():
+    """The alert form takes every number its page shows, the page says when alerts can't be posted, and the lists of channels and what an answer's place is read right."""
+
+    def channel(kind, cid, name, **can):
+        perms = discord.Permissions(view_channel=True, **can)
+        found = MagicMock(spec=kind, id=cid, mention=f"<#{cid}>", guild=place)
+        found.name, found.permissions_for.return_value = name, perms
+        return found
+
+    place = guild()
+    here = {
+        700: channel(discord.TextChannel, 700, "quiet", send_messages=False),
+        701: channel(discord.TextChannel, 701, "open", send_messages=True),
+        777: channel(discord.CategoryChannel, 777, "Games"),
+    }
+    place.get_channel = place.get_channel_or_thread = here.get
+    place.me = SimpleNamespace(id=5)
+    place.default_role = SimpleNamespace(id=GUILD_ID, guild=place)
+
+    db, conn = make_db()
+    await db.add_keywords(GUILD_ID, ["bruh"])
+
+    async def alerts(**changes):
+        for name, value in changes.items():
+            conn.execute(f"UPDATE keyword SET {name} = ? WHERE guild_id = ?", (value, GUILD_ID))
+        db.forget_kept()
+        menu = await on_page(db, "keyword", server=place, keyword_name="bruh", keyword_page="alerts")
+        return menu, "\n".join(text_of(item) for item in menu.children)
+
+    async def send_form(menu, step, cooldown):
+        form = (await press(menu, "Milestone")).response.send_modal.await_args.args[0]
+        fits = len(step) <= form.step.max_length and len(cooldown) <= form.cooldown.max_length
+        form.step._value, form.cooldown._value, form.reaction._value = step, cooldown, ""
+        await form.handle_submit(interaction())
+        rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+        return fits, rule.alert_step, rule.alert_cooldown
+
+    menu, page = await alerts(alert_step=1000000, alert_cooldown=86400)
+    check("1,000,000" in page and "86,400" in page, "the page writes both numbers the same way")
+    now = await send_form(menu, "1,000,000", "86,400")
+    check(now == (True, 1000000, 86400), f"and the form takes them as the page writes them ({now})")
+    menu, _ = await alerts(alert_step=10_000_000, alert_cooldown=10_000_000)
+    form = (await press(menu, "Milestone")).response.send_modal.await_args.args[0]
+    check(
+        len(form.step.default) <= form.step.max_length and len(form.cooldown.default) <= form.cooldown.max_length,
+        f"a number out of range in the database still opens a form Discord takes ({form.step.default}, {form.cooldown.default})",
+    )
+    _, page = await alerts(alert_step=5, alert_cooldown=5, alert_reaction="[free](https://bad.example)")
+    check("**Reaction** · none" in page, "a stored reaction that is no emoji shows as none, never as a link")
+    _, page = await alerts(alert_reaction="🎉")
+    check("**Reaction** · 🎉" in page, "and an emoji as itself")
+    for cid, mode, warns in ((700, "every", True), (701, "every", False), (702, "every", True), (700, "off", False)):
+        _, page = await alerts(alert_channel_id=cid, alert_mode=mode)
+        check(("can't post" in page) == warns, f"alerts {mode} in {cid}: the page warns only when they can't be sent")
+
+    rule = (await db.get_rules(GUILD_ID)).keyword("bruh")
+    await db.save_keyword_rule(
+        GUILD_ID, R.replace(rule, alert_reaction="", channel_mode="only", channels=frozenset({777, 701}))
+    )
+    menu = await on_page(db, "keyword", server=place, keyword_name="bruh", keyword_page="channels")
+    page = "\n".join(text_of(item) for item in menu.children)
+    check("**Games** (category)" in page and "<#701>" in page, "a keyword's page names a picked category")
+
+    for private, ids, said in (
+        (False, [], "Public, anywhere"),
+        (False, range(200, 208), "Public in <#200>, <#201>, <#202>, and 5 more, private elsewhere"),
+        (True, [200], "Private everywhere"),
+    ):
+        await db.save_settings(GUILD_ID, {"private_replies": private}, command_channels=list(ids))
+        menu = await on_page(db, "overview")
+        line = menu.rules_summary().split("\n")[-1]
+        check(line == f"**Replies:** {said}", f"the overview says where answers show ({line})")
+
+
 def shown_select(menu, starts):
     try:
         return find(menu, discord.ui.Select, starts)
@@ -1052,6 +1128,7 @@ async def main():
     await long_keyword_lists()
     await one_round_trip()
     await presses_too_late()
+    await alerts_and_summaries()
     print(f"wc_settings_hub_check: {'FAILED ' + str(len(FAILS)) if FAILS else 'all checks passed'}")
     sys.exit(1 if FAILS else 0)
 

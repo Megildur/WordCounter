@@ -17,11 +17,13 @@ from cogs.utils.components import (
     Callback,
     ManagerModal,
     acknowledge,
+    can_post_in,
     code_list,
     code_span,
     control_rows,
     error_view,
     make_button,
+    summarize_channels,
     summarize_roles,
     toggle_button,
 )
@@ -111,11 +113,12 @@ class AlertModal(ManagerModal, title="Alert details"):
     def __init__(self, menu: RulesPages, rule: KeywordRule) -> None:
         super().__init__()
         self.menu, self.rule = menu, rule
+        # Room for the most each may be, with commas as the page writes it, and a space or two.
         self.step = discord.ui.TextInput(
-            label="Milestone every (times said)", default=str(rule.alert_step), max_length=7
+            label="Milestone every (times said)", default=str(rule.alert_step), max_length=12
         )
         self.cooldown = discord.ui.TextInput(
-            label="Reply at most once every (seconds)", default=str(rule.alert_cooldown), max_length=5
+            label="Reply at most once every (seconds)", default=str(rule.alert_cooldown), max_length=8
         )
         self.reaction = discord.ui.TextInput(
             label="React with (an emoji, or empty for none)", default=rule.alert_reaction, required=False, max_length=64
@@ -127,7 +130,7 @@ class AlertModal(ManagerModal, title="Alert details"):
         try:
             changes = {
                 "alert_step": int(self.step.value.replace(",", "").strip()),
-                "alert_cooldown": int(self.cooldown.value.strip()),
+                "alert_cooldown": int(self.cooldown.value.replace(",", "").strip()),
                 "alert_reaction": qualify_emoji(self.reaction.value.strip()),
             }
         except ValueError:
@@ -353,7 +356,9 @@ class RulesPages:
 
     def _populate_display_tab(self, container: discord.ui.Container) -> None:
         settings = self.rules.settings
-        places = ", ".join(f"<#{cid}>" for cid in sorted(settings.command_channels)) or "anywhere"
+        places = summarize_channels(
+            self.guild, settings.command_channels, self.viewer, limit=MAX_RULE_TARGETS, sep=", ", empty="anywhere"
+        )
         container.add_item(
             discord.ui.TextDisplay(
                 f"### Replies and display\nHow lookups answer, where, and what they show. Counting isn't affected.\n\n{self._setting_lines(PAGE_SETTINGS['display'])}\n"
@@ -658,7 +663,9 @@ class RulesPages:
     def _keyword_channels(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         mode, waiting = self._mode_shown(rule, "channel_mode")
         channels = frozenset() if _turned_around(rule, "channel_mode", mode) else rule.channels
-        listed = ", ".join(f"<#{cid}>" for cid in sorted(channels)) or "none picked"
+        listed = summarize_channels(
+            self.guild, channels, self.viewer, limit=MAX_RULE_TARGETS, sep=", ", empty="none picked"
+        )
         container.add_item(
             discord.ui.TextDisplay(
                 f"### {code_span(rule.keyword)}: channels\n**Counted** · {CHANNEL_MODES[mode]}{waiting}\n**Picked** · {listed}\n"
@@ -738,10 +745,15 @@ class RulesPages:
 
     def _keyword_alerts(self, container: discord.ui.Container, rule: KeywordRule) -> None:
         where = f"<#{rule.alert_channel_id}>" if rule.alert_channel_id else "the channel it was said in"
+        refused = ""
+        if rule.alert_channel_id and rule.alert_mode != "off":
+            channel = self.guild.get_channel_or_thread(rule.alert_channel_id)
+            if not can_post_in(channel, self.guild.me):
+                refused = f"\n**WordCounter can't post in {where}, so these alerts aren't sent.** Give it View Channel and Send Messages there, or pick another channel below."
         container.add_item(
             discord.ui.TextDisplay(
-                f"### {code_span(rule.keyword)}: alerts\n**When said** · {ALERT_MODES[rule.alert_mode]}\n**Milestone every** · {rule.alert_step:,} · **Cooldown** · {rule.alert_cooldown}s\n"
-                f"**Posts in** · {where} · **Reaction** · {rule.alert_reaction or 'none'}\n-# Alerts never ping anyone."
+                f"### {code_span(rule.keyword)}: alerts\n**When said** · {ALERT_MODES[rule.alert_mode]}\n**Milestone every** · {rule.alert_step:,} · **Cooldown** · {rule.alert_cooldown:,}s\n"
+                f"**Posts in** · {where} · **Reaction** · {rule.alert_reaction or 'none'}{refused}\n-# Alerts never ping anyone."
             )
         )
         container.add_item(
@@ -811,8 +823,13 @@ class RulesPages:
         else:
             counted = "Only voice time" if settings.track_voice else "Nothing"
         special = sum(1 for rule in self.rules.keywords if _badges(rule))
-        places = ", ".join(f"<#{cid}>" for cid in sorted(settings.command_channels)[:3]) or "anywhere"
-        replies = f"{'Private' if settings.private_replies else 'Public'}, in {places}"
+        if settings.private_replies:
+            replies = "Private everywhere"
+        elif settings.command_channels:
+            places = summarize_channels(self.guild, settings.command_channels, self.viewer, limit=3, sep=", ", empty="")
+            replies = f"Public in {places}, private elsewhere"
+        else:
+            replies = "Public, anywhere"
         return f"**What's counted:** {counted}\n**Keyword rules:** {special} of {len(self.rules.keywords)} keyword(s) have their own\n**Replies:** {replies}"
 
 
