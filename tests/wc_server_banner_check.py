@@ -55,19 +55,38 @@ def settings_checks():
         )
     )
     check(
-        (odd.text_metric, odd.timeframe, odd.accent, odd.refresh_minutes)
-        == ("messages", "7d", "orange", B.REFRESH_RANGE[0])
+        (odd.text_metric, odd.timeframe, odd.accent, odd.refresh_minutes) == ("messages", "7d", "orange", 15)
         and odd.title.startswith("Our stats x")
         and len(odd.title) == B.TITLE_MAX,
-        "unknown choices go back to their defaults, the refresh to its floor, the title to one trimmed line",
+        "unknown choices go back to their defaults, the refresh to the nearest one, the title to one trimmed line",
+    )
+    snapped = {
+        minutes: B.checked(B.BannerSettings(refresh_minutes=minutes)).refresh_minutes
+        for minutes in (*B.REFRESH_CHOICES, -5, 45, 50, 100, 1000, 99999)
+    }
+    check(
+        snapped == {**{m: m for m in B.REFRESH_CHOICES}, -5: 15, 45: 30, 50: 60, 100: 60, 1000: 720, 99999: 1440},
+        f"a refresh that isn't one of the choices becomes the nearest, so the menus always show the one that is set ({snapped})",
+    )
+    check(min(B.REFRESH_CHOICES) >= 10, "a banner never updates more than every 10 minutes")
+    hidden = B.checked(B.BannerSettings(title="\u202eOur\x00 \x07st\u200bats\x9f\ud83d")).title
+    check(hidden == "Our stats", f"a title keeps no control characters, hidden ones or half pairs ({hidden!a})")
+    check(
+        B.checked(B.BannerSettings(title="x" * 39 + " yes")).title == "x" * 39,
+        "and doesn't end in a space where it is cut",
+    )
+    usual = "Top members · Last 30 days"
+    found = {
+        title: (B.BannerSettings(title=title, timeframe="30d").heading(), B.title_note(title))
+        for title in ("", "Our stats", "Jose\u0301", "🔥🔥", "日本語", "Our 🔥 stats")
+    }
+    check(
+        [heading for heading, _ in found.values()] == [usual, "Our stats", "Jose\u0301", usual, usual, "Our 🔥 stats"],
+        f"a title that the banner's font can't write at all gives way to the usual one, time frame included ({found})",
     )
     check(
-        B.checked(B.BannerSettings(refresh_minutes=99999)).refresh_minutes == B.REFRESH_RANGE[1],
-        "the refresh has a ceiling",
-    )
-    check(
-        B.REFRESH_RANGE[0] >= 10 and min(B.REFRESH_CHOICES) >= B.REFRESH_RANGE[0],
-        "a banner never updates more than every 10 minutes",
+        [bool(note) for _, note in found.values()] == [False, False, False, True, True, True],
+        f"and whoever sets one is told what is left out ({found})",
     )
     check(
         B.BannerSettings().heading() == "Top members · Last 7 days" and not B.BannerSettings().enabled,
@@ -276,7 +295,7 @@ async def update_checks():
     await one_pass(cog, refused, row, now)
     check(77 not in cog._backoff.waits, "a banner that goes up again ends the backoff")
     # Through `update` itself, so the time it notes for the refresh is there too: a refused banner is due when its wait is over, whatever its refresh time.
-    for minutes in (B.REFRESH_RANGE[0], 30, B.REFRESH_RANGE[1]):
+    for minutes in (min(B.REFRESH_CHOICES), 30, max(B.REFRESH_CHOICES)):
         row = BannerRow(77, B.BannerSettings(enabled=True, refresh_minutes=minutes))
         for label, error, waits in (
             ("a 5xx", http_error(502), (SB.FIRST_BACKOFF, 2 * SB.FIRST_BACKOFF, 4 * SB.FIRST_BACKOFF)),
@@ -1044,6 +1063,14 @@ async def panel_checks():
         f"two controls used at the same moment are both saved, and the panel shows both ({saved}, {panel.settings})",
     )
 
+    for title, told in (("🔥🔥", True), ("Our stats", False)):
+        *_, message = await opened(title=title)
+        shown = words(message.on_screen)
+        check(
+            (B.title_note(title) in shown and "Top members · Last 7 days" in shown) if told else title in shown,
+            f"the panel shows the title the banner has, and says when it isn't the one that was typed ({shown})",
+        )
+
     _, db, panel, message = await opened()
     message.gate = asyncio.Event()
     twice = [message.press("Turn on"), message.press("Turn on")]
@@ -1175,6 +1202,15 @@ def gate_checks():
 
 async def save_form_checks():
     from web import banner as web_banner
+
+    helps = {
+        title: next(f for f in web_banner.banner_fields(B.BannerSettings(title=title)) if f["name"] == "title")["help"]
+        for title in ("🔥🔥", "Our stats")
+    }
+    check(
+        B.title_note("🔥🔥") in helps["🔥🔥"] and "font" not in helps["Our stats"],
+        f"the website says so beside the title too ({helps})",
+    )
 
     saved = []
 

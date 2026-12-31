@@ -24,6 +24,7 @@ from cogs.utils.server_banner import (
     gate,
     refresh_label,
     status_text,
+    title_note,
 )
 from web.core import RateLimit, done, limit_all, render
 from web.dashboard import guild_context, manager_only, member_access, read_form, require_user, whole_number
@@ -83,7 +84,7 @@ def banner_fields(settings: BannerSettings) -> list[dict[str, Any]]:
             "name": "title",
             "kind": "text",
             "label": "Title",
-            "help": f"Up to {TITLE_MAX} characters. Leave it empty for “{replace(settings, title='').heading()}”.",
+            "help": f"Up to {TITLE_MAX} characters. Leave it empty for “{replace(settings, title='').heading()}”. {title_note(settings.title)}".rstrip(),
             "value": settings.title,
             "max_length": TITLE_MAX,
         }
@@ -123,7 +124,7 @@ async def banner_save(request: web.Request) -> web.Response:
     form, csrf_ok = await read_form(request)
     if not csrf_ok:
         return done(request, guild.id, "banner", "expired_form")
-    # Plain ASCII digits only (whole_number): a superscript digit passes str.isdigit() and a very long number is refused by int(), and either was a server error. BannerSettings clamps what is left.
+    # Plain ASCII digits only (whole_number): a superscript digit passes str.isdigit() and a very long number is refused by int(), and either was a server error. Saving turns any other number into the nearest choice.
     refresh = whole_number(form.get("refresh_minutes"))
     settings = BannerSettings(
         *(name in form for name, _, _ in TOGGLES),

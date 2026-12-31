@@ -53,6 +53,7 @@ from cogs.utils.server_banner import (
     refresh_label,
     render,
     status_text,
+    title_note,
 )
 from cogs.utils.stored_data import Kind
 from cogs.utils.voice_time import duration
@@ -405,8 +406,10 @@ class BannerPanel(RedrawnView):
             f"**Shows:** {', '.join(shows) or 'only the title'} · **Time frame:** {BANNER_TIMEFRAMES[s.timeframe]}",
             f"**Text leaderboard:** {TEXT_METRICS[s.text_metric]} · **Updates:** every {refresh_label(s.refresh_minutes)} · **Colour:** {ACCENTS[s.accent][0]}",
             f"**Title:** {safe_name(s.heading())}",
-            f"-# {PUBLIC_NOTE}",
         ]
+        if note := title_note(s.title):
+            lines.append(f"-# {note}")
+        lines.append(f"-# {PUBLIC_NOTE}")
         if s.show_voice:
             lines.append("-# Voice time shows once the server counts it (/settings > Voice Time).")
         if not s.enabled:

@@ -6,12 +6,14 @@ Pure apart from Pillow, so the banner cog (cogs/server_banner.py), its preview, 
 from __future__ import annotations
 import hashlib
 import json
+import unicodedata
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from PIL import Image, ImageDraw
 
 from cogs.utils import cards
+from cogs.utils.components import one_line
 from cogs.utils.rules import TIMEFRAMES
 
 WIDTH, HEIGHT = 960, 540
@@ -36,7 +38,6 @@ ACCENTS: dict[str, tuple[str, tuple[int, int, int]]] = {
     "gold": ("Gold", (253, 230, 138)),
 }
 # Minutes between updates: Discord limits how often a server can be edited, and a banner changing more often than this gains nothing.
-REFRESH_RANGE = (15, 1440)
 REFRESH_CHOICES = (15, 30, 60, 180, 360, 720, 1440)
 TITLE_MAX = 40
 # The name drawn for someone whose name has nothing the font can draw (only emoji, say).
@@ -109,20 +110,36 @@ class BannerSettings:
     title: str = ""
 
     def heading(self) -> str:
-        return self.title or f"Top members · {BANNER_TIMEFRAMES[self.timeframe]}"
+        """The title the banner gets: the server's own, or the usual one when it has none or the font can't write any of it."""
+        return self.title if cards.drawable(self.title) else f"Top members · {BANNER_TIMEFRAMES[self.timeframe]}"
+
+
+def title_note(title: str) -> str:
+    """What to tell whoever set a title that the banner's font can't write as it is, or ''."""
+    drawn = cards.drawable(title)
+    if drawn == " ".join(unicodedata.normalize("NFC", title).split()):
+        return ""
+    if not drawn:
+        return "The banner's font can't write this title, so the banner shows the usual one."
+    return "The banner's font can't write some of this title, so the banner leaves those characters out."
+
+
+def _clean_title(title: str) -> str:
+    """A title on one line without characters that can't be seen, cut to TITLE_MAX."""
+    seen = "".join(char for char in title if char.isspace() or unicodedata.category(char) not in ("Cc", "Cs"))
+    return one_line(seen)[:TITLE_MAX].rstrip()
 
 
 def checked(settings: BannerSettings) -> BannerSettings:
-    """The settings with every value inside what's allowed: an unknown choice goes back to its default, the refresh into REFRESH_RANGE, the title trimmed to TITLE_MAX characters on one line."""
+    """The settings with every value inside what's allowed: an unknown choice goes back to its default, the refresh to the nearest of REFRESH_CHOICES, the title cleaned and trimmed to TITLE_MAX characters on one line."""
     base = BannerSettings()
-    low, high = REFRESH_RANGE
     return replace(
         settings,
         text_metric=settings.text_metric if settings.text_metric in TEXT_METRICS else base.text_metric,
         timeframe=settings.timeframe if settings.timeframe in BANNER_TIMEFRAMES else base.timeframe,
         accent=settings.accent if settings.accent in ACCENTS else base.accent,
-        refresh_minutes=min(high, max(low, int(settings.refresh_minutes))),
-        title=" ".join(settings.title.split())[:TITLE_MAX],
+        refresh_minutes=min(REFRESH_CHOICES, key=lambda minutes: abs(minutes - settings.refresh_minutes)),
+        title=_clean_title(settings.title),
     )
 
 
