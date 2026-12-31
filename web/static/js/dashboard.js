@@ -211,6 +211,8 @@
       if (!reply.ok) {
         showErrors(form, reply);
         toast(reply.message || NETWORK_PROBLEM, "error");
+        // What was picked may be gone, or the box to tick may not be on this page yet.
+        if (alone && reply.reload && reply.location) await swap(reply.location);
         return reply;
       }
       for (const old of stale) old.remove();
@@ -345,6 +347,7 @@
         const reply = await send(form, null, false);
         if (leaving) return false;
         if (!reply.ok) {
+          if (reply.reload) shows = reply.location || shows;
           const now = shows && (await swap(shows)).get(form);
           if (now) showErrors(now, reply);
           return false;

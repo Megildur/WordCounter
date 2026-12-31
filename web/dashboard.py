@@ -843,17 +843,13 @@ async def member_action(request: web.Request) -> web.Response:
         picked = form.get("channel")
         reset_channel = valid_channel(guild, viewer, picked, include_categories=False)
         if picked and reset_channel is None:
-            return error_page(
-                request,
-                422,
-                "That channel can't be used",
-                "The channel you picked isn't in this server any more, or you or WordCounter can't see it, so nothing was reset. Open the member's page again and pick another one.",
+            result = "channels_unusable"
+        else:
+            result = await run_reset(
+                form,
+                lambda: resets.reset_counts(bot, guild.id, user_id=member_id, channel_id=reset_channel),
+                "counts_reset",
             )
-        result = await run_reset(
-            form,
-            lambda: resets.reset_counts(bot, guild.id, user_id=member_id, channel_id=reset_channel),
-            "counts_reset",
-        )
     elif action == "reanalyze_member":
         result = await run_reset(
             form, lambda: resets.allow_reanalysis(bot, guild.id, user_id=member_id), "reanalysis_ready"
@@ -1019,12 +1015,14 @@ async def settings_action(request: web.Request) -> web.Response:
                 await save_jar(request, guild.id, db.disable_server_tracking(guild.id))
                 result = "tracking_off"
         elif action == "reset_channel":
-            channel_id = valid_channel(guild, viewer, form.get("channel"), include_categories=False)
-            result = (
-                await run_reset(form, lambda: resets.reset_counts(bot, guild.id, channel_id=channel_id), "counts_reset")
-                if channel_id
-                else "nothing_selected"
-            )
+            picked = form.get("channel")
+            channel_id = valid_channel(guild, viewer, picked, include_categories=False)
+            if channel_id is None:
+                result = "channels_unusable" if picked else "nothing_selected"
+            else:
+                result = await run_reset(
+                    form, lambda: resets.reset_counts(bot, guild.id, channel_id=channel_id), "counts_reset"
+                )
         elif action == "reanalyze_all":
             result = await run_reset(form, lambda: resets.allow_reanalysis(bot, guild.id), "reanalysis_ready")
         elif action == "reset_server":

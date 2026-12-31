@@ -575,8 +575,13 @@ async def main() -> None:
                         allow_redirects=False,
                     )
                     body = await resp.text()
+                    told = (
+                        resp.status == 422 and "Nothing was changed: what you picked" in body
+                        if script
+                        else resp.headers.get("Location") == "/dashboard/1/members/42?msg=channels_unusable"
+                    )
                     check(
-                        resp.status == 422 and "nothing was reset" in body and reset_counts.await_count == 0,
+                        told and reset_counts.await_count == 0,
                         f"a {label} channel resets nothing and says so ({'script' if script else 'plain form'}, {resp.status}, {reset_counts.await_args_list})",
                     )
             for label, fields, expected in (

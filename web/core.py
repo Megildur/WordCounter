@@ -242,6 +242,20 @@ MESSAGES = {
     "jar_reset": ("success", "Swear jar reset."),
     "bad_action": ("error", "That action isn't supported. Refresh the page and try again."),
 }
+# Refusals that mean the page shows something that isn't so any more: a channel, a keyword or a person that is gone, a list somebody else changed, a box to tick that wasn't there yet, or an analysis that began.
+STALE_PAGE = frozenset(
+    {
+        "analysis_saved",
+        "busy",
+        "channel_unlisted",
+        "channels_unusable",
+        "confirm_last_channel",
+        "confirm_whole",
+        "keyword_gone",
+        "mode_changed",
+        "nothing_recorded",
+    }
+)
 
 
 class Banned(web.HTTPForbidden):
@@ -1027,7 +1041,7 @@ def problem(
 
 
 def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
-    """Turns a dashboard POST's answer into JSON for the script: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, a 200 for one that worked and a 422 for one that didn't, and `location` (the page without the code) is what the script loads in place. An expired form is a 403 that also has `csrf`, the token that works now, so what was typed can be sent again. A redirect with no known code has `navigate` set, so the script goes there as a click would, with a 401 when it leads to the login. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
+    """Turns a dashboard POST's answer into JSON for the script: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, a 200 for one that worked and a 422 for one that didn't, and `location` (the page without the code) is what the script loads in place. A refusal in STALE_PAGE also has `reload`, and the script loads the page after that one too. An expired form is a 403 that also has `csrf`, the token that works now, so what was typed can be sent again. A redirect with no known code has `navigate` set, so the script goes there as a click would, with a 401 when it leads to the login. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
     if response.content_type == "application/json":
         return response
     if 300 <= response.status < 400 and "Location" in response.headers:
@@ -1040,6 +1054,8 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
         if codes and codes[0] in MESSAGES:
             kind, message = MESSAGES[codes[0]]
             body = {"ok": kind != "error", "message": message, "errors": {}, "location": clean, "navigate": False}
+            if codes[0] in STALE_PAGE:
+                body["reload"] = True
             status = 200 if kind != "error" else 422
             user = current_user(request) if codes[0] == "expired_form" else None
             if user is not None:

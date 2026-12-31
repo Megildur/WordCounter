@@ -234,6 +234,32 @@ async def channel_answers() -> None:
         _, code, _ = await s.send("/settings", action="add_channels", list="tracked")
         check(code == "nothing_selected", f"nothing ticked is something else ({code})")
 
+        # A reset of a channel that went away since the page loaded, on both pages that have one.
+        for path in ("/resets", f"/members/{MANAGER}"):
+            action = "reset_channel" if path == "/resets" else "reset_member"
+            status, code, _ = await s.send(path, action=action, channel=str(GONE), confirm="yes")
+            check((status, code) == (302, "channels_unusable"), f"{path} says it is gone ({status}, {code})")
+            status, said = await s.script(path, action=action, channel=str(GONE), confirm="yes")
+            check(
+                status == 422 and said["location"] == f"/dashboard/{GUILD}{path}" and said.get("reload") is True,
+                f"and the script loads the page again, without that channel ({status}, {said})",
+            )
+        _, code, _ = await s.send("/resets", action="reset_channel", channel="", confirm="yes")
+        check(code == "nothing_selected", f"no channel picked is something else ({code})")
+        await s.db.clear_watched_channels(GUILD)
+        await s.db.add_watched_channels(GUILD, [ONE])
+        for fields, reload in (
+            ({"action": "remove_channel", "list": "tracked", "channel": str(TWO)}, True),
+            ({"action": "remove_channel", "list": "tracked", "channel": str(ONE)}, True),
+            ({"action": "mode", "mode": "whole"}, True),
+            ({"action": "add_channels", "list": "tracked"}, None),
+            ({"action": "mode", "mode": "specific"}, None),
+        ):
+            _, said = await s.script("/settings", **fields)
+            check(
+                said.get("reload") is reload, f"{fields} {'loads the page again' if reload else 'leaves it'} ({said})"
+            )
+
 
 async def long_keywords() -> None:
     async with site() as s:
