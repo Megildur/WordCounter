@@ -29,6 +29,8 @@ MESSAGE_SECONDS = 0.25
 # How late the event loop may run while a message is read. One read by a pattern that backtracks holds it for seconds.
 LATE_SECONDS = 1.0
 NITRO_LENGTH = 4000
+# Where the letters A to Z of these styles begin.
+SQUARES = {"white squares": 0x1F130, "black circles": 0x1F150, "black squares": 0x1F170}
 # A letter or digit that is part of a word. Japanese ones aren't, because Japanese is written without spaces.
 WORD = r"[^\W_\u3040-\u30ff]"
 
@@ -47,8 +49,13 @@ def plain_pattern(entry: swear_filter.Entry) -> str:
     letters = r"[^\W\d_\u3040-\u30ff]*"
     main = {"exact": core + "(?:e?s)?", "prefix": core + letters, "anywhere": letters + core + letters}[entry.kind]
     if " " not in entry.letters and len(entry.letters) >= 3:
-        between = "[ ._-]" if len(entry.letters) == 3 else "(?:  |[ ._-])"
-        main = f"(?:{main}|{between.join(re.escape(char) for char in entry.letters)})"
+        if len(entry.letters) == 3:
+            spaced = "[ ._-]".join(re.escape(char) for char in entry.letters)
+        else:
+            between = "[ .,/_-]{1,3}"
+            runs = ((re.escape(char), len(list(run))) for char, run in groupby(entry.letters))
+            spaced = between.join(f"{char}(?:{between}{char}){{{size - 1},}}" for char, size in runs)
+        main = f"(?:{main}|{spaced})"
     return main
 
 
@@ -157,6 +164,105 @@ def test_dressed_up_words() -> None:
         check(len(matcher.find(text)) == hits, f"{text!r} has {hits} swears ({matcher.find(text)})")
     own = swear_filter.matcher_for((("𝐅𝐮𝐜𝐤", 3, False),), ())
     check(own.find("fuck") == [3], "a server's own word typed in another font is found in plain letters")
+
+
+def test_hidden_words() -> None:
+    """A swear is found behind characters nobody sees, lookalike letters, Markdown and marks between its letters, and the same things in harmless text aren't fined."""
+    words = {entry.key: entry.word for entry in swear_filter.DEFAULT_ENTRIES}
+    unseen = {
+        "a variation selector": "\ufe0f",
+        "a second kind of selector": "\U000e0101",
+        "a grapheme joiner": "\u034f",
+        "a right-to-left override": "\u202e",
+        "a left-to-right mark": "\u200e",
+        "a right-to-left mark": "\u200f",
+        "an isolate": "\u2066",
+        "an invisible times": "\u2062",
+        "a tag space": "\U000e0020",
+        "a Hangul filler": "\u3164",
+        "a half-width Hangul filler": "\uffa0",
+        "a Mongolian separator": "\u180b",
+        "an enclosing circle": "\u20dd",
+        "a zero-width joiner": "\u200d",
+    }
+    for name, mark in unseen.items():
+        passed_by = missed({key: word[0] + mark + word[1:] + mark for key, word in words.items()})
+        check(not passed_by, f"every word is found with {name} in it (missed: {len(passed_by)}, {passed_by[:5]})")
+    small = str.maketrans("abcdefghijklmnoprstuvwyz", "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ")
+    squares = {name: str.maketrans({chr(97 + n): chr(a + n) for n in range(26)}) for name, a in SQUARES.items()}
+    for name, font in {"small capitals": small, **squares}.items():
+        plain = {key: word.translate(font) for key, word in words.items() if word.isascii() and "=" not in key}
+        passed_by = missed(plain)
+        check(not passed_by, f"every word is found in {name} (missed: {len(passed_by)}, {passed_by[:5]})")
+    matcher = swear_filter.matcher_for(())
+    for text, hits in {
+        # Letters of other alphabets among Latin ones.
+        "cοοn": 1,
+        "αss": 1,
+        "shιt": 1,
+        "fυck": 1,
+        "shıt": 1,
+        "nıgger": 1,
+        "sһit": 1,
+        "bӏtch": 1,
+        "niɡɡer": 1,
+        # Markdown inside a word.
+        "**f**uck": 1,
+        "*f*uck you": 1,
+        "you __f__uck": 1,
+        "_f_uck": 1,
+        "~~f~~uck": 1,
+        "`f`uck": 1,
+        "f**u**ck": 1,
+        "s*h*i*t": 1,
+        "**b**itch and *f*uck": 2,
+        "***d***amn": 1,
+        "*f*uck f*ck": 2,
+        # Marks between the letters, and letters typed twice.
+        "f,u,c,k": 1,
+        "f/u/c/k": 1,
+        "f..u..c..k": 1,
+        "f - u - c - k": 1,
+        "f u u c k": 1,
+        "f u c k k k": 1,
+        "s h i t and f u u c c k": 2,
+        "f, u, c, k": 1,
+        # Leetspeak without a letter, and a ! that ends a word rather than being its i.
+        "@$$": 1,
+        "you @$$!": 1,
+        "no!ass": 1,
+        "no!!ass": 1,
+        "what!the!fuck": 1,
+        "sh!t bullsh!t b!tch": 3,
+    }.items():
+        found = matcher.find(text)
+        check(len(found) == hits, f"{text!r} has {hits} swears ({found})")
+    flood = " ".join(f"a*{first}{second}" for first in "abcdefgh" for second in "abcdefgh")
+    check(matcher.find(f"{flood} f*ck n*gger") == [2, 3], "censored words are found behind 64 harmless ones")
+    for text in (
+        "455",
+        "$455 or 455$",
+        "$$$",
+        "@ $ $",
+        "F, A, G",
+        "A/S/S",
+        "f,a,g",
+        "a,b,c,d,e",
+        "S/M/L/XL",
+        "a_b_c my_as_is __init__ __name__",
+        "hello!world",
+        "yes!no!maybe",
+        "a|b|c",
+        "2*3*4 a*b*c",
+        "**bold** *italic* __under__ ~~gone~~ `code`",
+        "και αυτο",
+        "ᴄʟᴀꜱꜱ",
+        "🅰️ 🅱️ 🅾️",
+        "👩\u200d👩\u200d👧 ❤️",
+    ):
+        check(matcher.find(text) == [], f"{text!r} costs nothing ({matcher.find(text)})")
+    greek = swear_filter.matcher_for((("και", 3, False),), ())
+    check(greek.find("και kai") == [3], "a server's own Greek word doesn't match a Latin one that looks like it")
 
 
 def test_censored_words() -> None:
@@ -396,6 +502,13 @@ def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str
         "one letter (ffff...)": (default, "f" * length),
         "a word's beginning (crappp...2)": (default, "cra" + "p" * (length - 4) + "2"),
         "censored words (a*a*a*...)": (default, "a*" * half),
+        "different censored words": (default, " ".join(f"f*{n:x}k" for n in range(4096, 4096 + length // 7))),
+        "words with a ! between them": (default, "sh!p a!b " * (length // 9)),
+        "one long word full of !": (default, "a!" * half),
+        "letters with marks between them (f,f,f...)": (default, "f,./" * (length // 4)),
+        "Markdown that never ends": (default, "_a" * half),
+        "marks on one letter": (default, "f" + "\u0301" * (length - 1)),
+        "characters nobody sees": (default, "f\ufe0f" * half),
         "spaced letters (f f f ...)": (default, "f " * half),
         "a server's own words in another alphabet": (own, "б" * length),
         "own words with a letter that isn't part of the word next to it": (japanese, "は" * length),
@@ -480,6 +593,7 @@ async def test_loop_keeps_running() -> None:
 async def main() -> None:
     test_known_words()
     test_dressed_up_words()
+    test_hidden_words()
     test_censored_words()
     test_harmless_words()
     test_same_matches_as_written_out()

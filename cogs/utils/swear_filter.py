@@ -9,7 +9,7 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from itertools import groupby
+from itertools import groupby, islice
 from typing import Any
 from collections.abc import Iterable, Mapping, Sequence
 from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, SAFE_PHRASES, SAFE_WORDS, SPELLING_ONLY
@@ -17,8 +17,8 @@ from cogs.utils.swear_words import LANGUAGE_COLUMNS, LANGUAGES, SAFE_PHRASES, SA
 # The most swears one message can add to the fines and to the swear counts. fine_for keeps the priciest ones.
 MAX_FINED_PER_MESSAGE = 3
 WORD_LIMIT = 40
-# Cap distinct censored tokens (*-masked) evaluated per message so pathological messages stay bounded.
-MAX_STAR_TOKENS = 40
+# The most different censored words (with a * in them) looked up in one message, so one full of them is still read quickly. It is more than fit in a message of 2,000 characters.
+MAX_STAR_TOKENS = 500
 # What `_star_tier` gives a censored word that stands for a harmless one. No tier has this number.
 HARMLESS = 0
 # The longest censored token that is looked up. A word on the list is at most WORD_LIMIT letters, and an ending may follow it.
@@ -32,29 +32,25 @@ LEET = str.maketrans(
     {"@": "a", "4": "a", "$": "s", "5": "s", "1": "i", "!": "i", "|": "i", "3": "e", "0": "o", "7": "t"}
 )
 _LATIN_LETTER = re.compile("[a-z]")
-# Special Latin letters that accent stripping doesn't break down, mapped to plain ones so a word can't hide behind them.
-SPECIAL = str.maketrans({"ł": "l", "ß": "ss", "ø": "o", "æ": "ae", "đ": "d", "ı": "i", "ɡ": "g"})
-# Cyrillic letters that look like Latin ones. They count as those only next to Latin letters or on their own (`_latin`), because words written in Cyrillic alone mean something else: ракі is Ukrainian for crayfish.
-LOOKALIKES = str.maketrans(
-    {
-        "а": "a",
-        "е": "e",
-        "о": "o",
-        "р": "p",
-        "с": "c",
-        "у": "y",
-        "х": "x",
-        "к": "k",
-        "і": "i",
-        "ј": "j",
-        "ѕ": "s",
-        "ԁ": "d",
-    }
-)
-INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"))
+# Leetspeak that is a word without a letter or a digit in it, like @$$. Numbers stay numbers.
+_ALL_LEET = re.compile(r"(?=.*@)(?=.*\$)[@$!|]+")
+# Special Latin letters and letter styles that NFKD doesn't break down, mapped to plain ones so a word can't hide behind them: small capitals, and white letters in black circles and squares.
+SPECIAL = {
+    **str.maketrans({"ł": "l", "ß": "ss", "ø": "o", "æ": "ae", "đ": "d", "ı": "i", "ɡ": "g", "ɑ": "a"}),
+    **str.maketrans("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ", "abcdefghijklmnoprstuvwyz"),
+    **{start + n: chr(ord("a") + n) for start in (0x1F150, 0x1F170) for n in range(26)},
+}
+# Cyrillic and Greek letters that look like Latin ones. They count as those only next to Latin letters or on their own (`_latin`), because words written in Cyrillic alone mean something else: ракі is Ukrainian for crayfish.
+CYRILLIC = str.maketrans("аеорсухкіјѕԁһӏ", "aeopcyxkijsdhi")
+LOOKALIKES = CYRILLIC | str.maketrans("αβγεηικμνορτυχω", "abyenikuvoptuxw")
+# Characters nobody sees, or that only change how the letter before them is drawn: the format characters and enclosing marks of Unicode (its categories Cf and Me), and the variation selectors, joiners and Hangul fillers, which are in other ones. Some draw nothing, so a word with one inside looks as it always does.
+_UNSEEN = "\u00ad\u034f\u0488-\u0489\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u115f-\u1160\u180b-\u180f\u1abe\u200b-\u200f\u202a-\u202e\u2060-\u206f\u20dd-\u20e0\u20e2-\u20e4\u3164\ua670-\ua672\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffb\U000e0001\U000e0020-\U000e007f\U000e0100-\U000e01ef"
+INVISIBLE = re.compile(f"[{_UNSEEN}]+")
 # Custom emoji, mentions, channel links, timestamps, slash commands and URLs. They are removed before matching so a name inside one isn't fined.
 NOISE = re.compile(r"<a?:\w+:\d+>|<[@#][!&]?\d+>|<t:\d+(?::\w)?>|</[^<>:\n]{1,110}:\d+>|https?://\S+", re.IGNORECASE)
-SPOILER = "||"
+# The Markdown that hides, strikes through, underlines or sets text in code, which Discord also draws when it stands in the middle of a word. Stars are read in `_with_censored`, because they censor words too.
+MARKDOWN = ("||", "~~", "__", "`")
+_ITALIC = re.compile(r"(?<!\w)_([^\W_]+)_(?=[^\W_])")
 EDGE = "\"'`()[]{}<>.,;:?!~|"
 # Scripts that are written without spaces, or with endings joined to the word: Thai, Lao, Burmese, Khmer, Korean, Japanese and Chinese. A word in them is found anywhere in a sentence, so their letters don't count as part of the word next to them.
 _JOINED = r"\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3130-\u318f\u3400-\u9fff\uac00-\ud7ff\uf900-\ufaff\U00020000-\U0003ffff"
@@ -62,9 +58,13 @@ _JOINED = r"\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u3040-\u30ff\u3
 _WORD = rf"[^\W_{_JOINED}]"
 _NO_WORD = rf"[\W_{_JOINED}]"
 _LETTER = rf"[^\W\d_{_JOINED}]"
-# Letters that stand alone with a space, a point, a - or a _ between them, like f.u.c.k. Punctuation after a letter leaves two spaces (`normalize`).
-_SPACED_OUT = re.compile(rf"(?<!{_WORD})[^\W_](?:(?:  |[ ._-])[^\W_](?!{_WORD}))++")
-_PIECE = re.compile(r"[^\W_]|  ")
+# Letters that stand alone with a few of these marks between them, like f.u.c.k.
+_SPACED_OUT = re.compile(rf"(?<!{_WORD})[^\W_](?:[ .,/_-]{{1,3}}[^\W_](?!{_WORD}))++")
+_PIECE = re.compile(r"[^\W_]|[ .,/_-]+")
+_SINGLE_GAPS = (" ", ".", "_", "-")
+# Words with a ! or a | between them, which may also be the i of one word.
+_EXCLAIMED = re.compile(r"[^\W_]++(?:[!|]++[^\W_]++)++")
+_STARS = re.compile(r"\*+")
 _WORD_CHAR = re.compile(_WORD)
 # A run of letters, digits and stars.
 _RUN = re.compile(r"(?:[^\W_]|\*)++")
@@ -102,10 +102,13 @@ class Entry:
 
 
 def _visible(text: str) -> str:
-    """The text without what isn't a word of it: mentions, emoji and links, and the marks around a spoiler, which can stand in the middle of a word."""
+    """The text without what isn't a word of it: mentions, emoji and links, and the marks of a spoiler or other Markdown, which can stand in the middle of a word."""
     if "<" in text or "://" in text:
         text = NOISE.sub(" ", text)
-    return text.replace(SPOILER, "") if text.count(SPOILER) > 1 else text
+    for mark in MARKDOWN:
+        if text.count(mark) > 1:
+            text = text.replace(mark, "")
+    return _ITALIC.sub(r"\1", text) if "_" in text else text
 
 
 def _latin(run: re.Match[str]) -> str:
@@ -116,21 +119,24 @@ def _latin(run: re.Match[str]) -> str:
 
 
 def fold(text: str) -> str:
-    """Lowercases text, strips accents and zero-width characters, and maps letters from other fonts and lookalike letters to plain Latin ones. The capitals of Unicode's letter styles have no small form of their own, so they become plain letters before the text is lowercased."""
+    """Lowercases text, strips accents and characters nobody sees, and maps letters from other fonts and lookalike letters to plain Latin ones. The capitals of Unicode's letter styles have no small form of their own, so they become plain letters before the text is lowercased."""
     if text.isascii():
         return text.lower()
-    text = unicodedata.normalize("NFKD", text.translate(INVISIBLE)).lower().translate(SPECIAL)
+    text = unicodedata.normalize("NFKD", INVISIBLE.sub("", text)).lower().translate(SPECIAL)
     return _RUN.sub(_latin, "".join(char for char in text if not unicodedata.combining(char)))
 
 
 def _spelling(text: str) -> str:
     """Lowercases text and maps letters from other fonts to plain ones, but keeps the accents, for the entries that match one exact spelling."""
-    return unicodedata.normalize("NFKC", text.translate(INVISIBLE)).lower()
+    return unicodedata.normalize("NFKC", INVISIBLE.sub("", text)).lower()
 
 
 def _apply_leet(text: str) -> str:
-    """Maps leetspeak characters in words that contain ASCII letters, keeping plain numbers untouched."""
-    return " ".join(token.translate(LEET) if _LATIN_LETTER.search(token) else token for token in text.split())
+    """Maps leetspeak characters in words that contain ASCII letters or are all signs like @$$, keeping plain numbers untouched."""
+    return " ".join(
+        token.translate(LEET) if _LATIN_LETTER.search(token) or _ALL_LEET.fullmatch(token) else token
+        for token in text.split()
+    )
 
 
 def normalize(text: str) -> str:
@@ -233,36 +239,47 @@ def _word_pattern(entries: Sequence[Entry]) -> re.Pattern[str]:
 
 
 def _spaced_pattern(entries: Iterable[Entry]) -> re.Pattern[str] | None:
-    """One pattern for all the words of a tier that also count spaced out, like f u c k or f.u.c.k: single words of three or more letters. It reads what `_spaced_out` returns."""
-    words = dict.fromkeys(
-        (",?" if len(entry.letters) > 3 else "").join(entry.letters)
-        for entry in entries
-        if len(entry.letters) >= 3 and entry.letters.isalnum()
-    )
-    return re.compile("|".join(words)) if words else None
+    """One pattern for all the words of a tier that also count spaced out, like f u c k or f.u.c.k: single words of three or more letters. It reads what `_spaced_out` returns. The letters of a long one may repeat (f u u c k), and a run of them is only read from its start."""
+    groups: dict[str, dict[str, None]] = defaultdict(dict)
+    for entry in entries:
+        letters = entry.letters
+        if len(letters) == 3 and letters.isalnum():
+            groups[letters[0]][letters[1:]] = None
+        elif len(letters) > 3 and letters.isalnum():
+            first, *runs = ((char, len(list(run))) for char, run in groupby(letters))
+            rest = [(first[0], first[1] - 1), *runs]
+            start = rf"(?<!{first[0]}{first[0]})(?<!{first[0]},{first[0]}),?"
+            groups[first[0]][start + "".join(f"(?:{char},?){{{size},}}+" for char, size in rest)] = None
+    if not groups:
+        return None
+    return re.compile("|".join(f"{first}(?:{'|'.join(rests)})" for first, rests in groups.items()))
 
 
 def _spaced_out(normalized: str) -> Iterable[tuple[str, list[int]]]:
-    """Yields each run of single letters with something between them, as the letters alone and where each one stands. A comma among them is a gap with punctuation, which only words of four or more letters may have: "F, A, G" is a list."""
+    """Yields each run of single letters with something between them, as the letters alone and where each one stands. A comma among them is a gap of more than one space, point, - or _, which only words of four or more letters may have: "F, A, G" is a list. Punctuation after a letter leaves two spaces (`normalize`)."""
     for run in _SPACED_OUT.finditer(normalized):
-        pieces = [(match.group(), run.start() + match.start()) for match in _PIECE.finditer(run.group())]
-        yield "".join("," if piece == "  " else piece for piece, _ in pieces), [at for _, at in pieces]
+        pieces = [
+            (match.group(), run.start() + match.start())
+            for match in _PIECE.finditer(run.group())
+            if match.group() not in _SINGLE_GAPS
+        ]
+        yield "".join(piece if piece.isalnum() else "," for piece, _ in pieces), [at for _, at in pieces]
 
 
 def _readings(entry: Entry) -> list[Entry]:
     """The entry, and for a word with Cyrillic letters that look like Latin ones also the entry as `fold` reads it with one Latin letter in it (xуй for хуй)."""
-    mapped = entry.letters.translate(LOOKALIKES)
+    mapped = entry.letters.translate(CYRILLIC)
     return [entry] if mapped == entry.letters else [entry, replace(entry, letters=mapped)]
 
 
 def _same(part: str, letters: str) -> bool:
     """Returns True if `part` fits `letters` one for one, with * standing for any letter. The first character must be real, and so must at least two characters in all."""
-    return (
-        len(part) == len(letters)
-        and part[0] != "*"
-        and sum(char != "*" for char in part) >= 2
-        and all(a == "*" or a == b for a, b in zip(part, letters))
-    )
+    if len(part) != len(letters) or part[0] != letters[0] or len(part) - part.count("*") < 2:
+        return False
+    for char, letter in zip(part, letters, strict=True):
+        if char != letter and char != "*":
+            return False
+    return True
 
 
 def _wild_match(token: str, entry: Entry) -> int:
@@ -360,13 +377,24 @@ class SwearMatcher:
         ]
         for letters, places in _spaced_out(normalized):
             found += [
-                (places[match.start()], places[match.end() - 1] + 1, tier)
+                # The gap after the last letter isn't part of the word.
+                (places[match.start()], places[match.end() - 1 - match.group().endswith(",")] + 1, tier)
                 for tier, pattern in self.spaced.items()
                 for match in pattern.finditer(letters)
             ]
         return found
 
     def find(self, text: str) -> list[int]:
+        tiers = self._read(text)
+        if "!" in text or "|" in text:
+            # In sh!t the ! is an i, but in no!ass it stands between two words, which are read apart when they are no swear together.
+            for words in islice(_EXCLAIMED.findall(_visible(text)), MAX_STAR_TOKENS):
+                if not self._read(words):
+                    tiers += self._read(words.replace("!", " ").replace("|", " "))
+        return tiers
+
+    def _read(self, text: str) -> list[int]:
+        """The tier of each swear in the text, with every ! and | in a word read as an i."""
         if not text:
             return []
         normalized = normalize(text)
@@ -395,7 +423,7 @@ class SwearMatcher:
             return hits
         kept: list[Span] = []
         waiting = 0
-        star_cache: dict[str, int | None] = {}
+        star_cache: dict[tuple[str, bool], int | None] = {}
         for word in re.finditer(r"\S+", normalized):
             token = word.group().strip("*")
             if "*" not in token or len(token) > STAR_TOKEN_LIMIT or not token.replace("*", "").isalpha():
@@ -407,9 +435,11 @@ class SwearMatcher:
             while waiting < len(hits) and hits[waiting][0] < word.end():
                 inside.append(hits[waiting])
                 waiting += 1
-            if token not in star_cache and len(star_cache) < MAX_STAR_TOKENS:
-                star_cache[token] = self._star_tier(token)
-            tier = star_cache.get(token)
+            # Stars in two places may be Markdown: **f**uck.
+            key = token, len(_STARS.findall(word.group())) > 1
+            if key not in star_cache and len(star_cache) < MAX_STAR_TOKENS:
+                star_cache[key] = self._star_tier(*key)
+            tier = star_cache.get(key)
             if tier == HARMLESS:
                 continue
             if tier is not None:
@@ -418,12 +448,15 @@ class SwearMatcher:
             kept.extend(inside)
         return kept + hits[waiting:]
 
-    def _star_tier(self, token: str) -> int | None:
-        """The tier of the word that fits the most of a censored token, so da**y is darky and not a word that only begins like damn. If several fit it equally well, the mildest one counts. Returns HARMLESS when a harmless word fits it, with the stars left out or standing for its letters."""
-        if self._harmless(token.replace("*", "")) or any(
+    def _star_tier(self, token: str, markdown: bool) -> int | None:
+        """The tier of the word that fits the most of a censored token, so da**y is darky and not a word that only begins like damn. If several fit it equally well, the mildest one counts. Returns HARMLESS when a harmless word fits it, with the stars left out or standing for its letters. With `markdown`, the word that is left without the stars comes first."""
+        letters = token.replace("*", "")
+        if self._harmless(letters) or any(
             _same(token, word) and not self._own(word) for word in SAFE_BY_START.get((token[0], len(token)), ())
         ):
             return HARMLESS
+        if markdown and (tiers := [tier for tier, pattern in self.patterns.items() if pattern.match(letters)]):
+            return max(tiers)
         entries = (*self.starrable.get(token[0], ()), *self.starrable_inside)
         matches = [(-fits, entry.tier) for entry in entries if (fits := _wild_match(token, entry))]
         return min(matches)[1] if matches else None

@@ -253,14 +253,22 @@ async def test_web_sessions_dashboard_and_static() -> None:
 
 
 async def test_swear_filter_and_offload() -> None:
-    check(swear_filter.MAX_STAR_TOKENS == 40, "swear_filter exposes MAX_STAR_TOKENS == 40")
     matcher = swear_filter.SwearMatcher([swear_filter.Entry("fuck", "fuck", "anywhere", "fuck", 1)])
     tokens = [f"{chr(97 + (i % 26))}*ck{i}" for i in range(100)]
     unique_stars = " ".join(f"{'a' * (i % 5 + 1)}*{'b' * (i // 5 + 1)}" for i in range(80))
-    # All unique censored tokens beyond MAX_STAR_TOKENS get capped cleanly without exploding
     t0 = time.monotonic()
     _ = matcher.find(unique_stars + " f*ck " + " ".join(tokens))
     check(time.monotonic() - t0 < 0.5, "SwearMatcher.find stays fast on high-star-token input")
+    found = matcher.find(unique_stars + " f*ck")
+    check(found == [1], f"and finds the censored swear behind 80 others ({found})")
+    look_up = mock.MagicMock(return_value=None)
+    many = " ".join(f"a*{'b' * (i % 40)}{chr(97 + i // 40)}" for i in range(swear_filter.MAX_STAR_TOKENS + 300))
+    with mock.patch.object(swear_filter.SwearMatcher, "_star_tier", look_up):
+        matcher.find(many)
+    check(
+        look_up.call_count == swear_filter.MAX_STAR_TOKENS,
+        f"one message has at most {swear_filter.MAX_STAR_TOKENS} censored words looked up ({look_up.call_count})",
+    )
 
     short_res = await swear_jar._find_swears(matcher, "hello world")
     check(short_res == [], "_find_swears returns [] inline for short clean message")
