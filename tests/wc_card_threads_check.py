@@ -1,8 +1,9 @@
-"""Checks what WordCounter's cards.py keeps of a name, and that it keeps FreeTypeFont instances thread-local and synchronizes glyph caching across concurrent worker threads."""
+"""Checks what WordCounter's cards.py keeps of a name and draws from odd input, and that it keeps FreeTypeFont instances thread-local and synchronizes glyph caching across concurrent worker threads."""
 
 import concurrent.futures
 import io
 import os
+import pathlib
 import sys
 import threading
 from unittest import mock
@@ -58,6 +59,37 @@ def text_checks():
         picture(cards.podium([("👩‍💻", None, "5 words")])).tobytes()
         == picture(cards.podium([("Member", None, "5 words")])).tobytes(),
         "someone whose name is one joined emoji stands on the podium as Member",
+    )
+
+
+def render_checks():
+    """The podium and the live stats card with too little, too much and nothing usable."""
+    face = pathlib.Path("assets/profile/avatar.png").read_bytes()
+    long = ("W" * 80, face, "9,999,999 messages " * 5)
+    podiums = {}
+    for label, entries in {
+        "nobody": [],
+        "one": [("Ana", face, "5 words")],
+        "three": [long, ("🔥🔥", b"junk", ""), ("", None, "🔥")],
+        "four": [long, ("🔥🔥", b"junk", ""), ("", None, "🔥"), ("Fourth", face, "1 word")],
+    }.items():
+        podiums[label] = picture(cards.podium(entries))
+    art = Image.open("assets/cards/podium.png").convert("RGB")
+    check(
+        all(card.size == art.size for card in podiums.values()) and podiums["nobody"].tobytes() == art.tobytes(),
+        "the podium is the art's size, and with nobody on it is the art itself",
+    )
+    check(
+        podiums["one"].tobytes() != art.tobytes() and podiums["three"].tobytes() == podiums["four"].tobytes(),
+        "a member shows on it, a name or a picture it can't use is no trouble, and a fourth is left off",
+    )
+    tiles = [("Servers", "1,204", "in all"), ("🔥", "9" * 40, "W" * 90), ("", "", "")]
+    stats = {count: picture(cards.bot_stats_card((tiles * 3)[:count])) for count in (0, 3, 6, 8)}
+    size = cards.scaled("bot_stats.png").size
+    check(
+        all(card.size == size for card in stats.values())
+        and stats[0].tobytes() != stats[3].tobytes() != stats[6].tobytes() == stats[8].tobytes(),
+        "the live stats card draws any number of plaques, six at most",
     )
 
 
@@ -118,6 +150,7 @@ def speed_checks():
 
 def main():
     text_checks()
+    render_checks()
     speed_checks()
     cards._glyphs.clear()
     barrier = threading.Barrier(6)

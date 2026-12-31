@@ -363,18 +363,33 @@ async def main() -> int:
             )
             web_banner.PREVIEWS.hits.clear()
             drawn, wrote = pictures.picture.await_count, db.save_banner_settings.await_count
-            visitor = guild.members[0]
-            visitor.guild_permissions = discord.Permissions.none()
-            refused = [
-                (await client.get("/dashboard/77/banner", cookies=cookies)).status,
-                (await client.get("/dashboard/77/banner.png", cookies=cookies)).status,
-                (await client.post("/dashboard/77/banner", data=form, cookies=cookies, allow_redirects=False)).status,
-            ]
-            visitor.guild_permissions = discord.Permissions(manage_guild=True)
+            visitor, everyone = guild.members[0], list(guild.members)
+            nobody = discord.NotFound(types.SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
+            guild.fetch_member = mock.AsyncMock(side_effect=nobody)
+            plain, refused = dict(vars(visitor), roles=[]), {}
+            for label, change in {
+                "a member without Manage Server": {"guild_permissions": discord.Permissions.none()},
+                "a manager in timeout": {"is_timed_out": lambda: True, "guild_permissions": discord.Permissions.none()},
+                "someone who isn't in the server": None,
+                "a manager of a banned server": {},
+            }.items():
+                vars(visitor).update(change or {}, roles=[])
+                guild.members[:] = everyone if change is not None else everyone[1:]
+                bot.blacklisted = {77} if label.endswith("banned server") else set()
+                refused[label] = [
+                    (await client.get("/dashboard/77/banner", cookies=cookies)).status,
+                    (await client.get("/dashboard/77/banner.png", cookies=cookies)).status,
+                    (await client.head("/dashboard/77/banner.png", cookies=cookies)).status,
+                    (
+                        await client.post("/dashboard/77/banner", data=form, cookies=cookies, allow_redirects=False)
+                    ).status,
+                ]
+                vars(visitor).update(plain)
+            guild.members[:], bot.blacklisted = everyone, set()
             check(
-                refused == [403] * 3
+                list(refused.values()) == [[403] * 4, [403] * 4, [404] * 4, [403] * 4]
                 and (pictures.picture.await_count, db.save_banner_settings.await_count) == (drawn, wrote),
-                f"a member without Manage Server can't open the banner's page, see its preview or save it ({refused})",
+                f"only a manager can open the banner's page, see its preview or save it ({refused})",
             )
             bot.get_cog = lambda name: None
 
