@@ -7,6 +7,8 @@ Run from the WordCounter repo root:
 import asyncio
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.getcwd())
 from cogs.utils import database as D  # noqa: E402
@@ -119,14 +121,12 @@ async def main():
     gate = asyncio.Event()
 
     class JarDB:
-        async def jar_settings(self, guild_id):
+        async def jar_bundle(self, guild_id, **_):
             builds["n"] += 1
             await gate.wait()
-            return dict(D.JAR_DEFAULTS) if hasattr(D, "JAR_DEFAULTS") else {"enabled": 0}
+            return {"settings": {"enabled": 0}}
 
-    jar = J.SwearJar.__new__(J.SwearJar)
-    jar.states, jar._building = {}, {}
-    jar.bot = type("Bot", (), {"db": JarDB()})()
+    jar = J.SwearJar(SimpleNamespace(db=JarDB(), tree=MagicMock()))
     many = [asyncio.create_task(jar.state(5)) for _ in range(30)]
     await asyncio.sleep(0.01)
     gate.set()
@@ -145,6 +145,18 @@ async def main():
     check(5 not in jar.states, "a build that began before invalidate isn't kept")
     await jar.state(5)
     check(builds["n"] == 3 and 5 in jar.states, "the next message builds it again and keeps it")
+    kept = []
+    for steps in range(8):
+        jar.states.clear()
+        old = asyncio.create_task(jar.state(5))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        jar.invalidate(5)
+        await old
+        # With no step taken the read itself begins after the change, so it may be kept.
+        if steps and 5 in jar.states:
+            kept.append(steps)
+    check(not kept, f"nor is one kept that a change caught at any step, also before its first (kept after {kept})")
     print()
     print("ALL PASSED" if not FAILS else f"{len(FAILS)} FAILED")
 

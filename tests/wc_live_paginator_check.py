@@ -329,7 +329,7 @@ class Board:
     async def jar_leaderboard(self, guild_id, kind):
         if self.broken:
             raise RuntimeError("the database is away")
-        return [(uid, 100 - uid) for uid in range(1, 13)]
+        return [(uid, 100 - uid) for uid in range(1, 13)], 12
 
 
 async def real_ones():

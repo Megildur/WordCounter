@@ -1,6 +1,6 @@
 """The swear jar's tables and every query on them, mixed into WordCounterDatabase.
 
-Tables: jar_settings (one row per server), jar_words (a server's changes to the default list), jar_channels (listen or skip rules), jar_members (balance and streak), jar_days (messages and fined flag per day), jar_fines (one row per fined message), jar_goals (at most one per server), jar_coverage (when the jar was on, so which message ids the swear counts already include) and jar_history (which of each channel's older messages /analyze_chat added to them), plus the swears_users and swears_channels counts behind the Swears leaderboard. Amounts are whole units (see jar.money). Public methods open their own database block. The underscore helpers at the bottom and _goal_row expect the caller to have one open, because a task can't open a second one.
+Tables: jar_settings (one row per server), jar_words (a server's changes to the default list), jar_channels (listen or skip rules), jar_members (balance and streak), jar_days (messages and fined flag per day), jar_fines (one row per fined message), jar_goals (at most one per server), jar_coverage (when the jar was on, so which message ids the swear counts already include) and jar_history (which of each channel's older messages /analyze_chat added to them), plus the swears_users and swears_channels counts behind the Swears leaderboard. Amounts are whole units (see jar.money). Public methods open their own database block. The underscore helpers at the bottom expect the caller to have one open, because a task can't open a second one.
 """
 
 from __future__ import annotations
@@ -163,12 +163,27 @@ SWEAR_COUNT_TABLES: dict[str, tuple[tuple[str, ...], str]] = {
 STREAK_ENDED = """EXISTS (SELECT 1 FROM jar_days d JOIN jar_settings s ON s.guild_id = d.guild_id
     WHERE d.guild_id = jar_members.guild_id AND d.user_id = jar_members.user_id AND d.fined = 1 AND d.day > s.processed_day)"""
 
-# Each query returns (user_id, value), biggest first. The swears board isn't here: jar_leaderboard reads it from the shared swears_users counts.
+# Each /swearjar top ranking as (the value shown, the rows it ranks, the order that puts the biggest first), which jar_leaderboard makes its queries from.
 JAR_LEADERBOARDS = {
-    "debt": "SELECT user_id, -balance FROM jar_members WHERE guild_id = ? AND balance < 0 ORDER BY balance ASC",
-    "wallet": "SELECT user_id, balance FROM jar_members WHERE guild_id = ? AND balance > 0 ORDER BY balance DESC",
-    "streak": f"SELECT user_id, streak FROM jar_members WHERE guild_id = ? AND streak > 0 AND NOT {STREAK_ENDED} ORDER BY streak DESC",
+    "swears": ("count", "swears_users WHERE guild_id = ? AND count > 0", "count DESC"),
+    "debt": ("-balance", "jar_members WHERE guild_id = ? AND balance < 0", "balance ASC"),
+    "wallet": ("balance", "jar_members WHERE guild_id = ? AND balance > 0", "balance DESC"),
+    "streak": ("streak", f"jar_members WHERE guild_id = ? AND streak > 0 AND NOT {STREAK_ENDED}", "streak DESC"),
 }
+# How many members a ranking lists. Everyone after them is only in its total.
+JAR_TOP_ROWS = 1000
+
+GOAL_COLUMNS = ("label", "target", "channel_id", "ping", "progress", "started_at", "completed_at")
+
+
+def goal_statement(guild_id: int) -> tuple[str, Sequence[Any]]:
+    """The read of a server's goal, for `run_many`. Its answer goes to `goal_from`."""
+    return f"SELECT {', '.join(GOAL_COLUMNS)} FROM jar_goals WHERE guild_id = ?", (guild_id,)
+
+
+def goal_from(rows: Sequence[Sequence[Any]]) -> dict[str, Any] | None:
+    """A server's goal from the answer to `goal_statement`, or None when it has none."""
+    return dict(zip(GOAL_COLUMNS, rows[0], strict=True)) if rows else None
 
 
 def member_statements(guild_id: int, user_id: int, week_start: float) -> list[tuple[str, Sequence[Any]]]:
@@ -371,12 +386,6 @@ class SwearJarQueries:
     async def jar_reset_words(self, guild_id: int) -> None:
         await self._write([("DELETE FROM jar_words WHERE guild_id = ?", [(guild_id,)])], guild=guild_id)
 
-    async def jar_channel_rules(self, guild_id: int) -> dict[int, str]:
-        await self.ensure_connected()
-        async with self.db_session:
-            cursor = await self.db.execute("SELECT channel_id, rule FROM jar_channels WHERE guild_id = ?", (guild_id,))
-            return {channel_id: rule for channel_id, rule in await cursor.fetchall()}
-
     async def jar_set_channel_rule(self, guild_id: int, channel_ids: Iterable[int], rule: str | None) -> None:
         if rule is None:
             await self._write(
@@ -424,12 +433,7 @@ class SwearJarQueries:
             ("SELECT channel_id, rule FROM jar_channels WHERE guild_id = ?", (guild_id,)),
         ]
         if include_goal:
-            statements.append(
-                (
-                    "SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?",
-                    (guild_id,),
-                )
-            )
+            statements.append(goal_statement(guild_id))
         if include_tracking:
             statements.append(("SELECT channel_id FROM channels WHERE guild_id = ?", (guild_id,)))
             statements.append(("SELECT channel_id FROM `ignore` WHERE guild_id = ?", (guild_id,)))
@@ -447,10 +451,8 @@ class SwearJarQueries:
         idx += 1
         bundle: dict[str, Any] = {"settings": settings, "overrides": overrides, "rules": rules}
         if include_goal:
-            goal_rows = outcomes[idx].rows
+            bundle["goal"] = goal_from(outcomes[idx].rows)
             idx += 1
-            keys = ("label", "target", "channel_id", "ping", "progress", "started_at", "completed_at")
-            bundle["goal"] = dict(zip(keys, goal_rows[0])) if goal_rows else None
         if include_tracking:
             watched_rows = outcomes[idx].rows
             idx += 1
@@ -464,17 +466,37 @@ class SwearJarQueries:
             bundle["coverage"] = [(row[0], row[1]) for row in cov_rows]
         return bundle
 
-    async def jar_message_fine(self, message_id: int) -> dict[str, Any] | None:
-        """Returns what a message was fined as a dict (swears, amount in units, who and when), or None if it wasn't fined or its record has been pruned."""
+    async def jar_lookup(
+        self,
+        guild_id: int,
+        *,
+        member: int | None = None,
+        week_start: float = 0,
+        message: int | None = None,
+        goal: bool = False,
+    ) -> dict[str, Any]:
+        """Reads what a jar command answers from in one round trip, as a dict with the server's "settings" and whatever else was asked for: "member" (as `jar_member`, with `week_start`), "fine" (the swears and the amount in units a message was fined for, or None if it wasn't or its record has been pruned) and "goal" (as `jar_goal`)."""
+        statements: list[tuple[str, Sequence[Any]]] = [
+            (f"SELECT {', '.join(JAR_DEFAULTS)} FROM jar_settings WHERE guild_id = ?", (guild_id,))
+        ]
+        if member is not None:
+            statements += member_statements(guild_id, member, week_start)
+        if message is not None:
+            statements.append(("SELECT swears, amount FROM jar_fines WHERE message_id = ?", (message,)))
+        if goal:
+            statements.append(goal_statement(guild_id))
         await self.ensure_connected()
         async with self.db_session:
-            cursor = await self.db.execute(
-                "SELECT guild_id, user_id, channel_id, swears, amount, fined_at FROM jar_fines WHERE message_id = ?",
-                (message_id,),
-            )
-            row = await cursor.fetchone()
-        keys = ("guild_id", "user_id", "channel_id", "swears", "amount", "fined_at")
-        return dict(zip(keys, row)) if row else None
+            outcomes = iter(await self.db.run_many(statements))
+        found: dict[str, Any] = {"settings": settings_from(next(outcomes).rows)}
+        if member is not None:
+            found["member"] = member_from(list(itertools.islice(outcomes, 3)))
+        if message is not None:
+            fines = next(outcomes).rows
+            found["fine"] = dict(zip(("swears", "amount"), fines[0], strict=True)) if fines else None
+        if goal:
+            found["goal"] = goal_from(next(outcomes).rows)
+        return found
 
     async def jar_record_fine(
         self,
@@ -569,12 +591,7 @@ class SwearJarQueries:
                 )
             )
             goal_select_index = len(statements)
-            statements.append(
-                (
-                    "SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?",
-                    (guild_id,),
-                )
-            )
+            statements.append(goal_statement(guild_id))
             member_select_index = len(statements)
             statements.append(
                 (
@@ -585,11 +602,10 @@ class SwearJarQueries:
             outcomes = await self.db.run_many(statements)
             reached = None
             # The connection uses the FOUND_ROWS flag, so rowcount counts matched rows and is non-zero whenever a goal was open.
-            if outcomes[goal_update_index].rowcount and outcomes[goal_select_index].rows:
-                keys = ("label", "target", "channel_id", "ping", "progress", "started_at", "completed_at")
-                reached = dict(zip(keys, outcomes[goal_select_index].rows[0]))
+            if outcomes[goal_update_index].rowcount:
+                reached = goal_from(outcomes[goal_select_index].rows)
                 # `completed_at` is non-None iff this very update reached `target` (checking `is None` avoids float/DOUBLE rounding mismatches).
-                if reached["completed_at"] is None:
+                if reached and reached["completed_at"] is None:
                     reached = None
             row = outcomes[member_select_index].rows[0]
             await self.db.commit()
@@ -715,29 +731,27 @@ class SwearJarQueries:
             if gone < PRUNE_BATCH:
                 return
 
-    async def jar_leaderboard(self, guild_id: int, kind: str) -> list[tuple[int, int]]:
-        """Returns (user_id, value) rows, biggest first, for "swears", "debt", "wallet" or "streak". Debt is returned as a positive amount."""
-        if kind == "swears":
-            return await self.get_leaderboard("swears", guild_id)
+    async def jar_leaderboard(self, guild_id: int, kind: str) -> tuple[list[tuple[int, int]], int]:
+        """Returns the first JAR_TOP_ROWS (user_id, value) rows of a ranking, biggest first, and how many members it has, in one round trip. `kind` is a key of JAR_LEADERBOARDS. Debt is returned as a positive amount, and members who are level are in the order every other ranking has them. Swears are written as they are fined, never held with the waiting counts, so nothing is flushed first."""
+        value, ranked, order = JAR_LEADERBOARDS[kind]
         await self.ensure_connected()
         async with self.db_session:
-            cursor = await self.db.execute(JAR_LEADERBOARDS[kind], (guild_id,))
-            return await cursor.fetchall()
-
-    async def _goal_row(self, guild_id: int) -> dict[str, Any] | None:
-        """Reads a server's goal row. The caller must have a block open."""
-        cursor = await self.db.execute(
-            "SELECT label, target, channel_id, ping, progress, started_at, completed_at FROM jar_goals WHERE guild_id = ?",
-            (guild_id,),
-        )
-        row = await cursor.fetchone()
-        keys = ("label", "target", "channel_id", "ping", "progress", "started_at", "completed_at")
-        return dict(zip(keys, row)) if row else None
+            listed, total = await self.db.run_many(
+                [
+                    (
+                        f"SELECT user_id, {value} FROM {ranked} ORDER BY {order}, user_id DESC LIMIT {JAR_TOP_ROWS}",
+                        (guild_id,),
+                    ),
+                    (f"SELECT COUNT(*) FROM {ranked}", (guild_id,)),
+                ]
+            )
+        return listed.rows, total.rows[0][0]
 
     async def jar_goal(self, guild_id: int) -> dict[str, Any] | None:
         await self.ensure_connected()
         async with self.db_session:
-            return await self._goal_row(guild_id)
+            cursor = await self.db.execute(*goal_statement(guild_id))
+            return goal_from(await cursor.fetchall())
 
     async def jar_set_goal(self, guild_id: int, label: str, target: int, channel_id: int | None, ping: bool) -> None:
         # A server has one goal row. Saving replaces it and starts again from zero progress, even when an admin only changes a goal that is running.
@@ -788,20 +802,13 @@ class SwearJarQueries:
         async with self._free_for_reset(guild_id, before, saved=" AND kind = 'swears'"):
             await self._write(statements, guild=guild_id, drain=True, lock_held=True)
 
-    async def jar_coverage(self, guild_id: int) -> list[tuple[int, int | None]]:
-        """Returns the server's coverage periods as (started, ended) snowflakes that compare with message ids, ended being None while a period is open.
-
-        They mark the messages the swear counts already include. A period is open while the jar is on, and every earlier on and off stretch leaves a closed one. A period starting at 0 is history that /analyze_chat added in every channel at once, from before jar_history kept it for each. The analysis skips messages inside any of them.
-        """
-        await self.ensure_connected()
-        async with self.db_session:
-            cursor = await self.db.execute("SELECT started, ended FROM jar_coverage WHERE guild_id = ?", (guild_id,))
-            return [(row[0], row[1]) for row in await cursor.fetchall()]
-
     async def jar_counted(
         self, guild_id: int
     ) -> tuple[list[tuple[int, int | None]], dict[int, list[tuple[int, int]]], ListHistory]:
-        """Returns what the swear counts already include, in one round trip: the coverage periods (as `jar_coverage`), for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}, and which channels the jar listened in when. Read under the server's lock, so a reset that was let through before the analysis claimed the server is finished."""
+        """Returns what the swear counts already include, in one round trip: the coverage periods, for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}, and which channels the jar listened in when. Read under the server's lock, so a reset that was let through before the analysis claimed the server is finished.
+
+        A coverage period is (started, ended) in snowflakes that compare with message ids, ended being None while it is open. One is open while the jar is on, and every earlier on and off stretch leaves a closed one. A period starting at 0 is history that /analyze_chat added in every channel at once, from before jar_history kept it for each. The analysis skips messages inside any of them.
+        """
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
             periods, stretches, lists = await self.db.run_many(

@@ -990,7 +990,8 @@ async def paged_channel_lists():
     await press(jar, "Next exceptions")
     check(shown(jar, "Remove exceptions") == tracked[25:40], "the swear jar's exceptions have pages as well")
     await press(jar, "Remove exceptions", [tracked[39]], discord.ui.Select)
-    check(tracked[39] not in await db.jar_channel_rules(GUILD_ID), "so its 40th exception can be taken off")
+    left = (await db.jar_bundle(GUILD_ID))["rules"]
+    check(tracked[39] not in left and tracked[38] in left, "so its 40th exception can be taken off")
 
 
 def page_text(menu):

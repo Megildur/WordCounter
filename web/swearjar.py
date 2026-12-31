@@ -153,18 +153,8 @@ async def swearjar(request: web.Request) -> web.Response:
     if not can_manage:
         return manager_only(request)
     bot = request.app["bot"]
-    db = bot.db
-    if hasattr(db, "jar_bundle"):
-        bundle = await db.jar_bundle(guild.id, include_goal=True)
-        settings = bundle["settings"]
-        overrides = bundle["overrides"]
-        rules = bundle["rules"]
-        goal = bundle["goal"]
-    else:
-        settings = await db.jar_settings(guild.id)
-        overrides = await db.jar_word_overrides(guild.id)
-        rules = await db.jar_channel_rules(guild.id)
-        goal = await db.jar_goal(guild.id)
+    bundle = await bot.db.jar_bundle(guild.id, include_goal=True)
+    settings, overrides, rules, goal = (bundle[part] for part in ("settings", "overrides", "rules", "goal"))
     words = word_lists(settings, overrides, word_tab(request.query.get("lang")))
     analysis = await analysis_state(bot, guild.id)
     me = guild.me

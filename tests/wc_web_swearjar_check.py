@@ -218,7 +218,14 @@ async def main() -> None:
         web_servers=lambda uid: [],
         jar_settings=mock.AsyncMock(side_effect=lambda gid: dict(state["settings"])),
         jar_word_overrides=mock.AsyncMock(return_value=[]),
-        jar_channel_rules=mock.AsyncMock(return_value={}),
+        jar_bundle=mock.AsyncMock(
+            side_effect=lambda gid, include_goal: {
+                "settings": dict(state["settings"]),
+                "overrides": [],
+                "rules": {},
+                "goal": dict(state["goal"]) if state["goal"] else None,
+            }
+        ),
         jar_goal=mock.AsyncMock(side_effect=lambda gid: dict(state["goal"]) if state["goal"] else None),
         jar_update=jar_update,
         jar_update_goal=jar_update_goal,

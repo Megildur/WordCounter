@@ -500,7 +500,7 @@ async def swears_around_midnight():
         page = (await w.db.dashboard_member_bundle(G, ALICE, 0))["jar_member"]
         board = await w.db.jar_leaderboard(G, "streak")
         check(
-            shown["streak"] == page["streak"] == 0 and not board,
+            shown["streak"] == page["streak"] == 0 and board == ([], 0),
             f"a swear a minute after midnight shows as a streak of 0 at once ({shown['streak']}, {page['streak']}, {board})",
         )
         paid = await w.db.jar_credit_day(G, TODAY - 1, 5, SJ.credit_for)
@@ -973,6 +973,123 @@ async def private_answers():
             )
 
 
+@contextlib.contextmanager
+def trips():
+    """Lists the round trips that touch a jar table while the block runs, each as the statements it sent together."""
+    sent, real_batch = [], SqliteSession.run_many
+
+    async def batch(self, batched):
+        batched = list(batched)
+        before = len(sent)
+        answers = await real_batch(self, batched)
+        # The fake sends a batch one statement at a time, and each was listed on its way.
+        del sent[before:]
+        if any("jar_" in sql for sql, _ in batched):
+            sent.append([sql for sql, _ in batched])
+        return answers
+
+    async def alone(self, sql, args=()):
+        if "jar_" in sql:
+            sent.append([sql])
+        return await gated_execute(self, sql, args)
+
+    with patch.object(SqliteSession, "run_many", batch), patch.object(SqliteSession, "execute", alone):
+        yield sent
+
+
+def text_of(container):
+    return "\n".join(item.content for item in container.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
+
+async def one_trip_each():
+    """Each command reads the jar once, however much it shows, and the wallet's picture is fetched meanwhile."""
+    w = await world()
+    w.has(ALICE, balance=-7, streak=0, best=12)
+    w.put("INSERT INTO swears_users VALUES (?, ?, 4321)", G, ALICE)
+    await w.db.jar_set_goal(G, "Pizza", 40, CHANNEL, False)
+    await w.jar.on_message(w.message(1, "fuck damn"))
+
+    with trips() as sent:
+        press = await run_command(w, "wallet")
+    check(
+        len(sent) == 1 and all(part in press.said[0][0] for part in ("4,323", "best 12")),
+        f"/swearjar wallet shows everything from one read ({len(sent)}, {press.said})",
+    )
+    with trips() as sent:
+        press = await run_command(w, "goal")
+    check(
+        len(sent) == 1 and "Pizza" in press.said[0][0] and "12%" in press.said[0][0],
+        f"/swearjar goal takes one read ({len(sent)}, {press.said})",
+    )
+    for message_id, said in ((1, "2 swear(s)"), (2, "wasn't fined")):
+        press = Pressed(w)
+        with trips() as sent:
+            await w.jar.message_fine(press, w.message(message_id))
+        check(
+            len(sent) == 1 and said in press.said[0][0] and "best 12" in press.said[0][0] and press.said[0][1],
+            f"the message menu takes one read for a message that says {said!r} ({len(sent)}, {press.said})",
+        )
+    press, bots = Pressed(w), w.message(3)
+    bots.author.bot = True
+    with trips() as sent:
+        await w.jar.message_fine(press, bots)
+    said, private = press.said[0]
+    check(not sent and "aren't fined" in said and private, f"and none for a bot's message ({len(sent)}, {press.said})")
+
+    asked, ended = [], []
+
+    async def slow_picture(member):
+        asked.append(member.id)
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            ended.append(member.id)
+
+    with patch.object(SJ.cards, "avatar", slow_picture):
+        with gate("FROM jar_settings") as waiting:
+            opening = asyncio.create_task(run_command(w, "wallet"))
+            await asyncio.wait_for(waiting.reached.wait(), 5)
+            await settle()
+            check(asked == [ALICE], f"the wallet's picture is asked for while the database is read ({asked})")
+            w.put("UPDATE jar_settings SET enabled = 0")
+            waiting.open()
+            done, _ = await asyncio.wait([opening], timeout=5)
+        await settle()
+        check(bool(done) and ended == [ALICE], f"and let go of when the jar turns out to be off ({ended})")
+        opening.cancel()
+
+
+async def rankings():
+    """/swearjar top reads at most the first thousand of a ranking, says how many there are, and always has members who are level in the same order."""
+    w = await world()
+    crowd = range(1000, 2005)
+    w.conn.executemany(
+        "INSERT INTO jar_members (guild_id, user_id, balance, streak, best_streak) VALUES (?, ?, ?, ?, 9)",
+        [(G, uid, -5 if uid % 2 else 5, 3) for uid in crowd],
+    )
+    w.conn.executemany("INSERT INTO swears_users VALUES (?, ?, 8)", [(G, uid) for uid in crowd])
+    w.put("INSERT INTO swears_users VALUES (?, ?, 0)", G, ALICE)
+    w.put("INSERT INTO swears_users VALUES (?, ?, 9)", G, BOB)
+    w.bot.get_user = lambda uid: SimpleNamespace(id=uid, display_name=f"Member {uid}", name=f"m{uid}", bot=False)
+    board = SJ.JarTopPaginator(w.bot, w.guild, ALICE, await w.db.jar_settings(G))
+    expected = {
+        "swears": (100, "1,006 member(s), the first 1,000 listed", [BOB, 2004]),
+        "debt": (51, "502 member(s)", [2003, 2001]),
+        "wallet": (51, "503 member(s)", [2004, 2002]),
+        "streak": (100, "1,005 member(s), the first 1,000 listed", [2004, 2003]),
+    }
+    for tab, (pages, footer, first) in expected.items():
+        with trips() as sent, patch.object(w.db, "flush_activity", AsyncMock()) as flushed:
+            await board.load(tab)
+        shown = text_of(await board.format_page(board.pages[0]))
+        top = [uid for uid, _ in board.pages[0][:2]]
+        check(
+            len(board.pages) == pages and footer in shown and top == first and not flushed.await_count,
+            f"the {tab} ranking has {pages} pages, its order and '{footer}', and flushes nothing ({len(board.pages)}, {top}, {flushed.await_count}, {shown[-60:]!r})",
+        )
+        check(len(sent) <= 1, f"with one read ({len(sent)})")
+
+
 async def the_message_menu():
     """The Swear Jar message menu is on the command tree while the cog is loaded, and only then."""
     w = await world()
@@ -1013,6 +1130,8 @@ PARTS = (
     roles,
     asks_only_what_it_may,
     private_answers,
+    one_trip_each,
+    rankings,
     the_message_menu,
 )
 

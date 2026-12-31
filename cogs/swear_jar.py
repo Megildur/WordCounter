@@ -277,10 +277,10 @@ class JarTopPaginator(TabbedPaginator):
         self.entry_count = 0
 
     async def read(self, tab: str) -> dict[str, Any]:
-        rows = await self.bot.db.jar_leaderboard(self.guild.id, tab)
+        rows, total = await self.bot.db.jar_leaderboard(self.guild.id, tab)
         return {
             "pages": [rows[i : i + 10] for i in range(0, len(rows), 10)] or [[]],
-            "entry_count": len(rows),
+            "entry_count": total,
         }
 
     def _value(self, value: int) -> str:
@@ -296,10 +296,12 @@ class JarTopPaginator(TabbedPaginator):
             f"{rank_prefix(rank)} **{names[uid]}** · {self._value(value)}"
             for rank, (uid, value) in enumerate(chunk, start=self.current_page * 10 + 1)
         ]
+        listed = sum(len(page) for page in self.pages)
+        cut = f", the first {listed:,} listed" if listed < self.entry_count else ""
         return create_v2_container(
             title=f"Swear jar: {TOP_TABS[self.active_tab]}",
             description=f"{TOP_DESCRIPTIONS[self.active_tab]}\n\n" + ("\n".join(lines) or "Nobody here yet."),
-            footer=f"{self.entry_count} member(s)",
+            footer=f"{self.entry_count:,} member(s){cut}",
             color=BRAND_COLOR,
         )
 
@@ -331,18 +333,11 @@ class JarSettingsView(SectionMenu):
         self.reset_user_id: int | None = None
 
     async def load_state(self) -> None:
-        db = self.bot.db
-        if hasattr(db, "jar_bundle"):
-            bundle = await db.jar_bundle(self.guild.id, include_goal=True)
-            self.settings = bundle["settings"]
-            self.overrides = bundle["overrides"]
-            self.rules = bundle["rules"]
-            self.goal = bundle["goal"]
-        else:
-            self.settings = await db.jar_settings(self.guild.id)
-            self.overrides = await db.jar_word_overrides(self.guild.id)
-            self.rules = await db.jar_channel_rules(self.guild.id)
-            self.goal = await db.jar_goal(self.guild.id)
+        bundle = await self.bot.db.jar_bundle(self.guild.id, include_goal=True)
+        self.settings = bundle["settings"]
+        self.overrides = bundle["overrides"]
+        self.rules = bundle["rules"]
+        self.goal = bundle["goal"]
         # Every change ends in a reload, which drops the cached state so the listeners use the new settings straight away.
         self.cog.invalidate(self.guild.id)
 
@@ -1231,40 +1226,22 @@ class SwearJar(commands.Cog):
 
     async def _build_state(self, guild_id: int) -> JarState:
         """Reads the server's state from the database. Run as the task `_shared_build` lists in `_building`."""
-        db = self.bot.db
-        if hasattr(db, "jar_bundle"):
-            bundle = await db.jar_bundle(guild_id, include_tracking=True, include_coverage=True)
-            settings = bundle["settings"]
-            if not settings["enabled"]:
-                state = JarState(settings)
-            else:
-                # live_since is the start of the open coverage period, which is when the jar was last turned on.
-                live = [start for start, end in bundle["coverage"] if end is None]
-                state = JarState(
-                    settings,
-                    # Building a matcher compiles regexes, so it runs in a thread to keep the event loop free. matcher_for caches the result.
-                    await asyncio.to_thread(matcher_for, tuple(bundle["overrides"]), languages_for(settings)),
-                    bundle["rules"],
-                    bundle["watched"],
-                    bundle["ignored"],
-                    min(live) if live else 0,
-                )
+        bundle = await self.bot.db.jar_bundle(guild_id, include_tracking=True, include_coverage=True)
+        settings = bundle["settings"]
+        if not settings["enabled"]:
+            state = JarState(settings)
         else:
-            settings = await db.jar_settings(guild_id)
-            if not settings["enabled"]:
-                state = JarState(settings)
-            else:
-                overrides = tuple(await db.jar_word_overrides(guild_id))
-                watched, ignored = await db.get_guild_tracking_config(guild_id)
-                live = [start for start, end in await db.jar_coverage(guild_id) if end is None]
-                state = JarState(
-                    settings,
-                    await asyncio.to_thread(matcher_for, overrides, languages_for(settings)),
-                    await db.jar_channel_rules(guild_id),
-                    watched,
-                    ignored,
-                    min(live) if live else 0,
-                )
+            # live_since is the start of the open coverage period, which is when the jar was last turned on.
+            live = [start for start, end in bundle["coverage"] if end is None]
+            state = JarState(
+                settings,
+                # Building a matcher compiles regexes, so it runs in a thread to keep the event loop free. matcher_for caches the result.
+                await asyncio.to_thread(matcher_for, tuple(bundle["overrides"]), languages_for(settings)),
+                bundle["rules"],
+                bundle["watched"],
+                bundle["ignored"],
+                min(live) if live else 0,
+            )
         # Kept only while this very build is still the one listed: `invalidate` takes it off the list when the settings change, also before it took its first step. It is still the answer for the messages that waited.
         if self._building.get(guild_id) is asyncio.current_task():
             # The newest goes to the end, so the ones past the limit are those read longest ago.
@@ -1697,28 +1674,18 @@ class SwearJar(commands.Cog):
         if outage is not None:
             raise outage
 
-    async def _enabled_settings(
-        self, interaction: discord.Interaction, deferred: bool | None = None
+    async def _look_up(
+        self, interaction: discord.Interaction, *, public_defer: bool, **wanted: Any
     ) -> dict[str, Any] | None:
-        """Returns the server's jar settings, or None after answering privately that the command can't run here (not in a server, or the jar is off).
-
-        `deferred` is None before the interaction is answered, True after a public defer and False after `defer(ephemeral=True)`. Reading the settings can be slow, so a command defers first and passes it.
-        """
-        if interaction.guild is None:
-            problem = error_view(SERVER_ONLY_MESSAGE)
-        else:
-            settings = await self.bot.db.jar_settings(interaction.guild.id)
-            if settings["enabled"]:
-                return settings
-            problem = error_view(JAR_OFF_MESSAGE)
-        if deferred is None:
-            await interaction.response.send_message(view=problem, ephemeral=True)
-        else:
-            await private_followup(interaction, problem, public_defer=deferred)
+        """Reads the server's jar settings and whatever else the command needs (`wanted`, see `jar_lookup`), or returns None after answering privately that the command can't run here (not in a server, or the jar is off). The read can be slow, so the command has deferred before it, in public or not as `public_defer` says."""
+        problem = SERVER_ONLY_MESSAGE
+        if interaction.guild is not None:
+            found = await self.bot.db.jar_lookup(interaction.guild.id, week_start=week_start(utc_day()), **wanted)
+            if found["settings"]["enabled"]:
+                return found
+            problem = JAR_OFF_MESSAGE
+        await private_followup(interaction, error_view(problem), public_defer=public_defer)
         return None
-
-    async def _member_data(self, guild_id: int, user_id: int) -> dict[str, Any]:
-        return await self.bot.db.jar_member(guild_id, user_id, week_start(utc_day()))
 
     @jar.command(
         name="wallet",
@@ -1745,10 +1712,16 @@ class SwearJar(commands.Cog):
         hidden, why = await reply_privately(self.bot, interaction)
         # Reading the settings and the wallet and drawing the card can take longer than the 3 seconds Discord allows for a first reply.
         await interaction.response.defer(ephemeral=hidden)
-        settings = await self._enabled_settings(interaction, deferred=not hidden)
-        if settings is None:
-            return
-        data = await self._member_data(interaction.guild.id, member.id)
+        # The picture comes from Discord while the database answers, as neither needs the other.
+        fetching = asyncio.create_task(cards.avatar(member))
+        try:
+            found = await self._look_up(interaction, public_defer=not hidden, member=member.id)
+            if found is None:
+                return
+            face = await fetching
+        finally:
+            fetching.cancel()
+        settings, data = found["settings"], found["member"]
         balance = data["balance"]
         if balance < 0:
             headline = f"Owes {money(settings, -balance)}"
@@ -1767,7 +1740,7 @@ class SwearJar(commands.Cog):
         picture = await asyncio.to_thread(
             cards.jar_card,
             member.display_name,
-            await cards.avatar(member),
+            face,
             headline,
             lines,
             balance < 0,
@@ -1795,16 +1768,16 @@ class SwearJar(commands.Cog):
         name="top",
         description="Who swears most, owes most, saved most and has the longest clean streak",
         extras={
-            "details": "Four rankings: who swears most, who owes most, who has saved most and who has the longest clean streak, with buttons to switch between them and pages of ten. Members who left show by name, and nobody is pinged. Only you see the answer where the server makes lookups private, and outside its command channels.",
+            "details": "Four rankings: who swears most, who owes most, who has saved most and who has the longest clean streak, with buttons to switch between them and pages of ten, up to the first 1,000 members of each. Members who left show by name, and nobody is pinged. Only you see the answer where the server makes lookups private, and outside its command channels.",
         },
     )
     async def top(self, interaction: discord.Interaction) -> None:
         hidden, why = await reply_privately(self.bot, interaction)
         await interaction.response.defer(ephemeral=hidden)
-        settings = await self._enabled_settings(interaction, deferred=not hidden)
-        if settings is None:
+        found = await self._look_up(interaction, public_defer=not hidden)
+        if found is None:
             return
-        paginator = JarTopPaginator(self.bot, interaction.guild, interaction.user.id, settings)
+        paginator = JarTopPaginator(self.bot, interaction.guild, interaction.user.id, found["settings"])
         await paginator.load("swears")
         await paginator.start(interaction)
         await explain_private(interaction, why)
@@ -1819,10 +1792,10 @@ class SwearJar(commands.Cog):
     async def goal(self, interaction: discord.Interaction) -> None:
         hidden, why = await reply_privately(self.bot, interaction)
         await interaction.response.defer(ephemeral=hidden)
-        settings = await self._enabled_settings(interaction, deferred=not hidden)
-        if settings is None:
+        found = await self._look_up(interaction, public_defer=not hidden, goal=True)
+        if found is None:
             return
-        goal = await self.bot.db.jar_goal(interaction.guild.id)
+        settings, goal = found["settings"], found["goal"]
         if goal is None:
             view = create_v2_view(
                 "Swear jar goal",
@@ -1872,24 +1845,23 @@ class SwearJar(commands.Cog):
 
     async def message_fine(self, interaction: discord.Interaction, message: discord.Message) -> None:
         """The Swear Jar message menu: shows what the message was fined, then its author's wallet. The reply is private."""
-        await interaction.response.defer(ephemeral=True)
-        settings = await self._enabled_settings(interaction, deferred=False)
-        if settings is None:
-            return
         if message.author.bot:
-            await interaction.followup.send(view=error_view("Bot messages aren't fined."), ephemeral=True)
+            await interaction.response.send_message(view=error_view("Bot messages aren't fined."), ephemeral=True)
             return
-        record = await self.bot.db.jar_message_fine(message.id)
+        await interaction.response.defer(ephemeral=True)
+        found = await self._look_up(interaction, public_defer=False, member=message.author.id, message=message.id)
+        if found is None:
+            return
+        settings, record = found["settings"], found["fine"]
         if record:
             description = f"{message.author.mention} was fined **{safe_money(settings, record['amount'])}** for {record['swears']} swear(s) in this message."
         else:
             description = f"This message from {message.author.mention} wasn't fined."
-        data = await self._member_data(interaction.guild.id, message.author.id)
         await interaction.followup.send(
             view=create_v2_view(
                 "Swear jar",
                 description,
-                fields=wallet_fields(settings, data),
+                fields=wallet_fields(settings, found["member"]),
                 footer=earning_footer(settings),
                 color=WARNING_COLOR if record else NEUTRAL_COLOR,
             ),

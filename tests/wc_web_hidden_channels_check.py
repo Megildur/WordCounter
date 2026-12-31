@@ -294,7 +294,7 @@ async def refused(site: Site) -> None:
                 await site.post("/settings", user, action="reset_channel", channel=str(target), confirm="yes")
             check(not reset.await_count, f"and {who} can't reset the counts in {target}")
 
-    before = await db.get_guild_tracking_config(GUILD), await db.jar_channel_rules(GUILD)
+    before = await db.jar_bundle(GUILD, include_tracking=True)
     await db.remove_watched_channels(GUILD, [SAFE, LOUNGE])
     await db.jar_set_channel_rule(GUILD, [SAFE, LOUNGE], None)
     await site.post("/settings", MANAGER, action="add_channels", channel=str(LOUNGE))
@@ -302,10 +302,10 @@ async def refused(site: Site) -> None:
     await site.post("/swearjar", MANAGER, action="rule_exclude", channel=str(LOUNGE))
     watched, _ = await db.get_guild_tracking_config(GUILD)
     check(not watched & {SAFE, LOUNGE}, f"nobody adds a channel they can't see to the list ({watched})")
-    check(LOUNGE not in await db.jar_channel_rules(GUILD), "nor to the swear jar's")
+    check(LOUNGE not in (await db.jar_bundle(GUILD))["rules"], "nor to the swear jar's")
     await db.add_watched_channels(GUILD, [SAFE, LOUNGE])
     await db.jar_set_channel_rule(GUILD, [SAFE, LOUNGE], "exclude")
-    after = await db.get_guild_tracking_config(GUILD), await db.jar_channel_rules(GUILD)
+    after = await db.jar_bundle(GUILD, include_tracking=True)
     check(before == after, "(the lists are as they were)")
 
 
