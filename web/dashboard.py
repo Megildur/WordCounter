@@ -100,8 +100,10 @@ def require_user(request: web.Request) -> auth.User:
     if request.get("banned") or (user is not None and int(user["id"]) in request.app["bot"].blacklisted):
         raise Banned(text="You've been banned from using WordCounter, so the dashboard is closed to you.")
     if user is None:
-        # "&" and "?" are escaped too, or the rest of this address would be read as /login's own ?force= or ?refresh=.
-        raise web.HTTPFound(f"/login?next={quote(request.path_qs, safe='/')}")
+        # A form's address opened after the login may take nothing but forms, so a form leads to the page it is on. "&" and "?" are escaped too, or the rest of the address would be read as /login's own ?force= or ?refresh=.
+        opened = request.method in ("GET", "HEAD")
+        target = request.path_qs if opened else _csrf_fallback_path(request, _server_named(request))
+        raise web.HTTPFound(f"/login?next={quote(target, safe='/')}")
     # A handler that checks again, such as read_form after member_access, doesn't count the request twice.
     if not request.get("rate_checked"):
         request["rate_checked"] = True
@@ -206,7 +208,7 @@ def manager_only(request: web.Request) -> web.Response:
 
 
 def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
-    """Where a form with a bad CSRF token leads: back to its own page, with what the address asked for (an open word list, say), or to the server's first page when its address takes nothing but forms, so it never ends in a 405."""
+    """Where a form with a bad CSRF token leads, and one sent signed out once the login is done: back to its own page, with what the address asked for (an open word list, say), or to the server's first page when its address takes nothing but forms, so it never ends in a 405."""
     resource = request.match_info.route.resource
     if resource is not None and any(route.method == "GET" for route in resource):
         asked = [(name, value) for name, value in request.query.items() if name != "msg"]
