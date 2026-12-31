@@ -471,6 +471,72 @@ async def swears_around_midnight():
     check(w.member()[1:] == (0, 6), f"a jar turned off before the pay ends the streaks its fines ended ({w.member()})")
 
 
+async def cached_state():
+    """The cached settings: one read of the past never replaces a newer one, and the cache holds only servers WordCounter is in."""
+    # The settings change after a read was asked for and before it took its first step.
+    w = await world()
+    real_bundle, answer = w.db.jar_bundle, asyncio.Event()
+    reads = []
+
+    async def first_read_waits(*args, **options):
+        reads.append(1)
+        first = len(reads) == 1
+        bundle = await real_bundle(*args, **options)
+        if first:
+            await answer.wait()
+        return bundle
+
+    with patch.object(w.db, "jar_bundle", first_read_waits):
+        old = asyncio.create_task(w.jar.state(G))
+        while G not in w.jar._building:
+            await asyncio.sleep(0)
+        started = bool(reads)
+        w.jar.invalidate(G)
+        await settle()
+        await w.db.jar_update(G, tokens_per_unit=9)
+        w.jar.invalidate(G)
+        new = await w.jar.state(G)
+        answer.set()
+        await asyncio.wait_for(old, 5)
+    check(
+        not started and len(reads) == 2 and w.jar.states[G] is new and new.settings["tokens_per_unit"] == 9,
+        f"settings read before a change don't replace the ones read after it ({w.jar.states[G].settings['tokens_per_unit']})",
+    )
+
+    w = await world()
+    with patch.object(SJ, "MAX_KEPT_GUILDS", 3, create=True):
+        for guild_id in (1, 2, 3):
+            await w.jar.state(guild_id)
+        w.clock.now += SJ.STATE_TTL + 1
+        for guild_id in (1, 4):
+            await w.jar.state(guild_id)
+    check(list(w.jar.states) == [3, 1, 4], f"the cache is bounded and drops the oldest read ({list(w.jar.states)})")
+
+    # A server that removed WordCounter while the gateway was down: no guild_remove, it is only missing from the new session.
+    w = await world()
+    for guild_id in (G, H):
+        await w.jar.state(guild_id)
+        w.jar._register_fine((guild_id, ALICE), w.clock.now)
+        w.jar.spam_until[(guild_id, ALICE)] = w.clock.now + 60
+        w.jar._daily_last[guild_id] = None
+        w.jar._count_day((guild_id, ALICE, TODAY))
+    if hasattr(w.jar, "on_ready"):
+        await w.jar.on_ready()
+    held = {
+        "states": set(w.jar.states),
+        "recent": {key[0] for key in w.jar.recent},
+        "spam_until": {key[0] for key in w.jar.spam_until},
+        "_daily_last": set(w.jar._daily_last),
+    }
+    check(all(ids == {G} for ids in held.values()), f"a new session forgets the servers that are gone ({held})")
+    check(len(w.jar.day_counts) == 2, "their unsaved day counts still go in with the next flush")
+    await w.jar.on_guild_remove(w.guild)
+    check(
+        not (w.jar.states or w.jar.recent or w.jar.spam_until or w.jar._daily_last),
+        "and so does a server that removes it while it is connected",
+    )
+
+
 async def main():
     logging.disable(logging.CRITICAL)
     with (
@@ -487,7 +553,13 @@ async def main():
                 check(False, f"{part.__name__} broke off: {type(error).__name__}: {error}")
 
 
-PARTS = (fines_under_way, spam_rule_follows_the_database, daily_pay_against_the_rest, swears_around_midnight)
+PARTS = (
+    fines_under_way,
+    spam_rule_follows_the_database,
+    daily_pay_against_the_rest,
+    swears_around_midnight,
+    cached_state,
+)
 
 asyncio.run(main())
 print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")

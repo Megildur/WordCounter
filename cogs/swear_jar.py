@@ -13,7 +13,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -93,6 +93,7 @@ from cogs.utils.jar import (
     word_changes,
 )
 from cogs.utils import background, blacklist, cards, resets, resilience
+from cogs.utils.database import MAX_KEPT_GUILDS
 from cogs.utils.menus import PAGE_SIZE, SectionMenu
 from cogs.utils.rules import on_off
 from cogs.utils.server_settings import TRACKABLE_CHANNEL_TYPES, parse_keywords
@@ -1038,6 +1039,7 @@ class SwearJar(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        # At most MAX_KEPT_GUILDS servers, the ones read longest ago first.
         self.states: dict[int, JarState] = {}
         # A state being built, per server: every message that arrives meanwhile waits for it instead of building its own (`state`).
         self._building: dict[int, asyncio.Future[JarState]] = {}
@@ -1087,8 +1089,26 @@ class SwearJar(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
-        # A server the bot left keeps no cached state; its unsaved day counts still go in with the next flush.
-        self.invalidate(guild.id)
+        self._leave({guild.id})
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        # A new gateway session says nothing about the servers that removed WordCounter while it was away: they are only missing from its list.
+        here = {guild.id for guild in self.bot.guilds}
+        kept = {*self.states, *self._building, *self._daily_last}
+        kept.update(guild_id for store in (self.recent, self.spam_until) for guild_id, _ in store)
+        self._leave(kept - here)
+
+    def _leave(self, guild_ids: Collection[int]) -> None:
+        """Drops what is held in memory for servers WordCounter is no longer in. Their unsaved day counts still go in with the next flush."""
+        if not guild_ids:
+            return
+        for guild_id in guild_ids:
+            self.invalidate(guild_id)
+            self._daily_last.pop(guild_id, None)
+        for store in (self.recent, self.spam_until):
+            for key in [key for key in store if key[0] in guild_ids]:
+                del store[key]
 
     def invalidate(self, guild_id: int) -> None:
         """Drops a server's cached state so the next message rebuilds it from the database. Called after settings change, including from the dashboard."""
@@ -1166,8 +1186,8 @@ class SwearJar(commands.Cog):
         return await asyncio.shield(building)
 
     async def _build_state(self, guild_id: int) -> JarState:
+        """Reads the server's state from the database. Run as the task `_shared_build` lists in `_building`."""
         db = self.bot.db
-        building = self._building.get(guild_id)
         if hasattr(db, "jar_bundle"):
             bundle = await db.jar_bundle(guild_id, include_tracking=True, include_coverage=True)
             settings = bundle["settings"]
@@ -1201,9 +1221,13 @@ class SwearJar(commands.Cog):
                     ignored,
                     min(live) if live else 0,
                 )
-        # Not kept when the settings changed while it was built (`invalidate` dropped the build): it is still the answer for the messages that waited, as it was before.
-        if self._building.get(guild_id) is building:
+        # Kept only while this very build is still the one listed: `invalidate` takes it off the list when the settings change, also before it took its first step. It is still the answer for the messages that waited.
+        if self._building.get(guild_id) is asyncio.current_task():
+            # The newest goes to the end, so the ones past the limit are those read longest ago.
+            self.states.pop(guild_id, None)
             self.states[guild_id] = state
+            while len(self.states) > MAX_KEPT_GUILDS:
+                del self.states[next(iter(self.states))]
         return state
 
     def _checks(self, guild: discord.Guild, channel: Any, state: JarState) -> tuple[bool, int]:
