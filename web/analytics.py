@@ -250,6 +250,7 @@ def page(request: web.Request, template: str, days: int, path: str, **context: A
         template,
         "dashboard",
         days=days,
+        longest=days == max(PERIODS),
         periods=[{"days": choice, "href": f"{path}?days={choice}", "active": choice == days} for choice in PERIODS],
         **context,
     )
@@ -543,7 +544,7 @@ async def server_analytics(request: web.Request) -> web.Response:
         hours_read=by_hour is not None,
         hours_people=HOURS_PEOPLE,
         hours_chart=chart([f"{hour:02d}:00" for hour in range(24)], [("Messages", by_hour or [0] * 24)]),
-        peak=None if peak is None else f"{peak:02d}:00 to {(peak + 1) % 24:02d}:00",
+        peak=None if peak is None else f"{peak:02d}:00 and {(peak + 1) % 24:02d}:00",
         commands_read=commands is not None,
         commands_chart=chart(labels, [("Commands", [command_days.get(number(day), 0) for day in dates])]),
         top_commands=ranking(per_command),
@@ -690,8 +691,12 @@ async def owner_analytics(request: web.Request) -> web.Response:
             "waiting": db.waiting_counts(),
         },
         answers=[
-            {"part": part, "counts": [_count(kinds.get(kind, 0)) for kind in ANSWER_KINDS]}
-            for part, kinds in sorted(answers.items())
+            {
+                "part": part,
+                "counts": [_count(kinds.get(kind, 0)) for kind in ANSWER_KINDS],
+                "total": _count(sum(kinds.values())),
+            }
+            for part, kinds in sorted(answers.items(), key=lambda row: (-sum(row[1].values()), row[0]))
         ],
         tables=None
         if tables is None

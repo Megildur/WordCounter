@@ -941,7 +941,7 @@ async def server_page_checks() -> None:
         ):
             response, html = await get(query)
             check(
-                response.status == 200 and f"The last {days} days" in html,
+                response.status == 200 and f"Analytics for the last {days} days" in html,
                 f"{query[:16] or 'no days'} shows {days} days ({response.status})",
             )
 
@@ -955,7 +955,7 @@ async def server_page_checks() -> None:
         response, html = await get("?days=7")
         check(column_total(section(html, "an-messages")) == 13, "messages in the last 7 days")
         check(column_total(section(html, "an-words")) == 59, "words in the last 7 days")
-        check(column_total(section(html, "an-hours")) == 13 and "18:00 to 19:00" in html, "the busiest hour")
+        check(column_total(section(html, "an-hours")) == 13 and "18:00 and 19:00" in html, "the busiest hour")
         check(column_total(section(html, "an-attachments")) == 2, "attachments")
         channels = section(html, "an-channels")
         check("#general" in channels and channels.find("#general") < channels.find("#quiet"), "top channels in order")
@@ -1403,7 +1403,9 @@ async def hidden_channel_checks() -> None:
         voice = section(html, "an-voice")
         check("1h 00m" in voice and "11h 00m" not in voice, "nor in the voice time")
         hours = section(html, "an-hours")
-        check(column_total(hours) == 60 and "18:00 to 19:00" in hours, "nor in the busiest hours, which would say when")
+        check(
+            column_total(hours) == 60 and "18:00 and 19:00" in hours, "nor in the busiest hours, which would say when"
+        )
         keywords = section(html, "an-keywords")
         check(">6<" in keywords and "layoffs" not in keywords, "nor in the keywords")
         check("Nothing counted there is on this page" in html, "and the page says that some channels aren't in it")
@@ -1438,7 +1440,7 @@ async def small_group_checks() -> None:
         await say(db, 42, 101, n=5, hour=14, back=1)
         _, html = await get()
         check(
-            by_hour(html) == {} and "03:00 to 04:00" not in html, f"one person's hours aren't shown ({by_hour(html)})"
+            by_hour(html) == {} and "03:00 and 04:00" not in html, f"one person's hours aren't shown ({by_hour(html)})"
         )
         check(column_total(section(html, "an-messages")) == 15, "their messages are still in the daily totals")
         part = section(html, "an-hours")
@@ -2016,7 +2018,8 @@ async def owner_page_checks() -> None:
         part = section(text, "ow-web")
         check("home page" in part and "dashboard" in part and "/dashboard/1" not in text, "answers by part of the site")
         check("12,347 rows" in text and "daily_counts" in text, "table sizes")
-        check("42 ms" in text and "not running: Analytics.hand_over_regularly" in text, "health and stopped loops")
+        stopped = "not running: <code>Analytics.hand_over_regularly</code>"
+        check("42 ms" in text and stopped in text, "health and stopped loops")
 
         for error, what in ((DOWN, "while the database is down"), (REFUSED, "without the bot's totals")):
             with failing("counts", error):
@@ -2116,6 +2119,107 @@ def chart_checks() -> None:
     check(page_module.ranking({}) == [] and page_module.ranking({"a": 0}) == [], "a list with nothing in it is empty")
 
 
+async def reading_checks() -> None:
+    """What the pages say, on a phone and to a screen reader too, and that no name on them is anything but text."""
+    world = World()
+    db = world.db
+    world.setting("utc_offset", "120")
+    page_days = [page_module.day_label(one) for one in page_module.days_back(90, 120)]
+    async with server_page(world) as get:
+        _, html = await get(query="?days=90")
+        check(
+            "Nothing was counted" in html and "longer time frame" not in html,
+            "a page of 90 days with nothing on it doesn't send anyone to a longer one",
+        )
+        _, html = await get(query="?days=30")
+        check("Pick a longer time frame" in html, "and a shorter one does")
+        world.setting("track_keywords", "0")
+        _, html = await get()
+        check(
+            'href="/dashboard/1/rules/counted"' in section(html, "an-keywords"),
+            "keywords that are off say where to turn them on",
+        )
+        world.setting("track_keywords", "1")
+
+        # Names people choose: a channel's, a keyword and a command's, with HTML and a character that turns the text around.
+        bad = '<img src=x onerror="alert(1)">\u202e&'
+        safe = "&lt;img src=x onerror=&#34;alert(1)&#34;&gt;\u202e&amp;"
+        world.guild.get_channel(101).name = bad
+        world.run("INSERT INTO keyword (guild_id, keyword) VALUES (1, ?)", bad)
+        now = datetime.now(UTC) + timedelta(hours=2)
+        today = R.day_number(now)
+        for uid in (42, 43, 44, 46, 48):
+            await db.queue_activity(
+                GID, uid, 101, now.year, now.month, day=today, messages=1, keywords={bad: 2}, hour=18
+            )
+        await db.count_events([(GID, today, A.COMMAND, bad, 6), (None, today, A.COMMAND, bad, 6)])
+        response, html = await get(query="?days=90")
+        scriptless(html, "a page with HTML in its names")
+        for part, what in (("an-channels", "channel"), ("an-keywords", "keyword"), ("an-commands", "command")):
+            row = section(html, part)
+            check(
+                re.search(rf"<bdi>#?{re.escape(safe)}</bdi>", row) is not None and bad not in row,
+                f"a {what}'s name is only text, and turns nothing around it",
+            )
+        check("<code><bdi>" in section(html, "an-commands"), "commands look like commands")
+
+        messages = section(html, "an-messages")
+        check(
+            f'aria-label="Messages each day, {page_days[0]} to {page_days[-1]}. The numbers are in the table below."'
+            in messages,
+            f"a chart says which days it is about ({re.findall('aria-label=.*?>', messages)})",
+        )
+        check('<th scope="col">Day (UTC+2)</th>' in messages, "and its table whose days they are")
+        check("Day (UTC+2)" in section(html, "an-commands"), "in every part")
+        hours = section(html, "an-hours")
+        check("between 18:00 and 19:00 (UTC+2)" in hours, "the busiest hour reads as a sentence")
+        check("Hour (UTC+2)" in hours and "an-chart__scroll" not in hours, "24 hours fit on a phone")
+        check(
+            'class="an-chart__scroll" tabindex="0" role="group" aria-label="' in messages,
+            "90 days scroll sideways, by keyboard too",
+        )
+        _, week = await get()
+        check("an-chart__scroll" not in week, "a week doesn't")
+        check("Changing the time zone" in html, "the page says that past days stay in the old time zone")
+        check("<h2" in html and "Analytics for the last 90 days</h2>" in html, "the heading names the page")
+        check(re.search(r"<title>\s*Analytics, .*, WordCounter</title>", html) is not None, "and so does the title")
+
+    async with owner_page(world) as get:
+        world.cog.answers.clear()
+        for part, count in (("commands 2xx", 1), ("commands 4xx", 2), ("home page 2xx", 1200), ("a 5xx", 1)):
+            world.cog.answers[TODAY, part] = count
+        db.owner_kept.clear()
+        _, html = await get("?days=90")
+        scriptless(html, "the owner's page with HTML in its names")
+        rows = re.findall(r'<th scope="row">([^<]*)</th>((?:<td class="num">[\d,]+</td>)+)', section(html, "ow-web"))
+        found = [(name, re.findall(r">([\d,]+)<", cells)) for name, cells in rows]
+        check(
+            found
+            == [
+                ("home page", ["1,200", "0", "0", "0", "1,200"]),
+                ("commands", ["1", "0", "2", "0", "3"]),
+                ("a", ["0", "0", "0", "1", "1"]),
+            ],
+            f"the website's answers have a total and the busiest part first ({found})",
+        )
+        check('<th scope="col" class="num">Total</th>' in html, "under its own heading")
+        check(f"<bdi>{safe}</bdi>" in section(html, "ow-commands"), "a command's name is only text there too")
+        check("<code><bdi>daily_counts</bdi></code>" in section(html, "ow-tables"), "tables look like tables")
+        check("Day (UTC)" in section(html, "ow-commands"), "the bot's own days are UTC")
+        check("Day (each server's own)" in html.replace("&#39;", "'"), "and the counted ones each server's")
+        title = re.search(r"<title>(.*?)</title>", html)[1]
+        check(title == "Owner analytics, WordCounter", f"its title names the page and the bot ({title})")
+        check(
+            "analytics</h1>" in html and 'content="WordCounter dashboard"' in html,
+            "as its heading does, and a link preview doesn't",
+        )
+
+    css = open(os.path.join("web", "static", "css", "style.css"), encoding="utf-8").read()
+    forced = " ".join(re.findall(r"@media \(forced-colors: active\) \{((?:[^{}]*\{[^{}]*\})*)", css))
+    for part in (".an-chart__line", ".an-chart__hit", ".an-rank__bar"):
+        check(part in forced, f"{part} has a color of its own when the system picks them")
+
+
 async def owner_health_checks() -> None:
     """What the owner's page says when the numbers under it are odd."""
     world = World()
@@ -2154,7 +2258,7 @@ async def owner_health_checks() -> None:
         check(float(bar(html, page_module.ADOPTION_NAMES["jar"])[1]) == 100, "and no bar is longer than its place")
 
         html = await part("ow-health")
-        check("not running: Child.base_loop" in html, "a loop that a cog inherits is listed")
+        check("not running: <code>Child.base_loop</code>" in html, "a loop that a cog inherits is listed")
         for latency, shown in ((0.042, True), (-0.05, False), (float("nan"), False), (float("inf"), False)):
             world.bot.latency = latency
             html = await part("ow-health")
@@ -2247,6 +2351,7 @@ async def main() -> None:
     await owner_page_checks()
     await owner_health_checks()
     await answers_checks()
+    await reading_checks()
 
 
 asyncio.run(main())
