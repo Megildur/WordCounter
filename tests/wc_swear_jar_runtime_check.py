@@ -841,6 +841,51 @@ async def word_changes():
             )
 
 
+async def word_edits_wait_their_turn():
+    """An edit of the word list is worked out only once it holds the server's lock, because on MySQL another change could be saved between its read and its write."""
+    w = await world()
+    seen = []
+
+    def plan(overrides, settings):
+        seen.append([key for key, _, _ in overrides])
+        return SJ.word_changes("remove", ["yeet"], None, overrides)
+
+    async with w.db._guild_lock(G):
+        edit = asyncio.create_task(w.db.jar_edit_words(G, plan))
+        await settle()
+        check(not seen, "an edit waits for whoever has the server's lock")
+        w.put("INSERT INTO jar_words VALUES (?, 'yeet', 3, 0)", G)
+    await edit
+    check(
+        seen == [["yeet"]] and not w.rows("SELECT word FROM jar_words"), f"and works with what is saved then ({seen})"
+    )
+
+
+async def the_goal_message():
+    """The message about a reached goal pings only when the goal asks for it and WordCounter may still do it, and isn't sent where it can't post."""
+    w = await world()
+    settings = await w.db.jar_settings(G)
+    channel = MagicMock(spec=discord.TextChannel, id=CHANNEL, send=AsyncMock())
+    w.guild.get_channel.return_value = channel
+    for ping, may_post, may_ping in ((1, 1, 1), (1, 1, 0), (0, 1, 1), (1, 0, 1)):
+        channel.permissions_for.return_value = discord.Permissions(
+            view_channel=True, send_messages=bool(may_post), mention_everyone=bool(may_ping)
+        )
+        channel.send.reset_mock()
+        await w.jar._announce_goal(
+            w.guild, settings, {"label": "Pizza", "target": 40, "channel_id": CHANNEL, "ping": ping}
+        )
+        sent = [
+            (call.kwargs["allowed_mentions"].everyone, call.kwargs["view"]) for call in channel.send.await_args_list
+        ]
+        told = [(everyone, "@everyone" in text_of(view)) for everyone, view in sent]
+        pinged = bool(ping and may_ping)
+        check(
+            told == ([(pinged, pinged)] if may_post else []),
+            f"a goal with ping {ping}, posting {may_post} and pinging {may_ping} allowed: {told}",
+        )
+
+
 async def swears_around_midnight():
     """A swear on a day whose predecessors aren't paid yet leaves their pay as it was earned, and still ends the streak."""
     for streak, pay, name in ((6, 4, "7-day"), (29, 11, "30-day")):
@@ -1536,6 +1581,8 @@ PARTS = (
     lost_answers,
     the_notice,
     word_changes,
+    word_edits_wait_their_turn,
+    the_goal_message,
     swears_around_midnight,
     day_counts,
     cached_state,
