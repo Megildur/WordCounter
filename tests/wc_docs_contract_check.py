@@ -34,7 +34,7 @@ def check(cond, msg):
 async def load_bot() -> commands.Bot:
     """A bot with every cog loaded and none of their loops started, because a loop waits for a login that never comes here and ends with an error."""
     bot = commands.Bot(command_prefix="!wc", intents=discord.Intents.none())
-    bot.db = types.SimpleNamespace()
+    bot.db = types.SimpleNamespace(forget_listeners=[])
     names = ["OwnerCommands"] + sorted(f"cogs.{name[:-3]}" for name in os.listdir("cogs") if name.endswith(".py"))
     with mock.patch.object(tasks.Loop, "start"):
         for name in names:
