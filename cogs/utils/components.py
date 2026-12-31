@@ -17,7 +17,7 @@ import weakref
 import discord
 from cogs.utils import background, discord_shims
 from cogs.utils.resilience import DISCORD_REST_ERRORS
-from cogs.utils.rules import Author, Place, ServerRules
+from cogs.utils.rules import Author, GuildRules, Place, ServerRules
 
 log = logging.getLogger(__name__)
 
@@ -1071,12 +1071,25 @@ async def rules_in_time(bot: Any, guild_id: int) -> ServerRules:
     return await asyncio.wait_for(bot.db.get_rules(guild_id), RULES_WAIT)
 
 
+def public_places(interaction: discord.Interaction, settings: GuildRules) -> str:
+    """The server's command channels, as mentions, when it picked some and this channel isn't one of them (or a thread or channel inside one), so nothing public may be posted here for this person. Otherwise "", also for members who can manage the server (`manager_check_error`), who are never confined."""
+    if not settings.command_channels or not manager_check_error(interaction):
+        return ""
+    if interaction.channel is not None:
+        _, related = channel_family(interaction.guild, interaction.channel)
+        if related & settings.command_channels:
+            return ""
+    places = ", ".join(f"<#{channel_id}>" for channel_id in sorted(settings.command_channels)[:5])
+    more = len(settings.command_channels) - 5
+    return f"{places} and {more} more" if more > 0 else places
+
+
 async def reply_privately(
     bot: Any, interaction: discord.Interaction, private: bool | None = None, rules: ServerRules | None = None
 ) -> tuple[bool, str]:
     """Decides whether a lookup answers only the person who asked, and returns (private, why) where `why` is a line to show when it was made private for them.
 
-    The person's own choice wins, then the server's `private_replies` setting. When the server picked command channels and this isn't one of them (or a thread or channel inside one), the answer is always private and `why` points to them; members who can manage the server (`manager_check_error`) are never confined. A caller that has the server's `rules` already passes them. When they can't be read in time, the person's choice or a public answer is used, so a database outage never stops a lookup.
+    The person's own choice wins, then the server's `private_replies` setting. Where the server's command channels don't allow a public answer (`public_places`), it is always private and `why` points to them. A caller that has the server's `rules` already passes them. When they can't be read in time, the person's choice or a public answer is used, so a database outage never stops a lookup.
     """
     if interaction.guild is None:
         return bool(private), ""
@@ -1084,15 +1097,9 @@ async def reply_privately(
         settings = (rules or await rules_in_time(bot, interaction.guild.id)).settings
     except Exception:
         return bool(private), ""
-    if settings.command_channels and manager_check_error(interaction):
-        _, related = (
-            channel_family(interaction.guild, interaction.channel) if interaction.channel is not None else (0, set())
-        )
-        if not related & settings.command_channels:
-            places = ", ".join(f"<#{channel_id}>" for channel_id in sorted(settings.command_channels)[:5])
-            if len(settings.command_channels) > 5:
-                places += f" and {len(settings.command_channels) - 5} more"
-            return True, f"Answered privately: this server keeps WordCounter's public answers in {places}."
+    places = public_places(interaction, settings)
+    if places:
+        return True, f"Answered privately: this server keeps WordCounter's public answers in {places}."
     return (settings.private_replies if private is None else private), ""
 
 

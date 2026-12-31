@@ -413,7 +413,7 @@ class RulesPages:
         )
         container.add_item(
             discord.ui.TextDisplay(
-                f"**Default time frame:** {TIMEFRAMES[settings.default_timeframe]}\n**Command channels:** {places}\n-# Outside these, answers go only to the person who asked (staff are never limited). Counting still happens everywhere tracking is on."
+                f"**Default time frame:** {TIMEFRAMES[settings.default_timeframe]}\n**Command channels:** {places}\n-# Outside these, answers go only to the person who asked, and `/ad` isn't posted (staff are never limited). Counting still happens everywhere tracking is on."
             )
         )
         timeframe = discord.ui.Select(

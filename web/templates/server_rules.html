@@ -43,7 +43,7 @@
   {% if channels is defined %}
     <section class="panel" aria-labelledby="group-command">
       <h3 id="group-command">Command channels</h3>
-      <p>Answers are public only in these channels. Anywhere else they go only to the person who asked, and staff with Manage Server are never limited. With none ticked, answers can be public anywhere. Counting isn't affected.</p>
+      <p>Answers are public only in these channels. Anywhere else they go only to the person who asked and <code>/ad</code> isn't posted, but staff with Manage Server are never limited. With none ticked, answers can be public anywhere. Counting isn't affected.</p>
       {{ ui.picklist("command_channel", channels, "Channels", hint="Tick up to 25.", error=errors.get("command_channel")) }}
     </section>
   {% endif %}

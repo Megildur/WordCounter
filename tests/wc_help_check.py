@@ -56,9 +56,12 @@ class Room(discord.TextChannel):
 class Press:
     """A slash command's interaction. `answers` holds every reply and follow-up, and `lose` the errors the next ones raise instead."""
 
-    def __init__(self, channel=None, guild_id=G, user_id=2, member=CAN_POST, bot=CAN_POST, at=0.0, lose=()):
+    def __init__(
+        self, channel=None, guild_id=G, user_id=2, member=CAN_POST, bot=CAN_POST, at=0.0, lose=(), manager=False
+    ):
         self.type = discord.InteractionType.application_command
         self.user = mock.MagicMock(spec=discord.Member, id=user_id, is_timed_out=lambda: False)
+        self.user.guild_permissions = discord.Permissions(manage_guild=manager)
         self.guild_id = guild_id
         self.guild = SimpleNamespace(id=guild_id) if guild_id else None
         self.channel, self.channel_id = channel, getattr(channel, "id", None)
@@ -112,10 +115,10 @@ async def ad_failures():
         )
     ):
         room = Room(100 + number, error)
-        press = Press(room)
+        press = Press(room, user_id=10 + number)
         raised = await ad(press)
         room.fail = None
-        retry = Press(room, at=1)
+        retry = Press(room, user_id=10 + number, at=1)
         again = await ad(retry)
         check(
             raised is None
@@ -166,6 +169,126 @@ async def ad_failures():
         and "file" not in press.answers[0],
         f"in its own server without a channel it can post in, /ad is refused privately ({raised!r}, {press.said!r})",
     )
+
+
+def on_cooldown(raised):
+    return isinstance(raised, discord.app_commands.CommandOnCooldown)
+
+
+async def ad_limits():
+    """One person can have three cards posted in five minutes, wherever, and only cards that went out count."""
+
+    async def post(channel_id, user_id, at, **parts):
+        return await ad(Press(Room(channel_id, parts.pop("fail", None)), user_id=user_id, at=at, **parts))
+
+    failed = [await post(200 + number, 50, number, fail=refusal(500)) for number in range(4)]
+    refused = [await post(210 + number, 50, number, member=discord.Permissions.none()) for number in range(4)]
+    posted = [await post(220 + number, 50, 10 + number) for number in range(3)]
+    fourth = await post(230, 50, 20)
+    another = await post(230, 51, 21)
+    check(
+        not any((*failed, *refused, *posted)) and on_cooldown(fourth) and another is None,
+        f"the fourth card within five minutes is refused, whichever channel it's for, and leaves that channel its turn ({posted}, {fourth!r}, {another!r})",
+    )
+    check(
+        on_cooldown(fourth) and 280 < fourth.retry_after <= 290,
+        f"and says when the first of the three is five minutes old ({getattr(fourth, 'retry_after', None)})",
+    )
+    later = await post(231, 50, 311)
+    kept = getattr(H, "AD_POSTS", None)
+    check(later is None and list(kept or ()) == [50, 51], f"after which the next one is posted ({later!r}, {kept})")
+    await post(232, 52, 1000)
+    check(list(kept or ()) == [52], f"and nobody is remembered for longer than that ({kept})")
+
+    # Discord may leave the channel out: two people's DMs aren't one channel.
+    first = await ad(Press(None, guild_id=None, user_id=60, at=2000), bot_in())
+    second = await ad(Press(None, guild_id=None, user_id=61, at=2001), bot_in())
+    again = await ad(Press(None, guild_id=None, user_id=60, at=2002), bot_in())
+    check(
+        first is None and second is None and on_cooldown(again),
+        f"without a channel the minute is the person's own ({first!r}, {second!r}, {again!r})",
+    )
+
+
+def with_rules(private=False, places=(), error=None):
+    """WordCounter in a server with these settings, whose reads are counted in `reads`."""
+    reads = []
+
+    async def get_rules(guild_id):
+        reads.append(guild_id)
+        if error:
+            raise error
+        return SimpleNamespace(settings=SimpleNamespace(private_replies=private, command_channels=frozenset(places)))
+
+    return bot_in(G, db=SimpleNamespace(get_rules=get_rules), application_id=99, reads=reads)
+
+
+async def ad_in_command_channels():
+    """In a server that keeps public answers in its command channels, only its managers can have the card posted elsewhere."""
+    for number, (label, manager, places, error, posts) in enumerate(
+        (
+            ("a member outside the command channels", False, (1, 2), None, False),
+            ("a member in one of them", False, (302,), None, True),
+            ("a manager outside them", True, (1, 2), None, True),
+            ("a member while the database is down", False, (1, 2), OSError("gone"), True),
+        ),
+        start=301,
+    ):
+        room = Room(302 if places == (302,) else number + 100)
+        press = Press(room, user_id=number, manager=manager, at=3000)
+        raised = await ad(press, with_rules(places=places, error=error))
+        named = "<#1>" in press.said and "<#2>" in press.said and press.answers[0].get("ephemeral") is True
+        check(
+            raised is None and bool(room.posted) == posts and named == (not posts),
+            f"/ad from {label} is {'posted' if posts else 'refused, naming them'} ({raised!r}, {press.said!r})",
+        )
+        if not posts:
+            after = await ad(Press(room, user_id=number, manager=True, at=3001), with_rules(places=places))
+            check(after is None and room.posted, f"and a refused one uses up no turn ({after!r})")
+
+
+async def help_goes_where_answers_go():
+    """/help is answered like a lookup: privately where the server wants that, or publicly when the person asks for it, but never publicly outside the command channels."""
+    room = Room(400)
+    with mock.patch.object(discord, "Interaction", (discord.Interaction, Press)):
+        for label, bot, choice, manager, private, why in (
+            ("in a server without such a setting", with_rules(), None, False, False, False),
+            ("where replies are private", with_rules(private=True), None, False, True, False),
+            ("where they are, but public is asked for", with_rules(private=True), False, False, False, False),
+            ("with private asked for", with_rules(), True, False, True, False),
+            ("outside the command channels", with_rules(places=(1,)), None, False, True, True),
+            ("outside them with public asked for", with_rules(places=(1,)), False, False, True, True),
+            ("outside them for a manager", with_rules(places=(1,)), None, True, False, False),
+            ("in a command channel", with_rules(places=(400,)), None, False, False, False),
+            ("while the database is down", with_rules(error=OSError("gone")), None, False, False, False),
+        ):
+            press = Press(room, manager=manager)
+            options = {} if choice is None else {"ephemeral": choice}
+            await H.HelpCog.help_command.callback(H.HelpCog(bot), press, **options)
+            shown, told = press.answers[0].get("ephemeral"), "<#1>" in press.said
+            check(
+                shown is private and told == why and len(press.answers) == 1 + why,
+                f"/help {label} is {'private' if private else 'public'}{', and says why' if why else ''} ({shown}, {len(press.answers)} answers)",
+            )
+        bot = with_rules(private=True)
+        press = Press(room, guild_id=G + 5)
+        await H.HelpCog.help_command.callback(H.HelpCog(bot), press)
+        check(
+            press.answers[0].get("ephemeral") is False and not bot.reads,
+            f"/help in a server without WordCounter asks the database nothing ({press.answers[0].get('ephemeral')}, {bot.reads})",
+        )
+
+
+async def forgotten():
+    """A deletion of someone's data takes along what /ad and the welcome remember of them."""
+    cog = H.HelpCog(bot_in(G, blacklisted=set()))
+    await ad(Press(Room(500), user_id=70, at=5000))
+    await cog.on_guild_join(Guild((1, 0, False, CAN_POST)))
+    before = 70 in H.AD_POSTS, G in cog._welcomed
+    await cog.forget_target(70, "user")
+    await cog.forget_target(G, "server")
+    after = 70 in H.AD_POSTS, G in cog._welcomed
+    check((before, after) == ((True, True), (False, False)), f"a deletion drops both ({before}, {after})")
 
 
 class Guild(SimpleNamespace):
@@ -258,7 +381,16 @@ async def welcome_once():
 
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
-    for part in (ad_failures, join_failures, welcome_places, welcome_once):
+    for part in (
+        ad_failures,
+        ad_limits,
+        ad_in_command_channels,
+        help_goes_where_answers_go,
+        forgotten,
+        join_failures,
+        welcome_places,
+        welcome_once,
+    ):
         try:
             await part()
         except Exception as error:

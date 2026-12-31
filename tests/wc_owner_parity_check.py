@@ -518,6 +518,7 @@ async def ad_posts_standalone():
         # The command's checks, then its callback, as discord.py runs them; every channel's turn is free first unless `keep_turns`.
         if not keep_turns:
             H.AD_COOLDOWNS._cache.clear()
+            H.AD_POSTS.clear()
         try:
             for predicate in H.HelpCog.ad_command.checks:
                 await predicate(press)
@@ -759,7 +760,12 @@ async def ad_posts_standalone():
         H.AD_COOLDOWNS._cache.clear()
 
         def press(at):
-            return types.SimpleNamespace(channel_id=38, created_at=START + datetime.timedelta(seconds=at))
+            # A person each, so only the channel's turn is counted here.
+            return types.SimpleNamespace(
+                channel_id=38,
+                user=types.SimpleNamespace(id=1000 + at),
+                created_at=START + datetime.timedelta(seconds=at),
+            )
 
         def taken(at):
             try:
@@ -838,7 +844,9 @@ async def help_without_attach_files():
         async def original_response(self):
             return None
 
-    cog = H.HelpCog(types.SimpleNamespace(user=types.SimpleNamespace(id=99), application_id=99))
+    cog = H.HelpCog(
+        types.SimpleNamespace(user=types.SimpleNamespace(id=99), application_id=99, get_guild=lambda guild_id: None)
+    )
     # The paginator sends to anything that is a discord.Interaction, so the stand-in press counts as one here.
     stand_in = mock.patch.object(discord, "Interaction", (discord.Interaction, Press))
     stand_in.start()
