@@ -10,8 +10,10 @@ import json
 import os
 import re
 import sys
+from datetime import timedelta
+from html import unescape
 from unittest import mock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import aiohttp
 import discord
@@ -31,7 +33,9 @@ from live_site import (
     member_payload,
     role_payload,
     sign_in,
+    user_payload,
 )  # noqa: E402
+from markupsafe import escape  # noqa: E402
 
 import web as wc_web  # noqa: E402
 from cogs.utils import lookup  # noqa: E402
@@ -676,7 +680,127 @@ async def what_the_pages_say() -> None:
     check(macros.count('id="err-') == 1, "a field's problem is written in one place")
 
 
+async def voice_page() -> None:
+    """Voice time's page shows and saves its own switches, and nothing else."""
+    async with site() as s:
+        switches = [setting.name for setting in SETTINGS if setting.group == "voice"]
+        started = await s.settings()
+        page = await s.get("/rules/voice")
+        drawn = re.findall(r'<input type="checkbox"[^>]*? name="(\w+)"', page)
+        check(sorted(drawn) == sorted(switches), f"its switches are drawn ({drawn})")
+        for on in (switches, [], switches[:1]):
+            status, code, _ = await s.send("/rules/voice", dict.fromkeys(on, "1"))
+            saved = await s.settings()
+            check((status, code) == (302, "counting_saved"), f"{len(on)} on: saved ({status}, {code})")
+            check([name for name in switches if getattr(saved, name)] == on, f"{len(on)} on: as they were sent")
+            ticked = re.findall(r'<input type="checkbox"[^>]*? name="(\w+)"[^>]*? checked', await s.get("/rules/voice"))
+            check(sorted(ticked) == sorted(on), f"{len(on)} on: and drawn so ({ticked})")
+        check(
+            dataclasses.replace(saved, **{name: getattr(started, name) for name in switches}) == started,
+            "nothing else changed",
+        )
+
+
+async def odd_keywords() -> None:
+    """A keyword of any characters opens, saves, is looked up and is removed by its links and forms, and is always text on a page."""
+    odd = (
+        "c++",
+        "100% sure",
+        "a/b",
+        "../x",
+        "#one?",
+        "a&b=c",
+        '"hi"',
+        "it's",
+        "<script>alert(1)</script>",
+        "a*b",
+        "naïve",
+        "привет",
+        "日本",
+        "👍🏽",
+    )
+    async with site() as s:
+        for keyword in odd:
+            answer = await s.script("/keywords", {"action": "add", "keywords": keyword})
+            opened = await s.client.get(answer["location"], headers=s.headers)
+            page = await opened.text()
+            form = {**RULE, "keyword": keyword, "once_per_message": "1"}
+            check(f'name="keyword" value="{escape(keyword)}"' in page, f"{keyword}: adding it opens its rule")
+            links = [unescape(href) for href in re.findall(r'href="([^"]*\?keyword=[^"]*)"', page)]
+            mine = [href for href in links if parse_qs(urlsplit(href).query).get("keyword") == [keyword]]
+            check(len(mine) == 1, f"{keyword}: one link of the list is its own ({mine})")
+            opened = await s.client.get(mine[0].partition("#")[0], headers=s.headers)
+            check(
+                f'name="keyword" value="{escape(keyword)}"' in await opened.text(), f"{keyword}: and the link opens it"
+            )
+            check("<script>alert" not in page, f"{keyword}: it is only ever text")
+            await s.send("/keywords", form)
+            check((await s.rule(keyword)).once_per_message, f"{keyword}: its rule is saved")
+            page = await s.get("/count?" + urlencode({"what": f"kw:{keyword}"}))
+            check(f"“{escape(keyword)}”" in within(page, 'id="result-title"', "</h3>"), f"{keyword}: it is looked up")
+            _, code, _ = await s.send("/keywords", {"action": "remove", "keyword": keyword, "confirm": "yes"})
+            check(code == "keyword_removed" and await s.rule(keyword) is None, f"{keyword}: and removed ({code})")
+        await s.db.add_keywords(GUILD, ["bruh"])
+        before = await s.rule()
+        for action in ("", "nonsense", "RULE"):
+            _, code, _ = await s.send("/keywords", {**RULE, "action": action, "once_per_message": "1"})
+            check(code == "bad_action" and await s.rule() == before, f"action {action!r} does nothing ({code})")
+
+
+async def who_may() -> None:
+    """Only somebody who manages the server now sees or changes these pages, and the forms change nothing for anybody else."""
+    pages = (
+        "/rules/counted",
+        "/rules/who",
+        "/rules/voice",
+        "/rules/display",
+        "/keywords",
+        "/presets",
+        "/count",
+        "/api/settings",
+    )
+    forms = (
+        ("/rules/voice", {"track_voice": "1"}),
+        ("/rules/who", {}),
+        ("/keywords", {"action": "add", "keywords": "mine"}),
+        ("/presets", {"preset": "silent", "confirm": "yes"}),
+    )
+    async with site() as s:
+        before = await s.db.get_rules(GUILD)
+        s.bot._connection.store_user(user_payload(STRANGER, "stranger"))
+        unknown = discord.NotFound(
+            mock.Mock(status=404, reason="Not Found"), {"code": 10007, "message": "Unknown Member"}
+        )
+        s.bot.http.get_member = mock.AsyncMock(side_effect=unknown)
+        manager = s.guild.get_member(MANAGER)
+        for who, user, status in (
+            ("a member", HELPER, 403),
+            ("a stranger", STRANGER, 404),
+            ("timed out", MANAGER, 403),
+        ):
+            headers, token = sign_in(s.bot, user)
+            manager.timed_out_until = discord.utils.utcnow() + timedelta(hours=1) if user == MANAGER else None
+            for path in pages:
+                got = await s.client.get(f"/dashboard/{GUILD}{path}", headers=headers, allow_redirects=False)
+                check(got.status == status, f"{who}: {path} is not shown ({got.status})")
+            for path, form in forms:
+                got = await s.client.post(
+                    f"/dashboard/{GUILD}{path}", headers=headers, data={"csrf": token, **form}, allow_redirects=False
+                )
+                check(got.status == status, f"{who}: {path} is not saved ({got.status})")
+        s.db.forget_kept(GUILD)
+        after = await s.db.get_rules(GUILD)
+        check((after.settings, after.keywords) == (before.settings, before.keywords), "and nothing was changed")
+        manager.timed_out_until = None
+        for path in pages:
+            got = await s.client.get(f"/dashboard/{GUILD}{path}", headers=s.headers, allow_redirects=False)
+            check(got.status == 200, f"the manager: {path} is shown ({got.status})")
+
+
 PARTS = (
+    voice_page,
+    odd_keywords,
+    who_may,
     what_the_pages_say,
     what_the_script_goes_by,
     asked_first,
