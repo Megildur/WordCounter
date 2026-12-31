@@ -111,13 +111,13 @@ def main() -> None:
         "streak": 1,
         "best": 1,
         "swears": 1,
-        "days_to_clear": 1,
+        "days_to_clear": "1",
         "spam_until": None,
         "spam_note": "",
         "week": "$0.25",
         "unit": "$0.25",
     }
-    jar_two = {**jar_one, "streak": 2, "best": 5, "days_to_clear": 3}
+    jar_two = {**jar_one, "streak": 2, "best": 5, "days_to_clear": "3"}
     html_one = str(macros.jar_panel(jar_one, "Alex's"))
     html_two = str(macros.jar_panel(jar_two, "Alex's"))
     check(

@@ -309,11 +309,11 @@
     <div class="form-grid">
       <div class="form-row">
         <label for="jar-goal-label">What the jar is saving up for</label>
-        <input class="input" id="jar-goal-label" name="label" value="{{ goal.label if active else '' }}" maxlength="100" placeholder="Movie night">
+        <input class="input" id="jar-goal-label" name="label" value="{{ goal.label if active else '' }}" maxlength="{{ goal_label_limit }}" placeholder="Movie night">
       </div>
       <div class="form-row">
         <label for="jar-goal-amount">Amount to reach</label>
-        <input class="input" id="jar-goal-amount" name="amount" value="{{ goal.target_input if active else '' }}" inputmode="decimal" maxlength="12" placeholder="50">
+        <input class="input" id="jar-goal-amount" name="amount" value="{{ goal.target_input if active else '' }}" inputmode="decimal" maxlength="{{ amount_length }}" placeholder="50">
       </div>
     </div>
     {% if goal_channels %}

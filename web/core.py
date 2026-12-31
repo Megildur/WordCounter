@@ -35,7 +35,7 @@ from cogs.utils.config import (
     TRUSTED_PROXY_CIDRS,
     invite_url,
 )
-from cogs.utils.jar import WORDS_FULL
+from cogs.utils.jar import BAD_GOAL, WORDS_FULL
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
 from cogs.utils.voice_time import duration
@@ -198,7 +198,7 @@ MESSAGES = {
     ),
     "goal_saved": ("success", "Goal saved."),
     "goal_updated": ("success", "Goal announcement settings saved. Progress kept."),
-    "bad_goal": ("error", "Give the goal a name and an amount above zero."),
+    "bad_goal": ("error", BAD_GOAL),
     "bad_goal_channel": (
         "error",
         "That channel can't be used. Pick a text channel that you can see and WordCounter can send messages in.",

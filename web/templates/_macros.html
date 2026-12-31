@@ -160,7 +160,7 @@
 <h2 class="subhead display section-gap">Swear jar</h2>
 {{ stat_strip([(jar.label, jar.balance), ("Clean streak", counted(jar.streak, "day")), ("Best streak", counted(jar.best, "day")), ("Swears", jar.swears|num)], who ~ " swear jar", "stats--tight") }}
 <div class="jar-notes">
-  {% if jar.in_debt %}<p>About <strong>{{ jar.days_to_clear|num }}</strong> more clean active {{ "day pays" if jar.days_to_clear == 1 else "days pay" }} this off.</p>{% endif %}
+  {% if jar.in_debt %}<p>About <strong>{{ jar.days_to_clear }}</strong> more clean active {{ "day pays" if jar.days_to_clear == "1" else "days pay" }} this off.</p>{% endif %}
   {% if jar.spam_until %}<p class="jar-notes__warn">Fines are doubled until {{ jar.spam_until }}. {{ jar.spam_note }}</p>{% endif %}
   <p class="form-hint">{{ jar.week }} fined this week. A clean active day (5 or more messages, no swears) pays back {{ jar.unit }}, with bonuses at 7 and 30 days in a row, then every 30 days.</p>
 </div>

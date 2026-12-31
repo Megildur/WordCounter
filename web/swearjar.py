@@ -10,11 +10,14 @@ from aiohttp import web
 from cogs.utils import resets
 from cogs.utils.components import member_can_see
 from cogs.utils.jar import (
+    AMOUNT_LENGTH,
+    GOAL_LABEL_LIMIT,
     OWN_WORDS_LIMIT,
     SPAM_NOTE,
     WORD_TABS,
     YOURS,
     default_counts,
+    goal_percent,
     key_changes,
     list_full,
     listed_words,
@@ -30,6 +33,7 @@ from cogs.utils.jar import (
     role_problem,
     tab_counts,
     tab_name,
+    typed_name,
     utc_day,
     week_index,
     word_changes,
@@ -158,7 +162,7 @@ def goal_view(settings: dict[str, Any], goal: dict[str, Any] | None) -> dict[str
         "target_text": money(settings, goal["target"]),
         # The amount box is filled the way an admin would type it: money without the $, tokens without their name, and no thousands commas.
         "target_input": money(settings, goal["target"]).lstrip("$").split(" ")[0].replace(",", ""),
-        "percent": min(100, goal["progress"] * 100 // max(1, goal["target"])),
+        "percent": goal_percent(goal),
     }
 
 
@@ -207,6 +211,8 @@ async def swearjar(request: web.Request) -> web.Response:
         analysis=analysis,
         spam_note=SPAM_NOTE,
         own_words_limit=OWN_WORDS_LIMIT,
+        goal_label_limit=GOAL_LABEL_LIMIT,
+        amount_length=AMOUNT_LENGTH,
         **guild_context(guild, can_manage, "swearjar"),
     )
 
@@ -301,7 +307,7 @@ async def _goal_update(db, guild: discord.Guild, member: discord.Member, goal: d
 async def _goal(
     db, guild: discord.Guild, member: discord.Member, settings: dict[str, Any], goal: dict[str, Any] | None, form
 ) -> str:
-    label = str(form.get("label", "")).strip()[:100]
+    label = typed_name(str(form.get("label", "")), GOAL_LABEL_LIMIT)
     target = parse_amount(settings, str(form.get("amount", "")))
     if not label or target is None:
         return "bad_goal"

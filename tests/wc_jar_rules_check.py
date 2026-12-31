@@ -1,4 +1,4 @@
-"""Checks the swear jar's rules in cogs/utils/jar.py and the default word lists in cogs/utils/swear_words.py: what typing a word into the add, remove and tier forms changes, and that no word is on a list twice.
+"""Checks the swear jar's rules in cogs/utils/jar.py and the default word lists in cogs/utils/swear_words.py: what typing a word into the add, remove and tier forms changes, that no word is on a list twice, where the jar listens, how amounts are shown and read, what clean days pay, and that Discord's forms and the website's agree.
 
 Run from the WordCounter repo root:
     .venv\\Scripts\\python.exe tests\\wc_jar_rules_check.py
@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.abspath("tests/helpers"))
@@ -188,6 +190,170 @@ def test_where_the_jar_listens() -> None:
     same(found, (False, 200), "an age-restricted channel given as itself is left out too")
 
 
+def priced(currency: str, worth: int, **names: str) -> dict:
+    """A server's settings with a unit worth so many cents or tokens."""
+    column = "unit_cents" if currency == "money" else "tokens_per_unit"
+    return {**swear_store.JAR_DEFAULTS, "currency": currency, column: worth, **names}
+
+
+def test_amounts() -> None:
+    """Money and tokens are shown to the last cent and read as people type them, and anything else is refused instead of guessed at."""
+    quarters, tokens = priced("money", 25), priced("tokens", 3, token_name="coin", token_plural="coins")
+    for settings, units, expected in (
+        (quarters, 0, "$0.00"),
+        (quarters, 1, "$0.25"),
+        (quarters, -5, "-$1.25"),
+        (quarters, 4_000_000, "$1,000,000.00"),
+        (priced("money", 100_000), 2**63 - 1, "$9,223,372,036,854,775,807,000.00"),
+        (priced("money", 1), -(2**63 - 1), "-$92,233,720,368,547,758.07"),
+        (tokens, 1, "3 coins"),
+        (tokens, -400, "-1,200 coins"),
+        ({**tokens, "tokens_per_unit": 1}, 1, "1 coin"),
+        ({**tokens, "tokens_per_unit": 1}, 0, "0 coins"),
+    ):
+        same(jar.money(settings, units), expected, f"{units} units of {jar.unit_label(settings)}")
+    for typed, cents in (
+        ("0.25", 25),
+        (" $0.25 ", 25),
+        ("$ 5", 500),
+        (".5", 50),
+        ("5.", 500),
+        ("1", 100),
+        ("$1,000", 100_000),
+        ("1,000.00", 100_000),
+        ("0.01", 1),
+        ("1000.01", None),
+        ("0", None),
+        ("0.00", None),
+        ("", None),
+        ("$", None),
+        (".", None),
+        # Not to the cent, so there is no telling which cent is meant.
+        ("1.005", None),
+        ("0.006", None),
+        ("1000.004", None),
+        ("-1", None),
+        ("$-1", None),
+        ("$+1", None),
+        ("$$1", None),
+        ("1e2", None),
+        ("1_000", None),
+        ("1,00", None),
+        ("0,25", None),
+        ("1,2,3", None),
+        ("nan", None),
+        ("inf", None),
+        ("١٠", None),
+        ("５", None),
+        ("9" * 5000, None),
+        ("1" + ",000" * 1500, None),
+    ):
+        same(jar.parse_unit_cents(typed), cents, f"a unit worth {typed[:20]!r}")
+    for settings, typed, units in (
+        (quarters, "50", 200),
+        (quarters, "$1,000", 4000),
+        (quarters, "0.26", 2),
+        (quarters, "0.01", 1),
+        (quarters, "2,500,000.00", 10_000_000),
+        (quarters, "2,500,000.01", None),
+        (quarters, "1.005", None),
+        (quarters, "0", None),
+        (quarters, "-5", None),
+        (quarters, "1,2,3", None),
+        (quarters, "1e2", None),
+        (quarters, "1" * 400, None),
+        (tokens, "9", 3),
+        (tokens, "10", 4),
+        (tokens, "1,000", 334),
+        (tokens, "30,000,000", 10_000_000),
+        (tokens, "30,000,001", None),
+        (tokens, "0", None),
+        (tokens, "10.5", None),
+        (tokens, "0.0001", None),
+        (tokens, "$50", None),
+        (tokens, "1_000", None),
+        (tokens, "٥٠", None),
+        (tokens, "9" * 5000, None),
+    ):
+        same(jar.parse_amount(settings, typed), units, f"a goal of {typed[:20]!r} {settings['currency']}")
+    for typed, tiers in (
+        (("1", "4", "10"), (1, 4, 10)),
+        ((" 1 ", "1000", "1,000"), (1, 1000, 1000)),
+        (("0", "4", "10"), None),
+        (("1", "4", "1001"), None),
+        (("1", "4"), None),
+        (("1", "4", "10", "20"), None),
+        (("1", "4", ""), None),
+        (("1", "4", "1.5"), None),
+        (("1", "4", "-1"), None),
+        (("١", "٢", "٣"), None),
+        (("1", "2", "５"), None),
+        (("1", "2", "²"), None),
+        (("1", "2", "9" * 5000), None),
+    ):
+        expected = dict(zip(("tier1", "tier2", "tier3"), tiers, strict=True)) if tiers else None
+        same(jar.parse_prices(typed), expected, f"prices of {[value[:9] for value in typed]}")
+    for (name, plural, count), expected in (
+        (("coin", "coins", "5"), ("coin", "coins", 5)),
+        ((" Jar  Dime ", "Jar\nDimes", "10,000"), ("Jar Dime", "Jar Dimes", 10_000)),
+        (("a" * 29 + "   b", "b" * 40, "1"), ("a" * 29, "b" * 30, 1)),
+        # A picture made of several characters stays whole.
+        (("❤️", "👩‍🚀", "1"), ("❤️", "👩‍🚀", 1)),
+        (("co\u202ein", "co\u200bins", "1"), ("coin", "coins", 1)),
+        (("\u200b", "coins", "1"), None),
+        (("coin", "\ufe0f\u200d", "1"), None),
+        (("coin", " ", "1"), None),
+        (("coin", "coins", "0"), None),
+        (("coin", "coins", "10001"), None),
+        (("coin", "coins", "５"), None),
+    ):
+        columns = ("token_name", "token_plural", "tokens_per_unit")
+        expected = dict(zip(columns, expected, strict=True)) if expected else None
+        same(jar.parse_tokens(name, plural, count), expected, f"tokens called {ascii(name[:12])}, {count} each")
+
+
+def test_days() -> None:
+    """What clean days pay, how long a debt takes, and which day and week it is."""
+    paid = {day: jar.credit_for(day) for day in (1, 6, 7, 8, 14, 29, 30, 31, 59, 60, 61, 90, 365)}
+    bonuses = {7: 4, 30: 11, 60: 11, 90: 11}
+    same(paid, {day: bonuses.get(day, 1) for day in paid}, "a clean day pays 1, and more on days 7, 30, 60 and 90")
+    for debt, streak, expected in (
+        (0, 5, "0"),
+        (1, 0, "1"),
+        (6, 0, "6"),
+        (10, 0, "7"),
+        (4, 6, "1"),
+        (11, 0, "8"),
+        # Every 30 days past day 30 pay 40, so this is 91 times 30 days and 20 more, on day 30.
+        (91 * 40 + 20, 30, "2,750"),
+        (121 * 40 + 20, 30, "3,650"),
+        (121 * 40 + 21, 30, "3,650+"),
+        (10**12, 0, "3,650+"),
+    ):
+        same(jar.days_to_clear(debt, streak), expected, f"the days a debt of {debt} takes from a streak of {streak}")
+    # Thursday the 31st of December 2026, as day 0 was a Thursday.
+    thursday = 20_818
+    same(jar.utc_day(thursday * 86400.0), thursday, "a day begins at midnight UTC")
+    same(jar.utc_day(thursday * 86400.0 + 86399.5), thursday, "and lasts until the next midnight")
+    for day, monday in ((thursday, thursday - 3), (thursday - 3, thursday - 3), (thursday - 4, thursday - 10)):
+        same(jar.week_start(day), monday * 86400.0, f"the week of day {day} begins on its Monday")
+    same(jar.week_index(thursday + 4) - jar.week_index(thursday + 3), 1, "a new week begins after Sunday")
+
+
+def test_goals() -> None:
+    """The largest goal can be opened in both forms, and a goal shows how full it is from 0 to 100 percent."""
+    for progress, target, expected in (
+        (0, 200, 0),
+        (1, 200, 0),
+        (199, 200, 99),
+        (200, 200, 100),
+        (900, 200, 100),
+        (-40, 200, 0),
+        (5, 0, 100),
+    ):
+        same(jar.goal_percent({"progress": progress, "target": target}), expected, f"{progress} of {target} in percent")
+
+
 class FakeDatabase:
     """The parts of the database the settings read and write, for one server."""
 
@@ -198,6 +364,9 @@ class FakeDatabase:
 
     async def jar_settings(self, _guild_id: int) -> dict:
         return dict(self.settings)
+
+    async def jar_goal(self, _guild_id: int) -> dict | None:
+        return self.goal
 
     async def jar_word_overrides(self, _guild_id: int) -> list:
         return list(self.overrides)
@@ -265,6 +434,40 @@ async def test_full_list() -> None:
     check("500" in web_core.MESSAGES["words_full"][1], "the website's message says how many a server can have")
 
 
+async def test_goal_forms() -> None:
+    """Both forms have room for the largest goal there can be, typed with or without its commas, and neither saves a goal without a name anyone can see."""
+    page = web_core.ENV.loader.get_source(web_core.ENV, "server_swearjar.html")[0]
+    room = int(re.search(r'id="jar-goal-amount".*? maxlength="(.*?)"', page)[1].replace("{{ amount_length }}", "18"))
+    same(jar.AMOUNT_LENGTH, 18, "the website's box takes its room from the jar's rules")
+    for settings in (priced("money", jar.CENTS_LIMIT), priced("tokens", jar.TOKENS_LIMIT)):
+        name = settings["currency"]
+        goal = {"label": "Movie night", "target": jar.AMOUNT_LIMIT, "progress": 0, "completed_at": None}
+        menu = settings_menu(FakeDatabase(goal=goal, **settings))
+        menu.settings, menu.goal = settings, goal
+        sent = mock.AsyncMock()
+        await menu._open_goal_modal(SimpleNamespace(response=SimpleNamespace(send_modal=sent)))
+        _, amount = sent.await_args.args[0].inputs
+        typed = jar.money(settings, jar.AMOUNT_LIMIT).split(" ")[0]
+        filled = web_swearjar.goal_view(settings, goal)["target_input"]
+        same(jar.parse_amount(settings, amount.default), jar.AMOUNT_LIMIT, f"{name}: Discord's form is filled in")
+        same(jar.parse_amount(settings, filled), jar.AMOUNT_LIMIT, f"{name}: and so is the website's")
+        check(
+            max(len(amount.default), len(typed)) <= amount.max_length,
+            f"{name}: {amount.default} and {typed} fit in Discord's box of {amount.max_length}",
+        )
+        check(max(len(filled), len(typed)) <= room, f"{name}: {filled} and {typed} fit in the website's box of {room}")
+    guild = SimpleNamespace(id=GUILD, get_channel=lambda _id: None)
+    for label, saved in (("\u200b", None), ("Movie\nnight", "Movie night"), ("a" * 99 + "   b", "a" * 99)):
+        db = FakeDatabase()
+        db.jar_set_goal = mock.AsyncMock()
+        await web_swearjar._goal(db, guild, None, db.settings, None, {"label": label, "amount": "50"})
+        menu = settings_menu(db, SimpleNamespace(id=GUILD, name="Server", icon=None, me=None))
+        menu.settings, menu.refresh_and_edit = db.settings, mock.AsyncMock()
+        await menu._save_goal(SimpleNamespace(channel=None), [label, "50"])
+        labels = [call.args[1] for call in db.jar_set_goal.await_args_list]
+        same(labels, [saved, saved] if saved else [], f"the website and Discord save a goal called {ascii(label[-9:])}")
+
+
 async def test_damaged_rows() -> None:
     """A row with a value no form saves, from a change by hand or an old version, doesn't stop the server's jar, its settings or its members' pages: a setting goes back to its default and a word is left out."""
     db, conn = wc_sqlite_db.make_db()
@@ -306,8 +509,12 @@ async def main() -> None:
     test_typed_words()
     test_ticked_words()
     test_where_the_jar_listens()
+    test_amounts()
+    test_days()
+    test_goals()
     await test_both_places()
     await test_full_list()
+    await test_goal_forms()
     await test_damaged_rows()
 
 

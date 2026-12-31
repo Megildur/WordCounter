@@ -444,7 +444,7 @@ def _shape_jar_summary(settings: dict[str, Any], data: dict[str, Any] | None) ->
         "best": data["best_streak"],
         "swears": data["swears"],
         "week": money(settings, data["week_fines"]),
-        "days_to_clear": days_to_clear(-balance, data["streak"]) if balance < 0 else 0,
+        "days_to_clear": days_to_clear(-balance, data["streak"]),
         "spam_until": datetime.fromtimestamp(spam_until, UTC).strftime("%H:%M UTC") if spam_until else None,
         "spam_note": SPAM_NOTE,
         "unit": unit_label(settings),

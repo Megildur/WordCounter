@@ -45,6 +45,9 @@ from cogs.utils.jar import (
     ACTIVE_DAY_MESSAGES,
     CLEAN_ROLE_STREAK,
     DAY_SECONDS,
+    AMOUNT_LENGTH,
+    BAD_GOAL,
+    GOAL_LABEL_LIMIT,
     JAR_OFF_MESSAGE,
     POTTY_ROLE_MAX_HOLDERS,
     REPEAT_BONUS_EVERY,
@@ -58,6 +61,7 @@ from cogs.utils.jar import (
     YOURS,
     days_to_clear,
     default_counts,
+    goal_percent,
     jar_checks,
     list_full,
     listed_words,
@@ -73,6 +77,7 @@ from cogs.utils.jar import (
     role_problem,
     shown_word,
     tab_name,
+    typed_name,
     unit_label,
     utc_day,
     week_index,
@@ -183,7 +188,7 @@ def wallet_fields(settings: dict[str, Any], data: dict[str, Any]) -> list[tuple[
         ("Swears", f"{data['swears']:,} counted · {safe_money(settings, data['week_fines'])} fined this week"),
     ]
     if balance < 0:
-        fields.append(("Paying it off", f"About {days_to_clear(-balance, data['streak']):,} more clean active day(s)."))
+        fields.append(("Paying it off", f"About {days_to_clear(-balance, data['streak'])} more clean active day(s)."))
     if data["spam_until"] > time.time():
         fields.append(("Spam penalty", f"Fines are doubled until <t:{int(data['spam_until'])}:t>. {SPAM_NOTE}"))
     return fields
@@ -570,7 +575,7 @@ class JarSettingsView(SectionMenu):
                 discord.ui.ActionRow(make_button("Set a goal", discord.ButtonStyle.success, self._open_goal_modal))
             )
             return
-        percent = min(100, goal["progress"] * 100 // max(1, goal["target"]))
+        percent = goal_percent(goal)
         channel = f"<#{goal['channel_id']}>" if goal["channel_id"] else "Nowhere yet. Pick a channel below."
         container.add_item(
             discord.ui.TextDisplay(
@@ -887,8 +892,13 @@ class JarSettingsView(SectionMenu):
         # Fills the amount box the way an admin would type it: money without the $, or the token count without the name.
         target = money(self.settings, goal["target"]).lstrip("$").split(" ")[0] if goal else ""
         fields = [
-            ("What the jar is saving up for", goal["label"] if goal else "", "Movie night", 100),
-            ("Amount to reach", target.replace(",", ""), "50" if self.settings["currency"] == "money" else "500", 12),
+            ("What the jar is saving up for", goal["label"] if goal else "", "Movie night", GOAL_LABEL_LIMIT),
+            (
+                "Amount to reach",
+                target.replace(",", ""),
+                "50" if self.settings["currency"] == "money" else "500",
+                AMOUNT_LENGTH,
+            ),
         ]
         await interaction.response.send_modal(FormModal("Swear jar goal", fields, self._save_goal))
 
@@ -904,10 +914,10 @@ class JarSettingsView(SectionMenu):
         return candidate.id if perms.view_channel and perms.send_messages else None
 
     async def _save_goal(self, interaction: discord.Interaction, values: list[str]) -> None:
-        label, amount = values
+        label, amount = typed_name(values[0], GOAL_LABEL_LIMIT), values[1]
         target = parse_amount(self.settings, amount)
         if not label or target is None:
-            done = self._done("Give the goal a name and an amount above zero.", WARNING_COLOR)
+            done = self._done(BAD_GOAL, WARNING_COLOR)
         else:
             # Read now, because the goal this panel loaded can be out of date by the time its form is sent.
             goal = await self.bot.db.jar_goal(self.guild.id)
@@ -919,15 +929,13 @@ class JarSettingsView(SectionMenu):
                 else self._default_goal_channel_id(interaction.channel)
             )
             # Saving starts the goal again from zero progress, even when an admin only changes one that is running.
-            await self.bot.db.jar_set_goal(
-                self.guild.id, label[:100], target, channel_id, bool(current and current["ping"])
-            )
+            await self.bot.db.jar_set_goal(self.guild.id, label, target, channel_id, bool(current and current["ping"]))
             where = (
                 f"It's announced in <#{channel_id}>."
                 if channel_id
                 else "Pick a text channel below for its announcement."
             )
-            done = self._done(f"Goal set: {safe_name(label[:100])}, {self._money(target)}. {where}")
+            done = self._done(f"Goal set: {safe_name(label)}, {self._money(target)}. {where}")
         await self.refresh_and_edit(interaction, **done)
 
     async def _on_goal_channel(self, interaction: discord.Interaction) -> None:
@@ -1525,7 +1533,7 @@ class SwearJar(commands.Cog):
         lines = [
             f"Clean streak: {data['streak']:,} day(s), best {data['best_streak']:,}",
             f"Swears: {data['swears']:,} counted",
-            f"About {days_to_clear(-balance, data['streak']):,} more clean day(s) to pay it off"
+            f"About {days_to_clear(-balance, data['streak'])} more clean day(s) to pay it off"
             if balance < 0
             else f"{money(settings, data['week_fines'])} fined this week",
         ]
@@ -1598,7 +1606,7 @@ class SwearJar(commands.Cog):
                 color=SUCCESS_COLOR,
             )
         else:
-            percent = min(100, goal["progress"] * 100 // max(1, goal["target"]))
+            percent = goal_percent(goal)
             filled = percent // 10
             view = create_v2_view(
                 "Swear jar goal",

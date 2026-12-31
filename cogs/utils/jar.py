@@ -4,16 +4,17 @@ It holds what a clean day pays and the spam limits, the maths for days and weeks
 """
 
 from __future__ import annotations
-import math
+import re
 import time
 from typing import Any
 from collections.abc import Iterable, Mapping, Sequence
 import discord
-from cogs.utils.components import channel_family, family_tracked
+from cogs.utils.components import channel_family, family_tracked, one_line
 from cogs.utils.swear_filter import (
     ALL_LANGUAGES,
     DEFAULT_ENTRIES,
     DEFAULT_LANGUAGE,
+    INVISIBLE,
     OWN,
     build_entries,
     custom_key,
@@ -40,8 +41,13 @@ SPAM_LIMIT = 3
 SPAM_PENALTY = 600.0
 SPAM_MULTIPLIER = 2
 DAY_SECONDS = 86400
+# Ten years. How many days a longer debt takes isn't worked out.
+CLEAR_DAYS_LIMIT = 3650
 # The largest goal a server can set, in units.
 AMOUNT_LIMIT = 10_000_000
+# Room for the largest goal as money() writes it, $10,000,000,000.00.
+AMOUNT_LENGTH = 18
+BAD_GOAL = "Give the goal a name and an amount above zero, like 50 or 1,000."
 
 JAR_OFF_MESSAGE = (
     "The swear jar is off in this server. Someone with Manage Server can turn it on in `/swearjar settings`."
@@ -62,6 +68,10 @@ PRICE_LIMIT = 1000
 CENTS_LIMIT = 100_000
 TOKENS_LIMIT = 10_000
 NAME_LIMIT = 30
+GOAL_LABEL_LIMIT = 100
+# A whole number, with or without a comma before every three digits, and an amount of dollars to the cent. The limit on digits is far above every amount the jar takes, and keeps int() under Python's own.
+_WHOLE = re.compile("[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4}")
+_DOLLARS = re.compile(rf"\$? ?(?=\.?[0-9])({_WHOLE.pattern}|)(?:\.([0-9]{{0,2}}))?")
 
 
 def credit_for(streak: int) -> int:
@@ -72,14 +82,16 @@ def credit_for(streak: int) -> int:
     return CLEAN_DAY_CREDIT + bonus
 
 
-def days_to_clear(debt: int, streak: int) -> int:
-    """Returns how many more clean active days it takes to pay off `debt` units from a streak of `streak` days, bonuses included. It stops counting at 3650 days."""
+def days_to_clear(debt: int, streak: int) -> str:
+    """Returns how many more clean active days it takes to pay off `debt` units from a streak of `streak` days, bonuses included, as people read it. It stops counting at CLEAR_DAYS_LIMIT and says "3,650+" for anything longer."""
     days = 0
-    while debt > 0 and days < 3650:
+    while debt > 0:
+        if days == CLEAR_DAYS_LIMIT:
+            return f"{days:,}+"
         streak += 1
         debt -= credit_for(streak)
         days += 1
-    return days
+    return f"{days:,}"
 
 
 def utc_day(timestamp: float | None = None) -> int:
@@ -108,7 +120,9 @@ def money(settings: Mapping[str, Any], units: int) -> str:
     """
     sign = "-" if units < 0 else ""
     if settings["currency"] == "money":
-        return f"{sign}${abs(units) * settings['unit_cents'] / 100:,.2f}"
+        # Whole-number maths, because a float loses the cents of a very large amount.
+        dollars, cents = divmod(abs(units) * settings["unit_cents"], 100)
+        return f"{sign}${dollars:,}.{cents:02}"
     amount = abs(units) * settings["tokens_per_unit"]
     return f"{sign}{amount:,} {settings['token_name'] if amount == 1 else settings['token_plural']}"
 
@@ -117,23 +131,36 @@ def unit_label(settings: Mapping[str, Any]) -> str:
     return money(settings, 1)
 
 
+def _whole_number(text: str) -> int | None:
+    """Returns the whole number typed in `text`, or None when it isn't one written in ASCII digits."""
+    text = text.strip()
+    return int(text.replace(",", "")) if _WHOLE.fullmatch(text) else None
+
+
+def _typed_cents(text: str) -> int | None:
+    """Returns typed dollars like 0.25, $5 or 1,000.50 in cents, or None for anything else. More than two decimals are refused, because there is no telling which cent is meant."""
+    match = _DOLLARS.fullmatch(text.strip())
+    if match is None:
+        return None
+    dollars, cents = match.groups("")
+    return int(dollars.replace(",", "") or 0) * 100 + int(cents.ljust(2, "0"))
+
+
 def parse_amount(settings: Mapping[str, Any], text: str) -> int | None:
-    """Reads a goal amount typed in the server's currency (dollars or tokens) and returns it in whole units, rounded up. Returns None if it isn't a number, is zero or less, or is over AMOUNT_LIMIT units."""
-    cleaned = text.strip().replace(",", "").lstrip("$").strip()
-    try:
-        value = float(cleaned)
-    except ValueError:
+    """Reads a goal amount typed in the server's currency (dollars, or a whole number of tokens) and returns it in whole units, rounded up. Returns None if it can't be read, is zero, or is over AMOUNT_LIMIT units."""
+    if settings["currency"] == "money":
+        amount, worth = _typed_cents(text), settings["unit_cents"]
+    else:
+        amount, worth = _whole_number(text), settings["tokens_per_unit"]
+    if not amount:
         return None
-    if not math.isfinite(value) or value <= 0:
-        return None
-    try:
-        if settings["currency"] == "money":
-            units = math.ceil(round(value * 100) / settings["unit_cents"])
-        else:
-            units = math.ceil(value / settings["tokens_per_unit"])
-    except OverflowError:
-        return None
-    return units if 0 < units <= AMOUNT_LIMIT else None
+    units = (amount + worth - 1) // worth
+    return units if units <= AMOUNT_LIMIT else None
+
+
+def goal_percent(goal: Mapping[str, Any]) -> int:
+    """How full a goal is, from 0 to 100."""
+    return min(100, max(0, goal["progress"]) * 100 // max(1, goal["target"]))
 
 
 def is_age_restricted(guild: discord.Guild, channel: Channel) -> bool:
@@ -172,25 +199,20 @@ def parse_tier(text: str) -> int | None:
 
 
 def parse_unit_cents(text: str) -> int | None:
-    """Reads what one unit is worth in dollars and returns it in cents, or None if it isn't a number or is outside 1 to CENTS_LIMIT cents."""
-    try:
-        cents = round(float(text.strip().lstrip("$")) * 100)
-    except ValueError, OverflowError:
-        return None
-    return cents if 1 <= cents <= CENTS_LIMIT else None
+    """Reads what one unit is worth in dollars and returns it in cents, or None if it can't be read or is outside 1 to CENTS_LIMIT cents."""
+    cents = _typed_cents(text)
+    return cents if cents is not None and 1 <= cents <= CENTS_LIMIT else None
 
 
-def _whole_number(text: str) -> int | None:
-    """Returns text as an int when it is only decimal digits, otherwise None. isdigit() would let through characters like a superscript two, which int() rejects."""
-    try:
-        return int(text) if text.isdecimal() else None
-    except ValueError:
-        return None
+def typed_name(text: str, limit: int) -> str:
+    """Returns a typed name on one line and cut to `limit` characters, or nothing when there is nothing in it to see."""
+    name = one_line(text)[:limit].strip()
+    return name if INVISIBLE.sub("", name).strip() else ""
 
 
 def parse_tokens(name: str, plural: str, per_unit: str) -> dict[str, Any] | None:
     """Returns the token settings as jar_settings columns, or None unless both names are filled in and tokens per unit is a whole number from 1 to TOKENS_LIMIT. Names are cut to NAME_LIMIT characters."""
-    name, plural, per_unit = name.strip()[:NAME_LIMIT], plural.strip()[:NAME_LIMIT], per_unit.strip()
+    name, plural = typed_name(name, NAME_LIMIT), typed_name(plural, NAME_LIMIT)
     count = _whole_number(per_unit)
     if not (name and plural and count is not None and 1 <= count <= TOKENS_LIMIT):
         return None
@@ -199,9 +221,8 @@ def parse_tokens(name: str, plural: str, per_unit: str) -> dict[str, Any] | None
 
 def parse_prices(values: Iterable[str]) -> dict[str, int] | None:
     """Returns the three tier prices as jar_settings columns, or None unless there are three whole numbers of units from 1 to PRICE_LIMIT."""
-    values = [value.strip() for value in values]
     prices = [_whole_number(value) for value in values]
-    if len(values) != 3 or not all(price is not None and 1 <= price <= PRICE_LIMIT for price in prices):
+    if len(prices) != 3 or not all(price is not None and 1 <= price <= PRICE_LIMIT for price in prices):
         return None
     return {"tier1": prices[0], "tier2": prices[1], "tier3": prices[2]}
 
