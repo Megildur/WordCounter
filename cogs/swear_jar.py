@@ -63,6 +63,7 @@ from cogs.utils.jar import (
     default_counts,
     goal_percent,
     jar_checks,
+    left_alone,
     list_full,
     listed_words,
     money,
@@ -76,6 +77,7 @@ from cogs.utils.jar import (
     removed_words,
     role_problem,
     shown_word,
+    staff_powers,
     tab_name,
     typed_name,
     unit_label,
@@ -525,14 +527,20 @@ class JarSettingsView(SectionMenu):
 
     def _populate_roles_tab(self, container: discord.ui.Container) -> None:
         s = self.settings
+        # A role that was fine when it was picked can have been given a permission since, or be one WordCounter no longer gives out.
+        problems = {
+            column: f"{problem}\n"
+            for column in ("potty_role_id", "clean_role_id")
+            if s[column] and (problem := role_problem(self.guild, self.guild.get_role(s[column])))
+        }
         container.add_item(
             discord.ui.TextDisplay(
                 "### Roles\n"
-                f"**Potty Mouth:** {role_mention(s['potty_role_id'], 'Not set')}\n"
+                f"**Potty Mouth:** {role_mention(s['potty_role_id'], 'Not set')}\n{problems.get('potty_role_id', '')}"
                 "-# Goes to the member fined the most each week. It moves every Monday (UTC).\n"
-                f"**Clean streak:** {role_mention(s['clean_role_id'], 'Not set')}\n"
+                f"**Clean streak:** {role_mention(s['clean_role_id'], 'Not set')}\n{problems.get('clean_role_id', '')}"
                 f"-# Given at a {CLEAN_ROLE_STREAK}-day clean streak and taken away when they swear.\n\n"
-                "WordCounter needs Manage Roles, and roles must be below both WordCounter's and your highest role with no moderator permissions."
+                "WordCounter needs Manage Roles, and roles must be below both WordCounter's and your highest role with no moderator permissions. Pinging everyone, muting in voice and seeing the audit log count as some."
             )
         )
         for name, column in (("Potty Mouth", "potty_role_id"), ("clean streak", "clean_role_id")):
@@ -1296,11 +1304,11 @@ class SwearJar(commands.Cog):
         add: Sequence[discord.Member] = (),
         remove: Sequence[discord.Member] = (),
     ) -> None:
-        """Gives `add` the role and takes it from `remove`. Does nothing if the role is gone or the bot can't manage it (see role_problem), and Discord errors are ignored."""
+        """Gives `add` the role and takes it from `remove`. Does nothing if the role is gone or isn't the jar's to touch (see left_alone), never gives one with staff permissions, and ignores Discord errors."""
         role = guild.get_role(role_id or 0)
-        if role is None or role_problem(guild, role):
+        if role is None or left_alone(guild, role):
             return
-        for member in add:
+        for member in () if staff_powers(role) else add:
             if role not in member.roles:
                 with contextlib.suppress(DISCORD_REST_ERRORS):
                     await member.add_roles(role, reason="Swear jar")
@@ -1448,9 +1456,9 @@ class SwearJar(commands.Cog):
             await db.jar_update(guild.id, rotated_week=week)
 
     async def _rotate_potty_role(self, guild: discord.Guild, settings: dict[str, Any], today: int) -> None:
-        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it."""
+        """Gives the Potty Mouth role to whoever was fined the most last week (Monday to Sunday, UTC) and takes it from everyone else who has it. If nobody was fined, or whoever was is banned from WordCounter, nobody holds it. Nobody gets one with staff permissions (see _set_role)."""
         role = guild.get_role(settings["potty_role_id"] or 0)
-        if role is None or role_problem(guild, role):
+        if role is None or left_alone(guild, role):
             return
         start = week_start(today)
         winner_id = await self.bot.db.jar_top_fined(guild.id, start - 7 * DAY_SECONDS, start)

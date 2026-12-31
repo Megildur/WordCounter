@@ -35,6 +35,18 @@ REPEAT_BONUS = 10
 CLEAN_ROLE_STREAK = 14
 # Maximum members an existing role may have when picked or rotated as the single-holder Potty Mouth role, stopping mass role stripping.
 POTTY_ROLE_MAX_HOLDERS = 10
+# What a role the jar gives out may not carry: the permissions Discord asks two-factor authentication for, and the others that act on members and their messages, ping everyone or show what only staff see. The Potty Mouth role goes to whoever swears the most.
+STAFF_PERMISSIONS = discord.Permissions.elevated() | discord.Permissions(
+    mention_everyone=True,
+    view_audit_log=True,
+    move_members=True,
+    mute_members=True,
+    deafen_members=True,
+    manage_nicknames=True,
+    manage_events=True,
+    pin_messages=True,
+    view_guild_insights=True,
+)
 # More than SPAM_LIMIT fined messages within SPAM_WINDOW seconds multiplies that member's fines by SPAM_MULTIPLIER for SPAM_PENALTY seconds, starting with that message.
 SPAM_WINDOW = 60.0
 SPAM_LIMIT = 3
@@ -365,13 +377,33 @@ def list_full(overrides: Iterable[Override], changes: Iterable[Override]) -> boo
 
 
 def staff_powers(role: discord.Role) -> list[str]:
-    """The moderator permissions a role carries (Administrator, Ban Members, Manage Server...), by name. Roles SwearJar gives out must have none."""
-    elevated = discord.Permissions.elevated()
+    """The permissions a role carries that are for a server's staff (STAFF_PERMISSIONS), by name. Roles SwearJar gives out must have none."""
     return [
         perm.replace("_", " ").title().replace("Guild", "Server")
         for perm, value in role.permissions
-        if value and getattr(elevated, perm, False)
+        if value and getattr(STAFF_PERMISSIONS, perm, False)
     ]
+
+
+def _unreachable(guild: discord.Guild, role: discord.Role | None) -> str | None:
+    """Returns why WordCounter can neither give nor take `role`, in words for the person setting it up, or None if it can."""
+    me = guild.me
+    if role is None:
+        return "That role no longer exists."
+    if role.is_default() or role.managed:
+        return f"{role.mention} can't be given out by bots."
+    if me is None or not me.guild_permissions.manage_roles:
+        return "WordCounter needs the Manage Roles permission to hand out roles."
+    if role >= me.top_role:
+        return f"Move WordCounter's role above {role.mention} so it can give that role out."
+    return None
+
+
+def left_alone(guild: discord.Guild, role: discord.Role | None) -> bool:
+    """Returns True for a role the jar neither gives nor takes: one WordCounter can't reach, or one that makes its holders moderators, whom the jar must not strip of it. A role with another staff permission is still taken from whoever has it, so nobody keeps one they got from the jar."""
+    if role is None or _unreachable(guild, role):
+        return True
+    return bool(role.permissions.value & discord.Permissions.elevated().value)
 
 
 def role_problem(
@@ -382,15 +414,9 @@ def role_problem(
     single_holder: bool = False,
 ) -> str | None:
     """Returns why WordCounter shouldn't hand out `role` (or why `member` can't pick it), in words for the person setting it up, or None if allowed."""
-    me = guild.me
-    if role is None:
-        return "That role no longer exists."
-    if role.is_default() or role.managed:
-        return f"{role.mention} can't be given out by bots."
-    if me is None or not me.guild_permissions.manage_roles:
-        return "WordCounter needs the Manage Roles permission to hand out roles."
-    if role >= me.top_role:
-        return f"Move WordCounter's role above {role.mention} so it can give that role out."
+    problem = _unreachable(guild, role)
+    if role is None or problem:
+        return problem
     powers = staff_powers(role)
     if powers:
         shown = ", ".join(powers[:3])

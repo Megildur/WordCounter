@@ -7,6 +7,7 @@ Run from the WordCounter repo root:
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import re
 import sys
@@ -15,6 +16,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.abspath("."))
 sys.path.insert(0, os.path.abspath("tests/helpers"))
+
+import discord  # noqa: E402
 
 import wc_sqlite_db  # noqa: E402
 from cogs import swear_jar  # noqa: E402
@@ -354,6 +357,107 @@ def test_goals() -> None:
         same(jar.goal_percent({"progress": progress, "target": target}), expected, f"{progress} of {target} in percent")
 
 
+class FakeRole:
+    """A role with a place in the server's list, its permissions and how many members have it."""
+
+    def __init__(self, position: int, holders: int = 0, managed: bool = False, **permissions: bool) -> None:
+        self.position, self.managed = position, managed
+        self.permissions = discord.Permissions(**permissions)
+        self.members = [None] * holders
+        self.mention = f"<@&{position}>"
+
+    def is_default(self) -> bool:
+        return self.position == 0
+
+    def __ge__(self, other: FakeRole) -> bool:
+        return self.position >= other.position
+
+
+def test_roles() -> None:
+    """The jar gives its roles to whoever earns them, so a role with any power over other members, or out of reach of WordCounter or of the person picking it, is refused."""
+    harmless = (
+        "view_channel send_messages embed_links attach_files add_reactions read_message_history connect speak stream "
+        "change_nickname use_application_commands external_emojis create_public_threads send_polls create_instant_invite"
+    ).split()
+    same(jar.staff_powers(FakeRole(1, **dict.fromkeys(harmless, True))), [], "a role for chatting has no power")
+    for power, name in (
+        ("administrator", "Administrator"),
+        ("ban_members", "Ban Members"),
+        ("manage_guild", "Manage Server"),
+        ("moderate_members", "Moderate Members"),
+        ("mention_everyone", "Mention Everyone"),
+        ("view_audit_log", "View Audit Log"),
+        ("move_members", "Move Members"),
+        ("mute_members", "Mute Members"),
+        ("deafen_members", "Deafen Members"),
+        ("manage_nicknames", "Manage Nicknames"),
+        ("manage_events", "Manage Events"),
+        ("pin_messages", "Pin Messages"),
+        ("view_guild_insights", "View Server Insights"),
+    ):
+        same(jar.staff_powers(FakeRole(1, **{power: True})), [name], f"{power} is a power, by its name")
+    bot = SimpleNamespace(guild_permissions=discord.Permissions(manage_roles=True), top_role=FakeRole(10))
+    weak = SimpleNamespace(guild_permissions=discord.Permissions(), top_role=FakeRole(10))
+    server = SimpleNamespace(id=GUILD, me=bot, owner_id=7)
+    owner, manager = SimpleNamespace(id=7, top_role=FakeRole(1)), SimpleNamespace(id=8, top_role=FakeRole(5))
+    loud = FakeRole(2, mention_everyone=True, mute_members=True, ban_members=True, view_audit_log=True)
+    for name, guild, role, member, single, expected in (
+        ("a plain role", server, FakeRole(2), manager, False, None),
+        ("no role", server, None, None, False, "no longer exists"),
+        ("@everyone", server, FakeRole(0), None, False, "can't be given out by bots"),
+        ("a bot's own role", server, FakeRole(2, managed=True), None, False, "can't be given out by bots"),
+        ("a role while Manage Roles is off", SimpleNamespace(id=1, me=weak), FakeRole(2), None, False, "Manage Roles"),
+        ("a role in a server that isn't loaded", SimpleNamespace(id=1, me=None), FakeRole(2), None, False, "Manage"),
+        ("WordCounter's highest role", server, FakeRole(10), None, False, "Move WordCounter's role above"),
+        ("a role with a power", server, FakeRole(2, mute_members=True), None, False, "permissions (Mute Members)"),
+        ("a role at the picker's highest", server, FakeRole(5), manager, False, "at or above your highest role"),
+        ("the same for the owner", server, FakeRole(5), owner, False, None),
+        ("a member who left", server, FakeRole(2), SimpleNamespace(id=9), False, "at or above your highest role"),
+        ("a Potty Mouth role 10 have", server, FakeRole(2, holders=10), None, True, None),
+        ("one 11 have", server, FakeRole(2, holders=11), None, True, "held by too many members"),
+        ("a clean streak role 11 have", server, FakeRole(2, holders=11), None, False, None),
+    ):
+        said = jar.role_problem(guild, role, member, single_holder=single)
+        check(said is None if expected is None else expected in (said or ""), f"{name}: {said}")
+    check(jar.role_problem(server, loud).count(",") == 3, "at most three powers are named")
+
+
+async def test_handing_out_roles() -> None:
+    """A role with a staff permission isn't given to anyone, a moderators' role isn't touched at all, and any other is still taken from whoever has it."""
+    bot = SimpleNamespace(guild_permissions=discord.Permissions(manage_roles=True), top_role=FakeRole(10))
+    for name, role, gives, takes in (
+        ("a plain role", FakeRole(2), True, True),
+        ("a role that mutes", FakeRole(2, mute_members=True), False, True),
+        ("a moderators' role", FakeRole(2, ban_members=True, mute_members=True), False, False),
+        ("a role above WordCounter's", FakeRole(11), False, False),
+    ):
+        holder = SimpleNamespace(id=1, roles=[role], remove_roles=mock.AsyncMock())
+        winner = SimpleNamespace(id=2, roles=[], add_roles=mock.AsyncMock())
+        role.id, role.members = 5, [holder]
+        guild = SimpleNamespace(
+            id=GUILD, name="Server", icon=None, me=bot, owner_id=7, get_role={5: role}.get, get_member={2: winner}.get
+        )
+        db = SimpleNamespace(jar_top_fined=mock.AsyncMock(return_value=2))
+        cog = SimpleNamespace(bot=SimpleNamespace(db=db, blacklisted=set()))
+        cog._set_role = functools.partial(swear_jar.SwearJar._set_role, cog)
+        await swear_jar.SwearJar._rotate_potty_role(cog, guild, {"potty_role_id": 5}, 20_818)
+        same(
+            (winner.add_roles.await_count, holder.remove_roles.await_count),
+            (int(gives), int(takes)),
+            f"{name}: given on Monday, and taken from last week's holder",
+        )
+        menu = settings_menu(FakeDatabase(), guild)
+        menu.settings = {**swear_store.JAR_DEFAULTS, "potty_role_id": 5}
+        container = discord.ui.Container()
+        menu._populate_roles_tab(container)
+        problem = jar.role_problem(guild, role)
+        shown = container.children[0].content
+        check(
+            shown.count(problem) == 1 if problem else "can't" not in shown,
+            f"{name}: the Roles tab says why ({problem})",
+        )
+
+
 class FakeDatabase:
     """The parts of the database the settings read and write, for one server."""
 
@@ -512,6 +616,8 @@ async def main() -> None:
     test_amounts()
     test_days()
     test_goals()
+    test_roles()
+    await test_handing_out_roles()
     await test_both_places()
     await test_full_list()
     await test_goal_forms()
