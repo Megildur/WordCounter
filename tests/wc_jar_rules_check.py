@@ -533,11 +533,8 @@ class FakeDatabase:
     async def jar_word_overrides(self, _guild_id: int) -> list:
         return list(self.overrides)
 
-    async def jar_set_words(self, _guild_id: int, changes: list) -> None:
-        self.overrides = apply(self.overrides, changes, [])
-
-    async def jar_forget_words(self, _guild_id: int, forget: list) -> None:
-        self.overrides = apply(self.overrides, [], forget)
+    async def jar_change_words(self, _guild_id: int, changes: list, forget: list) -> None:
+        self.overrides = apply(self.overrides, changes, forget)
 
 
 def settings_menu(db: FakeDatabase, guild: object = None) -> swear_jar.JarSettingsView:

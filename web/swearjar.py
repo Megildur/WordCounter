@@ -228,10 +228,7 @@ async def _words(db, guild: discord.Guild, settings: dict[str, Any], action: str
         if action == "tier" and tier is None:
             return "bad_tier"
         changes, forget = ([], keys) if action == "back" else key_changes(action, keys, tier)
-    if changes:
-        await db.jar_set_words(guild.id, changes)
-    if forget:
-        await db.jar_forget_words(guild.id, forget)
+    await db.jar_change_words(guild.id, changes, forget)
     return "words_skipped" if skipped else WORD_RESULTS[action]
 
 

@@ -21,6 +21,8 @@ from cogs import swear_jar as SJ  # noqa: E402
 from cogs.utils import resets, resilience, stored_data  # noqa: E402
 from cogs.utils import swear_store as S  # noqa: E402
 from cogs.utils.sql_batch import errors  # noqa: E402
+from multidict import MultiDict  # noqa: E402
+from web import swearjar as web_swearjar  # noqa: E402
 from wc_sqlite_db import SqliteSession, make_db  # noqa: E402
 
 FAILS = []
@@ -628,6 +630,39 @@ async def partial_saves():
     ):
         await w.db.jar_update_goal(G, **fields)
         check(w.rows(goal) == [expected], f"a goal saved with {fields} is {expected} ({w.rows(goal)})")
+
+
+async def word_changes():
+    """A change to the word list that both stores words and forgets some is saved whole or not at all, from Discord and the website."""
+
+    async def on_discord(w):
+        # "hell" goes back to its default tier and "yeet" is the server's own, so one is forgotten and one is stored.
+        view = SJ.JarSettingsView(w.jar, w.guild, ALICE)
+        await view._apply_words("add", ["hell", "yeet"], 1)
+
+    async def on_the_website(w):
+        form = MultiDict({"words": "hell, yeet", "tier": "1"})
+        await web_swearjar._words(w.db, w.guild, await w.db.jar_settings(G), "add", form)
+
+    for where, save in (("Discord", on_discord), ("the website", on_the_website)):
+        for lost in (True, False):
+            w = await world()
+            w.put("INSERT INTO jar_words VALUES (?, 'hell', 3, 0)", G)
+            commits, real_commit = [], SqliteSession.commit
+
+            async def commit(self, lost=lost, commits=commits, real_commit=real_commit):
+                commits.append(1)
+                if lost and len(commits) == 2:
+                    raise errors.OperationalError(2013, "Lost connection to MySQL server during query")
+                await real_commit(self)
+
+            with patch.object(SqliteSession, "commit", commit), contextlib.suppress(errors.OperationalError):
+                await save(w)
+            stored = w.rows("SELECT word, tier FROM jar_words")
+            check(
+                stored == [("yeet", 1)] and len(commits) == 1,
+                f"a change from {where} is one save{', which no lost connection cuts in half' if lost else ''} ({stored}, {len(commits)})",
+            )
 
 
 async def swears_around_midnight():
@@ -1286,6 +1321,7 @@ PARTS = (
     edits,
     the_switch,
     partial_saves,
+    word_changes,
     swears_around_midnight,
     day_counts,
     cached_state,

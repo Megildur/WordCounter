@@ -379,21 +379,19 @@ class SwearJarQueries:
             )
             return word_rows(await cursor.fetchall())
 
-    async def jar_set_words(self, guild_id: int, words: Iterable[tuple[str, int, bool]]) -> None:
+    async def jar_change_words(
+        self, guild_id: int, changes: Iterable[tuple[str, int, bool]], forget: Iterable[str] = ()
+    ) -> None:
+        """Saves one change to a server's word list, all of it or nothing: `changes` are (key, tier, removed) rows to store, and `forget` the keys that go back to the default list."""
         await self._write(
             [
                 (
                     """INSERT INTO jar_words (guild_id, word, tier, removed) VALUES (?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE tier = VALUES(tier), removed = VALUES(removed)""",
-                    [(guild_id, word, tier, int(removed)) for word, tier, removed in words],
-                )
+                    [(guild_id, word, tier, int(removed)) for word, tier, removed in changes],
+                ),
+                ("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in forget]),
             ],
-            guild=guild_id,
-        )
-
-    async def jar_forget_words(self, guild_id: int, words: Iterable[str]) -> None:
-        await self._write(
-            [("DELETE FROM jar_words WHERE guild_id = ? AND word = ?", [(guild_id, word) for word in words])],
             guild=guild_id,
         )
 

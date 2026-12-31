@@ -830,10 +830,7 @@ class JarSettingsView(SectionMenu):
         changes, forget, skipped = word_changes(action, words, tier, overrides, languages)
         if list_full(overrides, changes):
             return WORDS_FULL
-        if changes:
-            await self.bot.db.jar_set_words(self.guild.id, changes)
-        if forget:
-            await self.bot.db.jar_forget_words(self.guild.id, forget)
+        await self.bot.db.jar_change_words(self.guild.id, changes, forget)
         done = len(changes) + len(forget)
         verb = {"add": "Added", "remove": "Removed", "tier": "Moved"}[action]
         text = f"{verb} {done} word(s)." if done else "Nothing changed."
