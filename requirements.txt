@@ -12,7 +12,7 @@ uvloop==0.24.0; sys_platform != "win32"
 # Every library the packages above pull in. pip install -U leaves an installed one at its old version and a fresh install takes the newest, so each is pinned here to give the host, CI and a new install the same one.
 aiohappyeyeballs==2.7.1
 aiosignal==1.4.0
-attrs==26.1.0
+attrs==26.2.0
 audioop-lts==0.3.1
 cffi==2.1.1
 frozenlist==1.8.0
