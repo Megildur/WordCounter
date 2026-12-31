@@ -10,11 +10,13 @@ from aiohttp import web
 from cogs.utils import resets
 from cogs.utils.components import member_can_see
 from cogs.utils.jar import (
+    OWN_WORDS_LIMIT,
     SPAM_NOTE,
     WORD_TABS,
     YOURS,
     default_counts,
     key_changes,
+    list_full,
     listed_words,
     money,
     moved_words,
@@ -204,6 +206,7 @@ async def swearjar(request: web.Request) -> web.Response:
         can_manage_roles=bool(me and me.guild_permissions.manage_roles),
         analysis=analysis,
         spam_note=SPAM_NOTE,
+        own_words_limit=OWN_WORDS_LIMIT,
         **guild_context(guild, can_manage, "swearjar"),
     )
 
@@ -233,6 +236,8 @@ async def _words(db, guild: discord.Guild, settings: dict[str, Any], action: str
             return "bad_tier"
         words = parse_keywords(str(form.get("words", ""))[:2000])
         changes, forget, skipped = word_changes(action, words, tier, overrides, languages_for(settings))
+        if list_full(overrides, changes):
+            return "words_full"
     else:
         # Words arrive as list keys, so only keys that are on the list (or, for back, that were removed) are accepted.
         if action == "back":

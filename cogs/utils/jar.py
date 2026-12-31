@@ -46,6 +46,9 @@ AMOUNT_LIMIT = 10_000_000
 JAR_OFF_MESSAGE = (
     "The swear jar is off in this server. Someone with Manage Server can turn it on in `/swearjar settings`."
 )
+# The most words of its own a server can add to its list. A list that is longer already keeps its words.
+OWN_WORDS_LIMIT = 500
+WORDS_FULL = f"Nothing was added, because a server can have at most {OWN_WORDS_LIMIT} words of its own. Take some off the list first."
 SPAM_NOTE = "Spamming swears isn't appreciated. More than 3 fined messages in a minute doubles fines for 10 minutes."
 
 Channel = discord.abc.GuildChannel | discord.Thread | int
@@ -328,6 +331,13 @@ def word_changes(
             skipped.append(word)
     changes, forget = key_changes(action, dict.fromkeys(keys), tier)
     return changes, forget, skipped
+
+
+def list_full(overrides: Iterable[Override], changes: Iterable[Override]) -> bool:
+    """Returns True if `changes` would add words of the server's own past OWN_WORDS_LIMIT. Moving words it has already is always allowed."""
+    own = {key for key, _, _ in overrides if key not in DEFAULT_TIERS}
+    added = {key for key, _, _ in changes if key not in DEFAULT_TIERS} - own
+    return bool(added) and len(own) + len(added) > OWN_WORDS_LIMIT
 
 
 def staff_powers(role: discord.Role) -> list[str]:

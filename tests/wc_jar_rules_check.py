@@ -18,6 +18,7 @@ import wc_sqlite_db  # noqa: E402
 from cogs import swear_jar  # noqa: E402
 from cogs.utils import jar, swear_filter, swear_store, swear_words  # noqa: E402
 from cogs.utils.server_settings import parse_keywords  # noqa: E402
+from web import core as web_core  # noqa: E402
 from web import swearjar as web_swearjar  # noqa: E402
 
 FAILS: list[str] = []
@@ -206,6 +207,30 @@ async def test_both_places() -> None:
     same(db.overrides, [("hell", 1, True)], "and leaves it off")
 
 
+async def test_full_list() -> None:
+    """A server can add only so many words of its own, on Discord and on the website, and can still change the ones it has."""
+    rows = [(f"yeet{number}", 3, False) for number in range(499)]
+    for name, typed in (("Discord", typed_on_discord), ("the website", typed_on_the_website)):
+
+        async def add(db: FakeDatabase, words: str, typed=typed) -> object:
+            action = ("add",) if typed is typed_on_discord else ()
+            return await typed(db, *action, words, 2)
+
+        db = FakeDatabase(rows)
+        said = await add(db, "one, two")
+        same(said, jar.WORDS_FULL if name == "Discord" else "words_full", f"{name} says when the words don't fit")
+        same(len(db.overrides), 499, f"{name} adds none of them")
+        await add(db, "one")
+        same(len(db.overrides), 500, f"{name} adds the last one that fits")
+        await add(db, "yeet1, one, hell")
+        moved = {key for key, tier, _ in db.overrides if tier == 2}
+        same(moved, {"yeet1", "one", "hell"}, f"{name} still moves own and default words of a full list")
+        db = FakeDatabase([*rows, *((f"zeet{number}", 3, False) for number in range(300))])
+        await add(db, "yeet1")
+        same(("yeet1", 2, False) in db.overrides, True, f"{name} still changes a list that was longer before")
+    check("500" in web_core.MESSAGES["words_full"][1], "the website's message says how many a server can have")
+
+
 async def test_damaged_rows() -> None:
     """A row with a value no form saves, from a change by hand or an old version, doesn't stop the server's jar, its settings or its members' pages: a setting goes back to its default and a word is left out."""
     db, conn = wc_sqlite_db.make_db()
@@ -247,6 +272,7 @@ async def main() -> None:
     test_typed_words()
     test_ticked_words()
     await test_both_places()
+    await test_full_list()
     await test_damaged_rows()
 
 

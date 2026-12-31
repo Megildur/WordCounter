@@ -35,6 +35,7 @@ from cogs.utils.config import (
     TRUSTED_PROXY_CIDRS,
     invite_url,
 )
+from cogs.utils.jar import WORDS_FULL
 from cogs.utils.rules import KEYWORD_LIMIT, KEYWORDS_PER_SERVER
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE, ANALYSIS_SAVED_MESSAGE, MODE_CHANGED, WIPES
 from cogs.utils.voice_time import duration
@@ -182,6 +183,7 @@ MESSAGES = {
         "error",
         "Some words were skipped. A word has to start with a letter, end with a letter or a digit (with or without a * after it) and be 40 characters or less.",
     ),
+    "words_full": ("error", WORDS_FULL),
     "words_moved": ("success", "Moved the ticked words."),
     "words_dropped": ("success", "Took the ticked words off the list."),
     "words_back": ("success", "Put the ticked words back on the list."),

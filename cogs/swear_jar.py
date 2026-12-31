@@ -53,11 +53,13 @@ from cogs.utils.jar import (
     SPAM_NOTE,
     SPAM_PENALTY,
     SPAM_WINDOW,
+    WORDS_FULL,
     credit_for,
     YOURS,
     days_to_clear,
     default_counts,
     jar_checks,
+    list_full,
     listed_words,
     money,
     moved_words,
@@ -751,7 +753,8 @@ class JarSettingsView(SectionMenu):
             if action != "remove" and tier is None:
                 done = self._done("The tier has to be 1, 2 or 3.", WARNING_COLOR)
             else:
-                done = self._done(await self._apply_words(action, parse_keywords(values[0]), tier))
+                text = await self._apply_words(action, parse_keywords(values[0]), tier)
+                done = self._done(text, WARNING_COLOR if text == WORDS_FULL else SUCCESS_COLOR)
             await self.refresh_and_edit(interaction, **done)
 
         return handler
@@ -761,6 +764,8 @@ class JarSettingsView(SectionMenu):
         overrides = await self.bot.db.jar_word_overrides(self.guild.id)
         languages = languages_for(await self.bot.db.jar_settings(self.guild.id))
         changes, forget, skipped = word_changes(action, words, tier, overrides, languages)
+        if list_full(overrides, changes):
+            return WORDS_FULL
         if changes:
             await self.bot.db.jar_set_words(self.guild.id, changes)
         if forget:

@@ -14,7 +14,9 @@ import random
 import re
 import sys
 import time
+from functools import cache
 from itertools import groupby
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath("."))
 
@@ -50,20 +52,29 @@ def plain_pattern(entry: swear_filter.Entry) -> str:
     return main
 
 
-def plain_matches(entries: list[swear_filter.Entry], normalized: str) -> dict[int, list[tuple[int, int]]]:
-    found = {}
+@cache
+def plain_patterns(entries: tuple[swear_filter.Entry, ...]) -> dict[int, re.Pattern[str]]:
+    patterns = {}
     for tier in {entry.tier for entry in entries if entry.kind != "spelling"}:
         parts = "|".join(plain_pattern(e) for e in entries if e.tier == tier and e.kind != "spelling")
-        pattern = _compiled.setdefault(parts, re.compile(rf"(?<!{WORD})(?:{parts})(?!{WORD})"))
-        found[tier] = [match.span() for match in pattern.finditer(normalized)]
-    return found
+        patterns[tier] = re.compile(rf"(?<!{WORD})(?:{parts})(?!{WORD})")
+    return patterns
 
 
-_compiled: dict[str, re.Pattern[str]] = {}
+def plain_matches(entries: tuple[swear_filter.Entry, ...], normalized: str) -> dict[int, list[tuple[int, int]]]:
+    return {
+        tier: [match.span() for match in pattern.finditer(normalized)]
+        for tier, pattern in plain_patterns(entries).items()
+    }
 
 
 def matches(matcher: swear_filter.SwearMatcher, normalized: str) -> dict[int, list[tuple[int, int]]]:
-    return {tier: [m.span() for m in pattern.finditer(normalized)] for tier, pattern in matcher.patterns.items()}
+    found: dict[int, list[tuple[int, int]]] = {tier: [] for tier in matcher.patterns}
+    for start, end, tier in sorted(matcher.spans(normalized)):
+        # A word and its spaced-out form may be found in one place, which counts once.
+        if not found[tier] or start >= found[tier][-1][1]:
+            found[tier].append((start, end))
+    return found
 
 
 def test_known_words() -> None:
@@ -323,7 +334,7 @@ def test_same_matches_as_written_out() -> None:
             word = before + word + rnd.choice(("", "", "", "s", "es", "ing", "kk", "2", "e2", "ж"))
             parts.append(rnd.choice(" ._-").join(word) if rnd.random() < 0.1 else word)
         normalized = swear_filter.normalize(rnd.choice((" ", " ", "", "-")).join(parts))
-        expected = plain_matches(list(matcher.entries), normalized)
+        expected = plain_matches(matcher.entries, normalized)
         texts += 1
         hits += any(expected.values())
         if matches(matcher, normalized) != expected:
@@ -347,7 +358,7 @@ def test_same_matches_as_written_out() -> None:
                 ("", "2", "s", "ば")
             )
             normalized = swear_filter.normalize(text)
-            expected = plain_matches(entries, normalized)
+            expected = plain_matches(matcher.entries, normalized)
             hits += any(expected.values())
             # A word that begins and ends with the same such letter may be counted once where two stand against each other ("ばaばばaば").
             if matches(matcher, normalized) != expected and word[0] not in word.rstrip("*")[1:]:
@@ -414,6 +425,33 @@ def test_long_messages() -> None:
         check(quick, f"{name}: {len(text)} characters read in {min(seconds) * 1000:.1f} ms")
 
 
+def test_long_lists() -> None:
+    """What a message costs doesn't grow with the length of a server's own list, and every server's list stays built."""
+    own = tuple(
+        (f"{first}{second}yeet{end}", 3, False) for first in "bcdghj" for second in "aeiou" for end in range(30)
+    )
+    looked = []
+    look = swear_filter._wild_match
+    message = " ".join(f"f{first}*{second}t" for first in "aeiou" for second in "bcdghjkl")
+    with mock.patch.object(swear_filter, "_wild_match", lambda *args: looked.append(args) or look(*args)):
+        swear_filter.matcher_for(own).find(message)
+        with_own = len(looked)
+        looked.clear()
+        swear_filter.matcher_for(()).find(message)
+        same_words = len(looked)
+        looked.clear()
+        swear_filter.matcher_for(()).find("f*" * 2000)
+    check(
+        with_own == same_words <= 40 * 60,
+        f"40 censored words are compared with the words they can be, not with all {len(own)} own ones ({with_own}, {same_words})",
+    )
+    check(not looked, f"a censored word longer than any on the list isn't compared at all ({len(looked)})")
+    lists = [((f"yeet{number}", 3, False),) for number in range(200)]
+    built = [swear_filter.matcher_for(rows, ()) for rows in lists]
+    kept = sum(matcher is swear_filter.matcher_for(rows, ()) for matcher, rows in zip(built, lists, strict=True))
+    check(kept == len(lists), f"the lists of {len(lists)} servers are each built once ({kept} kept)")
+
+
 async def test_loop_keeps_running() -> None:
     """The swear jar reads a long message in a thread and /analyze_chat reads it on the event loop: neither may hold the loop up."""
     matcher, text = slow_messages(1400)["a word found anywhere (fff...uc...kkk2)"]
@@ -447,6 +485,7 @@ async def main() -> None:
     test_same_matches_as_written_out()
     test_own_words()
     test_long_messages()
+    test_long_lists()
     await test_loop_keeps_running()
 
 
