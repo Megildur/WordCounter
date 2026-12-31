@@ -44,7 +44,7 @@
   <section id="rule" class="panel rule-editor" aria-labelledby="rule-title">
     <p class="eyebrow">Keywords › “{{ rule.keyword }}”</p>
     <h3 id="rule-title">How “{{ rule.keyword }}” is counted</h3>
-    <form method="post" class="form" data-track aria-labelledby="rule-title">
+    <form method="post" class="form" data-track="rule of {{ rule.keyword }}" aria-labelledby="rule-title">
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="rule">
       <input type="hidden" name="seen" value="{{ editor.seen }}">

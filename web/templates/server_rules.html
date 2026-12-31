@@ -8,7 +8,7 @@
   <p>{{ intro }}</p>
 </div>
 
-<form method="post" class="settings-form" data-track aria-label="{{ title }}">
+<form method="post" class="settings-form" data-track="rules" aria-label="{{ title }}">
   {{ ui.csrf_field() }}
   <input type="hidden" name="seen" value="{{ seen }}">
   {{ ui.form_problem(errors) }}

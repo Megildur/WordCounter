@@ -483,7 +483,38 @@ async def goal_forms(page: Page) -> None:
     )
 
 
-PARTS = (kept_state, kept_channels, adding_words, a_yes_to_one_goal, goal_forms)
+class Tracked(HTMLParser):
+    """The forms the dashboard's script keeps track of: each one's name, its number of buttons, and whether it is a list to tick, which only asks before its ticks are lost."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.forms = []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self.forms.append([attrs.get("data-track"), 0, "data-picks" in attrs, set()])
+        elif tag == "button" and self.forms:
+            self.forms[-1][1] += 1
+        elif tag in ("input", "textarea") and self.forms and attrs.get("type") != "hidden":
+            self.forms[-1][3].add(attrs.get("name"))
+
+
+async def unsaved_changes(page: Page) -> None:
+    """Every form something can be typed or picked in is one the script keeps track of, by a name of its own, so a save elsewhere on the page doesn't lose what is in it."""
+    await page.db.jar_set_goal(GUILD, "Pizza", 40, OPEN, False)
+    await page.send("words_drop", word=["hell"], tab="en")
+    forms = [form for form in Tracked(await page.read("?lang=en")).forms if form[3] - {"confirm", None}]
+    names = [form[0] for form in forms]
+    check(len(names) == 9 and None not in names and len(set(names)) == 9, f"each has a name of its own ({names})")
+    for name, buttons, ticks, fields in forms:
+        check((buttons > 1) <= ticks, f"{name}: what one button saves can be saved by the bar ({buttons}, {fields})")
+    other = {form[0] for form in Tracked(await page.read("?lang=yours")).forms}
+    check(not {"words en", "removed en"} & other, "ticks in one word list are never put in another")
+
+
+PARTS = (kept_state, kept_channels, adding_words, a_yes_to_one_goal, goal_forms, unsaved_changes)
 
 
 async def main() -> None:

@@ -237,14 +237,13 @@ async def main() -> None:
             'name="people_fresh"' in switch_back and "marker.remove()" in source,
             "a switch tells the server its ticks were made after it, and going back or Discard takes that away",
         )
-        submit = source[
-            source.index('document.addEventListener("submit"') : source.index('document.addEventListener("input"')
-        ]
+        swap = source[source.index("async function swap(") : source.index("async function saveAll(")]
         check(
-            "dirtyForms().some((other) => other !== form)" in submit
-            and "askFirst(" in submit
-            and "if (form === except) continue;" in source,
-            "sending one form while another has unsaved changes asks first, since the save redraws the page",
+            0
+            < swap.find("const waiting = dirtyForms();")
+            < swap.find("here.replaceChildren(")
+            < swap.find("carryOver(form, now);"),
+            "sending one form keeps what is unsaved in another: the save redraws the page, and the changes are made again in it",
         )
 
         # Manage Server and the CSRF token.

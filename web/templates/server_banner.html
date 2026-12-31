@@ -18,7 +18,7 @@
 </section>
 {% endif %}
 
-<form method="post" class="settings-form" data-track aria-label="Server banner settings">
+<form method="post" class="settings-form" data-track="banner" aria-label="Server banner settings">
   {{ ui.csrf_field() }}
   {{ ui.form_problem({}) }}
   <section class="panel" aria-labelledby="banner-settings">

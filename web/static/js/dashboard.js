@@ -6,8 +6,12 @@
 
   const NETWORK_PROBLEM = "That didn't save. Check your connection and try again.";
   const TOO_FAST = "That's a lot of saves in a short time. Wait a few seconds and try again.";
+  const STILL_SAVING = "Another change is still being saved. Try again in a second.";
+  const STALE_PAGE = "Your change was saved, but the page couldn't be loaded again. Your other changes are still here.";
+  const TICKS_WAIT = "The items you ticked are still waiting. Press a button for them, or untick them.";
+  // The forms whose changes are kept track of (`data-track`, with a name that finds the same form on the redrawn page), each with its state as it was drawn or last saved.
   const tracked = new Map();
-  const busy = new WeakSet();
+  let sending = false;
   let leaving = false;
 
   const csrf = () => document.querySelector('input[name="csrf"]')?.value || "";
@@ -44,7 +48,8 @@
   function dirtyForms() {
     return [...tracked.keys()].filter((form) => document.contains(form) && snapshot(form) !== tracked.get(form));
   }
-  const isDirty = () => dirtyForms().length > 0;
+  // A list to tick with several buttons (`data-picks`) can't be saved for someone, because only they know which button they want.
+  const savable = (form) => form.dataset.picks === undefined;
 
   const bar = document.createElement("div");
   bar.className = "savebar";
@@ -56,17 +61,18 @@
   const saveButton = bar.querySelector("[data-save]");
 
   function refreshBar() {
-    bar.hidden = !isDirty();
+    bar.hidden = !dirtyForms().some(savable);
     document.body.classList.toggle("has-savebar", !bar.hidden);
   }
 
+  // One form is sent at a time, because its answer redraws the page under the others.
   function setBusy(form, on) {
     for (const button of [...form.querySelectorAll('button[type="submit"], button:not([type])'), saveButton]) {
       button.disabled = on;
       if (on) button.setAttribute("aria-busy", "true");
       else button.removeAttribute("aria-busy");
     }
-    if (on) busy.add(form); else busy.delete(form);
+    sending = on;
   }
 
   function clearErrors(form) {
@@ -123,10 +129,16 @@
     return body;
   }
 
-  // Sends one form as the browser would, asking for JSON, then shows what happened and redraws the page in place.
-  async function send(form, submitter) {
-    if (busy.has(form)) return { ok: false };
+  // Sends one form as the browser would, asking for JSON, then shows what happened and redraws the page in place, unless `redraw` is off.
+  async function send(form, submitter, redraw = true) {
+    if (sending) {
+      toast(STILL_SAVING, "error");
+      return { ok: false };
+    }
     setBusy(form, true);
+    // What is typed from here on isn't in what is sent, so it still counts as unsaved afterwards.
+    const sent = snapshot(form);
+    const stale = document.querySelectorAll(".toast--error");
     let reply;
     try {
       try {
@@ -157,42 +169,84 @@
         toast(reply.message || NETWORK_PROBLEM, "error");
         return reply;
       }
-      for (const stale of document.querySelectorAll(".toast--error")) stale.remove();
+      for (const old of stale) old.remove();
       toast(reply.message || "Saved.", "success");
-      if (reply.location) {
-        await swap(reply.location);
-      } else {
-        tracked.set(form, snapshot(form));
-        refreshBar();
-      }
+      if (tracked.has(form)) tracked.set(form, sent);
+      if (redraw && reply.location) await swap(reply.location);
+      else refreshBar();
       return reply;
     } finally {
       setBusy(form, false);
     }
   }
 
-  // Loads a page of the dashboard and puts its main part in place of this one's, keeping the scroll position, so a save never reloads the page.
-  async function swap(url) {
-    const target = new URL(url, window.location.href);
-    const scroll = window.scrollY;
-    let doc;
+  async function load(target) {
     try {
       const response = await fetch(target.href, { headers: { Accept: "text/html" }, credentials: "same-origin" });
-      if (!response.ok) throw new Error(String(response.status));
-      doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (!response.ok) return null;
+      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      return doc.querySelector("main#main") && doc;
     } catch {
-      leaving = true;
-      window.location.assign(target.href);
-      return;
+      return null;
     }
-    const fresh = doc.querySelector("main#main");
+  }
+
+  const sameForm = (page, form) => page.querySelector(`main#main form[data-track="${CSS.escape(form.dataset.track)}"]`);
+
+  // Makes the changes waiting in a form in the same form of the redrawn page, over what is saved by now. A yes (`confirm`) isn't carried over: it was given for what the page said before. A hidden field with `data-as-typed` says what the changed field of that name was typed for, so it goes along with it.
+  function carryOver(from, to) {
+    const key = (input) => JSON.stringify([input.name, input.type, ["checkbox", "radio"].includes(input.type) ? input.value : ""]);
+    const typed = (input) => {
+      if (input.tagName === "SELECT") return ![...input.options].every((option) => option.selected === option.defaultSelected);
+      return input.value !== input.defaultValue;
+    };
+    const fields = (form) => [...form.querySelectorAll("input[name], select[name], textarea[name]")].filter((input) => input.name !== "confirm");
+    const before = new Map(fields(from).map((input) => [key(input), input]));
+    const pairs = fields(to).map((input) => [before.get(key(input)), input]).filter(([old]) => old);
+    for (const [old, input] of pairs) {
+      if (old.type !== "radio" || !old.checked || old.defaultChecked) continue;
+      input.checked = true;
+      syncPeopleSwitch(input);
+    }
+    for (const [old, input] of pairs) {
+      if (old.type === "radio") continue;
+      if (old.type === "checkbox") {
+        if (old.checked !== old.defaultChecked || old.closest("[data-people-switched]")) input.checked = old.checked;
+      } else if (old.type === "hidden") {
+        const about = from.querySelector(`[name="${CSS.escape(old.dataset.asTyped || "")}"]`);
+        if (about && typed(about)) input.value = old.value;
+      } else if (typed(old)) {
+        input.value = old.value;
+      }
+    }
+  }
+
+  // Loads a page of the dashboard and puts its main part in place of this one's, keeping the scroll position and the changes waiting in other forms, so a save never reloads the page or loses any. Returns which form of the new page each of those forms became.
+  async function swap(url) {
+    const moved = new Map();
+    let target = new URL(url, window.location.href);
+    const scroll = window.scrollY;
+    let doc = await load(target);
+    const loses = (page) => dirtyForms().some((form) => !sameForm(page, form));
+    if (doc && loses(doc)) {
+      // The answer shows something else, such as another word list than the one with ticks in it: the page stays on what it shows now.
+      const same = new URL(window.location.href);
+      const page = await load(same);
+      if (page && !loses(page)) [target, doc] = [same, page];
+    }
     const here = mainArea();
-    if (!fresh || !here) {
+    if (!doc || !here) {
+      if (dirtyForms().length) {
+        toast(STALE_PAGE, "error");
+        refreshBar();
+        return moved;
+      }
       leaving = true;
       window.location.assign(target.href);
-      return;
+      return moved;
     }
-    here.replaceChildren(...fresh.childNodes);
+    const waiting = dirtyForms();
+    here.replaceChildren(...doc.querySelector("main#main").childNodes);
     document.title = doc.title;
     for (const alert of document.querySelectorAll(".alert")) {
       if (!here.contains(alert)) alert.closest(".wrap")?.remove();
@@ -201,23 +255,42 @@
     window.history.replaceState(null, "", target.pathname + target.search + target.hash);
     tracked.clear();
     setUp(here);
+    for (const form of waiting) {
+      const now = sameForm(document, form);
+      if (!now) continue;
+      carryOver(form, now);
+      moved.set(form, now);
+    }
+    showWhen(here);
+    refreshBar();
     const anchor = target.hash ? document.getElementById(decodeURIComponent(target.hash.slice(1))) : null;
     if (changedPlace && anchor) anchor.scrollIntoView({ block: "start" });
     else window.scrollTo(0, scroll);
+    return moved;
   }
 
-  async function saveAll(except) {
-    for (const form of dirtyForms()) {
-      if (form === except) continue;
-      if (!form.reportValidity()) return false;
-      const reply = await send(form);
-      if (!reply.ok) return false;
+  // Saves every changed form, up to the first that can't be. The page is redrawn once, at the end: a redraw in between would take the forms still to be sent off the page.
+  async function saveAll() {
+    const forms = dirtyForms().filter(savable);
+    // All are looked at before the first is sent, so an empty field doesn't leave half of them saved.
+    if (!forms.every((form) => form.reportValidity())) return false;
+    let shows = null;
+    for (const form of forms) {
+      const reply = await send(form, null, false);
+      if (leaving) return false;
+      if (!reply.ok) {
+        const now = shows && (await swap(shows)).get(form);
+        if (now) showErrors(now, reply);
+        return false;
+      }
+      shows = reply.location || shows;
     }
-    return true;
+    if (shows) await swap(shows);
+    return !leaving;
   }
 
   function discardAll() {
-    for (const form of dirtyForms()) {
+    for (const form of dirtyForms().filter(savable)) {
       form.reset();
       clearErrors(form);
       showWhen(form);
@@ -232,36 +305,39 @@
   saveButton.addEventListener("click", () => saveAll());
   bar.querySelector("[data-discard]").addEventListener("click", discardAll);
 
-  // The question before unsaved changes would be lost, by leaving the page or by another form's save redrawing it: save them first, throw them away, or stay. `then` goes on after saving or discarding, and `except` is the form about to be sent, which is left to it.
+  // The question before unsaved changes would be lost by leaving the page: save them first, throw them away, or stay. Items that were only ticked can't be saved, so with nothing else changed it offers the other two.
   let dialog = null;
-  function askFirst(then, saveLabel, except) {
+  function askToLeave(href) {
     if (!dialog) {
       dialog = document.createElement("dialog");
       dialog.className = "leave-dialog";
       dialog.setAttribute("aria-labelledby", "leave-title");
-      dialog.innerHTML = '<form method="dialog"><h2 id="leave-title">Save your changes?</h2><p>You changed settings on this page and haven\'t saved them yet.</p><div class="form-actions"><button class="btn btn--primary" value="save">Save and leave</button><button class="btn btn--danger" value="discard">Discard</button><button class="btn btn--ghost" value="stay">Stay</button></div></form>';
+      dialog.innerHTML = '<form method="dialog"><h2 id="leave-title"></h2><p></p><div class="form-actions"><button class="btn btn--primary" value="save">Save and leave</button><button class="btn btn--danger" value="discard">Discard</button><button class="btn btn--ghost" value="stay">Stay</button></div></form>';
       document.body.append(dialog);
     }
-    dialog.querySelector('[value="save"]').textContent = saveLabel;
+    const save = dialog.querySelector('[value="save"]');
+    save.hidden = !dirtyForms().some(savable);
+    dialog.querySelector("h2").textContent = save.hidden ? "Leave this page?" : "Save your changes?";
+    dialog.querySelector("p").textContent = save.hidden ? "You ticked items on this page and haven't pressed a button for them yet." : "You changed settings on this page and haven't saved them yet.";
     dialog.returnValue = "stay";
     dialog.onclose = async () => {
       const choice = dialog.returnValue;
       if (choice === "save") {
-        if (!(await saveAll(except))) return;
+        if (!(await saveAll())) return;
+        const ticks = dirtyForms()[0];
+        if (ticks) {
+          toast(TICKS_WAIT, "error");
+          ticks.scrollIntoView({ block: "nearest" });
+          return;
+        }
       } else if (choice !== "discard") {
         return;
       }
-      then();
-    };
-    dialog.showModal();
-    dialog.querySelector('[value="save"]').focus();
-  }
-
-  function askToLeave(href) {
-    askFirst(() => {
       leaving = true;
       window.location.assign(href);
-    }, "Save and leave");
+    };
+    dialog.showModal();
+    dialog.querySelector(`[value="${save.hidden ? "stay" : "save"}"]`).focus();
   }
 
   // Shows the lists a choice needs (the channels for "Only the channels picked") and hides the rest; without the script they all show.
@@ -285,13 +361,7 @@
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || (form.getAttribute("method") || "").toLowerCase() !== "post" || !mainArea()?.contains(form)) return;
     event.preventDefault();
-    const submitter = event.submitter;
-    // A save redraws the page in place, which would throw away changes waiting in another form on it (a keyword's rule while a keyword is added), so ask first, as leaving the page does.
-    if (dirtyForms().some((other) => other !== form)) {
-      askFirst(() => send(form, submitter), "Save them first", form);
-      return;
-    }
-    send(form, submitter);
+    send(form, event.submitter);
   });
 
   document.addEventListener("input", (event) => {
@@ -340,7 +410,7 @@
     if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const toggle = document.getElementById("side-toggle");
     if (toggle && link.closest(".side-nav")) toggle.checked = false;
-    if (!isDirty() || link.target === "_blank" || link.hasAttribute("download")) return;
+    if (!dirtyForms().length || link.target === "_blank" || link.hasAttribute("download")) return;
     const url = new URL(link.href, window.location.href);
     if (url.pathname === window.location.pathname && url.search === window.location.search && url.hash) return;
     event.preventDefault();
@@ -348,7 +418,7 @@
   });
 
   window.addEventListener("beforeunload", (event) => {
-    if (!leaving && isDirty()) {
+    if (!leaving && dirtyForms().length) {
       event.preventDefault();
       event.returnValue = "";
     }
