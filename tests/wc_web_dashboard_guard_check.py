@@ -115,7 +115,8 @@ async def wrong_methods(client: TestClient, app: web.Application, login_as) -> N
             if method in taken:
                 continue
             for who, headers, expected in (
-                ("signed out", {}, 302),
+                # Nobody can log in from what a script gets from an /api/ address, so it is told instead of sent there.
+                ("signed out", {}, 401 if "/api/" in path else 302),
                 ("a stranger", stranger, 404),
                 ("a member without Manage Server", plain, 403),
                 ("a manager", manager, 405),

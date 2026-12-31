@@ -1095,11 +1095,15 @@ PRESETS: dict[str, tuple[str, str, dict[str, Any], str | None]] = {
 
 
 def preset_changes(rules: ServerRules, preset: str) -> tuple[dict[str, Any], str]:
-    """What a quick setup changes from where the server is now: the settings that change with their new values, and a sentence on the keywords that move to its channel mode ("" when none do)."""
+    """What a quick setup changes from where the server is now: the settings that change with their new values, and a sentence on the keywords that move to its channel mode and those of them that lose the channels picked for them ("" when none move)."""
     _, _, wanted, channel_mode = PRESETS[preset]
     changes = {name: value for name, value in wanted.items() if getattr(rules.settings, name) != value}
-    moving = sum(1 for rule in rules.keywords if channel_mode is not None and rule.channel_mode != channel_mode)
-    return changes, f"{moving} keyword(s) will be counted in {CHANNEL_MODES[channel_mode].lower()}." if moving else ""
+    moving = [rule for rule in rules.keywords if channel_mode is not None and rule.channel_mode != channel_mode]
+    if not moving:
+        return changes, ""
+    said = f"{len(moving)} keyword(s) will be counted in {CHANNEL_MODES[channel_mode].lower()}."
+    losing = sum(1 for rule in moving if rule.channel_mode in LISTED_CHANNEL_MODES)
+    return changes, f"{said} The channels picked for {losing} of them are cleared." if losing else said
 
 
 def rule_fields() -> tuple[str, ...]:

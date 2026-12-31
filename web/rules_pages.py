@@ -1,4 +1,4 @@
-"""The dashboard's counting-rule pages: What's counted, Who & where, Voice time and Replies & display (`/rules/{page}`), the keyword rules (`/keywords`), the quick setups (`/presets`), the count lookup (`/count`) and every setting as JSON (`/api/settings`).
+"""The dashboard's counting-rule pages: What's counted, Who & where, Voice time and Replies & display (`/rules/{page}`), the keyword rules (`/keywords`), the quick setups (`/presets`), the count lookup (`/count`) and the counting settings, lists and keyword rules as JSON (`/api/settings`).
 
 They read and save through the same database calls as /settings in Discord (`get_rules`, `save_settings`, `save_keyword_rule`, `apply_preset`), so a change made in one shows in the other at once. `dashboard_guard` has already checked, before any handler here runs, that the person may manage the server (Manage Server, checked live) and, for a POST, its CSRF token, and each handler checks Manage Server again with `manager_access`, as every dashboard page does. A POST answers the dashboard's script with JSON (each problem next to its field, `json_answer` in web/core.py for the rest) and a browser without the script with a redirect, or with the page again holding what was typed and what was wrong.
 """
@@ -425,8 +425,10 @@ async def rules_post(request: web.Request) -> web.Response:
     page = request.match_info["page"]
     db = request.app["bot"].db
     form = await post_form(request)
-    rules = await db.get_rules(guild.id)
     _, groups, _, lists = PAGES[page]
+    # The lists are looked at against what is saved. A page without any needs nothing read before the save, which reads the settings itself.
+    rules = await db.get_rules(guild.id) if lists else None
+    saved = rules.settings if rules else GuildRules()
     changes: dict[str, Any] = {}
     errors: dict[str, str] = {}
     for setting in SETTINGS:
@@ -437,20 +439,20 @@ async def rules_post(request: web.Request) -> web.Response:
             changes[setting.name] = setting_value(setting, raw)
         except ValueError as error:
             errors[setting.name] = str(error)
-    opened = seen_in(form, rules.settings, page_fields(page))
+    opened = seen_in(form, saved, page_fields(page))
     if opened is not None:
         changes = {name: value for name, value in changes.items() if value != getattr(opened, name)}
     saved_lists: dict[str, list[int]] = {}
     if "ignored_roles" in lists:
         saved_lists["ignored_roles"] = picked_roles(
-            guild, form, "ignored_role", errors, rules.settings.ignored_roles, EVERYONE_IGNORED
+            guild, form, "ignored_role", errors, saved.ignored_roles, EVERYONE_IGNORED
         )
         saved_lists["ignored_users"] = picked_people(
-            guild, form, "ignored_user", "add_users", errors, rules.settings.ignored_users
+            guild, form, "ignored_user", "add_users", errors, saved.ignored_users
         )
     if "command_channels" in lists:
         saved_lists["command_channels"] = picked_channels(
-            guild, member, form, "command_channel", False, errors, known=rules.settings.command_channels
+            guild, member, form, "command_channel", False, errors, known=saved.command_channels
         )
     if not errors:
         try:
@@ -458,6 +460,7 @@ async def rules_post(request: web.Request) -> web.Response:
         except ValueError as error:
             errors["_"] = str(error)
     if errors:
+        rules = rules or await db.get_rules(guild.id)
         return problem(
             request,
             errors,
@@ -551,6 +554,7 @@ def keyword_editor(guild: discord.Guild, member: discord.Member, rule: KeywordRu
     return {
         "rule": rule,
         "seen": seen,
+        "own_rule": bool(rule_badges(kept)),
         "opened_modes": opened_modes,
         # The page comes back after a mode was turned around with the old ticks gone, so what is ticked when it is sent again was ticked after that.
         "turned": turned,
@@ -682,6 +686,9 @@ async def keywords_post(request: web.Request) -> web.Response:
     if current is None:
         return done(request, guild.id, "keywords", "keyword_gone")
     if action == "remove":
+        # A keyword still under the default rule loses nothing with it.
+        if rule_badges(current) and form.get("confirm") != "yes":
+            return done(request, guild.id, "keywords", "confirm_rule", keyword=current.keyword)
         await db.remove_keywords(guild.id, [current.keyword])
         return done(request, guild.id, "keywords", "keyword_removed")
     if action != "rule":
@@ -806,9 +813,13 @@ async def keywords_post(request: web.Request) -> web.Response:
 
 
 def preset_preview(rules: ServerRules, key: str) -> dict[str, Any]:
-    """What a quick setup would change from where the server is now: each setting's label with its value now and after, and how many keywords move to its channel mode."""
-    title, text, _, _ = PRESETS[key]
+    """What a quick setup would change from where the server is now: each setting's label with its value now and after, and how many keywords move to its channel mode. `pages` are the pages where what it sets can be changed."""
+    title, text, wanted, channel_mode = PRESETS[key]
     changes, keywords = preset_changes(rules, key)
+    groups = {SETTING_BY_NAME[name].group for name in wanted}
+    pages = [(f"rules/{page}", name) for page, (name, shows, _, _) in PAGES.items() if groups & set(shows)]
+    if channel_mode is not None:
+        pages.append(("keywords", "Keywords"))
     return {
         "key": key,
         "title": title,
@@ -823,6 +834,7 @@ def preset_preview(rules: ServerRules, key: str) -> dict[str, Any]:
         ],
         "keywords": keywords,
         "same": not changes and not keywords,
+        "pages": pages,
     }
 
 
@@ -846,6 +858,8 @@ async def presets_post(request: web.Request) -> web.Response:
     key = form.get("preset")
     if key not in PRESETS:
         return done(request, guild.id, "presets", "bad_action")
+    if form.get("confirm") != "yes":
+        return done(request, guild.id, "presets", "confirm_needed")
     await request.app["bot"].db.apply_preset(guild.id, key)
     return done(request, guild.id, "presets", "preset_applied")
 
@@ -871,15 +885,22 @@ async def count_get(request: web.Request) -> web.Response:
         "channel": valid_channel(guild, viewer, query.get("channel"), include_categories=True),
         "member": str(query.get("member", ""))[:100].strip(),
         "timeframe": query.get("timeframe") if query.get("timeframe") in TIMEFRAMES else settings.default_timeframe,
-        "start": str(query.get("from", ""))[:10],
-        "end": str(query.get("to", ""))[:10],
+        "start": query.get("from", "").strip()[:40],
+        "end": query.get("to", "").strip()[:40],
         "view": query.get("view") if query.get("view") in lookup.VIEWS else "total",
         "scope": "global" if query.get("scope") == "global" else "server",
     }
     notice = None
     result = None
     member_id = None
-    if channel_gone(guild, viewer, query.get("channel"), include_categories=True):
+    if query.get("what") and query["what"] not in known:
+        what = (
+            "That keyword isn't tracked any more"
+            if query["what"].startswith(lookup.KEYWORD_PREFIX)
+            else "That isn't something WordCounter counts"
+        )
+        notice = {"type": "error", "message": f"{what}, so nothing was looked up. Pick something else to count."}
+    elif channel_gone(guild, viewer, query.get("channel"), include_categories=True):
         notice = {
             "type": "error",
             "message": "That channel isn't in this server any more, or you or WordCounter can't see it, so nothing was looked up. Pick another one.",
@@ -972,7 +993,7 @@ async def count_get(request: web.Request) -> web.Response:
     )
 
 
-# Every setting as JSON.
+# The counting settings as JSON.
 
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/api/settings")

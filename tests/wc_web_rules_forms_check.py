@@ -5,6 +5,7 @@ Run from the repo root: python tests/wc_web_rules_forms_check.py [part ...]
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import sys
@@ -32,6 +33,8 @@ from live_site import (
 )  # noqa: E402
 
 import web as wc_web  # noqa: E402
+from cogs.utils import lookup  # noqa: E402
+from cogs.utils.rules import SETTINGS  # noqa: E402
 from web import core, dashboard  # noqa: E402
 
 FAILS = []
@@ -483,8 +486,142 @@ async def what_the_script_goes_by() -> None:
         )
 
 
+async def asked_first() -> None:
+    """A quick setup, and taking a keyword with a rule of its own off the list, are done only with a yes, and the page says what is lost."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh", "gg"])
+        await s.script("/keywords", {**RULE, "channel_mode": "only", "channel": str(ONE)})
+        page = await s.get("/presets")
+        check("The channels picked for 1 of them are cleared." in page, "a quick setup says which channels it clears")
+        for path in ("rules/counted", "rules/display", "rules/voice", "keywords"):
+            card = f'<a class="link" href="/dashboard/{GUILD}/{path}">'
+            check(card in page, f"and its card links to {path}")
+        for key in ("keywords_only", "full", "silent"):
+            before = await s.settings(), await s.rule()
+            answer = await s.script("/presets", {"preset": key})
+            check(not answer["ok"] and "Tick" in answer["message"], f"{key} needs a yes ({answer})")
+            check((await s.settings(), await s.rule()) == before, "and changes nothing without one")
+        for key, wanted in (
+            ("full", {"track_words": True, "track_voice": True, "count_threads": True}),
+            ("silent", {"private_replies": True, "track_words": True}),
+            ("keywords_only", {"track_words": False, "track_voice": False, "track_keywords": True}),
+        ):
+            _, code, _ = await s.send("/presets", {"preset": key, "confirm": "yes"})
+            now = await s.settings()
+            check(
+                code == "preset_applied" and all(getattr(now, name) == value for name, value in wanted.items()),
+                f"{key} is applied with one ({code})",
+            )
+            card = within(await s.get("/presets"), f'id="preset-{key}"', "</article>")
+            check("already set up this way" in card and " disabled>" in card, "and its card says it is")
+            check('name="confirm"' not in card, "with nothing left to say yes to")
+        rule = await s.rule()
+        check(
+            (rule.channel_mode, rule.channels) == ("everywhere", frozenset()), f"the keyword counts anywhere ({rule})"
+        )
+        _, code, _ = await s.send("/presets", {"preset": "nope", "confirm": "yes"})
+        check(code == "bad_action", f"a setup that doesn't exist is refused ({code})")
+
+        removing = {"action": "remove", "keyword": "bruh"}
+        page = await s.get("/keywords?keyword=bruh")
+        check('id="remove-confirm"' in page and "rule and alerts don" in page, "losing a rule is said and asked")
+        answer = await s.script("/keywords", removing)
+        check(not answer["ok"] and answer.get("reload") and "rule of its own" in answer["message"], f"{answer}")
+        check(answer["location"] == f"/dashboard/{GUILD}/keywords?keyword=bruh", "the page is shown again with the box")
+        check(await s.rule() is not None, "and the keyword stays")
+        _, code, _ = await s.send("/keywords", {**removing, "confirm": "yes"})
+        check(code == "keyword_removed" and await s.rule() is None, f"with a yes it goes ({code})")
+        await s.db.save_settings(GUILD, {"track_words": True})
+        await s.db.add_keywords(GUILD, ["plain"])
+        page = await s.get("/keywords?keyword=plain")
+        check('id="remove-confirm"' not in page, "a keyword under the default rule has nothing to ask about")
+        _, code, _ = await s.send("/keywords", {"action": "remove", "keyword": "plain"})
+        check(code == "keyword_removed", f"and just goes ({code})")
+
+
+async def looked_up() -> None:
+    """The count page looks up what its address asks for, or says that it can't, and never something else."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        for query, said in (
+            ("what=kw:gone", "That keyword isn&#39;t tracked any more"),
+            ("what=nonsense", "That isn&#39;t something WordCounter counts"),
+            ("from=2026-12-08-garbage", "isn&#39;t a date"),
+            ("to=" + "9" * 300, "isn&#39;t a date"),
+        ):
+            with mock.patch.object(lookup, "run", mock.AsyncMock(wraps=lookup.run)) as run:
+                page = await s.get(f"/count?{query}")
+            check(said in page and not run.await_count, f"{query[:30]}: nothing is looked up, and the page says why")
+        for query in ("", "?what=words", "?what=", "?what=kw:bruh", "?from=2026-12-01&to=2026-12-08"):
+            with mock.patch.object(lookup, "run", mock.AsyncMock(wraps=lookup.run)) as run:
+                page = await s.get(f"/count{query}")
+            check(run.await_count == 1 and "alert--error" not in page, f"{query or 'no address'}: looked up")
+
+
+async def errors_as_json() -> None:
+    """The settings as JSON: a script gets its errors as JSON too, and a browser a page."""
+    async with site() as s:
+
+        async def ask(path, headers, accept):
+            answer = await s.client.get(path, headers={**headers, "Accept": accept}, allow_redirects=False)
+            return answer.status, answer.content_type, await answer.text()
+
+        outsider, _ = sign_in(s.bot, SAM)
+        mine, other = f"/dashboard/{GUILD}/api/settings", "/dashboard/77/api/settings"
+        for path, headers, status in ((mine, outsider, 403), (other, s.headers, 404), (mine, {}, 401)):
+            for accept in ("application/json", "*/*"):
+                got, kind, body = await ask(path, headers, accept)
+                check(
+                    (got, kind) == (status, "application/json") and json.loads(body)["ok"] is False,
+                    f"a script asking for {path} gets a {status} as JSON ({got}, {kind})",
+                )
+            got, kind, _ = await ask(path, headers, "text/html,application/xhtml+xml,*/*;q=0.8")
+            check(kind != "application/json" and got == {401: 302}.get(status, status), f"a browser a page ({got})")
+        got, kind, body = await ask(mine, s.headers, "*/*")
+        check((got, kind) == (200, "application/json") and "settings" in json.loads(body), "and a manager the settings")
+
+
+async def few_reads() -> None:
+    """How often a save goes to the database: once for the save, and once more for the page that is drawn after it."""
+    async with site() as s:
+        await s.db.add_keywords(GUILD, ["bruh"])
+        real, asked = type(s.db.db_session).__aenter__, []
+
+        async def noted(block):
+            asked.append(1)
+            return await real(block)
+
+        settings = await s.settings()
+        typed = {item.name: str(getattr(settings, item.name)) for item in SETTINGS if item.kind != "bool"}
+        for path, form in (
+            ("/rules/counted", {**typed, "track_words": "1"}),
+            ("/rules/voice", {**typed, "track_voice": "1"}),
+            ("/keywords", {"action": "add", "keywords": "gg"}),
+            ("/keywords", {**RULE, "case_sensitive": "1"}),
+            ("/presets", {"preset": "full", "confirm": "yes"}),
+        ):
+            if form.get("action") == "rule":
+                await s.get("/keywords")
+            else:
+                # Nothing is kept from the page that was opened a while ago.
+                s.db.forget_kept(GUILD)
+            asked.clear()
+            with mock.patch.object(type(s.db.db_session), "__aenter__", noted):
+                answer = await s.script(path, form)
+                saving = len(asked)
+                await s.get(answer["location"].removeprefix(f"/dashboard/{GUILD}").partition("#")[0])
+            check(
+                answer["ok"] and (saving, len(asked)) == (1, 2),
+                f"{path} {form.get('action', '')}: one block saves and one draws ({saving}, {len(asked)}, {answer})",
+            )
+
+
 PARTS = (
     what_the_script_goes_by,
+    asked_first,
+    looked_up,
+    errors_as_json,
+    few_reads,
     who_is_named,
     how_members_are_found,
     picked_lists,

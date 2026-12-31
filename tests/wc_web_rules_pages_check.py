@@ -700,7 +700,7 @@ async def main() -> None:
 
         gone = await post("/dashboard/1/keywords", {**base, "keyword": "nope"})
         check("isn't tracked" in (await gone.json())["message"], "a keyword removed meanwhile is reported")
-        removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg"})
+        removed = await post("/dashboard/1/keywords", {"action": "remove", "keyword": "gg", "confirm": "yes"})
         check((await removed.json())["ok"] and (await rules()).keyword("gg") is None, "a keyword can be removed")
 
         # Quick setups.
@@ -709,7 +709,7 @@ async def main() -> None:
             "What changes" in page and "Messages" in page and "1 keyword(s) will be counted in every channel" in page,
             "a quick setup previews what it changes",
         )
-        applied = await post("/dashboard/1/presets", {"preset": "keywords_only"})
+        applied = await post("/dashboard/1/presets", {"preset": "keywords_only", "confirm": "yes"})
         current = await rules()
         check(
             (await applied.json())["ok"]

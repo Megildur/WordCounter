@@ -71,6 +71,7 @@ if auth.SECURE:
 # The one difference on a server's dashboard page that loaded (an HTML answer below 400 at an address SERVER_PAGE matches, except the analytics page, which loads no script): the browser may run the site's own script files (web/static/js), and still no inline script, no eval and nothing from another site. Every other answer, the server list at /dashboard and error pages included, keeps script-src 'none'.
 DASHBOARD_CSP = SECURITY_HEADERS["Content-Security-Policy"].replace("script-src 'none'", "script-src 'self'")
 SERVER_PAGE = re.compile(r"/dashboard/[0-9]+(?:/|$)")
+API_PAGE = re.compile(r"/dashboard/[0-9]+/api/")
 # Python's mimetypes reads the Windows registry, which can call .js text/plain, and nosniff would then stop the browser running it.
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8"}
 
@@ -179,7 +180,11 @@ MESSAGES = {
     "keyword_removed": ("success", "Keyword removed."),
     "keyword_rule_saved": ("success", "Saved how that keyword is counted."),
     "keyword_gone": ("error", "That keyword isn't tracked any more."),
-    "preset_applied": ("success", "Quick setup applied. Every setting it changed is listed on its page."),
+    "confirm_rule": (
+        "error",
+        "That keyword has a rule of its own, which would be lost. Tick the box to stop tracking it.",
+    ),
+    "preset_applied": ("success", "Quick setup applied. Its card links to the pages with the settings it sets."),
     "counts_reset": ("success", "Counts reset."),
     "reanalysis_ready": ("success", "Counts cleared. Run /analyze_chat in Discord to rebuild them."),
     "nothing_recorded": (
@@ -252,6 +257,7 @@ STALE_PAGE = frozenset(
         "channel_unlisted",
         "channels_unusable",
         "confirm_last_channel",
+        "confirm_rule",
         "confirm_whole",
         "keyword_gone",
         "mode_changed",
@@ -1013,6 +1019,12 @@ def wants_json(request: web.Request) -> bool:
     return request.method == "POST" and _under(request.path, "/dashboard") and _accepts_json(request)
 
 
+def asks_api(request: web.Request) -> bool:
+    """Whether a script asked one of the dashboard's `/api/` addresses, whose errors are JSON like their answers. A browser that opens one says it takes pages, and gets a page or the login."""
+    takes_pages = "text/html" in ",".join(request.headers.getall("Accept", [])).lower()
+    return API_PAGE.match(request.path) is not None and not takes_pages
+
+
 def done(request: web.Request, guild_id: int, path: str, code: str, *, anchor: str = "", **query: Any) -> web.Response:
     """The answer to a form on one of a server's dashboard pages: a redirect to `path` under that server ("" is its first page) with the `?msg=` code and any `query` that isn't empty, which `json_answer` turns into JSON for the script. `anchor` is the part of the page to show. Only the script gets it: it shows the message in a corner, while a page opened by the browser has it at the top, which jumping to the anchor would scroll away."""
     if code not in MESSAGES:
@@ -1045,7 +1057,7 @@ def problem(
 
 
 def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
-    """Turns a dashboard POST's answer into JSON for the script: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, a 200 for one that worked and a 422 for one that didn't, and `location` (the page without the code) is what the script loads in place. A refusal in STALE_PAGE also has `reload`, and the script loads the page after that one too. An expired form is a 403 that also has `csrf`, the token that works now, so what was typed can be sent again. A redirect with no known code has `navigate` set, so the script goes there as a click would, with a 401 when it leads to the login. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
+    """Turns a dashboard POST's answer, or an error of one of its `/api/` addresses, into JSON for the script that asked: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, a 200 for one that worked and a 422 for one that didn't, and `location` (the page without the code) is what the script loads in place. A refusal in STALE_PAGE also has `reload`, and the script loads the page after that one too. An expired form is a 403 that also has `csrf`, the token that works now, so what was typed can be sent again. A redirect with no known code has `navigate` set, so the script goes there as a click would, with a 401 when it leads to the login. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
     if response.content_type == "application/json":
         return response
     if 300 <= response.status < 400 and "Location" in response.headers:
@@ -1069,7 +1081,7 @@ def json_answer(request: web.Request, response: web.StreamResponse) -> web.Strea
         else:
             body = {
                 "ok": False,
-                "message": "Open the page again to carry on.",
+                "message": "Log in first." if parts.path == "/login" else "Open the page again to carry on.",
                 "errors": {},
                 "location": location,
                 "navigate": True,
@@ -1218,7 +1230,7 @@ async def site_middleware(request: web.Request, handler) -> web.StreamResponse:
                 if saving
                 else "WordCounter couldn't load this page right now. Try refreshing in a moment.",
             )
-    if wants_json(request):
+    if wants_json(request) or asks_api(request):
         response = json_answer(request, response)
         vary_by(response, "Accept")
     elif (

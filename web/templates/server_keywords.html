@@ -139,9 +139,10 @@
       {{ ui.csrf_field() }}
       <input type="hidden" name="action" value="remove">
       <input type="hidden" name="keyword" value="{{ rule.keyword }}">
+      {% if editor.own_rule %}{{ ui.confirm("remove-confirm", "Delete its rule and alerts too.") }}{% endif %}
       <div class="form-actions">
         <button type="submit" class="btn btn--sm btn--danger">Stop tracking “{{ rule.keyword }}”</button>
-        <span class="form-hint">Its counts stay, and come back if you add it again.</span>
+        <span class="form-hint">Its counts stay, and come back if you add it again.{% if editor.own_rule %} Its rule and alerts don't: it would start with the default rule.{% endif %}</span>
       </div>
     </form>
   </section>
