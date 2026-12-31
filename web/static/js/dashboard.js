@@ -41,9 +41,19 @@
     setTimeout(() => item.remove(), kind === "error" ? 10000 : 5000);
   }
 
-  // A form's state, without its CSRF token, to tell whether anything was changed since the page was drawn.
+  // A form's state, to tell whether anything was changed since the page was drawn. Hidden fields don't count, because nobody types in them.
   function snapshot(form) {
-    return JSON.stringify([...new FormData(form).entries()].filter(([name]) => name !== "csrf").map(([name, value]) => [name, String(value)]));
+    const hidden = new Set([...form.querySelectorAll('input[type="hidden"]')].map((input) => input.name));
+    return JSON.stringify([...new FormData(form).entries()].filter(([name]) => !hidden.has(name)).map(([name, value]) => [name, String(value)]));
+  }
+  // What the hidden fields the script changed were drawn with. A form's own reset doesn't bring that back, because a new value takes the place of the drawn one.
+  const drawn = new WeakMap();
+  function setHidden(input, value) {
+    if (!drawn.has(input)) drawn.set(input, input.value);
+    input.value = value;
+  }
+  function restoreHidden(input) {
+    if (drawn.has(input)) input.value = drawn.get(input);
   }
   function dirtyForms() {
     return [...tracked.keys()].filter((form) => document.contains(form) && snapshot(form) !== tracked.get(form));
@@ -90,6 +100,7 @@
     for (const [name, value] of Object.entries(reply.fields || {})) {
       for (const input of form.querySelectorAll(`input[name="${CSS.escape(name)}"]`)) {
         if (input.type === "checkbox") input.checked = input.value === value;
+        else if (input.type === "hidden") setHidden(input, value);
         else input.value = value;
       }
     }
@@ -129,13 +140,15 @@
     return body;
   }
 
-  // Sends one form as the browser would, asking for JSON, then shows what happened and redraws the page in place, unless `redraw` is off.
-  async function send(form, submitter, redraw = true) {
-    if (sending) {
-      toast(STILL_SAVING, "error");
-      return { ok: false };
+  // Sends one form as the browser would, asking for JSON, then shows what happened and redraws the page in place. As one of several (`alone` off) it leaves the redraw and keeping other forms waiting to `saveAll`.
+  async function send(form, submitter, alone = true) {
+    if (alone) {
+      if (sending) {
+        toast(STILL_SAVING, "error");
+        return { ok: false };
+      }
+      setBusy(form, true);
     }
-    setBusy(form, true);
     // What is typed from here on isn't in what is sent, so it still counts as unsaved afterwards.
     const sent = snapshot(form);
     const stale = document.querySelectorAll(".toast--error");
@@ -172,11 +185,11 @@
       for (const old of stale) old.remove();
       toast(reply.message || "Saved.", "success");
       if (tracked.has(form)) tracked.set(form, sent);
-      if (redraw && reply.location) await swap(reply.location);
+      if (alone && reply.location) await swap(reply.location);
       else refreshBar();
       return reply;
     } finally {
-      setBusy(form, false);
+      if (alone) setBusy(form, false);
     }
   }
 
@@ -193,13 +206,17 @@
 
   const sameForm = (page, form) => page.querySelector(`main#main form[data-track="${CSS.escape(form.dataset.track)}"]`);
 
-  // Makes the changes waiting in a form in the same form of the redrawn page, over what is saved by now. A yes (`confirm`) isn't carried over: it was given for what the page said before. A hidden field with `data-as-typed` says what the changed field of that name was typed for, so it goes along with it.
+  // Whether a field to type in or a menu says something else than the page was drawn with.
+  function typed(input) {
+    if (input.tagName === "SELECT") return ![...input.options].every((option) => option.selected === option.defaultSelected);
+    return input.value !== input.defaultValue;
+  }
+  // The field a hidden field with `data-as-typed` belongs to: the hidden one says what that one was typed for, such as the currency of an amount.
+  const typedFor = (form, hidden) => form.querySelector(`[name="${CSS.escape(hidden.dataset.asTyped || "")}"]`);
+
+  // Makes the changes waiting in a form in the same form of the redrawn page, over what is saved by now. A yes (`confirm`) isn't carried over: it was given for what the page said before. What a changed field was typed for (`typedFor`) goes along with it.
   function carryOver(from, to) {
     const key = (input) => JSON.stringify([input.name, input.type, ["checkbox", "radio"].includes(input.type) ? input.value : ""]);
-    const typed = (input) => {
-      if (input.tagName === "SELECT") return ![...input.options].every((option) => option.selected === option.defaultSelected);
-      return input.value !== input.defaultValue;
-    };
     const fields = (form) => [...form.querySelectorAll("input[name], select[name], textarea[name]")].filter((input) => input.name !== "confirm");
     const before = new Map(fields(from).map((input) => [key(input), input]));
     const pairs = fields(to).map((input) => [before.get(key(input)), input]).filter(([old]) => old);
@@ -213,8 +230,8 @@
       if (old.type === "checkbox") {
         if (old.checked !== old.defaultChecked || old.closest("[data-people-switched]")) input.checked = old.checked;
       } else if (old.type === "hidden") {
-        const about = from.querySelector(`[name="${CSS.escape(old.dataset.asTyped || "")}"]`);
-        if (about && typed(about)) input.value = old.value;
+        const about = typedFor(from, old);
+        if (about && typed(about)) setHidden(input, old.value);
       } else if (typed(old)) {
         input.value = old.value;
       }
@@ -277,27 +294,37 @@
 
   // Saves every changed form, up to the first that can't be. The page is redrawn once, at the end: a redraw in between would take the forms still to be sent off the page.
   async function saveAll() {
+    if (sending) {
+      toast(STILL_SAVING, "error");
+      return false;
+    }
     const forms = dirtyForms().filter(savable);
     // All are looked at before the first is sent, so an empty field doesn't leave half of them saved.
     if (!forms.every((form) => form.reportValidity())) return false;
     let shows = null;
-    for (const form of forms) {
-      const reply = await send(form, null, false);
-      if (leaving) return false;
-      if (!reply.ok) {
-        const now = shows && (await swap(shows)).get(form);
-        if (now) showErrors(now, reply);
-        return false;
+    for (const form of forms) setBusy(form, true);
+    try {
+      for (const form of forms) {
+        const reply = await send(form, null, false);
+        if (leaving) return false;
+        if (!reply.ok) {
+          const now = shows && (await swap(shows)).get(form);
+          if (now) showErrors(now, reply);
+          return false;
+        }
+        shows = reply.location || shows;
       }
-      shows = reply.location || shows;
+      if (shows) await swap(shows);
+      return !leaving;
+    } finally {
+      for (const form of forms) setBusy(form, false);
     }
-    if (shows) await swap(shows);
-    return !leaving;
   }
 
   function discardAll() {
     for (const form of dirtyForms().filter(savable)) {
       form.reset();
+      for (const input of form.querySelectorAll('input[type="hidden"]')) restoreHidden(input);
       clearErrors(form);
       showWhen(form);
       for (const note of form.querySelectorAll("[data-people-cleared]")) note.hidden = true;
@@ -372,6 +399,10 @@
 
   document.addEventListener("input", (event) => {
     const form = event.target.closest?.("form");
+    // With the drawn value back in a field, nothing is left of what it was typed for.
+    for (const hidden of form?.querySelectorAll("[data-as-typed]") || []) {
+      if (typedFor(form, hidden) === event.target && !typed(event.target)) restoreHidden(hidden);
+    }
     if (form && tracked.has(form)) refreshBar();
     const filter = event.target.closest?.("[data-filter]");
     if (filter) {
