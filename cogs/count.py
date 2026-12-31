@@ -6,6 +6,7 @@ Also the lookup menus: Message Stats and Track a Word (staff) on a message, Keyw
 """
 
 from __future__ import annotations
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -22,11 +23,10 @@ from cogs.utils.components import (
     SUCCESS_COLOR,
     TRACKING_OFF_MESSAGE,
     WARNING_COLOR,
-    AuthorOnlyView,
-    acknowledge,
     author_of,
     channel_family,
     clip_text,
+    code_list,
     code_span,
     create_v2_view,
     error_view,
@@ -45,8 +45,19 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.counting import NOTHING
+from cogs.utils.emoji import CUSTOM_EMOJI_PATTERN
 from cogs.utils.redraw import RedrawnView
-from cogs.utils.rules import SETTINGS, TIMEFRAMES, Author, Place, ServerRules, folded, not_counted_reason
+from cogs.utils.rules import (
+    COMMAND_MENTION_PATTERN,
+    MENTION_PATTERN,
+    SETTINGS,
+    TIMEFRAMES,
+    Author,
+    Place,
+    ServerRules,
+    folded,
+    not_counted_reason,
+)
 
 PER_PAGE = 10
 LookupChannel = (
@@ -156,8 +167,7 @@ class CountView(lookup.SeenAtEachPress, RedrawnView):
         if self.query.view == "members":
             left = [uid for uid, _ in self._on_page(self.result.rows) if self.guild.get_member(uid) is None]
             self.names |= await member_names(self.bot, self.guild, left)
-        self.build()
-        return {}
+        return await super().draw()
 
     def _on_page(self, rows: list[tuple[int, int]]) -> list[tuple[int, int]]:
         """The rows of the page shown. A page past either end becomes the first or last one."""
@@ -388,10 +398,6 @@ class KeywordCountsView(RedrawnView):
         self._set_shown(await self.read(here=self.here, timeframe=self.timeframe))
         await self.draw()
 
-    async def draw(self) -> dict[str, Any]:
-        self.build()
-        return {}
-
     def build(self) -> None:
         self.clear_items()
         win = self.window
@@ -461,27 +467,46 @@ class KeywordCountsView(RedrawnView):
         await self._look_up(interaction, timeframe=interaction.data["values"][0])
 
 
+# What a message holds that isn't a word anybody typed: mentions, custom emojis, timestamps and web addresses, with a named link's own words left in.
+NOT_WORDS = re.compile(
+    rf"{COMMAND_MENTION_PATTERN.pattern}|{MENTION_PATTERN.pattern}|{CUSTOM_EMOJI_PATTERN.pattern}|<t:-?[0-9]{{1,17}}(?::[a-z])?>|https?://[^\s<>()\[\]]*+",
+    re.IGNORECASE,
+)
+
+
 def message_words(content: str) -> list[str]:
-    """The distinct words of a message a member could start tracking, in order, cleaned of surrounding punctuation, up to Discord's 25 options."""
+    """The distinct words of a message a member could start tracking, in order, cleaned of surrounding punctuation and formatting, up to Discord's 25 options."""
     seen: dict = {}
-    for piece in (content or "").split():
-        word = piece.strip(".,!?;:\"'()[]{}*_~<>")
-        if (
-            word
-            and len(word) <= 100
-            and not word.lower().startswith(("http://", "https://"))
-            and folded(word) not in seen
-        ):
+    for piece in NOT_WORDS.sub(" ", content or "").split():
+        word = piece.strip(".,!?;:\"'()[]{}*_~<>|`")
+        # A lone # or - is a heading's or a list's.
+        said = not word.isascii() or any(map(str.isalnum, word))
+        if word and said and len(word) <= CHOICE_LIMIT and folded(word) not in seen:
             seen[folded(word)] = word
     return list(seen.values())[:25]
 
 
-class TrackWordView(AuthorOnlyView):
+class TrackWordView(RedrawnView):
     """Pick words from a message to start tracking them as keywords. Only the staff member who opened it can use it, and only while they still have Manage Server."""
+
+    SHOWN = ("outcome",)
 
     def __init__(self, bot: commands.Bot, guild: discord.Guild, author_id: int, words: list[str]) -> None:
         super().__init__(author_id=author_id, needs_manager=True)
-        self.bot, self.guild = bot, guild
+        self.bot, self.guild, self.words = bot, guild, words
+        # What came of the pick and its color, once there was one.
+        self.outcome: tuple[str, discord.Colour] | None = None
+        self.build()
+
+    def build(self) -> None:
+        self.clear_items()
+        if self.outcome is not None:
+            text, color = self.outcome
+            self.add_item(
+                discord.ui.Container(discord.ui.TextDisplay(f"### Track a word\n{text}"), accent_colour=color)
+            )
+            return
+        words = self.words
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
         container.add_item(
             discord.ui.TextDisplay(
@@ -498,25 +523,24 @@ class TrackWordView(AuthorOnlyView):
         container.add_item(discord.ui.ActionRow(select))
         self.add_item(container)
 
+    def not_shown(self, shown: dict[str, Any]) -> discord.ui.LayoutView:
+        # The words are saved by then, whatever this message still shows.
+        text, color = shown["outcome"]
+        return create_v2_view("Track a word", text, color=color)
+
     async def _on_pick(self, interaction: discord.Interaction) -> None:
-        await acknowledge(interaction, "Track a Word")
-        change = await self.bot.db.add_keywords(self.guild.id, interaction.data["values"])
-        parts = []
-        if change.added:
-            parts.append("Now tracking " + ", ".join(code_span(word) for word in change.added) + ".")
-        if change.known:
-            parts.append("Already tracked: " + ", ".join(code_span(word) for word in change.known) + ".")
-        if left_out := change.left_out():
-            parts.append(left_out)
-        self.clear_items()
-        self.add_item(
-            discord.ui.Container(
-                discord.ui.TextDisplay("### Track a word\n" + " ".join(parts)),
-                accent_colour=WARNING_COLOR if left_out else SUCCESS_COLOR,
-            )
-        )
-        self.stop()
-        await interaction.edit_original_response(view=self)
+        async def picked() -> dict[str, Any]:
+            change = await self.bot.db.add_keywords(self.guild.id, interaction.data["values"])
+            parts = []
+            if change.added:
+                parts.append(f"Now tracking {code_list(change.added)}.")
+            if change.known:
+                parts.append(f"Already tracked: {code_list(change.known)}.")
+            if left_out := change.left_out():
+                parts.append(left_out)
+            return {"outcome": (" ".join(parts), WARNING_COLOR if left_out else SUCCESS_COLOR)}
+
+        await self.end_with(interaction, picked)
 
 
 def showing_everything(rules: ServerRules) -> ServerRules:
@@ -641,8 +665,8 @@ class Menus:
             )
             return
         view = TrackWordView(self.cog.bot, interaction.guild, interaction.user.id, words)
-        await interaction.response.send_message(view=view, ephemeral=True)
-        view.interaction = interaction
+        sent = await interaction.response.send_message(view=view, ephemeral=True)
+        view.interaction, view.message = interaction, getattr(sent, "resource", None)
 
     async def keyword_counts_callback(
         self, interaction: discord.Interaction, member: discord.Member | discord.User

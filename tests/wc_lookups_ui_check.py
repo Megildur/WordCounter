@@ -139,7 +139,7 @@ class Asked:
         self.response = types.SimpleNamespace(
             is_done=lambda: self.deferred is not None or bool(self.answers),
             defer=self._defer,
-            send_message=self._answer,
+            send_message=self._respond,
         )
         self.followup = types.SimpleNamespace(send=self._follow_up)
 
@@ -154,6 +154,9 @@ class Asked:
 
     async def _defer(self, *, ephemeral=False, thinking=False):
         self.deferred, self.loading = ephemeral, True
+
+    async def _respond(self, **what):
+        return types.SimpleNamespace(resource=await self._answer(**what))
 
     async def _follow_up(self, *, view, ephemeral=False, wait=False, **more):
         # The first follow-up fills the "thinking" message, so it is seen by whoever sees that.
@@ -462,12 +465,109 @@ async def who_it_is_about():
         check("Only the first 5 members are ranked." in board.text, "as /leaderboard does")
 
 
+async def track_a_word():
+    """WC-C11-07: Track a Word offers only words, takes one pick, and tells what it did also when Discord won't show it."""
+    said = (
+        "<@123456789> <@!12> <@&5> <#77> </count:99> </owner sync:98> <t:1700000000:R> <:pepe:123456789012345678> "
+        "<a:blob:123456789012345679> @everyone [click](https://evil.test/a?b=c) [read this](<https://evil.test>) "
+        "https://plain.test/path, ||secret|| `code` > # - **bold** c++ naïve 🔥"
+    )
+    offered = C.message_words(said)
+    wanted = ["click", "read", "this", "secret", "code", "bold", "c++", "naïve", "🔥"]
+    check(offered == wanted, f"Track a Word offers the words and none of the markup ({offered})")
+    began = time.monotonic()
+    for piece in ("https://", "<@1", "](", "<a:a", "</a ", "|`"):
+        C.message_words(piece * (4000 // len(piece)))
+    check(time.monotonic() - began < 0.5, "and reads a message made to be slow at once")
+
+    world = World()
+    await world.track()
+    menus = types.SimpleNamespace(cog=world.cog)
+
+    async def track_word(content):
+        message = types.SimpleNamespace(content=content)
+        return await world.ask(lambda asked: C.Menus.track_word_callback(menus, asked, message), BOSS)
+
+    asked = await track_word("hello there")
+    picker = asked.menu("Words to track").custom_id
+    first = asked.on.press(custom_id=picker, values=["hello"])
+    second = asked.on.press(custom_id=picker, values=["hello"])
+    await first.done()
+    check(
+        "Now tracking `hello`" in shown(asked) and not first.told and not second.told and second.response.is_done(),
+        f"two quick picks add the word once, and say so ({shown(asked)!r}, {second.told})",
+    )
+    asked = await track_word("again there")
+    asked.on.fail = http_error(500, 0)
+    press = await asked.pick("Words to track", "again")
+    check(
+        any("Now tracking `again`" in told for told in press.told),
+        f"what was added is told when the panel can't show it ({press.told})",
+    )
+    await asked.pick("Words to track", "there")
+    check("Now tracking `there`" in shown(asked), f"and the panel still works ({shown(asked)!r})")
+    asked = await track_word("late")
+    await asked.pick("Words to track", "late", too_late=True)
+    check("Now tracking `late`" in shown(asked), "a pick Discord gave up on is shown through the message")
+    # Spellings with letters nobody sees, kept from when the words were tracked before.
+    long_ones = [f"{'a' * 90}{n:02}" for n in range(25)]
+    world.conn.executemany(
+        "INSERT INTO keyword_user (guild_id, user_id, keyword, count) VALUES (?, 1, ?, 5)",
+        [(GUILD, word + "\u200b" * 150) for word in long_ones],
+    )
+    world.conn.commit()
+    asked = await track_word(" ".join(long_ones))
+    await asked.pick("Words to track", *long_ones)
+    text = shown(asked)
+    check("Now tracking" in text and len(text) <= 3800, f"the answer fits a message ({len(text)} characters)")
+
+
+async def update_note():
+    """WC-C11-07: the note after an update is hidden by one press, and says so also when Discord won't change it."""
+    world, dismissed = World(), []
+
+    async def dismiss(guild_id, real=world.db.dismiss_update_notice):
+        dismissed.append(guild_id)
+        await real(guild_id)
+
+    async def note():
+        world.conn.execute("INSERT OR REPLACE INTO guild_settings VALUES (?, 'update_notice', '1')", (GUILD,))
+        world.conn.execute("DELETE FROM update_notice_seen")
+        world.conn.commit()
+        world.db.forget_kept()
+        world.db.forget_update_notice_seen(GUILD)
+        dismissed.clear()
+        cog, command = Counter_Cmds(world.client), types.SimpleNamespace(qualified_name="count")
+        asked = Asked(world, BOSS, LOBBY)
+        await asked.response.defer(ephemeral=True)
+        await cog.on_app_command_completion(asked, command)
+        return asked
+
+    with mock.patch.object(world.db, "dismiss_update_notice", dismiss):
+        asked = await note()
+        hide = asked.on.id_of("Got it, hide this")
+        first, second = asked.on.press(custom_id=hide), asked.on.press(custom_id=hide)
+        await first.done()
+        check(
+            len(dismissed) == 1 and "Hidden." in shown(asked) and not second.told and second.response.is_done(),
+            f"a double click on the update note hides it once ({dismissed}, {second.told})",
+        )
+        asked = await note()
+        await asked.press("Got it, hide this", too_late=True)
+        check(len(dismissed) == 1 and "Hidden." in shown(asked), "a press Discord gave up on hides it too")
+        asked = await note()
+        asked.on.fail = http_error(500, 0)
+        press = await asked.press("Got it, hide this")
+        check(any("Hidden." in told for told in press.told), f"it is told when the note can't show it ({press.told})")
+        check(asked.on.heard(asked.on.id_of("Got it, hide this")), "and the button goes on answering")
+
+
 async def main():
     discord_shims.install_channel_obfuscation_shim()
     with ExitStack() as pictures:
         pictures.enter_context(mock.patch.object(cards, "avatar", AsyncMock(return_value=None)))
         pictures.enter_context(mock.patch.object(cards, "podium", lambda entries: b"picture"))
-        for part in (private_channels, bypasses, raw_text, in_step, who_it_is_about):
+        for part in (private_channels, bypasses, raw_text, in_step, who_it_is_about, track_a_word, update_note):
             try:
                 await asyncio.wait_for(part(), 30)
             except Exception:

@@ -22,8 +22,8 @@ from cogs.utils.components import (
     ManagerModal,
     activity_line,
     channel_option_label,
-    AuthorOnlyView,
     create_v2_container,
+    create_v2_view,
     error_view,
     format_channel_or_category,
     make_button,
@@ -44,6 +44,7 @@ from cogs.utils.components import (
 from cogs.utils import cards, lookup, resets
 from cogs.utils.config import SITE_URL
 from cogs.utils.menus import PAGE_SIZE, Banner, SectionMenu
+from cogs.utils.redraw import RedrawnView
 from cogs.utils.rules import TIMEFRAMES, UPDATE_NOTE, folded
 from cogs.utils.settings_pages import BANNER_LIST, RulesPages
 from cogs.utils.server_settings import (
@@ -908,19 +909,22 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         return discord.ui.Container(picture, *container.children, accent_colour=container.accent_colour)
 
 
-class UpdateNoteView(AuthorOnlyView):
+class UpdateNoteView(RedrawnView):
     """The update note (rules.UPDATE_NOTE), sent privately after a command, with a button that hides it for the whole server."""
+
+    SHOWN = ("hidden",)
+    HIDDEN = "Hidden. The update note won't show again in this server, here, in /settings or on the website."
 
     def __init__(self, bot: commands.Bot, author_id: int) -> None:
         super().__init__(author_id=author_id, needs_manager=True)
-        self.bot = bot
-        self.draw()
+        self.bot, self.hidden = bot, False
+        self.build()
 
-    def draw(self, done: str | None = None) -> None:
+    def build(self) -> None:
         self.clear_items()
         container = discord.ui.Container(accent_colour=BRAND_COLOR)
-        if done:
-            container.add_item(discord.ui.TextDisplay(done))
+        if self.hidden:
+            container.add_item(discord.ui.TextDisplay(self.HIDDEN))
         else:
             container.add_item(discord.ui.TextDisplay(UPDATE_NOTE))
             container.add_item(
@@ -933,12 +937,16 @@ class UpdateNoteView(AuthorOnlyView):
             )
         self.add_item(container)
 
+    def not_shown(self, shown: dict[str, Any]) -> discord.ui.LayoutView:
+        # It is hidden by then, whatever this message still shows.
+        return create_v2_view("Update note", self.HIDDEN, color=SUCCESS_COLOR)
+
     async def _hide(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
-        await self.bot.db.dismiss_update_notice(interaction.guild.id)
-        self.draw("Hidden. The update note won't show again in this server, here, in /settings or on the website.")
-        self.stop()
-        await interaction.edit_original_response(view=self)
+        async def dismissed() -> dict[str, Any]:
+            await self.bot.db.dismiss_update_notice(interaction.guild.id)
+            return {"hidden": True}
+
+        await self.end_with(interaction, dismissed)
 
 
 class Counter_Cmds(commands.Cog):

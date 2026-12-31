@@ -503,8 +503,8 @@ async def after_any_command(db, conn):
         "hiding it needs Manage Server",
     )
     inter, _ = used(3, 35)
-    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock())
-    inter.edit_original_response = AsyncMock()
+    inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False)
+    inter.edit_original_response, inter.message = AsyncMock(), None
     await hide(inter)
     check(
         not (await db.get_rules(3)).settings.update_notice and "Hidden" in text_of(view.children[0]),

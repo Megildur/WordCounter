@@ -1,4 +1,4 @@
-"""`RedrawnView`, the base of a message that changes in place when its buttons and menus are used: the paged menus (paginator.py), the /count card and Keyword Counts."""
+"""`RedrawnView`, the base of a message that changes in place when its buttons and menus are used: the paged menus (paginator.py), the /count card, Keyword Counts, Track a Word and the update note."""
 
 from __future__ import annotations
 import logging
@@ -31,9 +31,14 @@ class RedrawnView(AuthorOnlyView):
     # Whether a press ended it (`end_with`), and not its timeout.
     _ended = False
 
-    async def draw(self) -> dict[str, Any]:
-        """Swaps the view's items for the ones that show what `SHOWN` says, with no await in between, so what is on the message answers presses while the next state is drawn and stays whole if drawing fails. Returns what else the edit takes, such as attachments."""
+    def build(self) -> None:
+        """Swaps the view's items for the ones that show what `SHOWN` says."""
         raise NotImplementedError
+
+    async def draw(self) -> dict[str, Any]:
+        """Makes the message for what `SHOWN` says and returns what else the edit takes, such as attachments. Anything that has to be waited for (names, a picture) is fetched before the items are swapped, so what is on the message answers presses meanwhile and stays whole if that fails."""
+        self.build()
+        return {}
 
     def not_shown(self, shown: dict[str, Any]) -> discord.ui.LayoutView:
         """What the person is told when Discord refused the edit that would have shown `shown`."""
