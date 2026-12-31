@@ -94,6 +94,56 @@ def test_known_words() -> None:
             )
 
 
+def in_font(text: str, capital_a: int, step: int = 1) -> str:
+    """The text in capitals of one of Unicode's letter styles, the way "font" generators write it."""
+    return "".join(chr(capital_a + step * (ord(c) - 65)) if "A" <= c <= "Z" else c for c in text.upper())
+
+
+def missed(texts: dict[str, str]) -> list[str]:
+    """The keys whose text the default lists find nothing in."""
+    matcher = swear_filter.matcher_for(())
+    return [key for key, text in texts.items() if not matcher.find(text)]
+
+
+def test_dressed_up_words() -> None:
+    """Every word on the list is found inside a spoiler and in letters from another font."""
+    words = {entry.key: entry.word for entry in swear_filter.DEFAULT_ENTRIES}
+    for name, dress in {
+        "a spoiler": "||{}||",
+        "a spoiler in a sentence": "you ||{}||!",
+        "a spoiler with more text in it": "||what a {}||",
+        "single bars": "|{}|",
+        "a table": "| {} | {} |",
+    }.items():
+        passed_by = missed({key: dress.replace("{}", word) for key, word in words.items()})
+        check(not passed_by, f"every word is found in {name} (missed: {len(passed_by)}, {passed_by[:5]})")
+    fonts = {
+        "bold": 0x1D400,
+        "bold italic": 0x1D468,
+        "sans bold": 0x1D5D4,
+        "monospace": 0x1D670,
+        "bold fraktur": 0x1D56C,
+        "full width": 0xFF21,
+        "circled": 0x24B6,
+    }
+    for name, start in fonts.items():
+        passed_by = missed({key: in_font(word, start) for key, word in words.items()})
+        check(not passed_by, f"every word is found in {name} capitals (missed: {len(passed_by)}, {passed_by[:5]})")
+    matcher = swear_filter.matcher_for(())
+    for text, hits in {
+        "𝔽𝕌ℂ𝕂": 1,
+        "sh|t": 1,
+        "||sh|t||": 1,
+        "f||uc||k": 1,
+        "||fuck|| and ||shit||": 2,
+        "a || b || class": 0,
+        "||nice|| ||one||": 0,
+    }.items():
+        check(len(matcher.find(text)) == hits, f"{text!r} has {hits} swears ({matcher.find(text)})")
+    own = swear_filter.matcher_for((("𝐅𝐮𝐜𝐤", 3, False),), ())
+    check(own.find("fuck") == [3], "a server's own word typed in another font is found in plain letters")
+
+
 def test_same_matches_as_written_out() -> None:
     """The patterns only have to be quick where the plain ones aren't: on short texts both must find the same."""
     rnd = random.Random(20261213)
@@ -146,7 +196,7 @@ def test_same_matches_as_written_out() -> None:
 
 def test_own_words() -> None:
     matcher = swear_filter.matcher_for((("ℐ", 3, False),), ())
-    check(matcher.find("ℐℐ1") == [3], "a word whose letter folds to a capital is found in a run of it")
+    check(matcher.find("ℐℐ") == [3], "a word whose letter is a capital without a small form is found in a run of it")
     # These letters fold to nothing, so a word made of them would match the gaps between words.
     for word in ("\u037a", "\ufe70", "\ufe70*"):
         check(swear_filter.custom_key(word) is None, f"{word!a} can't be added, since nothing is left of it to match")
@@ -174,7 +224,7 @@ def slow_messages(length: int) -> dict[str, tuple[swear_filter.SwearMatcher, str
         "censored words (a*a*a*...)": (default, "a*" * half),
         "spaced letters (f f f ...)": (default, "f " * half),
         "a server's own words in another alphabet": (own, "б" * length),
-        "own words with a letter that folds to a capital": (capital, "ℐ" * length),
+        "own words with a capital that has no small form": (capital, "ℐ" * length),
     }
 
 
@@ -225,6 +275,7 @@ async def test_loop_keeps_running() -> None:
 
 async def main() -> None:
     test_known_words()
+    test_dressed_up_words()
     test_same_matches_as_written_out()
     test_own_words()
     test_long_messages()

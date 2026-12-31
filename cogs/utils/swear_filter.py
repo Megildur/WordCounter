@@ -46,7 +46,8 @@ CONFUSABLES = str.maketrans(
 INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"))
 # Custom emoji, mentions, channel links, timestamps and URLs. They are removed before matching so a name inside one isn't fined.
 NOISE = re.compile(r"<a?:\w+:\d+>|<[@#][!&]?\d+>|<t:\d+(?::\w)?>|https?://\S+")
-EDGE = "\"'`()[]{}<>.,;:?!~"
+SPOILER = "||"
+EDGE = "\"'`()[]{}<>.,;:?!~|"
 SEPARATOR = "[ ._-]"
 CUSTOM_WORD = re.compile(r"[^\W\d_][\w' -]*\*?", re.UNICODE)
 
@@ -68,10 +69,21 @@ class Entry:
     language: str = ""
 
 
+def _visible(text: str) -> str:
+    """The text without what isn't a word of it: mentions, emoji and links, and the marks around a spoiler, which can stand in the middle of a word."""
+    text = NOISE.sub(" ", text)
+    return text.replace(SPOILER, "") if text.count(SPOILER) > 1 else text
+
+
 def fold(text: str) -> str:
-    """Lowercases text, strips accents and zero-width characters, and maps lookalike letters to plain Latin ones."""
-    text = text.translate(INVISIBLE).lower().translate(CONFUSABLES)
-    return "".join(char for char in unicodedata.normalize("NFKD", text) if not unicodedata.combining(char))
+    """Lowercases text, strips accents and zero-width characters, and maps letters from other fonts and lookalike letters to plain Latin ones. The capitals of Unicode's letter styles have no small form of their own, so they become plain letters before the text is lowercased."""
+    text = unicodedata.normalize("NFKD", text.translate(INVISIBLE)).lower().translate(CONFUSABLES)
+    return "".join(char for char in text if not unicodedata.combining(char))
+
+
+def _spelling(text: str) -> str:
+    """Lowercases text and maps letters from other fonts to plain ones, but keeps the accents, for the entries that match one exact spelling."""
+    return unicodedata.normalize("NFKC", text.translate(INVISIBLE)).lower()
 
 
 def _apply_leet(text: str) -> str:
@@ -87,10 +99,10 @@ def _apply_leet(text: str) -> str:
 def normalize(text: str) -> str:
     """Cleans message text for matching and returns its words joined by single spaces.
 
-    Mentions, custom emoji, timestamps and links are dropped, text is folded and punctuation is trimmed from the edges of each word. Leetspeak is mapped to letters, but a * is left alone so that censored words like f*ck can be recognised in find.
+    Mentions, custom emoji, timestamps, links and spoiler marks are dropped, text is folded and punctuation is trimmed from the edges of each word. Leetspeak is mapped to letters, but a * is left alone so that censored words like f*ck can be recognised in find.
     """
     words = []
-    for token in fold(NOISE.sub(" ", text)).split():
+    for token in fold(_visible(text)).split():
         token = token.strip(EDGE)
         if token:
             words.append(token)
@@ -114,12 +126,12 @@ def parse_entry(raw: str, tier: int) -> Entry:
         kind, word = "prefix", key[:-1]
     else:
         kind, word = "exact", key
-    letters = word if kind == "spelling" else _apply_leet(fold(word))
+    letters = _spelling(word) if kind == "spelling" else _apply_leet(fold(word))
     return Entry(key, word, kind, letters, tier)
 
 
 def _plain(char: str) -> bool:
-    """True for a-z and 0-9, the characters the lookarounds in SwearMatcher count as part of a word. A capital isn't one: `fold` lowers the text before it takes letters apart, so ℐ ends up as I."""
+    """True for a-z and 0-9, the characters the lookarounds in SwearMatcher count as part of a word."""
     return "a" <= char <= "z" or "0" <= char <= "9"
 
 
@@ -229,7 +241,7 @@ class SwearMatcher:
         ]
         tiers = _without_overlaps(spans)
         if self.spelled:
-            raw = NOISE.sub(" ", text.translate(INVISIBLE).lower())
+            raw = _spelling(_visible(text))
             for tier, pattern in self.spelled.items():
                 tiers.extend([tier] * len(pattern.findall(raw)))
         # Censored words like f*ck are checked token by token, because the patterns don't treat a * as a letter. Deduplicated per message and capped to prevent worst-case event-loop CPU spikes.
