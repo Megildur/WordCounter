@@ -14,7 +14,6 @@ from aiohttp import web
 from cogs.utils.server_banner import (
     ACCENTS,
     BANNER_TIMEFRAMES,
-    LEVEL_TWO,
     PUBLIC_NOTE,
     REFRESH_CHOICES,
     TEXT_METRICS,
@@ -107,7 +106,6 @@ async def banner_page(request: web.Request) -> web.Response:
         fields=banner_fields(row.settings),
         banner_status=status_text(guild, row.settings, row.uploaded_at, discord_time=False, tracking=tracking),
         public_note=PUBLIC_NOTE,
-        level_two=LEVEL_TWO if "BANNER" not in guild.features else "",
         preview=bot.get_cog("ServerBanner") is not None,
         # A page redrawn in place keeps showing a picture it already has at the same address, even a no-store one.
         version=secrets.token_hex(4),
@@ -144,7 +142,7 @@ async def banner_save(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")
 async def banner_preview(request: web.Request) -> web.Response:
-    """The banner as it would look now with the saved settings, for the page's preview. Browsers never keep it: it shows the server's members. A HEAD request gets the headers without a picture being drawn."""
+    """The banner as it would look now with the saved settings, for the page's preview. Browsers never keep it, as no dashboard address is (`site_middleware`): it shows the server's members. A HEAD request gets the headers without a picture being drawn."""
     guild, _, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
@@ -153,8 +151,8 @@ async def banner_preview(request: web.Request) -> web.Response:
     if cog is None:
         raise web.HTTPNotFound()
     if request.method == "HEAD":
-        return web.Response(content_type="image/png", headers={"Cache-Control": "private, no-store"})
+        return web.Response(content_type="image/png")
     limit_all((PREVIEWS, int(require_user(request)["id"])))
     row = await bot.db.banner(guild.id)
     png = await cog.picture(guild, row.settings)
-    return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "private, no-store"})
+    return web.Response(body=png, content_type="image/png")

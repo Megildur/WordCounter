@@ -8,6 +8,7 @@ import hashlib
 import json
 import unicodedata
 from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from PIL import Image, ImageDraw
@@ -23,6 +24,8 @@ PANELS = (36, 110)
 MARGIN, GAP = 9, 6
 SOLO = (80, 230)
 STRIP = (9, 114, 230, 131)
+# How thick the dark outline around the writing is, in pixels of the finished picture.
+OUTLINE = 3
 # How many members each leaderboard panel shows.
 PER_BLOCK = 3
 # The time frames a banner can cover, from the lookups' (rules.TIMEFRAMES).
@@ -81,7 +84,7 @@ def status_text(
     discord_time: bool = True,
     tracking: bool = True,
 ) -> str:
-    """One paragraph on where the banner stands, for /banner (with a Discord timestamp) and the dashboard (without one). `tracking` is whether the server counts anything now."""
+    """One paragraph on where the banner stands, for /banner (with a Discord timestamp) and the dashboard (with the time in UTC). `tracking` is whether the server counts anything now."""
     if not settings.enabled:
         return "Off." + (f" {LEVEL_TWO}" if "BANNER" not in guild.features else "")
     reason = gate(guild) or ("" if tracking else PAUSED_TRACKING)
@@ -89,8 +92,11 @@ def status_text(
         return PAUSE_TEXT[reason]
     if not uploaded_at:
         when = " The first one goes up within a minute or two."
+    elif discord_time:
+        when = f" Last sent <t:{int(uploaded_at)}:R>."
     else:
-        when = f" Last sent <t:{int(uploaded_at)}:R>." if discord_time else ""
+        sent = datetime.fromtimestamp(uploaded_at, UTC)
+        when = f" Last sent {sent:%B} {sent.day}, {sent:%Y at %H:%M} UTC."
     return f"On. It's updated every {refresh_label(settings.refresh_minutes)} when the numbers change.{when}"
 
 
@@ -215,8 +221,9 @@ def _write(
     anchor: str = "la",
 ) -> None:
     # A name shrinks a little and is then cut, so the names in a panel stay about one size.
-    face, fitted = cards.fit_font(text, bold, size, max(16, size - 4), width)
-    draw.text(xy, fitted, font=face, fill=fill, anchor=anchor, stroke_width=3, stroke_fill=cards.INK)
+    # The outline takes up some of the width on both sides.
+    face, fitted = cards.fit_font(text, bold, size, max(16, size - 4), width - 2 * OUTLINE)
+    draw.text(xy, fitted, font=face, fill=fill, anchor=anchor, stroke_width=OUTLINE, stroke_fill=cards.INK)
 
 
 def _round(picture: Image.Image) -> Image.Image:

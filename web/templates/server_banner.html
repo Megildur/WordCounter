@@ -7,7 +7,6 @@
   <h2 class="subhead display">Server banner</h2>
   <p>WordCounter can keep this server's Discord banner showing its top members and totals, with their display names and avatars, updated by itself. The same settings are in <code>/banner</code> in Discord.</p>
   <p><strong>{{ banner_status }}</strong></p>
-  {% if level_two %}<p class="form-hint">{{ level_two }}</p>{% endif %}
   <p class="form-hint">{{ public_note }}</p>
 </div>
 
@@ -21,6 +20,7 @@
 
 <form method="post" class="settings-form" data-track aria-label="Server banner settings">
   {{ ui.csrf_field() }}
+  {{ ui.form_problem({}) }}
   <section class="panel" aria-labelledby="banner-settings">
     <h3 id="banner-settings">Settings</h3>
     <div class="settings-grid">

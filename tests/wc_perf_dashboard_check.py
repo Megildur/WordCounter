@@ -17,6 +17,7 @@ import web as wc_web
 from web import auth, banner as web_banner, dashboard
 from cogs.utils.banner_store import BannerRow
 from cogs.utils.rules import KeywordRule, rule_fields
+from cogs.utils.server_banner import BannerSettings
 from cogs.utils.server_settings import AnalysisState
 
 FAILS = []
@@ -280,6 +281,22 @@ async def main() -> int:
                 and "banner.png" not in html8,
                 f"/banner shows the settings and what Discord needs, and no preview without the cog (status={r8.status})",
             )
+            check(
+                html8.count("Server Boost Level 2") == 1,
+                f"it says once that a banner needs Level 2 ({html8.count('Server Boost Level 2')} times)",
+            )
+            check('data-field="_"' in html8, "a save that is refused has a place on the page to say why")
+            guild.features = ["BANNER"]
+            guild.me = types.SimpleNamespace(guild_permissions=types.SimpleNamespace(manage_guild=True))
+            db.has_tracking_enabled = mock.AsyncMock(return_value=True)
+            db.banner.return_value = BannerRow(77, BannerSettings(enabled=True), uploaded_at=1700000000.0)
+            up = await (await client.get("/dashboard/77/banner", cookies=cookies)).text()
+            check(
+                "Last sent November 14, 2023 at 22:13 UTC." in up,
+                "a banner that is up says when it was last sent, in UTC",
+            )
+            db.banner.return_value = BannerRow(77)
+            guild.features = []
             token = auth.csrf_token({**base_user, "sid": sid})
             form = {
                 "csrf": token,
@@ -343,6 +360,21 @@ async def main() -> int:
             check(
                 statuses[0] == 200 and statuses[-1] == 429 and page.status == 200,
                 f"one person can ask for only so many previews in a short time, and the page itself still opens ({statuses}, {page.status})",
+            )
+            web_banner.PREVIEWS.hits.clear()
+            drawn, wrote = pictures.picture.await_count, db.save_banner_settings.await_count
+            visitor = guild.members[0]
+            visitor.guild_permissions = discord.Permissions.none()
+            refused = [
+                (await client.get("/dashboard/77/banner", cookies=cookies)).status,
+                (await client.get("/dashboard/77/banner.png", cookies=cookies)).status,
+                (await client.post("/dashboard/77/banner", data=form, cookies=cookies, allow_redirects=False)).status,
+            ]
+            visitor.guild_permissions = discord.Permissions(manage_guild=True)
+            check(
+                refused == [403] * 3
+                and (pictures.picture.await_count, db.save_banner_settings.await_count) == (drawn, wrote),
+                f"a member without Manage Server can't open the banner's page, see its preview or save it ({refused})",
             )
             bot.get_cog = lambda name: None
 

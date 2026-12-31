@@ -743,7 +743,9 @@ def banner_panel(saved, guild):
         return BannerRow(guild_id, now)
 
     db = SimpleNamespace(
-        change_banner_settings=change_banner_settings, has_tracking_enabled=AsyncMock(return_value=True)
+        change_banner_settings=change_banner_settings,
+        has_tracking_enabled=AsyncMock(return_value=True),
+        get_rules=AsyncMock(return_value=SimpleNamespace(settings=SimpleNamespace(track_voice=True))),
     )
     bot = SimpleNamespace(db=db, get_guild=lambda guild_id: guild)
     cog = SimpleNamespace(bot=bot, refresh_soon=lambda guild_id: None)

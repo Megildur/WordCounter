@@ -352,7 +352,10 @@ class ServerBanner(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         row = await self.bot.db.banner(interaction.guild.id)
         tracking = await self.bot.db.has_tracking_enabled(interaction.guild.id)
-        panel = BannerPanel(self, interaction.guild, interaction.user.id, row.settings, row.uploaded_at, tracking)
+        voice_on = (await self.bot.db.get_rules(interaction.guild.id)).settings.track_voice
+        panel = BannerPanel(
+            self, interaction.guild, interaction.user.id, row.settings, row.uploaded_at, tracking, voice_on
+        )
         panel.message = await interaction.followup.send(view=panel, ephemeral=True, wait=True)
 
 
@@ -376,7 +379,7 @@ class TitleModal(ManagerModal, title="Banner title"):
 class BannerPanel(RedrawnView):
     """The /banner settings: every change is saved at once, over what is saved by then, and the panel redraws with how the banner stands now."""
 
-    SHOWN = ("guild", "settings", "uploaded_at", "tracking", "banner")
+    SHOWN = ("guild", "settings", "uploaded_at", "tracking", "voice_on", "banner")
     # Whether a preview is being drawn, which takes a few seconds.
     _previewing = False
 
@@ -388,10 +391,11 @@ class BannerPanel(RedrawnView):
         settings: BannerSettings,
         uploaded_at: float | None,
         tracking: bool = True,
+        voice_on: bool = False,
     ) -> None:
         super().__init__(author_id=author_id, needs_manager=True)
         self.cog, self.guild, self.settings, self.uploaded_at = cog, guild, settings, uploaded_at
-        self.tracking = tracking
+        self.tracking, self.voice_on = tracking, voice_on
         self.banner = ""
         self.build()
 
@@ -410,7 +414,7 @@ class BannerPanel(RedrawnView):
         if note := title_note(s.title):
             lines.append(f"-# {note}")
         lines.append(f"-# {PUBLIC_NOTE}")
-        if s.show_voice:
+        if s.show_voice and not self.voice_on:
             lines.append("-# Voice time shows once the server counts it (/settings > Voice Time).")
         if not s.enabled:
             lines.append(f"-# {TURN_ON_NOTE}")
@@ -480,6 +484,7 @@ class BannerPanel(RedrawnView):
         db, guild_id = self.cog.bot.db, self.guild.id
         try:
             tracking = await db.has_tracking_enabled(guild_id)
+            voice_on = (await db.get_rules(guild_id)).settings.track_voice
             row = await db.change_banner_settings(guild_id, **changes)
         except LostCommit as error:
             log.warning("The answer to saving banner settings was lost: %s", error)
@@ -498,6 +503,7 @@ class BannerPanel(RedrawnView):
             "settings": row.settings,
             "uploaded_at": row.uploaded_at,
             "tracking": tracking,
+            "voice_on": voice_on,
             "banner": done,
         }
 

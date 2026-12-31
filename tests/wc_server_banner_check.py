@@ -15,7 +15,7 @@ from unittest import mock
 
 import discord
 from asyncmy import errors as mysql_errors
-from PIL import Image
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, os.getcwd())
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "helpers"))
@@ -147,6 +147,17 @@ def render_checks():
             and image.crop(clear).tobytes() == backdrop.crop(clear).tobytes(),
             f"{count} panels: 960 x 540, nothing written in the top {B.CLEAR * cards.SCALE} rows Discord covers, long and emoji-only names drawn",
         )
+    wide = {}
+    for text in ("M", "WWW", "Our stats", "W" * 30):
+        room = round(cards.font(True, 30).getlength(text)) if len(text) < 30 else 200
+        canvas = Image.new("RGB", (900, 120))
+        B._write(ImageDraw.Draw(canvas), (450, 40), text, 30, room, cards.WHITE, anchor="ma")
+        left, _, right, _ = Image.eval(canvas.convert("L"), lambda level: 255 if level else 0).getbbox()
+        wide[text] = (right - left, room)
+    check(
+        all(drawn <= room for drawn, room in wide.values()),
+        f"a text that only just fits keeps its outline inside the room it has too ({wide})",
+    )
     check(
         B.panels(1) == [B.SOLO] and len(B.panels(3)) == 3 and B.panels(3)[-1][1] < 240,
         "the panels sit where the art tool draws them",
@@ -1137,6 +1148,15 @@ async def panel_checks():
             (B.title_note(title) in shown and "Top members · Last 7 days" in shown) if told else title in shown,
             f"the panel shows the title the banner has, and says when it isn't the one that was typed ({shown})",
         )
+
+    hint = "Voice time shows once the server counts it"
+    for counted in (False, True):
+        _, db, panel, message = await opened()
+        rules = types.SimpleNamespace(settings=GuildRules(track_voice=counted))
+        db.get_rules = mock.AsyncMock(return_value=rules)
+        await pick(message, "Colour", "cyan").done()
+        shown = words(message.on_screen)
+        check((hint in shown) != counted, f"the panel mentions counting voice time only while it is off ({shown})")
 
     _, db, panel, message = await opened()
     message.gate = asyncio.Event()
