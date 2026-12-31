@@ -737,6 +737,75 @@ async def nothing_cut():
         )
 
 
+async def leaderboard_reads():
+    """WC-C11-11: /leaderboard reads a board and a channel's history together, waits once for names and pictures, and keeps the pictures while it is open, but never the numbers."""
+    world = World()
+    await world.track("bruh", track_voice=True)
+    for person in (ADA, CYD, DEE, *range(100, 104)):
+        await world.said(person, LOBBY, 1000 - person)
+    reads, real_reads = [], world.db.flush_activity
+
+    async def noted():
+        reads.append(1)
+        await real_reads()
+
+    # Every read of the counter tables begins with one flush.
+    with mock.patch.object(world.db, "flush_activity", noted):
+        for metric in ("words", "overall"):
+            reads.clear()
+            asked = await world.leaderboard(channel=LOBBY, metric=metric)
+            check(
+                len(reads) == 1 and "Monthly history" in shown(asked) and "Ada" in shown(asked),
+                f"a channel's {metric} and its history are one read ({len(reads)})",
+            )
+        reads.clear()
+        await asked.press("Messages")
+        check(len(reads) == 1 and "Monthly history" in shown(asked), "the history isn't read again for another tab")
+
+    looking, together, faces, drawn = asyncio.Event(), [], [], []
+
+    async def fetch_user(uid):
+        looking.set()
+        return types.SimpleNamespace(display_name=f"Gone {uid}")
+
+    async def avatar(person, size=128):
+        faces.append(person.id)
+        try:
+            await asyncio.wait_for(looking.wait(), 0.3)
+            together.append(True)
+        except TimeoutError:
+            together.append(False)
+        return b"face"
+
+    def podium(entries):
+        drawn.append(entries)
+        return b"picture"
+
+    world.client.fetch_user = fetch_user
+    with mock.patch.object(cards, "avatar", avatar), mock.patch.object(cards, "podium", podium):
+        # Nobody has looked these up before, so their names have to be fetched.
+        for person in range(200, 204):
+            await world.said(person, GAMES, 5000 - person)
+        for person in (ADA, CYD, DEE):
+            await world.said(person, GAMES, 9000, messages=5)
+        asked = await world.leaderboard(channel=GAMES)
+        check(
+            together == [True] * 3 and "Gone 200" in shown(asked),
+            f"the names and the pictures are fetched at the same time ({together})",
+        )
+        await asked.press("Messages")
+        await asked.press("Words")
+        check(sorted(faces) == [ADA, CYD, DEE], f"each picture is fetched once for all tabs ({faces})")
+        check(len(drawn) == 2, f"a podium that didn't change isn't drawn again ({len(drawn)} drawn)")
+        await world.said(ADA, GAMES, 700)
+        await asked.press("Messages")
+        await asked.press("Words")
+        check(
+            "9,700" in shown(asked) and "9,700" in drawn[-1][0][2],
+            f"the numbers are read again each time ({shown(asked)[:200]!r}, {drawn[-1]})",
+        )
+
+
 PARTS = (
     private_channels,
     bypasses,
@@ -748,6 +817,7 @@ PARTS = (
     suggestions,
     message_stats,
     nothing_cut,
+    leaderboard_reads,
 )
 
 

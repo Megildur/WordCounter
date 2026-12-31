@@ -61,7 +61,7 @@ from cogs.utils.analytics_store import (
     member_hours_delete,
 )
 from cogs.utils.list_history import LIST_HISTORY_SCHEMA, ListHistory
-from cogs.utils.lookup import forget_global
+from cogs.utils.lookup import channel_months, channel_months_statement, forget_global
 from cogs.utils.mysql import (
     TABLE_OPTIONS,
     DatabaseError,
@@ -3083,22 +3083,10 @@ class WordCounterDatabase(
             "recorded": analyzed or any(out.rows for out in (*outcomes[:7], *outcomes[8:10], *outcomes[voice_at:])),
         }
 
-    async def get_channel_monthly_breakdown(
-        self, guild_id: int, channel_id: int
-    ) -> list[tuple[int, int, int, int, int, int]]:
-        """Returns (year, month, words, messages, attachments, emojis) per month, summed over every member, newest first."""
+    async def get_channel_monthly_breakdown(self, guild_id: int, channel_id: int) -> list[tuple[int, ...]]:
+        """Returns (year, month, words, messages, attachments, emojis) per month, summed over every member, newest first. /leaderboard reads the same with its ranking (`lookup.Query.history_of`)."""
         await self.ensure_connected()
         await self.flush_activity()
         async with self.db_session:
-            cursor = await self.db.execute(
-                """
-                SELECT year, month, SUM(words), SUM(messages), SUM(attachments), SUM(emojis)
-                FROM monthly_user_stats
-                WHERE guild_id = ? AND channel_id = ?
-                GROUP BY year, month
-                ORDER BY year DESC, month DESC
-                """,
-                (guild_id, channel_id),
-            )
-            rows = await cursor.fetchall()
-        return [(row[0], row[1], row[2] or 0, row[3] or 0, row[4] or 0, row[5] or 0) for row in rows]
+            cursor = await self.db.execute(*channel_months_statement(guild_id, channel_id))
+            return channel_months(await cursor.fetchall())

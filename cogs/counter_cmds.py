@@ -745,10 +745,10 @@ class SettingsMenuView(RulesPages, SectionMenu):
 class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
     """Pages of ranked members for one metric, with a podium picture on the first page and a row of buttons to switch metric.
 
-    Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. All time for the server or one channel reads the running totals directly; a category or a time frame goes through the lookups (cogs/utils/lookup.py), the same numbers /count gives. Swears are kept all time only, so their tab ignores the time frame and says so.
+    Build it, `await load(category)` to query the database and set the pages, then `start`. Switching metric reads the other board first and shows it only once all of it is there. The numbers come from the lookups (cogs/utils/lookup.py), the same as /count gives, and are read again for every switch; only pictures are kept while the board is open. Swears are kept all time only, so their tab ignores the time frame and says so.
     """
 
-    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window")
+    SHOWN = (*TabbedPaginator.SHOWN, "entry_count", "note", "podium", "window", "names")
     tabs = LEADERBOARDS
     # The characters a page of the keywords tab may use for its keywords and members, which leaves the heading and footer theirs in a message.
     KEYWORDS_ROOM = 3000
@@ -786,25 +786,25 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
         self.note = ""
         self.entry_count = 0
         self.podium: bytes | None = None
-        self.history: list[tuple[str, str]] = []
-        self._history_loaded = False
+        # The names of the first page's members, as they are written in Discord.
+        self.names: dict[int, str] = {}
+        # The channel's months as a field for the first page, or None until they are read.
+        self.history: list[tuple[str, str]] | None = None
+        # What a podium needs again when its tab is opened again: the avatars that arrived, and each tab's last podium with what is on it.
+        self._faces: dict[int, bytes] = {}
+        self._podiums: dict[str, tuple[list[tuple[str, bytes | None, str]], bytes]] = {}
+
+    def _history_field(self, months: list[tuple[int, ...]]) -> list[tuple[str, str]]:
+        lines = [
+            f"**{calendar.month_name[month]} {year}**: {activity_line(*counts, bold=False)}"
+            for year, month, *counts in months[:24]
+        ]
+        if len(months) > 24:
+            lines.append(f"…and {len(months) - 24} more month(s)")
+        return [("Monthly history, newest first", "\n".join(lines))] if lines else []
 
     async def read(self, category: str) -> dict[str, Any]:
-        """Reads one board and draws its podium. The channel's history is read once, since every board has the same."""
-        if not self._history_loaded:
-            if self.channel is not None and not self.is_category:
-                rows = await self.bot.db.get_channel_monthly_breakdown(self.guild.id, self.channel.id)
-                if rows:
-                    shown_rows = rows[:24]
-                    lines = [
-                        f"**{calendar.month_name[month]} {year}**: {activity_line(words, messages, attachments, emojis, bold=False)}"
-                        for year, month, words, messages, attachments, emojis in shown_rows
-                    ]
-                    if len(rows) > 24:
-                        lines.append(f"…and {len(rows) - 24} more month(s)")
-                    self.history = [("Monthly history, newest first", "\n".join(lines))]
-            self._history_loaded = True
-
+        """Reads one board and draws its podium. The channel's history comes with the first board that shows it, and is kept for the others, since it is the same for each."""
         channel_ids, left_out = self.channels_now(self.channel_ids)
         # Worked out for every read, because a board can stay open past midnight.
         win = lookup.window(self.timeframe, self.utc_offset)
@@ -826,8 +826,11 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
                 timeframe="all" if swears else self.timeframe,
                 view="members",
                 utc_offset=self.utc_offset,
+                history_of=self.channel.id if self.history is None and self.channel and not self.is_category else None,
             )
             result = await (lookup.overall if category == lookup.OVERALL else lookup.run)(self.bot.db, query)
+            if self.history is None:
+                self.history = self._history_field(result.history)
             entries = result.rows
             if swears and win.kind != "all":
                 notes.append("Swears are counted all time only.")
@@ -840,21 +843,37 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
                 entries = [(keyword, users) for keyword, users in entries if users]
             else:
                 entries = lookup.still_here(self.guild, entries)
+        names, podium = {}, None
+        if category != "keywords" and entries:
+            # Names and pictures can each keep Discord busy for over a second, so they are fetched side by side.
+            names, *_ = await asyncio.gather(
+                display_names(self.bot, self.guild, [uid for uid, _ in entries[:size]]),
+                *(self._fetch_face(uid) for uid, _ in entries[:3]),
+            )
+            podium = await self._draw_podium(category, entries[:3], names)
         return {
             "pages": [entries[i : i + size] for i in range(0, len(entries), size)] or [[]],
             "entry_count": len(entries),
             "note": " ".join(part for part in (*notes, left_out) if part),
-            "podium": await self._draw_podium(category, entries[:3]) if category != "keywords" and entries else None,
+            "podium": podium,
             "window": win,
+            "names": names,
         }
 
-    async def _draw_podium(self, category: str, top: list[tuple[int, int]]) -> bytes:
-        names = await display_names(self.bot, self.guild, [uid for uid, _ in top])
-        people = [self.guild.get_member(uid) or self.bot.get_user(uid) for uid, _ in top]
-        faces = await asyncio.gather(*(cards.avatar(person) for person in people))
-        entries = [(names[uid], face, lookup.amount(category, count)) for (uid, count), face in zip(top, faces)]
-        # Pillow is synchronous, so the picture is drawn in a thread.
-        return await asyncio.to_thread(cards.podium, entries)
+    async def _fetch_face(self, user_id: int) -> None:
+        """Keeps a member's avatar for the podiums. One that didn't arrive is asked for again with the next board they lead."""
+        if user_id not in self._faces:
+            face = await cards.avatar(self.guild.get_member(user_id) or self.bot.get_user(user_id))
+            if face is not None:
+                self._faces[user_id] = face
+
+    async def _draw_podium(self, category: str, top: list[tuple[int, int]], names: dict[int, str]) -> bytes:
+        entries = [(names[uid], self._faces.get(uid), lookup.amount(category, count)) for uid, count in top]
+        drawn = self._podiums.get(category)
+        if drawn is None or drawn[0] != entries:
+            # Pillow is synchronous, so the picture is drawn in a thread.
+            drawn = self._podiums[category] = (entries, await asyncio.to_thread(cards.podium, entries))
+        return drawn[1]
 
     async def get_page_kwargs(self, page: Any, skip_formatting: bool = False) -> dict[str, Any]:
         kwargs = await super().get_page_kwargs(page, skip_formatting)
@@ -888,15 +907,16 @@ class LeaderboardPaginator(lookup.SeenAtEachPress, TabbedPaginator):
             footer = f"{self.entry_count} keyword(s)"
         else:
             start = self.current_page * 10 + 1
-            names = await member_names(self.bot, self.guild, [uid for uid, _ in chunk])
+            unnamed = [uid for uid, _ in chunk if uid not in self.names]
+            names = self.names | await display_names(self.bot, self.guild, unnamed)
             lines = [
-                f"{rank_prefix(rank)} **{names[uid]}** · {lookup.amount(self.active_tab, count)}"
+                f"{rank_prefix(rank)} **{safe_name(names[uid])}** · {lookup.amount(self.active_tab, count)}"
                 for rank, (uid, count) in enumerate(chunk, start=start)
             ]
             description = f"Top members in {where}\n\n" + ("\n".join(lines) or "Nothing recorded yet.")
             footer = f"{self.entry_count} member(s)"
             if self.current_page == 0:
-                fields = self.history
+                fields = self.history or []
 
         if self.note:
             footer += f" · {self.note}"

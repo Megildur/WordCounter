@@ -632,9 +632,9 @@ async def rankings_agree():
 
     # The board in Discord: the same rows, and it says where they end.
     where = guild([5])
-    where.get_member = lambda uid: types.SimpleNamespace(id=uid)
+    where.get_member = lambda uid: types.SimpleNamespace(id=uid, display_name=f"Member {uid}")
     board = LeaderboardPaginator(types.SimpleNamespace(db=db), where, 7)
-    with mock.patch.object(board, "_draw_podium", mock.AsyncMock(return_value=None)):
+    with mock.patch.multiple(board, _draw_podium=mock.AsyncMock(return_value=None), _fetch_face=mock.AsyncMock()):
         shown = {name: await board.read(name) for name in ("words", "messages")}
     check(
         shown["words"]["pages"][0] == level and not shown["words"]["note"] and "1,000" in shown["messages"]["note"],

@@ -119,6 +119,8 @@ class Query:
     scope: str = "server"
     view: str = "total"
     utc_offset: int = 0
+    # A channel whose months are read along with the ranking of members, for a leaderboard that shows both.
+    history_of: int | None = None
 
     @property
     def keyword(self) -> str | None:
@@ -136,6 +138,8 @@ class Result:
     refused: str = ""
     # Whether `total` is only roughly the count (see `rounded`).
     about: bool = False
+    # The months of the query's `history_of`, as `channel_months` gives them.
+    history: list[tuple[int, ...]] = field(default_factory=list)
 
     def figure(self) -> str:
         """The total as people read it: "1,204", or "about 1,000" and "under 100" for a rounded one ("about 1,000h" and "under 100h" for voice time)."""
@@ -378,15 +382,38 @@ async def run(db: Any, query: Query) -> Result:
     win = window(query.timeframe, query.utc_offset, start=query.start, end=query.end)
     if query.scope == "global":
         return await _run_global(db, query, win)
-    await db.ensure_connected()
-    await db.flush_activity()
-    sql = statements(query, win) + _earliest_statement(query.guild_id, win, query.keyword is not None)
-    async with db.db_session:
-        outcomes = await db.db.run_many(sql)
-    result = Result(query, win, total=_value(outcomes[0]), note=_window_note(win, outcomes[-1]))
+    outcomes, history, note = await _read(db, query, win, statements(query, win))
+    result = Result(query, win, total=_value(outcomes[0]), note=note, history=history)
     if query.view in ("members", "channels"):
         result.rows = [(int(key), int(amount)) for key, amount in outcomes[1].rows]
     return result
+
+
+async def _read(
+    db: Any, query: Query, win: Window, sql: list[tuple[str, tuple[Any, ...]]]
+) -> tuple[list[Any], list[tuple[int, ...]], str]:
+    """Runs a server lookup's statements in one round trip with what goes beside them, and returns (their outcomes, the months of `history_of`, what to say about the time frame)."""
+    beside = [channel_months_statement(query.guild_id, query.history_of)] if query.history_of is not None else []
+    earliest = _earliest_statement(query.guild_id, win, query.keyword is not None)
+    await db.ensure_connected()
+    await db.flush_activity()
+    async with db.db_session:
+        outcomes = await db.db.run_many([*sql, *beside, *earliest])
+    history = channel_months(outcomes[len(sql)].rows) if beside else []
+    return outcomes[: len(sql)], history, _window_note(win, outcomes[-1])
+
+
+def channel_months_statement(guild_id: int, channel_id: int) -> tuple[str, tuple[Any, ...]]:
+    """The SQL of a channel's history, for `channel_months`."""
+    return (
+        "SELECT year, month, SUM(words), SUM(messages), SUM(attachments), SUM(emojis) FROM monthly_user_stats WHERE guild_id = ? AND channel_id = ? GROUP BY year, month ORDER BY year DESC, month DESC",
+        (guild_id, channel_id),
+    )
+
+
+def channel_months(rows: Iterable[Sequence[Any]]) -> list[tuple[int, ...]]:
+    """(year, month, words, messages, attachments, emojis) for each month of a channel, summed over every member, newest first."""
+    return [tuple(int(value or 0) for value in row) for row in rows]
 
 
 def _earliest_statement(guild_id: int, win: Window, keywords: bool) -> list[tuple[str, tuple[Any, ...]]]:
@@ -430,19 +457,15 @@ async def overall(db: Any, query: Query) -> Result:
     """The overall ranking of members for a lookup's channels and time frame: messages plus whole minutes in voice. The database adds the two up for everyone before it ranks them, so each member's points agree with their two numbers, and `total` with everyone's points."""
     query = replace(query, metric="messages", view="members")
     win = window(query.timeframe, query.utc_offset, start=query.start, end=query.end)
-    await db.ensure_connected()
-    await db.flush_activity()
-    async with db.db_session:
-        outcomes = await db.db.run_many(
-            [overall_statement(query, win), *_earliest_statement(query.guild_id, win, False)]
-        )
-    rows = outcomes[0].rows
+    (outcome,), history, note = await _read(db, query, win, [overall_statement(query, win)])
+    rows = outcome.rows
     return Result(
         replace(query, metric=OVERALL),
         win,
         total=int(rows[0][2]) if rows else 0,
         rows=[(int(user_id), int(points)) for user_id, points, _ in rows],
-        note=_window_note(win, outcomes[-1]),
+        note=note,
+        history=history,
     )
 
 
