@@ -8,8 +8,9 @@ import asyncio
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import discord
 from discord import app_commands
@@ -63,8 +64,17 @@ MAX_BACKOFF = 3600
 RATE_LIMITED_WAIT = 1800
 # Avatars kept in memory, by (user, avatar hash), so an unchanged banner doesn't download them again.
 MAX_FACES = 512
+# A preview reads the database, may fetch nine avatars and draws a picture, so the same one is given again for a moment, and only a few are made at a time.
+PREVIEW_SECONDS = 20
+PREVIEWS_AT_ONCE = 2
 BANNER_FILE = "wordcounter_banner.png"
 BLOCK_LABELS = {"text": "Text leaderboard", "voice": "Voice time", "overall": "Overall", "counters": "Server totals"}
+
+
+class Preview(NamedTuple):
+    until: float
+    settings: BannerSettings
+    png: bytes
 
 
 class ServerBanner(commands.Cog):
@@ -75,12 +85,17 @@ class ServerBanner(commands.Cog):
         self._tried: dict[int, float] = {}
         self._backoff = resilience.GuildBackoff(FIRST_BACKOFF, MAX_BACKOFF)
         self._busy: set[int] = set()
+        # The last preview of each server, and the ones being drawn, by server and settings.
+        self._previews: dict[int, Preview] = {}
+        self._previewing: dict[tuple[int, BannerSettings], asyncio.Task[bytes]] = {}
+        self._drawing = asyncio.Semaphore(PREVIEWS_AT_ONCE)
 
     async def cog_load(self) -> None:
         self.updates.start()
 
     async def cog_unload(self) -> None:
         await background.cancel_loop(self.updates)
+        await background.close_all(self._previewing.values(), "server banner previews")
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
         """For a data deletion (`stored_data.delete`): drops the avatars kept for a user, or what is kept for a server, and has every banner looked at again on the next pass, so a deleted member leaves the banners at the next update rather than at their refresh time."""
@@ -88,11 +103,17 @@ class ServerBanner(commands.Cog):
             del self._faces[key]
         self._backoff.clear(target_id)
         self._tried.clear()
+        # Any preview may show the person, also one that is being drawn.
+        self._previews.clear()
+        self._previewing.clear()
 
     def refresh_soon(self, guild_id: int) -> None:
-        """Looks at this server's banner on the next pass (after its settings changed)."""
+        """Looks at this server's banner on the next pass, and draws its next preview afresh (after its settings changed or its counts were reset)."""
         self._tried.pop(guild_id, None)
         self._backoff.clear(guild_id)
+        self._previews.pop(guild_id, None)
+        for key in [key for key in self._previewing if key[0] == guild_id]:
+            del self._previewing[key]
 
     async def _face(self, member: discord.Member) -> bytes | None:
         key = (member.id, member.display_avatar.key)
@@ -161,9 +182,46 @@ class ServerBanner(commands.Cog):
         return data, Faces(dict(zip(ids, pictures)))
 
     async def picture(self, guild: discord.Guild, settings: BannerSettings) -> bytes:
-        """The banner as it would look now, without the Level 2 and permission checks: the preview."""
-        data, faces = await self.collect(guild, settings)
-        return await asyncio.to_thread(render, data, faces)
+        """The banner as it would look now, without the Level 2 and permission checks: the preview. It is kept for PREVIEW_SECONDS, and PREVIEWS_AT_ONCE are drawn at a time."""
+        kept = self._previews.get(guild.id)
+        if kept is not None and kept.settings == settings and resilience.clock() < kept.until:
+            return kept.png
+
+        async def draw() -> bytes:
+            async with self._drawing:
+                data, faces = await self.collect(guild, settings)
+                return await asyncio.to_thread(render, data, faces)
+
+        def keep(png: bytes) -> None:
+            self._drop_old_previews()
+            self._previews[guild.id] = Preview(resilience.clock() + PREVIEW_SECONDS, settings, png)
+
+        return await self._shared(self._previewing, (guild.id, settings), draw, keep)
+
+    def _drop_old_previews(self) -> None:
+        now = resilience.clock()
+        self._previews = {guild_id: kept for guild_id, kept in self._previews.items() if now < kept.until}
+
+    async def _shared(
+        self, going: dict[Any, asyncio.Task[Any]], key: Any, make: Callable[[], Any], keep: Callable[[Any], None]
+    ) -> Any:
+        """What `make` returns, made once for everyone who asks for `key` while it is being made, and then given to `keep`. Taking the key out of `going` meanwhile, as a deletion does, means that the result isn't kept and that whoever asks next has it made again."""
+        task = going.get(key)
+        if task is None:
+            task = going[key] = asyncio.ensure_future(make())
+
+            def ended(finished: asyncio.Task[Any]) -> None:
+                # Read even when nobody waits any more, or asyncio logs the error as one nobody looked at.
+                failed = finished.cancelled() or finished.exception() is not None
+                if going.get(key) is not finished:
+                    return
+                del going[key]
+                if not failed:
+                    keep(finished.result())
+
+            task.add_done_callback(ended)
+        # Shielded, so one who goes away doesn't stop it for the others.
+        return await asyncio.shield(task)
 
     def _wait(self, guild_id: int, seconds: float | None = None) -> None:
         """Backs a server's banner off after a refusal or an error, for `seconds` or a wait that doubles each time. It is tried again once that has passed, not at its refresh time, which can be a day away."""

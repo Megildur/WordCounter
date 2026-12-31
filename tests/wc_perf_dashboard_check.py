@@ -14,7 +14,7 @@ os.environ.setdefault("SESSION_SECRET", "test-secret-" + "x" * 32)
 from cogs.utils import database as D
 from cogs.utils.sql_batch import Outcome
 import web as wc_web
-from web import auth, dashboard
+from web import auth, banner as web_banner, dashboard
 from cogs.utils.banner_store import BannerRow
 from cogs.utils.rules import KeywordRule, rule_fields
 from cogs.utils.server_settings import AnalysisState
@@ -322,6 +322,27 @@ async def main() -> int:
                 and "no-store" in r10.headers.get("Cache-Control", "")
                 and await r10.read() == b"\x89PNGfake",
                 f"the preview is the cog's picture, never cached (status={r10.status})",
+            )
+            head = await client.head("/dashboard/77/banner.png", cookies=cookies)
+            check(
+                head.status == 200 and head.content_type == "image/png" and pictures.picture.await_count == 1,
+                f"asking only for the preview's headers draws nothing (status={head.status}, {pictures.picture.await_count} drawn)",
+            )
+            guild.unavailable = True
+            away = await client.get("/dashboard/77/banner.png", cookies=cookies)
+            guild.unavailable = False
+            check(
+                away.status == 503 and pictures.picture.await_count == 1,
+                f"nor is one drawn for a server Discord has an outage in (status={away.status})",
+            )
+            statuses = [
+                (await client.get("/dashboard/77/banner.png", cookies=cookies)).status
+                for _ in range(web_banner.PREVIEWS.limit + 1)
+            ]
+            page = await client.get("/dashboard/77/banner", cookies=cookies)
+            check(
+                statuses[0] == 200 and statuses[-1] == 429 and page.status == 200,
+                f"one person can ask for only so many previews in a short time, and the page itself still opens ({statuses}, {page.status})",
             )
             bot.get_cog = lambda name: None
 

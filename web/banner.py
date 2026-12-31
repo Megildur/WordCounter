@@ -24,11 +24,13 @@ from cogs.utils.server_banner import (
     refresh_label,
     status_text,
 )
-from web.core import done, render
-from web.dashboard import guild_context, manager_only, member_access, read_form, whole_number
+from web.core import RateLimit, done, limit_all, render
+from web.dashboard import guild_context, manager_only, member_access, read_form, require_user, whole_number
 
 log = logging.getLogger(__name__)
 routes = web.RouteTableDef()
+# Previews per person, on top of what every dashboard page counts towards: each may read the database, fetch avatars and draw a picture. Opening the page and every save asks for one.
+PREVIEWS = RateLimit(10, 30.0)
 
 TOGGLES = (
     ("enabled", "Show the banner", "WordCounter keeps the server's banner up to date. " + TURN_ON_NOTE),
@@ -137,7 +139,7 @@ async def banner_save(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")
 async def banner_preview(request: web.Request) -> web.Response:
-    """The banner as it would look now with the saved settings, for the page's preview. Never cached: it shows the server's members."""
+    """The banner as it would look now with the saved settings, for the page's preview. Browsers never keep it: it shows the server's members. A HEAD request gets the headers without a picture being drawn."""
     guild, _, can_manage = await member_access(request)
     if not can_manage:
         return manager_only(request)
@@ -145,6 +147,9 @@ async def banner_preview(request: web.Request) -> web.Response:
     cog = bot.get_cog("ServerBanner")
     if cog is None:
         raise web.HTTPNotFound()
+    if request.method == "HEAD":
+        return web.Response(content_type="image/png", headers={"Cache-Control": "private, no-store"})
+    limit_all((PREVIEWS, int(require_user(request)["id"])))
     row = await bot.db.banner(guild.id)
     png = await cog.picture(guild, row.settings)
     return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "private, no-store"})

@@ -369,6 +369,100 @@ async def unnoted_upload_checks():
     )
 
 
+async def preview_checks():
+    """Previews are drawn once for everyone who asks together, a few at a time, and kept for a moment."""
+    cog = SB.ServerBanner(types.SimpleNamespace(db=Db(), blacklisted=set()))
+    drawn, going, most, hold = [], 0, 0, asyncio.Event()
+
+    async def slow(guild, settings):
+        nonlocal going, most
+        drawn.append(guild.id)
+        going += 1
+        most = max(most, going)
+        try:
+            await hold.wait()
+            if guild.id == 13:
+                raise ValueError("nothing to draw")
+            return data(), B.Faces()
+        finally:
+            going -= 1
+
+    async def settled():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    def server(number):
+        guild = Guild()
+        guild.id = number
+        return guild
+
+    cog.collect = slow
+    guild, plain = server(77), B.BannerSettings()
+    with at(1000.0):
+        asked = [asyncio.create_task(cog.picture(guild, plain)) for _ in range(10)]
+        await settled()
+        # The one who asked first closes the page.
+        asked[0].cancel()
+        await settled()
+        hold.set()
+        got = await asyncio.gather(*asked, return_exceptions=True)
+        check(
+            drawn == [77] and isinstance(got[0], asyncio.CancelledError) and len({bytes(png) for png in got[1:]}) == 1,
+            f"ten requests for one preview draw it once, also when the first one goes away ({drawn})",
+        )
+    drawn.clear()
+    with at(1000.0 + SB.PREVIEW_SECONDS - 1):
+        await cog.picture(guild, plain)
+        check(drawn == [], "a preview is shown again for a moment without being drawn again")
+        await cog.picture(guild, B.BannerSettings(title="Other"))
+        check(drawn == [77], "but not after a setting changed")
+        cog.refresh_soon(77)
+        await cog.picture(guild, B.BannerSettings(title="Other"))
+        check(len(drawn) == 2, "nor after the server's counts were reset")
+        await cog.forget_target(5, "user")
+        await cog.picture(guild, B.BannerSettings(title="Other"))
+        check(len(drawn) == 3, "nor after somebody's data was deleted")
+    with at(1000.0 + 3 * SB.PREVIEW_SECONDS):
+        await cog.picture(guild, B.BannerSettings(title="Other"))
+        check(len(drawn) == 4, "nor once that moment is over")
+
+    drawn.clear()
+    hold.clear()
+    with at(2000.0):
+        early = asyncio.create_task(cog.picture(guild, plain))
+        await settled()
+        await cog.forget_target(5, "user")
+        late = asyncio.create_task(cog.picture(guild, plain))
+        await settled()
+        hold.set()
+        await asyncio.gather(early, late)
+        await cog.picture(guild, plain)
+        check(
+            len(drawn) == 2, f"a preview that began before a deletion isn't given to anyone who asks after it ({drawn})"
+        )
+
+    drawn.clear()
+    hold.clear()
+    most = 0
+    with at(3000.0):
+        asked = [asyncio.create_task(cog.picture(server(number), plain)) for number in range(10, 18)]
+        await settled()
+        waiting = len(drawn)
+        hold.set()
+        got = await asyncio.gather(*asked, return_exceptions=True)
+        failed = [number for number, answer in zip(range(10, 18), got) if isinstance(answer, ValueError)]
+        check(
+            waiting == most == SB.PREVIEWS_AT_ONCE and len(drawn) == 8 and failed == [13],
+            f"previews of eight servers are drawn {SB.PREVIEWS_AT_ONCE} at a time, and one that fails fails alone ({waiting}, {most}, {failed})",
+        )
+        with contextlib.suppress(ValueError):
+            await cog.picture(server(13), plain)
+        check(len(drawn) == 9, "a preview that failed is tried again the next time")
+    with at(9000.0):
+        await cog.picture(guild, plain)
+        check(len(cog._previews) == 1, f"old previews don't stay in memory ({len(cog._previews)})")
+
+
 async def title_modal_checks():
     """The title modal can be sent long after the panel opened it, so it asks again whether the person may manage the server now."""
 
@@ -658,6 +752,7 @@ async def main():
     await update_checks()
     await updates_checks()
     await unnoted_upload_checks()
+    await preview_checks()
     await title_modal_checks()
     await collect_checks()
     await store_checks()
