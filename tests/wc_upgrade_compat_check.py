@@ -353,9 +353,10 @@ async def settings_panel(db):
         f"the overview with the note fits ({count_components(top)} components, {len(text)} characters)",
     )
     check(
-        {"Data & resets", "Got it, hide this"} <= set(buttons(menu)),
-        "the note offers Data & resets and a way to hide it",
+        "Got it, hide this" in buttons(menu) and "open **Data & Reset Tools**" in text,
+        "the note has a way to hide it, and names the section to open",
     )
+    check(any(label == "Data & Reset Tools" for _, label, _ in menu.sections), "as the menu above it does")
     menu.active_tab = "counted"
     menu.build_ui()
     check("WordCounter has changed a lot" not in text_of(menu.children[0]), "the note is only on the overview")
@@ -492,7 +493,7 @@ async def after_any_command(db, conn):
     shown = text_of(view.children[0])
     check(
         "WordCounter has changed a lot" in shown and "in `/settings`" in shown and "Only you can see this" in shown,
-        "the note says where Data & resets is",
+        "the note says where to allow a re-analysis",
     )
     inter, _ = used(3, 35, manager=False)
     inter.response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False)

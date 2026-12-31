@@ -62,7 +62,7 @@ UPDATE_NOTE = (
     "### WordCounter has changed a lot\n"
     "This update adds counting rules (what's counted, how words are counted, whose messages and where), keyword rules with alerts, quick setups, a time zone, command channels, and counts for Today and the last 7 and 30 days.\n\n"
     "Your tracked channels, keywords, counts and swear jar carried over, and everything counts the way it did until you change a setting. You don't have to do anything.\n\n"
-    "**Optional, for the fullest numbers:** open **Data & resets** in `/settings`, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone."
+    "**Optional, for the fullest numbers:** open **Data & Reset Tools** in `/settings`, press **Allow re-analysis for everyone**, then run `/analyze_chat whole_server`. It rebuilds everyone's counts from the message history (settings and keywords stay), so the last 120 days of older messages get the new day-by-day counts, and older messages are counted by any counting rules you change first. When that run finishes, this note hides itself for everyone."
 )
 
 

@@ -192,6 +192,11 @@ class SettingsMenuView(RulesPages, SectionMenu):
     def is_enabled(self) -> bool:
         return bool(self.watched_ids)
 
+    @property
+    def website(self) -> str:
+        """The address of this server's settings on the website."""
+        return f"{SITE_URL}/dashboard/{self.guild.id}/settings"
+
     def description(self) -> str:
         if self.active_tab == "overview":
             return f"Tracking, channels, keywords, counting rules and resets for **{safe_name(self.guild.name)}**."
@@ -237,8 +242,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             container.add_item(discord.ui.TextDisplay(UPDATE_NOTE))
             container.add_item(
                 discord.ui.ActionRow(
-                    make_button("Data & resets", discord.ButtonStyle.secondary, self._goto("reset")),
-                    make_button("Got it, hide this", discord.ButtonStyle.secondary, self._dismiss_update_notice),
+                    make_button("Got it, hide this", discord.ButtonStyle.secondary, self._dismiss_update_notice)
                 )
             )
             container.add_item(discord.ui.Separator())
@@ -256,6 +260,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
             )
             return
 
+        # Only what no section does: the sections are all in the menu right above.
         container.add_item(
             discord.ui.ActionRow(
                 make_button(
@@ -264,29 +269,14 @@ class SettingsMenuView(RulesPages, SectionMenu):
                     self._btn_enable_whole_server,
                     disabled=self.is_whole_server,
                 ),
-                make_button("Channels", discord.ButtonStyle.primary, self._goto("channels")),
-                make_button("Keywords", discord.ButtonStyle.primary, self._goto("keywords")),
-            )
-        )
-        container.add_item(
-            discord.ui.ActionRow(
-                make_button("What's counted", discord.ButtonStyle.primary, self._goto("counted")),
-                make_button("Who & where", discord.ButtonStyle.primary, self._goto("who")),
-                make_button("Voice time", discord.ButtonStyle.primary, self._goto("voice")),
-                make_button("Replies & display", discord.ButtonStyle.primary, self._goto("display")),
-                make_button("Quick setups", discord.ButtonStyle.primary, self._goto("presets")),
-            )
-        )
-        container.add_item(
-            discord.ui.ActionRow(
-                make_button("Data & resets", discord.ButtonStyle.primary, self._goto("reset")),
-                make_button("Swear jar", discord.ButtonStyle.secondary, self._open_swear_jar),
                 make_button(
                     "Turn off tracking",
                     discord.ButtonStyle.danger,
                     self._prompt("disable_server"),
                     disabled=not self.is_enabled,
                 ),
+                make_button("Swear jar", discord.ButtonStyle.secondary, self._open_swear_jar),
+                make_button("Open dashboard", url=self.website),
             )
         )
 
@@ -400,7 +390,7 @@ class SettingsMenuView(RulesPages, SectionMenu):
         shown = f"{total}, showing {start + 1}–{start + len(page)}" if total > len(page) else total
         too_long_for_modal = len(", ".join(self.keywords)) > EDIT_LIST_LIMIT
         note = (
-            f"\n-# Your keyword list is over {EDIT_LIST_LIMIT:,} characters, so **Edit list** is off here. Use Add and Remove, or edit it on [the website]({SITE_URL}/dashboard/{self.guild.id}/settings)."
+            f"\n-# Your keyword list is over {EDIT_LIST_LIMIT:,} characters, so **Edit list** is off here. Use Add and Remove, or edit it on [the website]({self.website})."
             if too_long_for_modal
             else ""
         )

@@ -22,6 +22,7 @@ from cogs.swear_jar import JarSettingsView  # noqa: E402
 from cogs.utils import rules as R  # noqa: E402
 from cogs.utils import settings_pages as P  # noqa: E402
 from cogs.utils.components import SUCCESS_COLOR, TEXT_BUDGET, WARNING_COLOR, family_tracked  # noqa: E402
+from cogs.utils.config import SITE_URL  # noqa: E402
 from cogs.utils.server_settings import ANALYSIS_BUSY_MESSAGE  # noqa: E402
 
 FAILS = []
@@ -1079,6 +1080,36 @@ async def rule_of_a_new_keyword():
     check("isn't tracked any more" in page_text(menu), "a keyword removed meanwhile is said to be gone")
 
 
+def buttons_of(menu):
+    return [item for top in menu.children for item in all_items(top) if isinstance(item, discord.ui.Button)]
+
+
+async def short_overview():
+    """The overview has one row of buttons for what no section does, and they keep their IDs when the update note is hidden."""
+    db, conn = make_db()
+    await db.add_watched_channels(GUILD_ID, [31])
+    conn.execute("INSERT INTO guild_settings (guild_id, name, value) VALUES (?, ?, '1')", (GUILD_ID, R.UPDATE_NOTICE))
+    db.forget_kept(GUILD_ID)
+    menu = await on_page(db, "overview")
+    shown = {button.label: button for button in buttons_of(menu)}
+    actions = ["Track whole server", "Turn off tracking", "Swear jar", "Open dashboard"]
+    check(list(shown) == ["Got it, hide this", *actions, "Close"], f"the overview's buttons are {list(shown)}")
+    rows = [item for top in menu.children for item in all_items(top) if isinstance(item, discord.ui.ActionRow)]
+    check(any([child.label for child in row.children] == actions for row in rows if len(row.children) > 1), "in a row")
+    link = shown.get("Open dashboard")
+    check(
+        link is not None and link.url == f"{SITE_URL}/dashboard/{GUILD_ID}/settings",
+        "with a link to this server's settings on the website",
+    )
+    ids = {label: button.custom_id for label, button in shown.items()}
+    await press(menu, "Got it, hide this")
+    left = {button.label: button.custom_id for button in buttons_of(menu)}
+    check("Got it, hide this" not in left, "the update note can be hidden")
+    check(all(ids[label] == left[label] for label in left), "and every other button keeps its ID")
+    count = count_components(menu.children[0])
+    check(count <= 24, f"the overview is short ({count} components)")
+
+
 async def one_round_trip():
     """Opening the menu, and every redraw after a change, reads all of the server's settings in one round trip."""
     trips = []
@@ -1279,6 +1310,7 @@ async def main():
     await paged_channel_lists()
     await nothing_counted()
     await rule_of_a_new_keyword()
+    await short_overview()
     await one_round_trip()
     await presses_too_late()
     await alerts_and_summaries()
