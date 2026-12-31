@@ -925,7 +925,8 @@ PARTS = (
 )
 
 
-async def main() -> None:
+async def main(parts=PARTS, payload=server) -> None:
+    """Runs each part on a server of its own (`payload` makes it), with empty tables."""
     discord_shims.install_channel_obfuscation_shim()
     # More forms are sent here at once than the site takes from one person.
     limits = (
@@ -937,8 +938,8 @@ async def main() -> None:
         for limit in limits:
             patches.enter_context(limit)
         # Parts can be named after the file, to run only those.
-        for part in [part for part in PARTS if not sys.argv[1:] or part.__name__ in sys.argv[1:]]:
-            bot = live_bot(server())
+        for part in [part for part in parts if not sys.argv[1:] or part.__name__ in sys.argv[1:]]:
+            bot = live_bot(payload())
             app = wc_web.create_app(bot)
             async with TestClient(TestServer(app), cookie_jar=aiohttp.DummyCookieJar()) as client:
                 await part(Page(client, bot))
