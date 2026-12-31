@@ -70,7 +70,7 @@ log = logging.getLogger(__name__)
 # One member's messages, words, attachments, emojis and keywords in a run (Tally.share).
 type Share = tuple[int, int, int, int, dict[str, int]]
 
-NOTHING_COUNTED_MESSAGE = "Every kind of count for messages is off in this server, so there is nothing to analyze. An admin can turn one on in `/settings`."
+NOTHING_COUNTED_MESSAGE = "Every kind of count for messages is off in this server, so there is nothing to analyze. Someone with Manage Server can turn one on in `/settings`."
 # The most members Discord sends by their IDs in one request. For more, the whole list is asked for.
 MEMBERS_PER_QUERY = 100
 # Results asked for per search request. A page with fewer hits than this may have been cut short.

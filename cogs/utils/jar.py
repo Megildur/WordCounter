@@ -41,7 +41,9 @@ DAY_SECONDS = 86400
 # The largest goal a server can set, in units.
 AMOUNT_LIMIT = 10_000_000
 
-JAR_OFF_MESSAGE = "The swear jar is off in this server. An admin can turn it on in `/swearjar settings`."
+JAR_OFF_MESSAGE = (
+    "The swear jar is off in this server. Someone with Manage Server can turn it on in `/swearjar settings`."
+)
 SPAM_NOTE = "Spamming swears isn't appreciated. More than 3 fined messages in a minute doubles fines for 10 minutes."
 
 Channel = discord.abc.GuildChannel | discord.Thread | int

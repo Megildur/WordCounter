@@ -29,7 +29,7 @@ from cogs.utils.components import (
     send_ephemeral,
 )
 from cogs.utils.config import BOTZILLA_URL, PRIVACY_URL, SITE_URL, SUPPORT_EMAIL, SUPPORT_URL, TERMS_URL, invite_url
-from cogs.utils.jar import SPAM_NOTE
+from cogs.utils.jar import ACTIVE_DAY_MESSAGES, CLEAN_DAY_CREDIT, REPEAT_BONUS_EVERY, SPAM_NOTE, credit_for
 from cogs.utils.resilience import DISCORD_REST_ERRORS, describe
 from cogs.utils.stored_data import Kind
 from cogs.utils.swear_filter import MAX_FINED_PER_MESSAGE
@@ -89,36 +89,42 @@ GAME_TEXT = "**Botzilla: Specimen 01** is a free pixel adventure about how Botzi
 AD_PITCH = "See who talks the most in your server. WordCounter counts words, messages, attachments, emojis and your own keywords for every member and channel, and turns them into leaderboards."
 AD_FEATURES = (
     "### What it does\n"
+    "- **Any number:** `/count` looks up words, messages, emojis or a keyword, for a channel, a member or everyone, over any dates.\n"
     "- **Leaderboards:** `/leaderboard` ranks words, messages, attachments, emojis, voice time, overall activity, keywords and swears, for the whole server or one channel.\n"
     "- **Member stats:** `/stats user` shows anyone's totals, month by month and channel by channel.\n"
     "- **Keywords:** count an inside joke or a catchphrase and see who says it most.\n"
+    "- **Voice time:** see how long everyone spends in voice channels, if the server turns it on.\n"
     "- **Past messages:** `/analyze_chat` counts what was said before WordCounter joined.\n"
     "- **Swear jar:** every swear costs, debt is paid back with clean streaks, and the server can save up for a goal.\n"
-    "- **Website:** see your stats in every server you share with WordCounter, and manage the servers you run."
+    "- **Server banner:** `/banner` keeps the server's banner showing its top members.\n"
+    "- **Website:** see your stats in every server you share with WordCounter. For servers you manage, there are analytics charts and every setting."
 )
 
-# (page title, description, [(field name, field text)]). Each page becomes one container after the welcome page.
+# (page title, description, [(field name, field text)]). Each page becomes one container after the welcome page. A field about a command starts with the command and its options in their order, `<required>` or `[optional]`, and the ones about a page of /settings have that page's name.
 HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
     (
         "Stats and leaderboards",
-        "Any number WordCounter keeps, for the whole server, a channel or a member.",
+        "Any number WordCounter keeps, for the whole server, a channel or a member. Turn `private` on in any of these commands to see the answer alone.",
         [
             (
-                "/count what [channel] [member] [timeframe]",
-                "One lookup for anything: words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates. For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels. Global numbers only show when you ask for them.",
+                "/count <what> [channel] [member] [timeframe] [from] [to] [show] [scope] [private]",
+                "One lookup for anything: words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates (`from` and `to`). For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels, as `show` does. Global numbers only show when you ask for them with `scope`.",
             ),
             (
-                "/leaderboard [channel] [metric] [timeframe]",
+                "/leaderboard [channel] [metric] [timeframe] [private]",
                 "Rankings for words, messages, attachments, emojis, voice time, overall (a point per message and per minute in voice), keywords and swears. Pick a channel or a whole category, and a time frame like the last 7 days. A single channel also shows its month-by-month history.",
             ),
             (
-                "/stats user [member]",
+                "/stats user [user] [private]",
                 "Your totals, or a member's, with a month-by-month and channel-by-channel breakdown.",
             ),
-            ("/keyword list", "The keywords this server tracks, and what is special about how each one is counted."),
+            (
+                "/keyword list [private]",
+                "The keywords this server tracks, and what is special about how each one is counted.",
+            ),
             (
                 "Right-click menus",
-                "Right-click a message, then Apps > Message Stats for what it counts for, or Track a Word (staff) to start counting a word in it.\n"
+                "Right-click a message, then Apps > Message Stats for what it counts for, or Track a Word to start counting a word in it (needs Manage Server).\n"
                 "Right-click a member, then Apps > User Stats or Keyword Counts.",
             ),
         ],
@@ -128,39 +134,38 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         "`/settings` controls what gets counted. You need the Manage Server permission.",
         [
             (
-                "Tracking modes",
-                "Whole server counts every channel. Add channels or categories to the ignore list to leave them out.\n"
-                "Specific channels counts only the channels and categories you pick.",
+                "Channels & Categories",
+                "Whole server mode counts every channel but the ones you add to the ignore list. Specific channels mode counts only the ones you pick. Tracking or ignoring a category applies to every channel inside it.",
             ),
-            ("Categories", "Tracking or ignoring a category applies to every channel inside it."),
             (
                 "Keywords",
                 "Words or phrases to count separately, like an inside joke or a catchphrase. Pick one to set its own rule: whole word, inside other words or a pattern, exact case, once per message, which channels (even ones nothing else is counted in), whose messages, and a milestone post, a reply or a reaction when it's said.",
             ),
             (
-                "What's counted",
-                "Turn words, messages, files, stickers, links, emojis and keywords on or off one by one, and choose how words are counted: skip links, mentions, custom emojis, code or short words.",
+                "What's Counted",
+                "Turn words, messages, files, stickers, links, emojis and keywords on or off one by one.",
             ),
+            ("How Words Are Counted", "Skip links, mentions, custom emojis, code or short words."),
             (
-                "Who & where",
+                "Who & Where",
                 "Count threads, forum posts, voice channel chats, bots and webhooks or not, follow edits and deletes, ignore roles or members, and skip messages that start with another bot's command prefix.",
             ),
             (
-                "Voice time",
-                "Count how long members spend in voice channels (off until you turn it on; only the time, never audio), and choose whether muted, deafened or lone members count. The AFK channel, bots and anything the server doesn't count are left out.",
+                "Voice Time",
+                "Count how long members spend in voice and stage channels (off until you turn it on; only the time, never audio), and choose whether muted, deafened or lone members count. The AFK channel, bots and anything the server doesn't count are left out.",
             ),
             (
-                "Replies & display",
+                "Replies & Display",
                 "Answer lookups privately, keep public answers in command channels, pick the default time frame and your time zone, show members who left, and choose whether this server shares its totals with the global numbers and offers a Global button.",
             ),
-            ("Quick setups", "Keyword tracker, Full analytics or Silent tracking sets several of these in one press."),
+            ("Quick Setups", "Keyword tracker, Full analytics or Silent tracking sets several of these in one press."),
             (
                 "Data & Reset Tools",
                 "Reset all counts for a member, a channel or both, re-analyze a member from scratch, or reset the whole server: its stats and settings, its swear jar, or both.",
             ),
             (
                 "/banner",
-                "Keep the server's Discord banner showing its top members and totals, updated by itself, with a preview. Discord shows banners from Server Boost Level 2, and WordCounter needs Manage Server to change it.",
+                "Keep the server's Discord banner showing its top members and totals, updated by itself, with a preview. Discord shows banners from Server Boost Level 2, and both you and WordCounter need Manage Server.",
             ),
         ],
     ),
@@ -169,7 +174,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         "`/analyze_chat` adds messages that weren't counted live. You need the Manage Server permission.",
         [
             (
-                "/analyze_chat single_user <member>",
+                "/analyze_chat single_user <target>",
                 "Counts one member's past messages using Discord's message search. Usually a few minutes.",
             ),
             (
@@ -188,7 +193,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
     ),
     (
         "Swear jar",
-        "Every swear costs. Debt is only paid back by not swearing. An admin turns it on in `/swearjar settings`.",
+        "Every swear costs. Debt is only paid back by not swearing. It's off until someone with Manage Server turns it on in `/swearjar settings`.",
         [
             (
                 "How fines work",
@@ -196,7 +201,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "Paying it off",
-                "Only clean streaks pay debt back. Every clean active day (5 or more messages, no swears) pays back one unit, with bonuses at 7 and 30 days. Members who never swear build up a wallet instead.",
+                f"Only clean streaks pay debt back. Every clean active day ({ACTIVE_DAY_MESSAGES} or more messages, no swears) pays back {CLEAN_DAY_CREDIT} unit, but {credit_for(7)} units on day 7 of a streak, {credit_for(30)} units on day 30 and {credit_for(60)} units every {REPEAT_BONUS_EVERY} days after that. Members who never swear build up a wallet instead.",
             ),
             ("Spamming", SPAM_NOTE),
             ("/swearjar wallet [member]", "A member's wallet or debt, clean streak and swears."),
@@ -206,7 +211,10 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
                 "/swearjar settings",
                 "Turn it on, pick money or tokens, set prices, edit the word list, choose channels, roles and a goal. Needs Manage Server.",
             ),
-            ("Past swears", "`/analyze_chat swears` adds past swears to the Swears leaderboard. They aren't fined."),
+            (
+                "/analyze_chat swears",
+                "Adds past swears to the Swears leaderboard. They aren't fined. Needs Manage Server.",
+            ),
             ("Right-click menu", "Right-click a message, then Apps > Swear Jar to see its fine."),
         ],
     ),
@@ -217,7 +225,8 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("/ad", "Post a card about WordCounter with invite links."),
             (
                 "Website",
-                f"See your stats in every server you share with WordCounter, and manage settings for servers you run: {SITE_URL}",
+                f"See your stats in every server you share with WordCounter: {SITE_URL}\n"
+                "For servers where you have Manage Server, it also has the analytics charts, the leaderboards, a count lookup that works like `/count`, every setting, the swear jar and the server banner.",
             ),
             (
                 "Your data",
@@ -366,7 +375,7 @@ def welcome_page() -> discord.ui.Container:
             "**For everyone**\n"
             "- `/leaderboard` to see who talks the most\n"
             "- `/stats user` for anyone's totals and monthly history\n"
-            "**For server staff**\n"
+            "**With Manage Server**\n"
             "- `/settings` to choose what gets counted. Nothing is counted until you pick channels or turn on whole server mode.\n"
             "- `/analyze_chat whole_server` to count messages from before WordCounter joined"
         ),
@@ -395,7 +404,7 @@ def welcome_view(bot: commands.Bot) -> discord.ui.LayoutView:
             gallery(WELCOME_BANNER),
             discord.ui.TextDisplay(
                 f"{ABOUT_TEXT}\n\n"
-                "- **Turn counting on:** nothing is counted until staff pick channels in `/settings`, or turn on whole server mode there.\n"
+                "- **Turn counting on:** nothing is counted until someone with Manage Server picks channels in `/settings`, or turns on whole server mode there.\n"
                 "- **Count the past:** `/analyze_chat whole_server` adds messages sent before WordCounter joined.\n"
                 "- **See who's on top:** `/leaderboard` and `/stats user`, or sign in on the website.\n"
                 "- **Start here:** `/help` explains every command."
@@ -473,7 +482,7 @@ class HelpCog(commands.Cog, name="Help"):
         name="help",
         description="How to use WordCounter",
         extras={
-            "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with for everyone and for server staff. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately, which it already is where the server keeps lookups private (turn it off there to share it) and outside the server's command channels. When WordCounter joins a server, it posts a welcome with the same banner in the server's system channel, or the first channel where it can attach a picture, pointing staff to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
+            "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with, for everyone and for members with Manage Server. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately, which it already is where the server keeps lookups private (turn it off there to share it) and outside the server's command channels. When WordCounter joins a server, it posts a welcome with a picture of its own in the server's system channel, or else in the first channel where it can post one (an age-restricted channel only when there is no other), pointing to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
             "bot_perms": ("Attach Files, for the banner (a private reply is tried without it)"),
         },
     )

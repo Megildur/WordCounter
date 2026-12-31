@@ -8,6 +8,7 @@ import asyncio
 import datetime
 import logging
 import os
+import re
 import sys
 from types import SimpleNamespace
 from unittest import mock
@@ -17,7 +18,17 @@ sys.path.insert(0, os.getcwd())
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
 
+# Imported before the cogs, because it sets the owner servers that /owner needs to register.
+from wc_docs_contract_check import load_bot  # noqa: E402, I001
+
 from cogs import help as H  # noqa: E402
+from cogs.analyze_chat import NOTHING_COUNTED_MESSAGE  # noqa: E402
+from cogs.counter_cmds import SECTIONS  # noqa: E402
+from cogs.swear_jar import earning_footer  # noqa: E402
+from cogs.utils import jar  # noqa: E402
+from cogs.utils.components import TRACKING_OFF_MESSAGE  # noqa: E402
+from cogs.utils.jar import JAR_OFF_MESSAGE  # noqa: E402
+from cogs.utils.swear_store import JAR_DEFAULTS  # noqa: E402
 
 FAILS = []
 G = 700000000000000001
@@ -379,9 +390,137 @@ async def welcome_once():
         check(list(cog._welcomed) == [G], f"and only the last ten minutes are remembered ({cog._welcomed})")
 
 
+def usages(bot):
+    """Every slash command people use, by its full name, with the way the guide and the README write it: `<required>` and `[optional]` options in their order."""
+    return {
+        c.qualified_name: " ".join(
+            [f"/{c.qualified_name}"]
+            + [f"<{p.display_name}>" if p.required else f"[{p.display_name}]" for p in c.parameters]
+        )
+        for c in bot.tree.walk_commands()
+        if not isinstance(c, discord.app_commands.Group)
+    }
+
+
+def wrong_usages(shown, right):
+    """The entries of `shown` that start with a command's name and aren't written the way it is used."""
+    wrong = []
+    for text in shown:
+        name = max((n for n in right if f"{text} ".startswith(f"/{n} ")), key=len, default=None)
+        if name is None or text != right[name]:
+            wrong.append(text)
+    return wrong
+
+
+def unknown_commands(text, bot):
+    """The commands quoted in `text` that WordCounter doesn't have, or that are quoted with an option they don't have."""
+    known = {c.qualified_name: c for c in bot.tree.walk_commands()}
+    unknown = []
+    for quoted in re.findall(r"`/([^`]+)`", text):
+        name = max((n for n in known if f"{quoted} ".startswith(f"{n} ")), key=len, default="")
+        options = {p.display_name for p in getattr(known.get(name), "parameters", ())}
+        rest = quoted[len(name) :].split()
+        if not name or any(word.partition(":")[0] not in options for word in rest):
+            unknown.append(f"/{quoted}")
+    return unknown
+
+
+async def guide_matches_commands():
+    bot = await load_bot()
+    right = usages(bot)
+    fields = [field for _, _, page in H.HELP_PAGES for field in page]
+    headings = [name for name, _ in fields if name.startswith("/")]
+    guide = "\n".join(f"{t}\n{d}\n" + "\n".join(f"{n}\n{v}" for n, v in f) for t, d, f in H.HELP_PAGES)
+    welcome = words(H.welcome_page()) + "\n" + words(H.welcome_view(bot))
+    details = bot.tree.get_command("help").extras["details"]
+    everything = "\n".join((guide, welcome, H.AD_FEATURES, details))
+
+    wrong = wrong_usages(headings, right)
+    check(not wrong, f"the guide writes every command with the options it has ({wrong})")
+    with open("README.md", encoding="utf-8") as readme:
+        rows = [line.split("`")[1] for line in readme if line.startswith("| `/") and "/owner" not in line]
+    wrong = wrong_usages(rows, right)
+    check(len(rows) == len(right) and not wrong, f"and so does the README, one row each ({len(rows)}, {wrong})")
+    check(
+        wrong_usages(["/count <what>", "/stats user [member] [private]", "/nothing"], right)
+        == ["/count <what>", "/stats user [member] [private]", "/nothing"],
+        "mutation: a missing option, a renamed option and an unknown command are caught",
+    )
+    unknown = unknown_commands(everything, bot)
+    check(not unknown, f"every command quoted in a text exists, with that option ({unknown})")
+    check(
+        unknown_commands("`/count wat:words` `/analyze_chat` `/setings`", bot) == ["/count wat:words", "/setings"],
+        "mutation: a misspelled option or command is caught, and a group's name isn't",
+    )
+
+    unnamed = [name for name in right if name != "help" and f"/{name}" not in guide]
+    menus = [
+        menu
+        for kind in (discord.AppCommandType.message, discord.AppCommandType.user)
+        for menu in bot.tree.get_commands(type=kind)
+    ]
+    unnamed += [menu.name for menu in menus if menu.name not in guide]
+    check(menus and not unnamed, f"the guide names every command and right-click menu ({unnamed})")
+
+    needs = {c.qualified_name for c in bot.tree.walk_commands() if (c.root_parent or c).default_permissions}
+    needs = {name for name in needs if name in right} | {"swearjar settings"}
+    unsaid = []
+    for name in sorted(needs):
+        places = [f"{d}\n{n}\n{v}" for _, d, page in H.HELP_PAGES for n, v in page if f"/{name}" in f"{n}\n{v}"]
+        if not any("Manage Server" in place for place in places):
+            unsaid.append(name)
+    check(len(needs) == 6 and not unsaid, f"the guide says which commands need Manage Server ({needs}, {unsaid})")
+    untagged = [
+        item.name
+        for item in [*bot.tree.walk_commands(), *menus]
+        if not isinstance(item, discord.app_commands.Group)
+        and item.default_permissions
+        and "Manage Server" not in str(item.extras.get("user_perms"))
+    ]
+    check(not untagged, f"and the /commands page has them as what you need ({untagged})")
+    track = next(value for name, value in fields if "Track a Word" in value)
+    check("Manage Server" in track, "Track a Word's line says it needs Manage Server")
+    banner = next(value for name, value in fields if name == "/banner")
+    check("both" in banner and "Manage Server" in banner, f"/banner needs it from you and WordCounter ({banner})")
+
+    vague = re.findall(r"[^\n.]*\b(?:admins?|staff)\b[^\n.]*", everything, re.I)
+    check(not vague, f"nothing sends people to an admin or staff where Manage Server is what counts ({vague})")
+    for off in (TRACKING_OFF_MESSAGE, JAR_OFF_MESSAGE, NOTHING_COUNTED_MESSAGE):
+        check("Manage Server" in off and "dmin" not in off, f"nor does this one ({off})")
+
+    tabs = [label for key, label, _ in SECTIONS if key != "overview"]
+    lost = [label for label in tabs if label not in [name for name, _ in fields]]
+    check(not lost, f"the guide has a part for every page of /settings, by its name ({lost})")
+    voice = next(value for name, value in fields if name.lower() == "voice time")
+    check("tage" in voice, "voice time counts in stage channels too")
+
+    paying = next(value for name, value in fields if name == "Paying it off")
+    said = [f"{jar.CLEAN_DAY_CREDIT + bonus} units on day {day}" for day, bonus in jar.STREAK_BONUSES.items()]
+    said.append(f"every {jar.REPEAT_BONUS_EVERY} days after that")
+    check(all(part in paying for part in said), f"the guide has every streak bonus ({said}, {paying})")
+    with open("web/templates/_macros.html", encoding="utf-8") as page:
+        card = next(line for line in page if "A clean active day" in line)
+    footer = earning_footer(JAR_DEFAULTS)
+    again = f"then every {jar.REPEAT_BONUS_EVERY} days"
+    check(again in card and again in footer, f"and so do /swearjar wallet and the website's jar ({footer}, {card})")
+
+    website = next(value for name, value in fields if name == "Website")
+    check(
+        all(word in website for word in ("nalytics", "lookup", "banner")),
+        f"the website's part names its charts, its lookup and the banner ({website})",
+    )
+    missing = [word for word in ("`/count`", "`/banner`", "voice", "nalytics") if word not in H.AD_FEATURES]
+    check(not missing, f"/ad's card names what WordCounter does now ({missing})")
+    check(
+        "same banner" not in details and "age-restricted" in details,
+        "/help's own text says which picture the welcome has and where it goes",
+    )
+
+
 async def main():
     logging.getLogger().setLevel(logging.CRITICAL)
     for part in (
+        guide_matches_commands,
         ad_failures,
         ad_limits,
         ad_in_command_channels,

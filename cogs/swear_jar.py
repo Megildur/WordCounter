@@ -47,6 +47,7 @@ from cogs.utils.jar import (
     DAY_SECONDS,
     JAR_OFF_MESSAGE,
     POTTY_ROLE_MAX_HOLDERS,
+    REPEAT_BONUS_EVERY,
     SPAM_LIMIT,
     SPAM_MULTIPLIER,
     SPAM_NOTE,
@@ -187,7 +188,7 @@ def wallet_fields(settings: dict[str, Any], data: dict[str, Any]) -> list[tuple[
 
 
 def earning_footer(settings: dict[str, Any]) -> str:
-    return f"A clean active day ({ACTIVE_DAY_MESSAGES}+ messages, no swears) pays back {safe_name(unit_label(settings))}. Streak bonuses at 7 and 30 days."
+    return f"A clean active day ({ACTIVE_DAY_MESSAGES}+ messages, no swears) pays back {safe_name(unit_label(settings))}. Streak bonuses at 7 and 30 days, then every {REPEAT_BONUS_EVERY} days."
 
 
 class FormModal(ManagerModal):
@@ -1303,7 +1304,7 @@ class SwearJar(commands.Cog):
         view = create_v2_view(
             "Swear jar goal reached",
             f"{'@everyone ' if ping else ''}The jar collected **{safe_money(settings, goal['target'])}**, so it's time for: **{safe_name(goal['label'])}**",
-            footer="Admins can set the next goal in /swearjar settings.",
+            footer="Someone with Manage Server can set the next goal in /swearjar settings.",
             color=SUCCESS_COLOR,
         )
         with contextlib.suppress(DISCORD_REST_ERRORS):
@@ -1577,7 +1578,7 @@ class SwearJar(commands.Cog):
         if goal is None:
             view = create_v2_view(
                 "Swear jar goal",
-                "There's no goal right now. Admins can set one in `/swearjar settings`.",
+                "There's no goal right now. Someone with Manage Server can set one in `/swearjar settings`.",
                 color=NEUTRAL_COLOR,
             )
         elif goal["completed_at"]:

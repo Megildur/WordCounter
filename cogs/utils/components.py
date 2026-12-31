@@ -35,7 +35,7 @@ DISCORD_TOKEN = re.compile(r"<[^<>\n]{1,150}>")
 MAX_CUSTOM_ID = 100
 # Kept free at the end of a steady ID for the number that tells controls with the same name apart.
 STEADY_COUNT_ROOM = 3
-TRACKING_OFF_MESSAGE = "Tracking is off in this server. An admin can turn it on in `/settings`."
+TRACKING_OFF_MESSAGE = "Tracking is off in this server. Someone with Manage Server can turn it on in `/settings`."
 SERVER_ONLY_MESSAGE = "This command only works in a server."
 # How long a panel or a form waits for someone, in seconds. Discord takes changes to a private message for only 15 minutes after the press that made it, so a panel has to grey its buttons out before that.
 PANEL_TIMEOUT = 840.0

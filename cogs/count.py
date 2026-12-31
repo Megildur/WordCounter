@@ -2,7 +2,7 @@
 
 Pick what (a metric or a keyword, with autocomplete), where (a channel, a category or the whole server), who (one member or everyone), when (a time frame or your own dates) and how (a total, top members or top channels). The answer is a card whose buttons and menus switch the place, time frame and ranking in place. Global numbers appear only when asked for. The data comes from cogs/utils/lookup.py, which the website uses too.
 
-Also the lookup menus: Message Stats and Track a Word (staff) on a message, Keyword Counts on a member.
+Also the lookup menus: Message Stats and Track a Word (needs Manage Server) on a message, Keyword Counts on a member.
 """
 
 from __future__ import annotations
@@ -607,7 +607,8 @@ class Menus:
             name="Track a Word",
             callback=self.track_word_callback,
             extras={
-                "details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. The answer says so when tracking or keywords are off in the server. Only for members with Manage Server."
+                "details": "Right-click a message, then Apps > Track a Word, to pick words from it and start counting them as keywords. The answer says so when tracking or keywords are off in the server.",
+                "user_perms": ("Manage Server"),
             },
         )
         self.track_word.default_permissions = discord.Permissions(manage_guild=True)
@@ -782,7 +783,7 @@ class Count(commands.Cog):
         if metric is None:
             await interaction.response.send_message(
                 view=error_view(
-                    f"{code_span(what[:100])} isn't a stat or a tracked keyword here. Pick one from the list as you type, or ask staff to track it in `/settings`."
+                    f"{code_span(what[:100])} isn't a stat or a tracked keyword here. Pick one from the list as you type, or ask someone with Manage Server to track it in `/settings`."
                 ),
                 ephemeral=True,
             )
