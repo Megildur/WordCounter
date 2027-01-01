@@ -170,7 +170,7 @@ def _payloads(versions: Versions) -> dict[str, dict[str, Any]]:
             _gallery(
                 (
                     "leaderboard.webp",
-                    "The words leaderboard in Discord, with buttons for messages, attachments, emojis and keywords",
+                    "The words leaderboard in Discord: a podium, the top 10, and buttons for messages, attachments, emojis, voice time, overall, keywords and swears",
                 ),
                 (
                     "member-stats.webp",
