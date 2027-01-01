@@ -56,7 +56,7 @@
     <div class="showcases">
       {% set shot = showcase.get("leaderboard") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Leaderboards for all of it</h3>
           <p>One command shows who leads in words, messages, attachments, emojis, voice time, overall activity, keywords or swears, with a button to switch between them. Pick a channel to see its top members and its month-by-month history.</p>
           <div class="chips">
@@ -69,7 +69,7 @@
 
       {% set shot = showcase.get("member-stats") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Every member's history</h3>
           <p>Member stats show anyone's totals, then page through each month with a per-channel breakdown. Right-click a member and pick User Stats to see the same thing without typing a command.</p>
           <div class="chips">
@@ -82,7 +82,7 @@
 
       {% set shot = showcase.get("analyze") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Counts from before it joined</h3>
           <p>Count one member's past messages using Discord's search, usually in a few minutes, or read every tracked channel, voice chat and thread in the server. Messages already counted live are skipped, so nothing is counted twice, and a long run picks up where it stopped if the bot restarts.</p>
           <div class="chips">
@@ -95,7 +95,7 @@
 
       {% set shot = showcase.get("settings") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Your rules</h3>
           <p>Track the whole server with an ignore list, or only the channels and categories you pick. Add the keywords you want counted, and reset counts for a member, a channel, both, or the whole server (its stats and settings, its swear jar, or both) whenever you need a fresh start.</p>
           <div class="chips">
@@ -107,7 +107,7 @@
 
       {% set shot = showcase.get("dashboard") %}
       <article class="{{ ui.showcase_class(shot) }}">
-        <div class="showcase__copy">
+        <div>
           <h3>Your stats on the web</h3>
           <p>Log in with Discord to see your own counts in every server you share with WordCounter. If you can manage a server, you also get its leaderboards, every member's stats, its daily trends and busiest hours, its settings and its swear jar, here in the browser.</p>
           <div class="chips">

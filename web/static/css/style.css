@@ -25,13 +25,14 @@
   --accent-hi: #FFB066;
   --accent-ink: #1F0A03;
   --mark: #FFE66B;
-  --brand: #B85A24;
   --base: #0A1224;
   --base-0: #070D1B;
   --base-2: #101B33;
   --base-3: #1D335B;
   --line: #24365A;
   --line-soft: #18243F;
+  /* The edge of everything that is pressed or filled in: 3:1 against the page and the panels, so it can be found by its edge alone. */
+  --line-control: #5F7196;
   --text: #EDE8DC;
   --text-2: #B4BBCB;
   --text-3: #8C96AC;
@@ -46,12 +47,14 @@
   --status-dnd: #F23F43;
   --status-offline: #80848E;
 
+  --chart-1: #D9772B;
+  --chart-2: #4A90C8;
+
   --font-display: "Big Shoulders Display", "Arial Narrow", Impact, sans-serif;
   --font-text: "Atkinson Hyperlegible Next", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: "Atkinson Hyperlegible Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
 
   --label: 0.75rem;
-  --step--1: 0.875rem;
   --step-0: 1rem;
   --step-1: 1.125rem;
   --step-2: 1.375rem;
@@ -117,7 +120,7 @@ picture { display: contents; }
 picture source { display: none; }
 a { color: inherit; }
 button, input, select, textarea { font: inherit; color: inherit; }
-code { font-family: var(--font-mono); font-weight: 500; font-size: 0.9em; }
+code { font-family: var(--font-mono); font-weight: 500; font-size: 0.9em; overflow-wrap: anywhere; }
 strong, b { font-weight: 700; }
 
 ::selection { background: var(--accent); color: var(--accent-ink); }
@@ -162,6 +165,7 @@ strong, b { font-weight: 700; }
   letter-spacing: 0.14em;
   text-transform: uppercase;
   color: var(--accent);
+  overflow-wrap: anywhere;
 }
 .eyebrow--mark { color: var(--mark); }
 
@@ -223,6 +227,8 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   cursor: pointer;
   transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
+/* A long label on a narrow phone takes two lines instead of being cut off at the edge. */
+@media (max-width: 640px) { .btn { white-space: normal; text-align: center; } }
 .btn .icon { width: 1.125em; height: 1.125em; }
 .btn--sm { min-height: 2.25rem; padding: 0.375rem 0.75rem; font-size: 0.875rem; }
 .btn--lg { min-height: 3.25rem; padding: 0.875rem 1.5rem; font-size: 1rem; }
@@ -230,7 +236,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 
 .btn--primary { background: var(--accent); color: var(--accent-ink); }
 .btn--primary:hover { background: var(--accent-hi); }
-.btn--ghost { border-color: var(--line); color: var(--text); }
+.btn--ghost { border-color: var(--line-control); color: var(--text); }
 .btn--ghost:hover { border-color: var(--text-3); background: var(--base-2); }
 .btn--discord { background: var(--blurple); color: #fff; }
 .btn--discord:hover { background: var(--blurple-hi); }
@@ -245,7 +251,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 .btn--ink:hover { background: var(--base-3); }
 .btn--ink-ghost { border-color: var(--accent-ink); color: var(--accent-ink); }
 .btn--ink-ghost:hover { background: color-mix(in srgb, var(--accent-ink) 12%, transparent); }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn:disabled { opacity: 0.65; cursor: not-allowed; }
 .inline-form { display: inline; }
 
 .site-header {
@@ -260,7 +266,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   align-items: center;
   justify-content: space-between;
   gap: var(--s-4);
-  height: var(--header-h);
+  min-height: var(--header-h);
 }
 .brand {
   display: inline-flex;
@@ -337,13 +343,13 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   width: 2.75rem;
   height: 2.75rem;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: transparent;
   color: var(--text);
   cursor: pointer;
+  list-style: none;
 }
-.menu-btn { list-style: none; }
 .menu-btn::-webkit-details-marker { display: none; }
 .menu-btn .icon { width: 1.25rem; height: 1.25rem; }
 .menu-btn .menu-btn__close,
@@ -417,6 +423,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   border-radius: var(--radius);
   background: var(--base-2);
   font-size: 0.9375rem;
+  overflow-wrap: anywhere;
 }
 .alert__label {
   font-family: var(--font-mono);
@@ -772,6 +779,8 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 }
 .cta-band h2 { font-size: var(--step-4); max-width: 16ch; }
 .cta-band p { margin-top: var(--s-3); max-width: 34rem; font-size: var(--step-1); }
+/* The yellow ring is hard to see on orange. */
+.cta-band :focus-visible { outline-color: var(--base); }
 .cta-band__actions { display: flex; flex-wrap: wrap; gap: var(--s-3); }
 .has-band .site-footer { margin-top: 0; }
 
@@ -950,10 +959,10 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 .account img { width: 3.5rem; height: 3.5rem; border-radius: 50%; object-fit: cover; }
 .account .server__initial { width: 3.5rem; height: 3.5rem; }
 .account__who { flex: 1; min-width: 11rem; }
-.account__name { font-weight: 700; font-size: var(--step-1); line-height: 1.3; }
+.account__name { font-weight: 700; font-size: var(--step-1); line-height: 1.3; overflow-wrap: anywhere; }
 .account__meta { font-size: 0.875rem; color: var(--text-3); overflow-wrap: anywhere; }
 
-.servers { display: grid; gap: var(--s-3); }
+.servers { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-3); }
 @media (min-width: 768px) { .servers { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .server {
   position: relative;
@@ -1016,8 +1025,10 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 
 .segmented { display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .segmented a {
+  display: inline-flex;
+  align-items: center;
   padding: 0.375rem 0.75rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   color: var(--text-2);
   font-weight: 700;
@@ -1089,7 +1100,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 
 .form { display: grid; gap: var(--s-4); margin-top: var(--s-4); }
 .form .input { max-width: 40rem; }
-.form-row { display: grid; gap: var(--s-2); }
+.form-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-2); min-width: 0; }
 .form-row label, .form-label { font-weight: 700; font-size: 0.9375rem; overflow-wrap: anywhere; }
 .form-hint { font-size: 0.875rem; color: var(--text-3); overflow-wrap: anywhere; }
 .form-hint--warn { font-weight: 700; color: var(--text); }
@@ -1098,7 +1109,7 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   width: 100%;
   min-height: 3rem;
   padding: 0.625rem 0.875rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base);
   color: var(--text);
@@ -1118,7 +1129,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   gap: var(--s-3);
   min-height: 3rem;
   padding: 0.625rem 0.875rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base);
   color: var(--text);
@@ -1178,7 +1189,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   max-height: 20rem;
   overflow-y: auto;
   padding: var(--s-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base);
 }
@@ -1199,6 +1210,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   padding: 0.5rem;
   border-radius: var(--radius-sm);
   color: var(--text-2);
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .checklist__item:hover { background: var(--base-2); color: var(--text); }
@@ -1226,7 +1238,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   max-height: 18rem;
   overflow-y: auto;
   padding: var(--s-2);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base);
 }
@@ -1251,7 +1263,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   align-items: center;
   gap: var(--s-2);
   padding: 0.5rem 0.875rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base);
   font-weight: 700;
@@ -1276,9 +1288,10 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   gap: var(--s-3);
   align-items: start;
   padding: var(--s-3) var(--s-4);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base);
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .choice:has(input:checked) { border-color: var(--accent); }
@@ -1305,7 +1318,8 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .legal__toc { display: none; }
 @media (min-width: 1024px) {
   .legal { grid-template-columns: 13rem minmax(0, 1fr); gap: var(--s-8); }
-  .legal__toc { display: block; position: sticky; top: calc(var(--header-h) + var(--s-6)); align-self: start; }
+  .legal__toc { display: block; position: sticky; top: calc(var(--header-h) + var(--s-6)); align-self: start; max-height: calc(100dvh - var(--header-h) - var(--s-7)); overflow-y: auto; scrollbar-width: thin; }
+  .legal__toc a:focus-visible { outline-offset: -2px; }
 }
 .legal__toc ol { display: grid; gap: var(--s-1); font-size: 0.875rem; }
 .legal__toc a { display: block; padding-block: 0.2rem; color: var(--text-3); text-decoration: none; }
@@ -1370,7 +1384,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   min-height: 2.75rem;
   margin-bottom: var(--s-5);
   padding: 0.5rem 0.875rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: var(--radius);
   background: var(--base-2);
   color: var(--text);
@@ -1435,7 +1449,9 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   .console { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: var(--s-6); align-items: start; }
   /* The menu is always open here, and a checkbox nobody sees would still be a stop for the Tab key. */
   .side-open, .side-toggle { display: none; }
-  .side-nav { position: sticky; top: calc(var(--header-h) + var(--s-4)); }
+  /* On a low screen the menu scrolls inside itself, or its last links would only come up at the end of the page. */
+  .side-nav { position: sticky; top: calc(var(--header-h) + var(--s-4)); max-height: calc(100dvh - var(--header-h) - var(--s-6)); overflow-y: auto; scrollbar-width: thin; }
+  .side-nav a:focus-visible { outline-offset: -2px; }
 }
 
 .page-intro { margin-bottom: var(--s-5); }
@@ -1458,7 +1474,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   flex: none;
   width: 2.75rem;
   height: 1.5rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-control);
   border-radius: 999px;
   background: var(--base);
   transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
@@ -1474,6 +1490,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   background: var(--text-3);
   transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
 }
+.switch__label { min-width: 0; overflow-wrap: anywhere; }
 .switch input:checked + .switch__track { background: var(--accent); border-color: var(--accent); }
 .switch input:checked + .switch__track::after { transform: translateX(1.25rem); background: var(--accent-ink); }
 .switch input:focus-visible + .switch__track { outline: 2px solid var(--mark); outline-offset: 2px; }
@@ -1483,7 +1500,6 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .form-error--general { padding: var(--s-3) var(--s-4); border: 1px solid color-mix(in srgb, var(--danger) 50%, transparent); border-radius: var(--radius); background: var(--base-2); }
 .has-error .input, .input[aria-invalid="true"] { border-color: var(--danger); }
 .has-error > .checklist { border-color: var(--danger); }
-[hidden] { display: none !important; }
 
 /* Keyword rules. */
 .rule-editor { scroll-margin-top: calc(var(--header-h) + var(--s-4)); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
@@ -1521,7 +1537,8 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .savebar {
   position: fixed;
   inset: auto 0 0 0;
-  z-index: 50;
+  /* Under the header (50), so the phone's menu opens over it. */
+  z-index: 40;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1539,7 +1556,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 @media (max-width: 30rem) { .has-savebar { padding-bottom: 8.5rem; } }
 /* Only where the script tracks the form, because the bar never comes up for any other. */
 .js form[data-track] .save-row button[type="submit"] { display: none; }
-.toasts { position: fixed; top: calc(var(--header-h) + var(--s-3)); right: var(--s-4); z-index: 70; display: grid; gap: var(--s-2); width: min(24rem, calc(100vw - 2rem)); }
+.toasts { position: fixed; top: calc(var(--header-h) + var(--s-3)); right: var(--s-4); z-index: 45; display: grid; gap: var(--s-2); width: min(24rem, calc(100vw - 2rem)); }
 .toast {
   display: flex;
   align-items: flex-start;
@@ -1552,8 +1569,9 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.4);
 }
 .toast--error { border-left-color: var(--danger); }
-.toast p { flex: 1; }
-.toast button { padding: 0 var(--s-1); border: 0; background: none; color: var(--text-3); font-size: 1.25rem; line-height: 1; cursor: pointer; }
+.toast p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+/* Big enough for a finger, with margins that leave the message's height to its text. */
+.toast button { flex: none; width: 2.75rem; height: 2.75rem; margin: -0.625rem -0.75rem -0.625rem 0; padding: 0; border: 0; background: none; color: var(--text-3); font-size: 1.25rem; line-height: 1; cursor: pointer; }
 .leave-dialog { max-width: 26rem; padding: var(--s-5); border: 1px solid var(--line); border-radius: var(--radius); background: var(--base-2); color: var(--text); }
 .leave-dialog::backdrop { background: rgb(0 0 0 / 0.6); }
 .leave-dialog h2 { font-size: var(--step-2); }
@@ -1561,7 +1579,6 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .leave-dialog .form-actions { margin-top: var(--s-5); }
 
 /* The analytics pages: number tiles, SVG column charts stretched to the page's width, and ranked lists. The two bar colours were checked for contrast on --base-2 and for colour-blind separation. */
-:root { --chart-1: #D9772B; --chart-2: #4A90C8; }
 .an-title { margin-bottom: 0; }
 .an-lede { margin-bottom: var(--s-5); max-width: 42rem; color: var(--text-2); }
 .an-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2); margin: var(--s-5) 0; }
@@ -1602,3 +1619,21 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 .an-rank__bar { grid-column: 1 / -1; display: block; width: 100%; height: 0.375rem; background: var(--base-2); }
 .an-facts { display: grid; gap: var(--s-2); margin: 0; padding-left: 1.25rem; color: var(--text-2); overflow-wrap: anywhere; }
 @media (forced-colors: active) { .an-bar-1, .an-chart__line { fill: CanvasText; } .an-bar-2 { fill: Highlight; } .an-chart__column:hover .an-chart__hit { fill: Canvas; stroke: Highlight; stroke-width: 2px; vector-effect: non-scaling-stroke; } .an-rank__bar { border: 1px solid CanvasText; } }
+
+/* High contrast themes take every background away, and with it whether a switch is on and how full the jar is, so both are drawn by the browser there. */
+@media (forced-colors: active) {
+  .switch input { position: static; flex: none; width: 1.25rem; height: 1.25rem; margin: 0; opacity: 1; }
+  .switch__track { display: none; }
+  .jar-progress { appearance: auto; border: 1px solid CanvasText; }
+}
+
+/* What a finger presses is at least 44 px high, as the buttons and boxes are everywhere. */
+@media (pointer: coarse) {
+  .btn--sm, .segmented a, .checklist__item, .tier-pick label, .switch, .site-footer .link-button { min-height: 2.75rem; }
+  .site-footer a, .mobile-menu__minor a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+  .site-footer li + li { margin-top: 0; }
+  .side-nav a, .word-pick, .check { padding-block: 0.625rem; }
+  .an-chart__numbers summary { padding-block: 0.6875rem; }
+  a.chip { padding-block: 0.5rem; }
+  .eyebrow .link { padding-block: 0.375rem; }
+}
