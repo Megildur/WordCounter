@@ -2630,7 +2630,7 @@ class AnalyzeChat(commands.Cog):
         name="single_user",
         description="Count one member's past messages",
         extras={
-            "details": "Counts one member's past messages using Discord's message search, usually in a few minutes. If search isn't available for the server or Discord keeps failing to answer, it reads channel history instead. A thread that was deleted or is closed to the bot isn't counted and is listed at the end. Messages already counted live are skipped, and gaps when tracking was off and the older messages of channels added later are filled in, so nothing is counted twice, and each member is analyzed once (Allow re-analysis in /settings clears them first to redo it). Set keywords in /settings first if they should count in old messages. A progress card shows how far it's got.",
+            "details": "Counts one member's past messages via Discord message search, usually in a few minutes (falling back to channel history if search is unavailable or keeps failing). Deleted or inaccessible threads are skipped and listed at the end. Already-counted live messages are skipped, filling in earlier history, gaps while tracking was off and older messages from channels added later without double-counting. Each member is analyzed once unless cleared with Allow re-analysis in /settings. Add keywords in /settings first if you want them counted in past messages. A progress card tracks how far along it is.",
             "user_perms": ("Manage Server"),
             "bot_perms": (
                 "Read Message History in the channels it counts, View Channel and Send Messages where you run it"
@@ -2678,7 +2678,7 @@ class AnalyzeChat(commands.Cog):
         name="whole_server",
         description="Count every member's past messages",
         extras={
-            "details": "Reads every tracked channel, voice chat and thread, active and archived, once, and credits each past message to its author, for every member who hasn't been analyzed yet and isn't ignored in /settings. Messages already counted live are skipped, and gaps when tracking was off and the older messages of channels added later are filled in, so nothing is counted twice. Progress is saved every minute, so if WordCounter restarts mid-run it picks up where it stopped on its own. Channels it can't read are listed at the end so you know what was left out, and private ones it can't view are only counted. One analysis runs in a server at a time.",
+            "details": "Scans every tracked channel, voice chat and thread (active and archived) once, crediting past messages to each member who hasn't been analyzed yet and isn't ignored in /settings. Live-counted messages are skipped while filling in earlier history, gaps when tracking was off and older messages from channels added later without double-counting. Progress saves every minute so restarts pick up where they left off. Unreadable channels are listed at the end, while private channels WordCounter can't view are only counted. One analysis runs per server at a time.",
             "user_perms": ("Manage Server"),
             "bot_perms": (
                 "Read Message History in the channels it counts, View Channel and Send Messages where you run it"

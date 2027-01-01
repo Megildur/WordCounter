@@ -49,13 +49,7 @@ WELCOME_NEEDS = ("view_channel", "send_messages", "attach_files")
 WELCOME_COOLDOWN = 600
 # Seconds between two /ad posts in one channel, the same in Botzilla's /ad, so nobody can flood a channel with WordCounter's posts.
 AD_COOLDOWN = 60
-AD_DETAILS = (
-    "Posts a card about WordCounter for anyone to see: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a line on each part of it, and Add to server, Support server and Website buttons. Anyone can post it, to show a friend or a server what WordCounter does. "
-    "In a server WordCounter is in, WordCounter posts the card in the channel itself, without the \"used /ad\" line, and tells only you that it's up. You need Send Messages (Send Messages in Threads in a thread) and Attach Files in that channel yourself, so nobody can use it to post where they couldn't, and a timed-out member can't use it. "
-    "In a DM, a group DM or a server that only has your user-installed WordCounter, it can't post on its own, so the card is your reply to the command and Discord shows who posted it. "
-    "Where the server keeps public answers in its command channels (/settings > Replies & Display), only members with Manage Server can post it anywhere else. "
-    "It can be posted once a minute in each channel and three times in five minutes by one person, and a try that's refused or doesn't go out doesn't count. Nobody is pinged."
-)
+AD_DETAILS = "Posts a shareable card about WordCounter: a pixel-art poster of WordCounter over Earth with signs for what it counts, a short pitch, a rundown of its features, and Add to server, Support server and Website buttons. Anyone can run it to show a friend or server what WordCounter does. In servers where WordCounter is installed, the bot posts the card directly in the channel without the \"used /ad\" header and sends you a private confirmation. You still need Send Messages (or Send Messages in Threads in a thread) and Attach Files in that channel, and timed-out members can't post it. In DMs, group DMs or servers using your user-installed WordCounter, it replies directly to your command so Discord shows who posted it. If a server restricts public replies to command channels (/settings > Replies & Display), only members with Manage Server can post it elsewhere. Limited to once a minute per channel and three times in five minutes per person; blocked or failed attempts don't use your cooldown. Nobody is pinged."
 # Each channel's /ad turn (the person's own when Discord doesn't say which channel). It is taken by hand once every check has passed (a cooldown decorator runs before them), so a refused or failed try doesn't use up the channel's minute; reading the mapping drops every channel whose minute is over, so it only holds channels used in the last minute.
 AD_COOLDOWNS = commands.CooldownMapping.from_cooldown(
     1, AD_COOLDOWN, lambda interaction: interaction.channel_id or interaction.user.id
@@ -82,7 +76,7 @@ AD_POSTER: Picture = (
     "WordCounter floating above Earth beside its name and the words Who talks the most, with chat bubbles rising toward it, above signs for words, emojis, files, keywords, ranks, history, swears and stats",
 )
 
-ABOUT_TEXT = "WordCounter counts words, messages, attachments, emojis and the keywords you choose, for every member and channel, and, if you turn it on, the time members spend in voice channels. It keeps a monthly history, can count messages sent before it joined, and can run a swear jar."
+ABOUT_TEXT = "WordCounter tracks words, messages, attachments, emojis and custom keywords for every member and channel, plus voice time if you turn it on. It keeps monthly history, can count messages from before it joined, and includes a swear jar."
 BOTZILLA_TEXT = (
     "### Meet Specimen 01\n"
     "WordCounter comes from the same lab as **Botzilla**, one bot for your whole server: moderation and AutoMod, welcome cards, levels, an economy, pixel-art pets and games with friends."
@@ -91,15 +85,15 @@ GAME_TEXT = "**Botzilla: Specimen 01** is a free pixel adventure about how Botzi
 AD_PITCH = "See who talks the most in your server. WordCounter counts words, messages, attachments, emojis and your own keywords for every member and channel, and turns them into leaderboards."
 AD_FEATURES = (
     "### What it does\n"
-    "- **Any number:** `/count` looks up words, messages, emojis or a keyword, for a channel, a member or everyone, over any dates.\n"
+    "- **Any stat:** `/count` looks up words, messages, emojis or a keyword for a channel, a member or everyone over any date range.\n"
     "- **Leaderboards:** `/leaderboard` ranks words, messages, attachments, emojis, voice time, overall activity, keywords and swears, for the whole server or one channel.\n"
     "- **Member stats:** `/stats user` shows anyone's totals, month by month and channel by channel.\n"
     "- **Keywords:** count an inside joke or a catchphrase and see who says it most.\n"
-    "- **Voice time:** see how long everyone spends in voice channels, if the server turns it on.\n"
+    "- **Voice time:** track how long members spend in voice channels once it's turned on.\n"
     "- **Past messages:** `/analyze_chat` counts what was said before WordCounter joined.\n"
     "- **Swear jar:** every swear costs, debt is paid back with clean streaks, and the server can save up for a goal.\n"
-    "- **Server banner:** `/banner` keeps the server's banner showing its top members.\n"
-    "- **Website:** see your stats in every server you share with WordCounter. For servers you manage, there are analytics charts and every setting."
+    "- **Server banner:** `/banner` updates your server's Discord banner with its top members and totals.\n"
+    "- **Website:** check your stats across every server you share with WordCounter, with analytics charts and full settings for servers you manage."
 )
 
 # (page title, description, [(field name, field text)]). Each page becomes one container after the welcome page. A field about a command starts with the command and its options in their order, `<required>` or `[optional]`, and the ones about a page of /settings have that page's name.
@@ -110,7 +104,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         [
             (
                 "/count <what> [channel] [member] [timeframe] [from] [to] [show] [scope] [private]",
-                "One lookup for anything: words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone, today, the last 7 or 30 days, this or last month, this year, all time or your own dates (`from` and `to`). For example `/count what:bruh channel:#general`. Buttons on the answer switch to this channel or the whole server, and menus change the time frame or show the top members or channels, as `show` does. Global numbers only show when you ask for them with `scope`.",
+                "Look up any stat in one place: words, messages, attachments, emojis, voice time or a keyword, across a channel, category or the whole server, for one member or everyone. Pick today, the last 7 or 30 days, this or last month, this year, all time or custom dates (`from` and `to`), such as `/count what:bruh channel:#general`. Buttons on the reply switch between this channel and the whole server, and menus change the time frame or switch to top members or channels (just like `show`). Global numbers only appear when you ask with `scope`.",
             ),
             (
                 "/leaderboard [channel] [metric] [timeframe] [private]",
@@ -122,7 +116,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "/keyword list [private]",
-                "The keywords this server tracks, and what is special about how each one is counted.",
+                "Lists the keywords this server tracks along with any custom rules on each one.",
             ),
             (
                 "Right-click menus",
@@ -141,7 +135,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "Keywords",
-                "Words or phrases to count separately, like an inside joke or a catchphrase. Pick one to set its own rule: whole word, inside other words or a pattern, exact case, once per message, which channels (even ones nothing else is counted in), whose messages, and a milestone post, a reply or a reaction when it's said.",
+                "Words or phrases tracked separately, like an inside joke or catchphrase. Pick any keyword to customize its rule: whole word, substring or wildcard pattern, exact case, once per message, specific channels (even untracked ones), specific members or roles, plus milestone posts, replies or reactions.",
             ),
             (
                 "What's Counted",
@@ -160,7 +154,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
         [
             (
                 "Voice Time",
-                "Count how long members spend in voice and stage channels (off until you turn it on; only the time, never audio), and choose whether muted, deafened or lone members count. The AFK channel, bots and anything the server doesn't count are left out.",
+                "Track how long members spend in voice and stage channels (off by default; only duration is stored, never audio), and choose whether muted, deafened or solo members count. The AFK channel, bots and ignored channels, roles or members are skipped.",
             ),
             (
                 "Replies & Display",
@@ -173,7 +167,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "/banner",
-                "Keep the server's Discord banner showing its top members and totals, updated by itself, with a preview. Discord shows banners from Server Boost Level 2, and both you and WordCounter need Manage Server.",
+                "Updates your server's Discord banner automatically with its top members and totals, with a live preview. Discord requires Server Boost Level 2 for banners, and both you and WordCounter need Manage Server.",
             ),
         ],
     ),
@@ -191,7 +185,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "Nothing counted twice",
-                "Messages sent while tracking was on are already counted, so only older messages, any gaps when tracking was off, and the older messages of channels you added later are added. Each member is analyzed once.",
+                "Messages sent while tracking was on are skipped, so only earlier messages, gaps while tracking was off and older history from channels you added later get counted. Each member is analyzed once.",
             ),
             (
                 "Set keywords first",
@@ -233,8 +227,8 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ("/ad", "Post a card about WordCounter with invite links."),
             (
                 "Website",
-                f"See your stats in every server you share with WordCounter: {SITE_URL}\n"
-                "For servers where you have Manage Server, it also has the analytics charts, the leaderboards, a count lookup that works like `/count`, every setting, the swear jar and the server banner.",
+                f"Check your stats across every server you share with WordCounter: {SITE_URL}\n"
+                "In servers where you have Manage Server, you also get analytics charts, leaderboards, a web lookup like `/count`, every setting, the swear jar and the server banner.",
             ),
             (
                 "Your data",
@@ -242,7 +236,7 @@ HELP_PAGES: list[tuple[str, str, list[tuple[str, str]]]] = [
             ),
             (
                 "/kept_data",
-                "See, privately, what WordCounter keeps about you even after a deletion request: a server's choice not to count you, which its managers can undo in `/settings`, and a count of past swears that leaves you out until it ends.",
+                "Privately check what WordCounter keeps about you even after a deletion request: any server's choice not to count you (which its managers can undo in `/settings`) and any active past-swears scan that excludes you until it finishes.",
             ),
             (
                 "From the same lab",
@@ -563,7 +557,7 @@ class HelpCog(commands.Cog, name="Help"):
         name="help",
         description="How to use WordCounter",
         extras={
-            "details": "Opens WordCounter's guide. It starts on a welcome page under WordCounter's banner: what it counts, how to find your way, and good commands to start with, for everyone and for members with Manage Server. Previous and Next flip through the pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and a menu jumps to any of them. Press a command's name to use it. Every page has Add to server, Support server and Website buttons. Only you can turn the pages. Choose ephemeral to see it privately, which it already is where the server keeps lookups private (turn it off there to share it) and outside the server's command channels. When WordCounter joins a server, it posts a welcome with a picture of its own in the server's system channel, or else in the first channel where it can post one (an age-restricted channel only when there is no other), pointing to /settings and /help, with Botzilla and its game from the same lab. Nobody is pinged.",
+            "details": "Opens WordCounter's interactive guide, starting on a welcome page with a quick overview and starter commands for everyone and for members with Manage Server. Use Previous and Next or the section menu to browse pages on stats and leaderboards, settings, counting past messages, the swear jar and WordCounter itself, and press any command name to use it. Every page includes Add to server, Support server and Website buttons, and only you can flip pages. Set ephemeral to view it privately (replies are already private when the server enforces private lookups unless you turn ephemeral off, or outside command channels). When WordCounter joins a server, it posts a welcome card with its own banner in the system channel, or the first channel where it can post (falling back to an age-restricted channel only if none other works), pointing to /settings and /help alongside Botzilla and its game. Nobody is pinged.",
             "bot_perms": ("Attach Files, for the banner (a private reply is tried without it)"),
         },
     )
