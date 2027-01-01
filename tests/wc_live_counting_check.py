@@ -517,10 +517,27 @@ async def refused_rows():
                 f"{len(bad)} refused rows of {rows} leave every other one saved ({saved} words, {others} messages, {db._activity.count} waiting)",
             )
             check(
-                # Two tries of two round trips for each time the batch is cut in half, nine times here.
-                len(trips) <= 2 + 4 * 9 * len(bad),
+                # Two for the batch, two for each of its five tables, and two tries of two for each time a table is cut in half, seven times here.
+                len(trips) <= 2 + 2 * 5 * bool(bad) + 4 * 7 * len(bad),
                 f"and {len(bad)} refused of {rows} take few round trips ({len(trips)})",
             )
+
+    # A table that refuses everything (a column a mistake in the code names, say) is given up on, and one where many rows in a row are bad isn't.
+    for everyone, bad, most in ((range(1, 1001), range(1, 1001), 200), (range(1, 201), range(41, 56), 200)):
+        async with counting() as (_, db, conn):
+            for member in everyone:
+                await db.queue_activity(GUILD, member, 5, 2026, 12, words=1, messages=1)
+            with refusing(db, conn, *bad) as trips, mock.patch.object(D.log, "warning") as warned:
+                await db.flush_activity()
+            saved = conn.execute("SELECT COUNT(*) FROM server").fetchone()[0]
+            others = conn.execute("SELECT SUM(messages) FROM message_user").fetchone()[0]
+            check(
+                saved == len(everyone) - len(bad) and others == len(everyone) and not db._activity,
+                f"{len(bad)} of {len(everyone)} rows of a table refused: the others are saved ({saved} words, {others} messages)",
+            )
+            check(len(trips) <= most, f"in at most {most} round trips ({len(trips)})")
+            dropped = sum(call.args[1] for call in warned.call_args_list if "row(s) of %s were refused" in call.args[0])
+            check(dropped == len(bad), f"and the log says how many were dropped ({dropped})")
 
     for stop_at in (1, 2, 4):
         async with counting() as (_, db, conn):

@@ -14,7 +14,7 @@ import re
 import time
 import weakref
 from dataclasses import replace
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from functools import cache
 from typing import Any
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
@@ -629,6 +629,8 @@ def _already_there(error: DatabaseError) -> bool:
     return bool(error.args) and error.args[0] in ALREADY_THERE_CODES
 
 
+# How many rows of one table the database may refuse one after the other before the writing stops looking for the good ones between them. By then the table most likely refuses everything, and each row takes about four round trips while every other write of counts waits.
+REFUSED_IN_A_ROW = 20
 # asyncmy's OperationalErrors that a row, or the statement written for it, gets every time it is sent: a column that isn't there, a value that is wrong, too long or out of range, and a CHECK that fails (MySQL's 3819, MariaDB's 4025).
 ROW_REFUSED_CODES = frozenset({1054, 1292, 1366, 1406, 1690, 3819, 4025})
 
@@ -1739,6 +1741,8 @@ class WordCounterDatabase(
             return
         # What is still to be written, in parts that are each written and committed on their own; the last one is next.
         parts = [self._activity.take()]
+        # How many parts of each table were dropped since one of its parts was saved.
+        in_a_row: Counter[str] = Counter()
         while parts:
             part = parts.pop()
             committing = refused = False
@@ -1746,20 +1750,28 @@ class WordCounterDatabase(
                 await self._write_activity(session, part)
                 committing = True
                 await self._commit_batch(session)
+                for table in {table for table, _ in part}:
+                    in_a_row[table] = 0
             except BaseException as error:
                 # A write cancelled during its commit goes by how the commit ended (`_commit_batch`).
                 failure = (error.__cause__ if isinstance(error, asyncio.CancelledError) else None) or error
                 unknown = committing and _commit_unknown(failure)
                 refused = not committing and not _counts_wait(error)
-                if refused and len(part) > 1:
-                    # The database refused something in the part (a value out of range, or a mistake in the code). Holding it all back would make every database block fail until the bot restarts, so its halves are written on their own, down to the row that is refused.
+                tables = {table for table, _ in part}
+                if refused and len(tables) > 1:
+                    # The database refused something in the part (a value out of range, or a mistake in the code). Holding it all back would make every database block fail until the bot restarts, so each table is written on its own.
+                    parts += ({key: part[key] for key in part if key[0] == table} for table in sorted(tables))
+                elif refused and len(part) > 1 and in_a_row[min(tables)] < REFUSED_IN_A_ROW:
+                    # Then the table's halves, down to the row that is refused.
                     rows = list(part.items())
                     parts += (dict(rows[len(rows) // 2 :]), dict(rows[: len(rows) // 2]))
                 elif refused:
-                    # Only the table and sanitized error label are logged, never the IDs or keywords in the row.
+                    # One row, or a whole part once too many were refused in a row. Only the table and sanitized error label are logged, never the IDs or keywords in the rows.
+                    in_a_row.update(tables)
                     log.warning(
-                        "Waiting counts for one row of %s were refused by the database and dropped: %s",
-                        next(iter(part))[0],
+                        "Waiting counts for %s row(s) of %s were refused by the database and dropped: %s",
+                        len(part),
+                        min(tables),
                         _error_summary(error),
                     )
                 elif not unknown:
