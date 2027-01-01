@@ -1,6 +1,6 @@
 """The /owner commands, registered only in the servers listed in `ALLOWED_GUILD_IDS`.
 
-Syncing or clearing the slash command tree, loading and reloading extensions (all four answer privately), the data commands (delete_data, export_data, kept_data, blacklist; export_data is private unless `public`), and the live stats panel (stats_panel, which hands its work to cogs/stats_panel.py). The data commands find everything stored about a Discord user or server through `cogs/utils/stored_data.py`, and ban through `cogs/utils/blacklist.py`. `OwnerCog.interaction_check` checks for the Administrator permission before every command, on top of the group's Administrator default, because only members of the servers in `ALLOWED_GUILDS` can see the group at all.
+Covers command-tree syncing/clearing, loading and reloading extensions (all four reply ephemerally), stored-data commands (`delete_data`, `export_data`, `kept_data`, `blacklist`; `export_data` is ephemeral unless `public` is set), and the live stats panel (`stats_panel`, delegated to `cogs/stats_panel.py`). Data commands use `cogs/utils/stored_data.py` and `cogs/utils/blacklist.py`. `OwnerCog.interaction_check` rechecks Administrator permission before every command on top of the group's default permissions.
 """
 
 from __future__ import annotations
@@ -278,7 +278,7 @@ class DataConfirmView(ConfirmPanel):
         await self._show(interaction, view)
 
     async def _show(self, interaction: discord.Interaction, view: discord.ui.LayoutView) -> None:
-        """Shows how it ended. A press can only be answered for 15 minutes, which a big deletion can outlast, and what was done stands whether or not Discord shows it, so a refusal is logged and not raised."""
+        """Shows the final result. A large deletion can outlast Discord's 15-minute interaction token, and the database changes stand either way, so a send failure is logged instead of raised."""
         try:
             await interaction.edit_original_response(view=view)
         except DISCORD_REST_ERRORS:
@@ -558,7 +558,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         await cog.owner_panel(interaction, channel, remove)
 
     async def _user_name(self, user_id: int) -> str | None:
-        """Returns the user's name, None when no such user exists, or "" when Discord couldn't be asked, so None and "" mean different things."""
+        """Returns the user's display name, None if no such user exists, or "" if Discord couldn't be reached (keeping "not found" distinct from "lookup failed")."""
         user = self.bot.get_user(user_id)
         if user is not None:
             return user.name
@@ -572,7 +572,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def _target(self, kind: str, raw: str) -> tuple[Target | None, str]:
         """Checks an ID and returns (Target, "") or (None, the reason it was refused).
 
-        WordCounter's own ID is refused. An ID of the wrong kind is refused when it can be told apart: one the bot can see is a channel's, a role's or (for a user) a server's, a Server ID that is really a user's, or a User ID that no user has and nothing is stored under: someone who deleted their account can still ask for their data. That user and a server the bot isn't in are accepted without a name.
+        WordCounter's own ID is refused, as are IDs clearly of the wrong kind (a visible channel or role ID, a guild ID passed as User, a user ID passed as Server, or a User ID that doesn't exist on Discord and has no stored data or ban). Deleted accounts with stored data and servers the bot isn't in are accepted without a name.
         """
         target_id = snowflake(raw)
         if target_id is None:
@@ -801,7 +801,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         view.interaction = interaction
 
     async def _protected(self, target: Target, asked_by: int) -> str:
-        """Returns why the administrator `asked_by` can't ban this target (themselves, an owner, someone while Discord can't say who the owners are, or a server where the owner commands live), or an empty string when they can."""
+        """Returns a refusal reason if `asked_by` can't ban this target (themselves, a bot owner, anyone while Discord can't confirm the owners, or an allowed guild), or an empty string if allowed."""
         if target.kind == blacklist.USER:
             if target.id == asked_by:
                 return "That's your own ID."
@@ -835,7 +835,7 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
             return
         if entry is not None:
             await blacklist.remove(self.bot, target_id)
-        # A ban that was in force without a saved one was deleted by an earlier try that lost its answer, and reading the list lifted it.
+        # If the ID was blacklisted in memory without a DB row, a previous unban with a lost commit reply had already deleted the row and the lookup above refreshed memory.
         kind = entry.kind if entry is not None else "ID"
         # The ban record is deleted when a ban is lifted, so its ID isn't kept in the log either.
         log.info("Lifted the blacklist on a %s", kind)

@@ -1,6 +1,6 @@
 """The shared paged-menu helpers, `ButtonPaginator` and, for a list with tabs, `TabbedPaginator`.
 
-Shows pages as Components v2 containers with a Previous, page counter and Next row at the bottom when there is more than one page, and only `author_id` can press the buttons. Cogs subclass it and override `format_page`, `extra_rows` or `get_page_kwargs`, and one that can show other pages names what else it shows in `SHOWN` and changes it through `show_other`, which is what `TabbedPaginator` does for the tabs of /leaderboard and /swearjar top. /help, /stats user, /leaderboard, /swearjar top, /keyword list, the swear jar's word list and the owner blacklist list all use it.
+Renders pages as Components v2 containers with a Previous / counter / Next row whenever there is more than one page, restricted to `author_id`. Subclasses override `format_page`, `extra_rows` or `get_page_kwargs`; views with extra swappable state list those attributes in `SHOWN` and update them via `show_other` (as `TabbedPaginator` does for /leaderboard and /swearjar top). Used by /help, /stats user, /leaderboard, /swearjar top, /keyword list, the swear jar word list and the owner blacklist.
 """
 
 from __future__ import annotations
@@ -88,7 +88,7 @@ class ButtonPaginator(Generic[PageT_co], RedrawnView):
         return max(1, total_pages + bool(left_over))
 
     def _set_shown(self, shown: dict[str, Any]) -> None:
-        """Sets what the next page is drawn from. A page past either end becomes the first or last one."""
+        """Updates displayed page state and clamps `current_page` to the valid range."""
         super()._set_shown(shown)
         self.current_page = max(0, min(self.max_pages - 1, self.current_page))
 
@@ -113,7 +113,7 @@ class ButtonPaginator(Generic[PageT_co], RedrawnView):
         await self._move(interaction, 1)
 
     async def _move(self, interaction: Interaction, step: int) -> None:
-        """Turns one page from the page shown when its turn comes, so two quick presses turn two pages."""
+        """Advances by `step` pages relative to the currently shown page so rapid clicks step once per press."""
 
         async def turned() -> dict[str, Any]:
             page = self.current_page + step
@@ -180,7 +180,7 @@ class ButtonPaginator(Generic[PageT_co], RedrawnView):
     ) -> dict[str, Any]:
         """Builds the keyword arguments to send or edit with: this view, rebuilt around the page, plus any files.
 
-        The navigation row and `extra_rows` go at the bottom of the last container, and a page with more text than a message holds is cut to fit. The view's own items are swapped at the very end with no await in between, so the page on the message answers presses while the next one is drawn, and stays whole if drawing fails.
+        Appends the navigation row and `extra_rows` to the last container and trims text to Discord's message limit. Swaps view items at the very end with no awaits in between so the active message keeps handling presses while the next page renders and stays intact if rendering fails.
         """
         formatted_page = page if skip_formatting else await discord.utils.maybe_coroutine(self.format_page, page)
         containers: list[discord.ui.Container] = []
@@ -240,9 +240,9 @@ class ButtonPaginator(Generic[PageT_co], RedrawnView):
 
 
 class TabbedPaginator(ButtonPaginator[PageT_co]):
-    """A paged list with a row of tabs under it, each a list of its own that is read when it is opened.
+    """Paged view with a row of tabs underneath, each loaded on demand when selected.
 
-    A subclass names its `tabs` as {key: label} and writes `read`. `await load(tab)` reads the first one, then `start` sends it.
+    Subclasses define `tabs` as `{key: label}` and implement `read`. Call `await load(tab)` for the initial tab, then `start` to send it.
     """
 
     SHOWN = (*ButtonPaginator.SHOWN, "active_tab")
@@ -253,7 +253,7 @@ class TabbedPaginator(ButtonPaginator[PageT_co]):
         self.active_tab: str = next(iter(self.tabs))
 
     async def read(self, tab: str) -> dict[str, Any]:
-        """Reads one tab: its `pages`, and whatever else `SHOWN` names. Changes nothing itself, because the message goes on showing the old tab until the new one is on it."""
+        """Loads one tab's `pages` and any other `SHOWN` fields without mutating the view directly, so the current tab stays live until the new one is ready."""
         raise NotImplementedError
 
     async def _open(self, tab: str) -> dict[str, Any]:

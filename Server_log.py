@@ -1,4 +1,4 @@
-"""Records the servers the bot joins or leaves (but not a banned one), in bot_server_joins.log and, when BOT_WEBHOOK_URL is set, as a card posted to that Discord webhook."""
+"""Logs server joins and leaves (skipping banned servers) to `bot_server_joins.log` and, if `BOT_WEBHOOK_URL` is set, posts a summary card to that webhook."""
 
 from __future__ import annotations
 import asyncio
@@ -29,7 +29,7 @@ async def owner_display_name(bot: commands.Bot, guild: discord.Guild) -> str:
 
 
 def guild_log_view(bot: commands.Bot, guild: discord.Guild, owner: str, joined: bool) -> discord.ui.LayoutView:
-    """The card for the support server's public channel, so it never holds the server's or the owner's ID (the Privacy Policy says they aren't shown there)."""
+    """Builds the public support-server card for a join or leave, omitting server and owner IDs as required by the Privacy Policy."""
     servers = len(bot.guilds)
     return create_v2_view(
         "Joined server" if joined else "Left server",
@@ -74,7 +74,7 @@ class ServerJoinLogger(commands.Cog):
     async def send_webhook_message(self, view: discord.ui.LayoutView) -> None:
         if not WEBHOOK_URL:
             return
-        # A post that fails is swallowed, so it doesn't break the join and leave handlers: counted when Discord can't be reached, and one line when it said no or the address is wrong. aiohttp quotes the address, token included, so only `describe` and the outage's own line, which hide it, write the error's text.
+        # Swallow webhook errors so join/leave handlers never fail: count transient outages and log other failures via `describe` to avoid leaking the webhook token in aiohttp's error message.
         try:
             await discord.Webhook.from_url(WEBHOOK_URL, session=get_session()).send(
                 view=view,

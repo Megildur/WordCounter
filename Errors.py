@@ -1,6 +1,6 @@
 """Error handling for slash commands, context menus, buttons, selects and modals.
 
-`ErrorHandler.cog_load` replaces the command tree's `on_error` and discord.py's view and modal `on_error` hooks, so every failure is logged with who ran what and where, under a short reference (one that belongs to an outage is counted by `OutageLogFilter` instead), and the person gets an `ErrorDisplayView` (not for an expired interaction). What the person did or may not do, such as a cooldown, is one plain log line and a plain card without a reference. The reply is private, also after a public defer, where the "thinking" message is taken away first; when Discord or the network doesn't let that be made sure, the message holds nothing private. Only an administrator of one of the owner's servers, or WordCounter's owner, sees the exception text and a button for the full traceback, because those can name file paths, the database host and library versions. Everyone else gets a plain message and the reference.
+`ErrorHandler.cog_load` hooks into the command tree, views and modals so every unexpected failure is logged with caller context and a short reference ID (outage errors are counted by `OutageLogFilter` instead) and shown to the user in an `ErrorDisplayView` (expired interactions are skipped). Expected user errors like cooldowns or missing permissions get a plain log line and card without a reference. Replies stay ephemeral even after a public defer by deleting the "thinking" message first; if Discord won't let us guarantee an ephemeral follow-up, exception details are left out. Only WordCounter's owner or an active administrator in an allowed guild sees exception text and the traceback button, since tracebacks can reveal file paths, database hosts and library versions.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from cogs.utils.resilience import DISCORD_REST_ERRORS, is_transient_error
 
 log = logging.getLogger("Errors")
 
-# Past this many characters, as a code block shows it, the traceback is sent as a file, with only its end shown in the message, since a message holds 4000 characters of text.
+# Tracebacks longer than this (after escaping backticks) are attached as a file with only the tail shown inline, staying within Discord's 4,000-character message limit.
 INLINE_TRACEBACK_LIMIT = 3500
 # How much of the exception text the error card shows. A database error can quote a whole statement; the traceback has all of it.
 DETAILS_LIMIT = 1500
@@ -114,7 +114,7 @@ OWNER_LOOKUP_SECONDS = 1.0
 
 
 async def can_see_details(interaction: discord.Interaction) -> bool:
-    """Whether the person may see an error's exception text and traceback: an active administrator in one of the servers the owner commands exist in, or the bot's owner anywhere (as in Botzilla's Errors.py). A failed or slow owner lookup counts as no."""
+    """Returns True if the caller can view exception details and tracebacks: an active administrator in an allowed guild, or the bot owner anywhere. Returns False if the owner lookup fails or times out."""
     if interaction_is_allowed_admin(interaction):
         return True
     if interaction.user is None:
@@ -127,14 +127,14 @@ async def can_see_details(interaction: discord.Interaction) -> bool:
 
 
 def original_of(error: BaseException) -> BaseException:
-    """The error behind discord.py's wrapper: `.original` of a command that raised, and the cause of an option whose own code raised while it was turned into what the command takes."""
+    """Unwraps discord.py's exception wrappers: returns `__cause__` for `TransformerError`, and `.original` (if present) for command errors."""
     if isinstance(error, app_commands.TransformerError) and error.__cause__ is not None:
         return error.__cause__
     return getattr(error, "original", error)
 
 
 def is_expected(error: BaseException) -> bool:
-    """Whether the error is something the person did or may not do, which needs an answer and no developer."""
+    """Returns True for expected user, permission or cooldown errors that only need a plain reply and no error reference."""
     return isinstance(
         original_of(error),
         (
@@ -148,14 +148,14 @@ def is_expected(error: BaseException) -> bool:
 
 
 def is_outdated(error: BaseException) -> bool:
-    """Whether Discord sent a command as an older or a newer version of WordCounter had it, which lasts until the commands are synced and the person's app has loaded them."""
+    """Returns True when Discord invoked a stale or mismatched command signature (typically until commands are synced and the client refreshes)."""
     return isinstance(error, (app_commands.CommandNotFound, app_commands.CommandSignatureMismatch))
 
 
 def format_error_details(error: BaseException, detailed: bool = False) -> tuple[str, str, str]:
     """Returns (title, description, full traceback) for an error, with the secrets in them hidden (`redact_secrets`).
 
-    discord.py wraps an exception raised in a command, so the traceback and the Discord API checks use the one behind it (`original_of`). Missing permissions, cooldowns, failed checks, options that can't be used, commands Discord has an older version of, Discord API errors and something that can't be reached right now get plain explanations. Anything else says that it was saved, and only with `detailed` shows its type and the start of its message, which can name file paths or the database host.
+    discord.py wraps exceptions raised in commands, so the traceback and Discord API checks inspect the unwrapped exception (`original_of`). Missing permissions, cooldowns, failed checks, invalid options, outdated commands, Discord API errors and transient outages get plain explanations. Unexpected errors say the details were saved, and only show the exception type and message when `detailed` is True (since those can expose file paths or the database host).
     """
     original = original_of(error)
     full_traceback = "".join(traceback.format_exception(type(original), original, original.__traceback__)).strip()
@@ -226,7 +226,7 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
 
 
 async def drop_thinking_message(interaction: discord.Interaction) -> bool:
-    """After a public defer the first follow-up replaces Discord's "thinking" message and can't be private, so an error that arrives while that message is still there takes it away first (`make_room`). A reply that already holds real content, or that is private already, is left alone. Returns whether the next follow-up is sure to be private: False when Discord wouldn't say or the message can't be taken away. This runs while an error is being reported, so whatever it hits is swallowed."""
+    """Deletes an unedited public "thinking" message (`make_room`) before sending an error follow-up, since the first follow-up after a public defer replaces that message and can't be ephemeral. Leaves already-ephemeral or completed replies alone. Returns True if the next follow-up is guaranteed to be ephemeral, or False if checking/deleting failed; errors are swallowed because this runs during error reporting."""
     try:
         original = await interaction.original_response()
         if original.flags.loading and not original.flags.ephemeral:
@@ -243,7 +243,7 @@ async def drop_thinking_message(interaction: discord.Interaction) -> bool:
 async def handle_interaction_error(
     interaction: discord.Interaction, error: BaseException, context_name: str = "Command"
 ) -> None:
-    """Logs an interaction error with the command, user, server and channel, then shows the user what is the matter: a plain card for something they did or may not do, an `ErrorDisplayView` for anything else. Slash commands, context menus, components and modals all end up here."""
+    """Logs an interaction error with command, user, server and channel context, then sends an ephemeral reply (a plain card for expected user errors, or an `ErrorDisplayView` with a reference otherwise). Covers slash commands, context menus, components and modals."""
     original = original_of(error)
 
     if interaction.command:
@@ -304,7 +304,7 @@ async def handle_interaction_error(
                 log.debug("Something else answered first, so the error follows it")
         # Where everyone in the channel may see this follow-up, the exception text and the traceback stay out of it.
         view = card(await drop_thinking_message(interaction) and detailed)
-        # The card is a message of its own here, so the interaction's first answer isn't what to grey out when its time is up.
+        # Store the follow-up message so timeout cleanup disables this card instead of the original interaction response.
         view.message = await interaction.followup.send(view=view, ephemeral=True, wait=True)
     except DISCORD_REST_ERRORS as send_error:
         log.warning("Could not show the error to the user: %s", send_error)

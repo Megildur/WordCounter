@@ -41,7 +41,7 @@ class QuickSync(commands.Cog):
             await self._sync(ctx)
 
     async def _sync(self, ctx: commands.Context) -> None:
-        """Syncs every allowed server, also past one that fails and when the card can't be shown, and says how many worked."""
+        """Syncs every allowed server, continuing past per-server failures even if the status card can't be sent, and reports how many succeeded."""
         count = len(ALLOWED_GUILD_IDS)
         servers = f"{count} allowed server{'' if count == 1 else 's'}"
         status = await self._answer(

@@ -1,4 +1,4 @@
-"""Rotates the bot's custom Discord status every ROTATE_MINUTES minutes through a list of lines, with live message and word totals from the database added to the list."""
+"""Rotates the bot's custom Discord status every ROTATE_MINUTES, mixing static lines with live message and word totals from the database."""
 
 from __future__ import annotations
 import logging
@@ -93,7 +93,7 @@ class Status(commands.Cog):
         await self.show(random.choice([line for line in self.statuses(messages or 0, words or 0) if line != self.last]))
 
     async def show(self, line: str) -> None:
-        """Sends one line as the status and remembers it once it is out. Without an open gateway connection it does nothing: discord.py is reconnecting, and the next turn tries again."""
+        """Sets the bot's custom status and records it on success. Skips quietly when the gateway socket isn't open so the next loop turn retries after reconnecting."""
         ws = self.bot.ws
         if ws is None or not ws.open:
             return

@@ -1,6 +1,6 @@
 """Entry point: `python main.py` sets up logging, builds the bot and loads every extension.
 
-The website in `web/` is one of the extensions and serves from the same process; it loads before the login, so /health answers while the start waits for Discord or the database. The database connects while the other extensions load (none of them reads it while loading), and `setup_hook` waits for both before the bot receives any events, so the blacklist is loaded first; a start during an internet or database outage waits and tries again until it can go on (cogs/utils/resilience.py). The log files are kept beside this file, whatever folder it is started from.
+The website in `web/` runs as an extension in the same process and loads before login so `/health` answers while startup waits for Discord or the database. The database connects while the remaining extensions load (none queries it during load), and `setup_hook` waits for both before receiving events so the blacklist is populated first. Startup during a network or database outage retries until it succeeds (cogs/utils/resilience.py). Log files live beside this file regardless of the working directory.
 """
 
 import os
@@ -9,7 +9,7 @@ import time
 # When this process began, so the start-up lines can say how long each phase took and how long the bot took to be ready.
 LAUNCHED = time.monotonic()
 
-# aiohttp's sendfile reads the disk on the event loop, which held everything up on the host's slow disk. Without it, the website's files are read in a worker thread. It has to be set before aiohttp's web module is imported.
+# aiohttp's sendfile reads disk synchronously on the event loop, blocking everything on slow host disks. Disabling it moves static file reads to a worker thread; must be set before importing aiohttp.web.
 os.environ.setdefault("AIOHTTP_NOSENDFILE", "1")
 
 import asyncio
@@ -67,7 +67,7 @@ log = logging.getLogger("main")
 # An extension that loads faster than this isn't logged on its own line.
 SLOW_EXTENSION_SECONDS = 0.5
 
-# How long discord.py's HTTP session remembers the address it looked up for discord.com. Its default is 10 seconds, so a press after a quiet minute waited for a new lookup before its first answer could leave, and lookups on this host fail or take seconds now and then.
+# How long discord.py's HTTP session caches DNS lookups for discord.com. Its 10-second default makes quiet-period interactions wait for a fresh lookup, and host DNS lookups occasionally stall or fail.
 DNS_CACHE_SECONDS = 300.0
 
 COGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cogs")
@@ -184,7 +184,7 @@ class MyBot(commands.Bot):
         )
 
     async def _connect_database(self) -> None:
-        """Connects the database and loads the blacklist, waiting and trying again while the server can't be reached (2 s doubling to 60 s, with jitter) for as long as it takes, so a start during an outage goes on by itself once the database is back. The outage is one warning in the log, a summary every five minutes and one line when it's over. A refused login, a missing database, a TLS handshake that can't succeed (MYSQL_SSL_MODE asking for more than the server offers), a wrong setting or a bug ends the start; SIGTERM or SIGINT ends the wait, and so does the database being closed meanwhile. `db.waiting_at_start`, which login sets before the website loads, is cleared only here, once the tables are ready and the banned IDs are loaded, so it stays set when the start ends without them."""
+        """Connects to the database and loads the blacklist, retrying transient outages indefinitely (2 s doubling to 60 s with jitter) so startup recovers on its own. Outages log one warning, a summary every five minutes and a recovery line. Permanent failures (bad credentials, missing database, TLS mismatch, bad config or bugs) abort startup; SIGTERM/SIGINT or closing the database cancels the wait. Clears `db.waiting_at_start` (set in `login` before the website loads) only once tables and banned IDs are ready."""
         backoff = resilience.Backoff()
         outage = resilience.tracker("database")
         while True:
@@ -282,7 +282,7 @@ class MyBot(commands.Bot):
         await self.close()
 
     async def close(self) -> None:
-        """Shuts WordCounter down once, on a task of its own. Every caller waits for that one shutdown, so a second close() can't stop Discord's side while the cogs are still saving, and a caller that is cancelled doesn't cut it off. Only the end of the event loop does (Ctrl+C during it on Windows, see runtime.run_bot)."""
+        """Runs shutdown once in a dedicated task. Concurrent callers await the same task so a second `close()` can't tear down Discord while cogs are saving, and cancelling a caller doesn't interrupt shutdown (only stopping the event loop does, e.g. Ctrl+C on Windows; see runtime.run_bot)."""
         if self._shutdown is None:
             # From here /health answers 503 "draining", so a monitor sees the stop as one and not as a fault.
             self._shutting_down = True
@@ -325,7 +325,7 @@ class MyBot(commands.Bot):
             log.info("Shut down in %.1f s", time.monotonic() - began)
 
     async def _stage(self, seconds: float, steps: dict[str, Coroutine[Any, Any, Any]]) -> None:
-        """Runs one stage of the shutdown: its steps side by side, for `seconds` at most. The waits of cogs/utils/background.py inside them share a deadline a little before that; a step still running at the end is named in the log, cancelled and left behind. A step that fails is logged and never stops the others or the stages after it."""
+        """Runs one shutdown stage concurrently for at most `seconds`. Inner waits in `cogs/utils/background.py` share a deadline slightly shorter than `seconds`; tasks still running at the cutoff are logged and cancelled. Exceptions are logged without stopping sibling steps or later stages."""
         if not steps:
             return
         with background.ends_within(max(0.0, seconds - STAGE_END_SECONDS)):
@@ -358,7 +358,7 @@ class MyBot(commands.Bot):
             log.exception("Error closing web server")
 
     async def _end_notices(self) -> None:
-        """Lets the notices the interaction gates are still sending (start-up, banned, expired menu) go out while the HTTP session is open; no press arrives any more, so these are the last. One that takes longer than GATE_ANSWERS_SECONDS is cancelled."""
+        """Gives in-flight interaction-gate notices (startup, banned, expired menu) up to `GATE_ANSWERS_SECONDS` to finish sending while the HTTP session is still open, then cancels any stragglers."""
         gates = (blacklist, startup, expired)
         await asyncio.gather(*(gate._background.let_finish(GATE_ANSWERS_SECONDS) for gate in gates))
 
