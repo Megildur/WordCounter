@@ -552,7 +552,10 @@ async def what_the_script_goes_by() -> None:
         )
         errors = within(source, "function showErrors(", "function formBody(")
         check("elsewhere.push(text)" in errors, "a problem that has no place of its own goes in the form's")
-        check('field.tagName === "FIELDSET" ? [field] : inputs' in errors, "a list is marked as wrong, not its boxes")
+        check(
+            'if (field.tagName !== "FIELDSET") for (const wrong of inputs)' in errors,
+            "the boxes of a list aren't each marked as wrong",
+        )
         swap = within(source, "async function swap(", "async function saveAll(")
         check('changedPlace ? "pushState" : "replaceState"' in swap, "Back goes to the address shown before")
         check('addEventListener("popstate"' in source, "and loads what belongs to it")

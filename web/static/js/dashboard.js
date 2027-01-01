@@ -153,8 +153,8 @@
       field.hidden = false;
       field.classList.add("has-error");
       const inputs = [...field.querySelectorAll("input:not([type=hidden]), select, textarea")];
-      // In a list to tick, the list as a whole is wrong and not each of its boxes.
-      for (const wrong of field.tagName === "FIELDSET" ? [field] : inputs) wrong.setAttribute("aria-invalid", "true");
+      // In a list to tick, the list as a whole is wrong and not each of its boxes. A group has no `aria-invalid`, so its description, the slot, says it.
+      if (field.tagName !== "FIELDSET") for (const wrong of inputs) wrong.setAttribute("aria-invalid", "true");
       first = first || inputs[0];
     }
     const general = form.querySelector('[data-field="_"]');

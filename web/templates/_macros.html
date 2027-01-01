@@ -23,7 +23,7 @@
 {% endmacro %}
 
 {% macro server_icon(guild, size=48, animated=False) %}
-{% if guild.icon_url %}{{ cdn_picture(guild.icon_url, size, animated=animated, lazy=not animated) }}{% else %}<span class="server__initial" aria-hidden="true">{{ guild.name[:1] }}</span>{% endif %}
+{% if guild.icon_url %}{{ cdn_picture(guild.icon_url, size, animated=animated, lazy=not animated) }}{% else %}<span class="server__initial" aria-hidden="true">{{ guild.name[:1] or "?" }}</span>{% endif %}
 {% endmacro %}
 
 {% macro gone_channel(now) %}
@@ -100,24 +100,6 @@
     </div>
   </details>
 </div>
-{% endmacro %}
-
-{# Tick boxes, or a choice of one with kind="radio". `selected` is what is ticked: one value, or a list of them. With an `id` it has a problem slot (field_error). #}
-{% macro checklist(name, groups, label, hint=None, kind="checkbox", selected=None, id=None, error=None) %}
-{% set ticked = ([selected] if selected is string or selected is number else selected or [])|map("string")|list %}
-<fieldset class="form-row checklist-field{% if error %} has-error{% endif %}"{% if id %} data-field="{{ name }}" aria-describedby="err-{{ id }}"{% endif %}>
-  <legend class="form-label">{{ label }}</legend>
-  <div class="checklist">
-    {% for group in groups %}
-      {% if group.label %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
-      {% for option in group.options %}
-        <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if option.id|string in ticked %} checked{% endif %}><span>{{ option.label }}</span></label>
-      {% endfor %}
-    {% endfor %}
-  </div>
-  {% if hint %}<p class="form-hint">{{ hint }}</p>{% endif %}
-  {% if id %}{{ field_error(id, error) }}{% endif %}
-</fieldset>
 {% endmacro %}
 
 {# The yes a form needs. With needed=False the browser sends the form without it too, for one that needs it only for some of what it can do. #}
@@ -215,7 +197,7 @@
 {% macro member_cell(guild_id, row) %}
 <span class="who">
   {% if row.avatar_url %}{{ cdn_picture(row.avatar_url, 32, lazy=True) }}{% else %}<span class="server__initial" aria-hidden="true">{{ row.name[:1] or "?" }}</span>{% endif %}
-  <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}">{{ row.name }}</a>
+  <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}">{{ row.name or row.id }}</a>
 </span>
 {% endmacro %}
 
@@ -223,39 +205,37 @@
       <img class="pixel-art pixel-banner" src="/static/img/pixel/{{ name }}?v={{ pixel_version }}" alt="" aria-hidden="true" width="{{ width }}" height="{{ height }}" decoding="async">
 {% endmacro %}
 
-{# Text written for Discord, where `this` is code: every other piece between backticks is put in <code>, and every piece is escaped as usual. #}
-{% macro ticks(text) %}{% for part in text.split("`") %}{% if loop.index is even and not loop.last %}<code>{{ part }}</code>{% else %}{{ part }}{% endif %}{% endfor %}{% endmacro %}
+{# Text written for Discord, where `this` is code: every other piece between backticks is put in <code>, and every piece is escaped as usual. A backtick that nothing closes stays one. #}
+{% macro ticks(text) %}{% for part in text.split("`") %}{% if loop.index is odd %}{{ part }}{% elif loop.last %}`{{ part }}{% else %}<code>{{ part }}</code>{% endif %}{% endfor %}{% endmacro %}
 
 {# One server setting from rules.SETTINGS (web/rules_pages.py setting_fields): a switch, a number, a choice or text, with its help and a slot for a problem that the page or the dashboard's script fills. #}
 {% macro setting_field(f) %}
+{% if f.kind == "bool" %}
+{{ switch(f.name, f.label, f.value, f.help, f.error) }}
+{% else %}
 <div class="form-row setting{% if f.error %} has-error{% endif %}" data-field="{{ f.name }}">
   {% set described = "help-" ~ f.name ~ " err-" ~ f.name %}
-  {% if f.kind == "bool" %}
-    <label class="switch" for="f-{{ f.name }}">
-      <input type="checkbox" role="switch" id="f-{{ f.name }}" name="{{ f.name }}" value="1"{% if f.value %} checked{% endif %} aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-      <span class="switch__track" aria-hidden="true"></span>
-      <span class="switch__label">{{ f.label }}</span>
-    </label>
+  <label for="f-{{ f.name }}">{{ f.label }}</label>
+  {% if f.kind == "choice" %}
+    <select class="input input--select" id="f-{{ f.name }}" name="{{ f.name }}" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
+      {% for value, label in f.choices %}<option value="{{ value }}"{% if value|string == f.value|string %} selected{% endif %}>{{ label }}</option>{% endfor %}
+    </select>
+  {% elif f.kind == "int" %}
+    <input class="input input--short" type="number" inputmode="numeric" id="f-{{ f.name }}" name="{{ f.name }}" min="{{ f.low }}" max="{{ f.high }}" value="{{ f.value }}" required aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
   {% else %}
-    <label for="f-{{ f.name }}">{{ f.label }}</label>
-    {% if f.kind == "choice" %}
-      <select class="input input--select" id="f-{{ f.name }}" name="{{ f.name }}" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-        {% for value, label in f.choices %}<option value="{{ value }}"{% if value|string == f.value|string %} selected{% endif %}>{{ label }}</option>{% endfor %}
-      </select>
-    {% elif f.kind == "int" %}
-      <input class="input input--short" type="number" inputmode="numeric" id="f-{{ f.name }}" name="{{ f.name }}" min="{{ f.low }}" max="{{ f.high }}" value="{{ f.value }}" required aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-    {% else %}
-      <input class="input" type="text" id="f-{{ f.name }}" name="{{ f.name }}" maxlength="{{ f.max_length }}" value="{{ f.value }}" spellcheck="false" autocomplete="off" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
-    {% endif %}
+    <input class="input" type="text" id="f-{{ f.name }}" name="{{ f.name }}" maxlength="{{ f.max_length }}" value="{{ f.value }}" spellcheck="false" autocomplete="off" aria-describedby="{{ described }}"{% if f.error %} aria-invalid="true"{% endif %}>
   {% endif %}
   <p class="form-hint" id="help-{{ f.name }}">{{ ticks(f.help) }}</p>
   {{ field_error(f.name, f.error) }}
 </div>
+{% endif %}
 {% endmacro %}
 
-{# Tick boxes for several picks at once (channels, roles, members), each option carrying `checked`, with a problem slot like setting_field's. #}
-{% macro picklist(name, groups, label, hint=None, error=None, empty="Nothing to pick yet.") %}
-<fieldset class="form-row checklist-field{% if error %} has-error{% endif %}" data-field="{{ name }}"{% if error %} aria-invalid="true"{% endif %} aria-describedby="err-{{ name }}">
+{# Tick boxes for several picks at once (channels, roles, members), or a choice of one with kind="radio", with a problem slot like setting_field's. What is ticked carries `checked`, or is in `selected`: one id, or a list of them. `id` tells two lists of the same name on one page apart. A group can't be marked invalid (`aria-invalid` is for a single control), so its description says what is wrong. #}
+{% macro picklist(name, groups, label, hint=None, error=None, empty="Nothing to pick yet.", kind="checkbox", selected=None, id=None) %}
+{% set id = id or name %}
+{% set ticked = ([selected] if selected is string or selected is number else selected or [])|map("string")|list %}
+<fieldset class="form-row checklist-field{% if error %} has-error{% endif %}" data-field="{{ name }}" aria-describedby="{% if hint %}help-{{ id }} {% endif %}err-{{ id }}">
   <legend class="form-label">{{ label }}</legend>
   {% set ns = namespace(any=false) %}
   {% for group in groups %}{% if group.options %}{% set ns.any = true %}{% endif %}{% endfor %}
@@ -264,15 +244,15 @@
       {% for group in groups %}
         {% if group.label and group.options %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
         {% for option in group.options %}
-          <label class="checklist__item"><input type="checkbox" name="{{ name }}" value="{{ option.id }}"{% if option.checked %} checked{% endif %}><span>{{ option.label }}</span></label>
+          <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if option.checked or option.id|string in ticked %} checked{% endif %}><span>{{ option.label }}</span></label>
         {% endfor %}
       {% endfor %}
     </div>
   {% else %}
     <p class="form-hint">{{ empty }}</p>
   {% endif %}
-  {% if hint %}<p class="form-hint">{{ hint }}</p>{% endif %}
-  {{ field_error(name, error) }}
+  {% if hint %}<p class="form-hint" id="help-{{ id }}">{{ hint }}</p>{% endif %}
+  {{ field_error(id, error) }}
 </fieldset>
 {% endmacro %}
 
@@ -286,15 +266,16 @@
 </fieldset>
 {% endmacro %}
 
-{# A switch for a yes-or-no part of a keyword's rule. #}
-{% macro switch(name, label, checked, hint) %}
-<div class="form-row setting" data-field="{{ name }}">
+{# A switch for a yes-or-no setting, with its help and a problem slot. #}
+{% macro switch(name, label, checked, hint, error=None) %}
+<div class="form-row setting{% if error %} has-error{% endif %}" data-field="{{ name }}">
   <label class="switch" for="f-{{ name }}">
-    <input type="checkbox" role="switch" id="f-{{ name }}" name="{{ name }}" value="1"{% if checked %} checked{% endif %} aria-describedby="help-{{ name }}">
+    <input type="checkbox" role="switch" id="f-{{ name }}" name="{{ name }}" value="1"{% if checked %} checked{% endif %} aria-describedby="help-{{ name }} err-{{ name }}"{% if error %} aria-invalid="true"{% endif %}>
     <span class="switch__track" aria-hidden="true"></span>
     <span class="switch__label">{{ label }}</span>
   </label>
-  <p class="form-hint" id="help-{{ name }}">{{ hint }}</p>
+  <p class="form-hint" id="help-{{ name }}">{{ ticks(hint) }}</p>
+  {{ field_error(name, error) }}
 </div>
 {% endmacro %}
 

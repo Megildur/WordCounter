@@ -1498,7 +1498,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
 
 .form-error { font-size: 0.875rem; font-weight: 700; color: var(--danger); }
 .form-error--general { padding: var(--s-3) var(--s-4); border: 1px solid color-mix(in srgb, var(--danger) 50%, transparent); border-radius: var(--radius); background: var(--base-2); }
-.has-error .input, .input[aria-invalid="true"] { border-color: var(--danger); }
+.has-error .input, .has-error .checklist, .input[aria-invalid="true"] { border-color: var(--danger); }
 .has-error > .checklist { border-color: var(--danger); }
 
 /* Keyword rules. */

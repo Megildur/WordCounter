@@ -15,7 +15,7 @@
 {# Where a goal is announced and whether that pings everyone, in the form `f`. `id` and `asks`, the question above the channels, tell the page's two goal forms apart. #}
 {% macro announcement(f, id, channel_id, ping, asks) %}
 {% if goal_channels %}
-  {{ ui.checklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], asks, kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
+  {{ ui.picklist("channel", [{"label": None, "options": [{"id": "", "label": "No announcement"}] + goal_channels}], asks, kind="radio", selected=f.text("channel", channel_id or ""), id=id ~ "-channel", error=f.errors.channel) }}
 {% else %}
   <div data-field="channel">
     <p class="form-hint">WordCounter can't send messages in any text channel you can see, so there is nowhere to announce it.</p>
@@ -295,7 +295,7 @@
       {{ ui.csrf_field() }}
       <input type="hidden" name="tab" value="{{ words.tab }}">
       {% set f = form("rule_include", "rule_exclude") %}
-      {{ ui.checklist("channel", add_groups, "Channels or categories", hint="Tick as many as you like.", selected=f.ticks("channel"), id="jar-rules", error=f.errors.channel) }}
+      {{ ui.picklist("channel", add_groups, "Channels or categories", hint="Tick as many as you like.", selected=f.ticks("channel"), id="jar-rules", error=f.errors.channel) }}
       <div class="form-actions">
         <button type="submit" name="action" value="rule_include" class="btn btn--primary">Also listen here</button>
         <button type="submit" name="action" value="rule_exclude" class="btn btn--ghost">Never listen here</button>
@@ -336,8 +336,8 @@
     {% set clean_groups = [{"label": None, "options": clean_keep + [{"id": "", "label": "No role"}] + clean_roles}] %}
     {% set potty_selected = "keep" if potty_current and not potty_current.assignable else (jar.potty_role_id or "") %}
     {% set clean_selected = "keep" if clean_current and not clean_current.assignable else (jar.clean_role_id or "") %}
-    {{ ui.checklist("potty_role_id", potty_groups, "Potty Mouth role", kind="radio", selected=f.text("potty_role_id", potty_selected), id="jar-potty-role", error=f.errors.potty_role_id, hint="Only dedicated roles (up to 10 holders) without moderator permissions that both WordCounter and you can assign are listed.") }}
-    {{ ui.checklist("clean_role_id", clean_groups, "Clean streak role", kind="radio", selected=f.text("clean_role_id", clean_selected), id="jar-clean-role", error=f.errors.clean_role_id, hint="Only roles without moderator permissions that both WordCounter and you can assign are listed.") }}
+    {{ ui.picklist("potty_role_id", potty_groups, "Potty Mouth role", kind="radio", selected=f.text("potty_role_id", potty_selected), id="jar-potty-role", error=f.errors.potty_role_id, hint="Only dedicated roles (up to 10 holders) without moderator permissions that both WordCounter and you can assign are listed.") }}
+    {{ ui.picklist("clean_role_id", clean_groups, "Clean streak role", kind="radio", selected=f.text("clean_role_id", clean_selected), id="jar-clean-role", error=f.errors.clean_role_id, hint="Only roles without moderator permissions that both WordCounter and you can assign are listed.") }}
     <div class="form-actions"><button type="submit" class="btn btn--primary">Save roles</button></div>
   </form>
 </section>

@@ -147,6 +147,35 @@ def main() -> None:
         "member_cell falls back to '?' when name is empty",
     )
 
+    check(">43</a>" in cell_empty, "and its link still has something to read out")
+    check(">?</span>" in str(macros.server_icon({"name": "", "icon_url": None})), "so does a server without a name")
+
+    for text, wanted in (
+        ("Use `/settings` or `/count`.", "Use <code>/settings</code> or <code>/count</code>."),
+        ("Use `/settings", "Use `/settings"),
+        ("`<b>`", "<code>&lt;b&gt;</code>"),
+        ("", ""),
+    ):
+        got = str(macros.ticks(text))
+        check(got == wanted, f"ticks({text!r}) is {wanted!r} ({got!r})")
+
+    options = [{"id": 1, "label": "One", "checked": True}, {"id": 2, "label": "Two"}]
+    groups = [{"label": None, "options": options}]
+    wrong = str(macros.picklist("channel", groups, "Channels", hint="Up to 25.", error="Pick again."))
+    check("aria-invalid" not in wrong and "has-error" in wrong, "a list that is wrong is marked without aria-invalid")
+    check(
+        'aria-describedby="help-channel err-channel"' in wrong and 'id="help-channel">Up to 25.' in wrong,
+        "and is described by its hint and its problem",
+    )
+    check(wrong.count(" checked") == 1, "only the option that is ticked is")
+    one = str(macros.picklist("channel", groups[:0], "Channels", kind="radio", selected=2, id="goal-channel"))
+    check('id="err-goal-channel"' in one and 'data-field="channel"' in one, "a second list of a name has its own ids")
+    check("Nothing to pick yet." in one, "and a list of nothing says so")
+    plain = [{"label": None, "options": [{"id": 1, "label": "One"}, {"id": 2, "label": "Two"}]}]
+    for selected in (2, "2", [2]):
+        radios = str(macros.picklist("channel", plain, "Channel", kind="radio", selected=selected))
+        check('value="2" checked' in radios and radios.count(" checked") == 1, f"selected={selected!r} ticks that one")
+
     # Render server_member.html without avatar_url
     member_html = core.ENV.get_template("server_member.html").render(
         **{
