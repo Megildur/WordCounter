@@ -33,7 +33,10 @@ def loop_factory(platform: str | None = None) -> Callable[[], asyncio.AbstractEv
 
 
 def run_bot(bot: Any, token: str) -> None:
-    """Starts the bot and runs it until it is closed, on the loop `loop_factory` picks. The login is tried again while Discord can't be reached, and a wrong token ends the run (resilience.start_with_retry). Off Windows, SIGTERM (what a host sends to stop a process) and SIGINT (Ctrl+C, or a panel's stop) set `bot.stopping` and cancel the run, so a start that is waiting for the internet or the database stops at once and `async with bot` closes the bot, saving what it holds in memory instead of dying mid-write. A signal that arrives while the bot is closing already leaves that close alone, and a run that failed still raises its error. On Windows, which only development uses, Ctrl+C ends the run through KeyboardInterrupt: `async with bot` closes the bot then too, but one pressed while the bot is closing already cuts that close off, last write included, and hides the error of a run that failed."""
+    """Starts and runs the bot on the loop chosen by `loop_factory`, retrying login outages via `resilience.start_with_retry` (invalid tokens exit immediately).
+
+    On POSIX hosts, SIGTERM and SIGINT set `bot.stopping` and cancel the run so startup waits abort cleanly and `async with bot` flushes state; signals arriving after shutdown has already started are ignored, and fatal errors still propagate. On Windows (development only), Ctrl+C triggers KeyboardInterrupt, which still runs `async with bot` on the first press but interrupts an active shutdown on a second press.
+    """
     factory = loop_factory()
     stop = bot.stopping = asyncio.Event()
 

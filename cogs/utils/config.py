@@ -24,7 +24,7 @@ def _env(key: str, default: str = "") -> str:
 
 
 def _parse_port(raw: str, default: int) -> int:
-    """A port number, for the website and MySQL: `default` when it is unset or not a plain number from 1 to 65535. The length is checked first, because int() refuses thousands of digits. Botzilla's Runtime.parse_port does the same."""
+    """Parses a port number (1..65535) for the website or MySQL, falling back to `default` if unset or invalid. Caps string length before calling `int()` (same as Botzilla's `Runtime.parse_port`)."""
     raw = raw.strip()
     if not (raw.isascii() and raw.isdigit() and len(raw) <= 5):
         return default
@@ -104,7 +104,7 @@ DISCORD_CLIENT_SECRET = _env("DISCORD_CLIENT_SECRET")
 
 
 def signing_secret(chosen: str, token: str, site: str) -> str:
-    """What login cookies, CSRF tokens and OAuth states are signed with: SESSION_SECRET when it is set. Without it a website on https has none, so logins are closed there, and a local http copy uses a hash of the bot token. Botzilla's oauth.get_secret_key does the same."""
+    """Returns the signing secret for login cookies, CSRF tokens and OAuth states (`SESSION_SECRET`). On HTTPS without it, returns an empty string to disable logins; on local HTTP, derives one from the bot token (same as Botzilla's `oauth.get_secret_key`)."""
     if chosen:
         return chosen
     if site.startswith("https://") or not token:
@@ -154,7 +154,7 @@ class RetentionFileHandler(TimedRotatingFileHandler):
 
 
 def daily_log_handler(filename: str) -> logging.Handler:
-    """A log file that starts anew at midnight and is deleted once it is LOG_RETENTION_DAYS days old. A name without a folder is kept beside main.py, not in the folder the bot was started from, so every start writes to and deletes the same files. The file is made with its first line, and a character UTF-8 can't hold (half of an emoji) becomes a question mark instead of losing the line."""
+    """Creates a midnight-rotating log handler that deletes files older than `LOG_RETENTION_DAYS`. Bare filenames resolve beside `main.py` regardless of working directory. Opens lazily on first write and replaces invalid UTF-8 surrogates instead of dropping log lines."""
     return RetentionFileHandler(ROOT / filename)
 
 

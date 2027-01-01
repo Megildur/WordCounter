@@ -519,11 +519,11 @@ class AnalysisBusy(Exception):
 
 
 class NotConfirmed(Exception):
-    """A change was refused, with nothing saved, because it would clear a whole list (the tracked channels or the keywords) and the person hasn't said yes to that. It is decided under the server's lock, by what the list holds then: the page they pressed on may have shown another one."""
+    """Raised when a destructive list-clearing change (tracked channels or keywords) wasn't confirmed. Checked under the server's lock against live database state rather than what the caller's UI showed."""
 
 
 class CommitOutcomeUnknown(Exception):
-    """An /analyze_chat write whose COMMIT failed after it may have reached the server, so whether it was saved can't be known. It isn't an outage error (resilience.is_transient_error), so nothing writes the same counts again: a crawl stops and resumes from whatever the database holds, and a search stops and says that it can't tell."""
+    """Raised when an `/analyze_chat` COMMIT fails after it may have reached MySQL. Not treated as a transient outage (`resilience.is_transient_error`) so callers never replay duplicate counts: crawls resume from persisted state and searches report the unknown outcome."""
 
 
 def _keep_bounded(store: dict[int, Any], key: int, value: Any) -> int:
@@ -636,7 +636,7 @@ ROW_REFUSED_CODES = frozenset({1054, 1292, 1366, 1406, 1690, 3819, 4025})
 
 
 def _counts_wait(error: BaseException) -> bool:
-    """Whether waiting counts that failed with `error` before their commit go back to wait. True for a cancelled task, a lost connection, and a refusal that has nothing to do with the counts and may pass (a deadlock, a lock waited for too long, a full disk, a missing right). False when the same row would be refused every time, which would hold back every count behind it."""
+    """Returns True if a pre-commit flush failure should keep counts queued for retry (cancellations, lost connections or transient refusals like deadlocks, lock timeouts, disk full or permissions). Returns False for permanent row errors that would block every count behind them."""
     if not isinstance(error, Exception) or sql_batch.connection_lost(error):
         return True
     return isinstance(error, sql_batch.errors.OperationalError) and error.args[0] not in ROW_REFUSED_CODES
@@ -837,7 +837,7 @@ class WordCounterDatabase(
 
     @contextlib.contextmanager
     def clearing(self, guild_id: int = 0, user_id: int | None = None, channel_id: int | None = None) -> Iterator[int]:
-        """Around a deletion of counts that holds `_flush_lock`: from here on nothing is counted for a message sent before this moment that the deletion covers (Clearings; a `guild_id` of 0 is every server). Yields the moment as a snowflake, for the reset marker, so memory and the marker agree on which messages were wiped. What is waiting as it begins must be written or dropped before anything else can be counted, so take it with no await in between. A deletion that fails keeps out what was being worked on all the same, since it may have been saved."""
+        """Context manager around a count deletion (caller holds `_flush_lock`). Blocks any older in-flight message deltas matching `(guild_id, user_id, channel_id)` (0 = all) and yields a consistent reset-marker snowflake. Enter without an await after draining queued counts; failures still keep the clearing active since the write may have landed."""
         scope, before = (guild_id, user_id or 0, channel_id or 0), now_snowflake()
         self._clearings.begin(scope, before)
         try:
@@ -884,7 +884,7 @@ class WordCounterDatabase(
         return await self.initialize_database()
 
     async def ensure_connected(self) -> None:
-        """Opens the pool and creates the tables if that hasn't happened yet, or waits for whoever is doing it. Public methods call it before they open a block. Until the start-up has the tables ready and the blacklist loaded (the website is up before that) it raises DatabaseUnavailable, and once `close` has run DatabaseClosed (both ConnectionErrors, from resilience.py), at once instead of waiting or opening a new pool. The pool being open isn't enough: it opens before the tables are checked, and stays open when that check fails and is tried again."""
+        """Ensures the pool is open and tables exist, waiting if startup is already running. Raises `DatabaseUnavailable` until startup finishes tables and blacklist loading, or `DatabaseClosed` once `close` has run (both are `ConnectionError`s from `resilience.py`). Checking only for an open pool isn't enough because the pool opens before schema checks finish."""
         if self._closed:
             raise resilience.DatabaseClosed("database is closed")
         if self.waiting_at_start:
@@ -895,7 +895,7 @@ class WordCounterDatabase(
                     await self._set_up()
 
     async def begin_closing(self) -> None:
-        """Ends the keep-warm task and the flusher and starts neither again; counts that still arrive wait for the last write (`close`). main.py calls it before the cogs unload, because a flusher whose write hangs holds `_flush_lock`, which the swear jar's last save needs. The flusher is waited for, so the batch it was writing is back with the waiting counts before the last write takes them."""
+        """Stops the keep-warm task and background flusher without restarting them so late counts wait for the final shutdown write (`close`). Called by `main.py` before unloading cogs so a hung flusher can't hold `_flush_lock` while cogs save; waits for the flusher to return any in-flight batch first."""
         self._closing = True
         keeper, self._keeper = self._keeper, None
         flusher, self._flusher = self._flusher, None
@@ -970,7 +970,7 @@ class WordCounterDatabase(
         return (self._kept_epoch, guild_epochs.get(guild_id, 0) if guild_epochs is not None else 0)
 
     def forget_kept(self, guild_id: int | None = None) -> None:
-        """Drops what is kept in memory of the tracking settings, keywords, counting rules, tracking periods, reset markers and list history, for one server or all of them. A block that wrote to those tables calls it right after a commit of its own and when it ends, however it ends and whichever method wrote (`Session.forget_kept`). A read that began before the change and ends after it sees the new epoch and doesn't store its old rows. The `forget_listeners` hear of it last, when nothing old is kept any more."""
+        """Invalidates cached tracking settings, keywords, counting rules, tracking periods, reset markers and list history for one guild or all guilds. Called by `Session.forget_kept` right after commits and on block exit; bumping the epoch stops concurrent stale reads from caching old rows, and notifies `forget_listeners` last."""
         if guild_id is None:
             self._kept_epoch += 1
             self._config_kept.clear()
@@ -1144,7 +1144,7 @@ class WordCounterDatabase(
         return seen
 
     async def mark_update_notice_seen(self, guild_id: int, user_id: int) -> None:
-        """Saves that the member has seen the update note in the server, only while the note's row is there: both run under the server's lock, which hiding the note takes too, so a note hidden meanwhile leaves no row behind. The note's row is read by itself rather than inside the INSERT, because the session takes any write that names guild_settings for a change to the server's rules and forgets the ones it keeps."""
+        """Records that a member saw the update notice, only if the notice row still exists (under the guild lock shared with dismissal so a concurrent dismiss leaves no orphan row). Reads the notice row separately so the INSERT doesn't mention `guild_settings` and trigger cache invalidation."""
         epoch = self._notice_epoch
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:
@@ -1328,7 +1328,7 @@ class WordCounterDatabase(
         return periods, resets, row is not None, row[0] if row else None
 
     async def _read_once(self, what: str, guild_id: int, load: Callable[[tuple[int, int]], Awaitable[Any]]) -> Any:
-        """Runs `load(epoch)` once for everyone who asks for `what` of a server while it runs. Without this, every message that arrives while an expired value is read again starts a read of its own, each borrowing a connection. A caller joins a read only when nothing was committed since it began (the same epoch), so nobody gets rows from before a change they could already see, and a caller that is cancelled doesn't cancel the read for the others."""
+        """Deduplicates concurrent `load(epoch)` calls for `(what, guild_id)` so bursts of messages share one database read. Only joins an in-flight read from the same commit epoch (preventing stale results after a write), and shields it so one cancelled caller doesn't abort the others."""
         epoch = self._epoch_for(guild_id)
         key = (what, guild_id)
         flight = self._kept_reads.get(key)
@@ -1420,7 +1420,7 @@ class WordCounterDatabase(
         picked: bool = True,
         not_all_of: Collection[int] = (),
     ) -> bool:
-        """Changes a server's channel lists while it is in whole server mode (`whole`) or isn't. The ignore list belongs to that mode and the picked channels to the other one. Returns False, with nothing changed, when the server is in the other mode by now, because the page the change comes from was drawn before somebody switched it. Pass picked=False when the statements leave the `channels` table alone, so its tracking period isn't looked at. With `not_all_of`, a server that tracks nothing but these raises NotConfirmed instead."""
+        """Updates a server's channel list only if its current mode matches `whole` (whole-server mode owns the ignore list; specific mode owns watched channels). Returns False unchanged if the mode switched since the caller rendered. Pass `picked=False` when `channels` isn't modified, and `not_all_of` to raise `NotConfirmed` if removing those IDs would empty the tracked list."""
         if not any(rows for _, rows in statements):
             return True
         async with self._guild_lock(guild_id):
@@ -1688,7 +1688,7 @@ class WordCounterDatabase(
         return True
 
     async def _flush_regularly(self) -> None:
-        """Writes what is waiting every ACTIVITY_FLUSH_SECONDS for as long as anything is, then ends. The next queued change starts it again. When a write fails, the counts stay in memory and the next try waits longer each time (ACTIVITY_RETRY_SECONDS up to ACTIVITY_RETRY_MAX_SECONDS): a database that can't be reached is counted on its outage tracker, and any other refusal is logged once every ACTIVITY_LOG_SECONDS at most. The first write that works saves them all. While the start is still setting the database up (`waiting_at_start`) nothing is tried, so a count the website made meanwhile isn't taken for an outage."""
+        """Background loop that flushes pending counts every `ACTIVITY_FLUSH_SECONDS` while the buffer is non-empty, then exits until more counts arrive. On failure, keeps counts buffered and backs off (`ACTIVITY_RETRY_SECONDS` up to `ACTIVITY_RETRY_MAX_SECONDS`), reporting outages to the tracker and rate-limiting other logs to `ACTIVITY_LOG_SECONDS`. Skips flushing while `waiting_at_start` is True."""
         backoff = resilience.Backoff(ACTIVITY_RETRY_SECONDS, 2.0, ACTIVITY_RETRY_MAX_SECONDS)
         wait = config.ACTIVITY_FLUSH_SECONDS
         try:
@@ -2092,11 +2092,11 @@ class WordCounterDatabase(
         swears: SwearCounts | None = None,
         should_skip: Callable[[], bool] | None = None,
     ) -> bool:
-        """Saves one checkpoint of a crawl in a single transaction: the counts read since the last checkpoint, the running totals JSON, and where each channel stands. `totals` is a function that returns the JSON and is called once the server's lock and the flush lock are held, like the lazy `results` and `swears`, so the owner deleting a member's data (which holds the flush lock) while this write waited can't have the ID saved again. `channels` holds the channels that moved since the last checkpoint, as {channel_id: (before_id, status)} like `get_analysis_run` returns them: the oldest message read so far, also for a channel given up partway, and "reading" or the final status.
+        """Saves one crawl checkpoint atomically: new counts, running totals JSON and updated channel cursors. `totals` (like lazy `results` and `swears`) is evaluated only after acquiring the guild and flush locks so concurrent user deletions are excluded. `channels` maps changed channel IDs to `(before_id, status)`.
 
-        Counts and cursors commit together, so after a restart the crawl continues from exactly where the saved counts stop and nothing is counted twice.
+        Counts and cursors commit together so resumes continue cleanly without double-counting.
 
-        Returns False, with nothing written, when the run row is gone because the server was reset or `should_skip` reports True. The crawl treats that as a cancel. Any other failure before the COMMIT saved nothing and is raised as it is, so the crawl can put the counts back and save them later; a failure from the COMMIT on is raised as CommitOutcomeUnknown, because the checkpoint may then be saved already.
+        Returns False without writing if the run row was deleted or `should_skip` is True (treated as a cancel). Pre-commit errors leave the database untouched and propagate as-is; commit-stage failures raise `CommitOutcomeUnknown` since the checkpoint may already be saved.
         """
         await self.ensure_connected()
         committing = False
@@ -2146,7 +2146,7 @@ class WordCounterDatabase(
         reanalysis_since: float | None = None,
         read_at: int | None = None,
     ) -> bool:
-        """Saves the last results, marks the members analyzed (`read_at` as in `_mark_analyzed`) and removes the run, all in one transaction. For a whole-server run, `reanalysis_since` is when it started (time.time()): a server-wide reset noted on the update note before then means this is the re-analysis the note asks for, so the note is hidden for the server in the same transaction. Returns False without writing anything when the run row is already gone or `should_skip` reports True. For a swear run, `swear_history` lists what it counted of each channel, as (channel_id, started, ended) snowflakes, so a later run skips that and still counts the channels this one couldn't read. Failures are raised as `checkpoint_analysis_run` raises them: as they are before the COMMIT, as CommitOutcomeUnknown from it on."""
+        """Atomically writes final crawl counts, marks members analyzed (`read_at` as in `_mark_analyzed`) and deletes the run row. For whole-server runs, hides the update notice if `reanalysis_since` is newer than the notice's recorded reset. Returns False unchanged if the run row is gone or `should_skip` is True. For swear runs, records `swear_history` `(channel_id, started, ended)` spans so future runs skip them. Error semantics match `checkpoint_analysis_run` (`CommitOutcomeUnknown` on commit failures)."""
         await self.ensure_connected()
         committing = False
         try:
@@ -2219,7 +2219,7 @@ class WordCounterDatabase(
         limit: int,
         offset: int,
     ) -> tuple[list[tuple[int, int]], int, list[tuple[int, ...]]]:
-        """Returns (page_rows, total_ranked, the channel's months as `channel_months` gives them, or none for the whole server) for one metric in one round trip using SQL LIMIT/OFFSET. An offset past the end gives the last page instead (one more round trip), and `limit` and `offset` are brought within MAX_PAGE_ROWS and MAX_PAGE_OFFSET, because MariaDB answers a negative number, or one that doesn't fit in 64 bits, with a syntax error. Each page is its own query, so equal counts are ordered by user ID too: without it MySQL may order ties differently each time, and a member could show on two pages or on none. For words and messages in one channel that order is the channel index read backwards (InnoDB ends it with the primary key's user_id); the other tables have no count index and sort. Members with a count of 0 are left out."""
+        """Returns `(page_rows, total_ranked, channel_months)` for one metric in one round trip via SQL LIMIT/OFFSET (or one extra trip if `offset` falls past the end). Clamps `limit` and `offset` to `MAX_PAGE_ROWS` and `MAX_PAGE_OFFSET` to avoid MariaDB syntax errors on negative or >64-bit integers. Tie-breaks equal counts by `user_id` so pagination stays stable across pages, and omits zero-count rows."""
         # The table and column names in these f-strings come from LEADERBOARD_TABLES and COUNT_TABLES, never from user input.
         channel_table, user_table = LEADERBOARD_TABLES[metric]
         limit = max(1, min(limit, MAX_PAGE_ROWS))
@@ -2299,7 +2299,7 @@ class WordCounterDatabase(
         )
 
     async def get_global_totals(self) -> tuple[int, int]:
-        """Returns (messages, words) counted across every server that shares its numbers (all but those that turned `contribute_global` off), in that order. The status line and the home page use it. Both sums read a whole table, so the answer is kept for TOTALS_SECONDS and callers that arrive during a read share it. When the database fails, the last answer is returned if there is one, otherwise the error is raised, and the same goes for whoever asks within TOTALS_RETRY_SECONDS of it, without another try: they get the very same error object, so a caller can tell that it has logged it."""
+        """Returns `(messages, words)` across all servers with `contribute_global` enabled, for the bot status and home page. Cached for `TOTALS_SECONDS` with single-flight deduplication since both sums scan whole tables. On failure, returns the last cached value if available; otherwise raises and caches the error for `TOTALS_RETRY_SECONDS` (returning the same error instance so callers know whether it was already logged)."""
         kept = self._totals_kept
         if kept is not None and time.monotonic() - kept[0] < TOTALS_SECONDS:
             return kept[1]
@@ -2369,7 +2369,7 @@ class WordCounterDatabase(
     async def add_keywords(
         self, guild_id: int, keywords: Sequence[str], channel_mode: str | None = None
     ) -> KeywordChange:
-        """Adds keywords and says what became of each. One the server already has in any case is left as it is. A keyword added again, in any case, takes back the spelling its counts were kept under (the one with the most), so its counts come back; any other keeps the spelling it was typed in. New keywords start with the default rule (whole word, any case, every time, silent) and `channel_mode`, one of CHANNEL_MODES, which by default is every channel when the server counts only keywords (the Keyword tracker) and the server's channels otherwise, and their `rules_at` is now, so edits and deletes of older messages leave their counts alone. So is their `added_at`, which tells /analyze_chat that no older message was counted for them, but for one that takes back counts."""
+        """Adds keywords and reports what happened to each. Existing keywords (any case) are untouched. Re-adding a previously removed keyword restores the casing with the highest stored count so its counts return; brand-new keywords keep the typed casing and start with the default rule (whole word, any case, every time, silent) and `channel_mode` (defaulting to every channel for keyword-only servers, or server channels otherwise), with `rules_at` and `added_at` set to now."""
         if channel_mode is not None and channel_mode not in CHANNEL_MODES:
             raise ValueError(f"{channel_mode} isn't a way to pick a keyword's channels")
         return await self._change_keywords(guild_id, keywords, channel_mode, replacing=False)
@@ -2546,7 +2546,7 @@ class WordCounterDatabase(
         command_channels: Iterable[int] | None = None,
         base: GuildRules | None = None,
     ) -> GuildRules:
-        """Saves setting changes ({setting name: value}) and, when given, the ignored roles, ignored members and command channels: with `base`, the settings as the caller showed them, what was added to and taken off a list is done to the list as it is saved now (`merged`), and without it the list is replaced. Raises ValueError, with a sentence for the person, for an unknown setting or a value it doesn't accept, for a list `with_lists` refuses, or for @everyone put on the ignored roles, before anything is written. A setting back at its default has its row deleted. A change to what a message counts moves `rules_at` to now. Returns the settings as saved."""
+        """Saves setting overrides and optional ignored-role, ignored-user or command-channel lists. When `base` is given, merges only the caller's list diff into the live saved lists (`merged`); otherwise replaces them. Validates setting names, values, list caps and `@everyone` before writing (raising ValueError with a user-facing message). Deletes rows reset to defaults, advances `rules_at` when counting behavior changes, and returns the saved settings."""
         lists = {
             name: frozenset(values)
             for name, values in (
@@ -2650,7 +2650,7 @@ class WordCounterDatabase(
         return statements
 
     async def save_keyword_rule(self, guild_id: int, rule: KeywordRule, base: KeywordRule | None = None) -> str | None:
-        """Saves one keyword's rule, its channels, roles and members. Returns why it couldn't (the keyword isn't tracked, the rule isn't valid, or @everyone was put among its roles), or None. A change to what the keyword matches or where and whose messages it counts moves its `rules_at` to now; otherwise the saved `rules_at` stays, whatever the caller's copy says. With `base`, the rule as the caller showed it (an open /settings menu or website page), only what was changed from it is written, onto the rule as it is saved now (`merge_keyword_rule`), so a change saved meanwhile elsewhere isn't undone; a list picked under a mode that was changed meanwhile is refused. Without it the whole rule is written."""
+        """Saves one keyword's rule and its channel, role and member lists, returning a refusal string on error (untracked keyword, invalid rule or `@everyone` in roles) or None on success. Advances `rules_at` only when matching or scoping changes. When `base` is passed, merges only changes from `base` onto the live rule (`merge_keyword_rule`) so concurrent edits aren't overwritten, rejecting list edits if the mode changed meanwhile."""
         problems = validate_keyword_rule(rule)
         if problems:
             return " ".join(problems)
@@ -2793,9 +2793,10 @@ class WordCounterDatabase(
     async def _free_for_reset(
         self, guild_id: int, before: Callable[[], None] | None, *, saved: str | None = ""
     ) -> AsyncIterator[None]:
-        """Holds the server's lock for a reset, after making sure no `/analyze_chat` run would write back what it deletes. Raises AnalysisBusy when a run is saved for the server: `saved` narrows down which kind, as the end of a WHERE clause, and None is for a reset that deletes the saved run itself. A run's row is written under the same lock, so none can appear until the reset is done.
+        """Acquires the server lock for a reset after confirming no conflicting `/analyze_chat` run is saved (which would write deleted counts back). Raises `AnalysisBusy` if a matching run exists (`saved` filters run kinds via SQL WHERE suffix, or None for resets that delete the run itself).
 
-        `before` is called once the reset is sure to go ahead, with nothing written yet and before the flush lock is asked for. It drops what the caller holds in memory of the counts (nothing may be dropped for a reset that is then refused), and may raise AnalysisBusy itself."""
+        Calls `before()` once the reset is cleared to proceed (before taking `_flush_lock`) to drop cog-held memory; `before` may also raise `AnalysisBusy`.
+        """
         async with self._guild_lock(guild_id):
             if saved is not None:
                 async with self.db_session:

@@ -18,7 +18,7 @@ Taken = dict[Key, list[Any]]
 
 
 def _join(first: Any, second: Any) -> Any:
-    """The one change that does what `first` and then `second` do, or None when the floor of zero keeps them apart: one of them adds and the other takes away, or one does both (an edit's four ints)."""
+    """Merges `first` and `second` into one delta, or returns None if the zero floor prevents merging (opposite signs, or a mixed-sign monthly edit tuple)."""
     if isinstance(first, int):
         return first + second if (first >= 0) == (second >= 0) else None
     parts = (*first, *second)
@@ -55,7 +55,7 @@ class Clearings:
             self.marks[scope] = (self.marks[scope][0], self.ended)
 
     def too_late(self, guild_id: int, user_id: int, channel_id: int, message_id: int, since: int | None) -> bool:
-        """Whether a change for this message may no longer be written. `since` is what `ended` was before the change was worked out, so only a deletion that ran after that moment counts: an analysis may have counted the message again since an older one. None is for a message that was just sent, which nothing can have counted again."""
+        """Returns True if a message delta must be skipped because a matching clearing finished after `since` (the `ended` counter before computing the delta, or None for newly sent messages that can't have been re-analyzed)."""
         for scope in (
             (guild_id, 0, 0),
             (guild_id, user_id, 0),
@@ -93,7 +93,7 @@ class ActivityBuffer:
         self.count += 1
 
     def fits(self, changes: Iterable[tuple[Key, Any]], limit: int) -> bool:
-        """Whether one message's changes may be added while at most `limit` are to wait. Below the limit they always may, and at it only when every one of them joins a change that is waiting already, so a message is taken whole or not at all."""
+        """Returns True if a message's changes fit within `limit`: always when below the limit, or at the limit only if every change merges into an already-queued delta (all or nothing per message)."""
         return self.count < limit or all(
             key in self.ops and _join(self.ops[key][-1], change) is not None for key, change in changes
         )

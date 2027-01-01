@@ -60,7 +60,7 @@ async def ping_idle(pool: Any, on_answer: Callable[[Any], None] | None = None) -
 
 
 async def _borrow(pool: Any, connection: Any) -> bool:
-    """Takes this connection out of the waiting ones and returns whether it was still there. `pool.acquire()` can't be used for it: below `minsize` it opens connections before it hands one out, and while the database is down that fails and leaves the dead ones waiting for the next block. The pool's condition is held because its own sweep for old connections counts them first. Botzilla's KeepWarm._borrow is the same."""
+    """Removes `conn` from the pool's free queue and returns whether it was still there. Can't use `pool.acquire()` because it tries to open new connections below `minsize`, failing during outages and leaving dead connections queued. Holds the pool condition to stay safe with the pool's idle sweep (same as Botzilla's `KeepWarm._borrow`)."""
     async with pool.cond:
         if connection not in pool._free:
             return False
@@ -85,7 +85,7 @@ async def probe(pool: Any, on_answer: Callable[[Any], None] | None = None) -> No
 
 
 async def keep_warm(pool: Any, every: float | None = None, on_answer: Callable[[Any], None] | None = None) -> None:
-    """Runs until cancelled. Every `every` seconds (EVERY_SECONDS when none is given) it pings the connections the pool keeps, then has the pool close those past RECYCLE_SECONDS and open what is missing up to `minsize`. While the database is in an outage, a ping that answers ends it, and with no idle connection that answered, `probe` borrows one to ask. A connection that can't be opened starts the outage or is counted on it, without a traceback."""
+    """Runs until cancelled: every `every` seconds (default `EVERY_SECONDS`), pings `minsize` idle connections, evicts idle connections past `RECYCLE_SECONDS` and refills up to `minsize`. During outages, any successful ping (or `probe` if no idle connection answered) records recovery, while connect failures update the outage tracker without tracebacks."""
     outage = resilience.tracker("database")
     while True:
         await asyncio.sleep(EVERY_SECONDS if every is None else every)

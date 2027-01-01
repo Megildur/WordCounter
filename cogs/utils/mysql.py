@@ -113,11 +113,11 @@ class Cursor:
 
 
 class LostCommit(errors.OperationalError):
-    """A COMMIT was sent and its answer never came, so MySQL may or may not have saved the block's writes: nothing that would count twice is written again. It is an OperationalError 2013 too, so whatever handles an outage handles it without knowing this class. Any other error out of a block means that what it hadn't committed yet wasn't saved."""
+    """Raised when a COMMIT was sent and its reply never arrived, leaving the outcome unknown so callers won't replay duplicate writes. Subclasses OperationalError (code 2013) so generic outage handlers treat it like a lost connection."""
 
 
 def answer_lost(error: BaseException) -> bool:
-    """Whether a COMMIT that failed with `error` may have been carried out: it was cut off, or its answer was lost or couldn't be read. One that never left (2006, asyncmy's "Not connected") or that the server refused wasn't."""
+    """Returns True if a failed COMMIT may still have committed on the server (cancelled, lost reply or unreadable response), or False if it never left (2006 / "Not connected") or MySQL explicitly refused it."""
     if not isinstance(error, Exception):
         return True
     if isinstance(error, errors.InterfaceError) or error.args[:1] == (CR_SERVER_GONE_ERROR,):
@@ -308,7 +308,7 @@ class Session:
 
 
 class _Block:
-    """One open `async with db_session` block: the task that opened it, its session and connection, the pool the connection goes back to, when it asked for the connection, when it got it (`held_since`, so the time held includes the ping) and how long the ping took."""
+    """Tracks one open `async with db_session` block: owning task, session, connection, source pool, wait/hold timestamps (`held_since` includes the borrow ping) and ping duration."""
 
     __slots__ = ("task", "session", "connection", "pool", "token", "owner_token", "asked", "held_since", "ping_took")
 
@@ -537,7 +537,7 @@ def close_at_once(pool: asyncmy.Pool) -> None:
 
 
 async def fill_at_once(pool: asyncmy.Pool, count: int) -> None:
-    """Opens a new pool's first `count` connections (its minsize) side by side, since each takes several round trips. asyncmy's own `fill_free_pool` opens them one after another, but counts the ones being opened, so `count` calls of it open one each. A failure or a cancellation stops the others before it is raised; the ones already open stay in the pool for `close_at_once`."""
+    """Opens the pool's initial `count` (`minsize`) connections in parallel instead of asyncmy's sequential loop, taking advantage of `fill_free_pool` tracking in-flight opens. Cancels sibling opens on failure or cancellation while leaving already-open connections in the pool for `close_at_once`."""
     async with pool.cond:
         opening = [asyncio.create_task(pool.fill_free_pool(False)) for _ in range(count)]
         try:

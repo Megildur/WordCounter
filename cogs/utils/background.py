@@ -44,7 +44,7 @@ pause = asyncio.sleep
 
 
 def spread_loops(cog: commands.Cog) -> None:
-    """Gives each `tasks.Loop` of a cog that isn't running yet its own wait before its first turn, never longer than the loop's period. The loops wait for the bot to be ready, so without it they would all ask for a database connection in the same moment, and again whenever their turns meet: discord.py counts the turns from the end of `before_loop`, which is why the wait goes there, after the loop's own."""
+    """Staggers each unstarted `tasks.Loop` on `cog` before its first turn (capped at the loop's own period). Runs inside `before_loop` (after the loop's own hook) because discord.py schedules turns from the end of `before_loop`, keeping cogs from hitting the database simultaneously on startup."""
     names = {
         name
         for kind in type(cog).__mro__
@@ -82,7 +82,7 @@ def ends_within(seconds: float) -> Iterator[None]:
 
 
 def time_left(timeout: float) -> float:
-    """`timeout`, or what is left until the deadline of `ends_within` when that is less (never below 0, which still lets a cancelled task take its turn)."""
+    """Returns `timeout`, or the remaining time until the active `ends_within` deadline if shorter (clamped to 0 so a cancelled task still gets a scheduling turn)."""
     deadline = _deadline.get()
     if deadline is None:
         return timeout
@@ -155,7 +155,7 @@ class Background:
 
 
 async def save_within(save: Coroutine[Any, Any, None], what: str, timeout: float) -> None:
-    """Runs a save for up to `timeout` and raises what it raises, or TimeoutError when it was cut off. It runs on a task of its own, so with no time left it still takes its first step, up to where it first waits. One that was cut off gets CUT_OFF_SECONDS to end, and one still running after that is left behind and logged."""
+    """Runs a save coroutine up to `timeout` seconds, propagating its error or raising TimeoutError if cut off. Uses a dedicated task so it still runs up to its first await even with zero time left, giving a cancelled save `CUT_OFF_SECONDS` to clean up before logging and leaving it behind."""
     timeout = time_left(timeout)
     task = asyncio.create_task(save)
     try:
@@ -173,7 +173,7 @@ async def save_within(save: Coroutine[Any, Any, None], what: str, timeout: float
 
 
 async def hand_over(save: Coroutine[Any, Any, None], what: str, timeout: float | None = None) -> None:
-    """Waits up to `timeout` (HAND_OVER_SECONDS when None) for an unload's last write of counts that go with the database's waiting ones in its first step. One that fails or runs out of time is logged, not raised: what it didn't send stays with the waiting counts, for the next write or, at shutdown, the database's last one."""
+    """Waits up to `timeout` (default `HAND_OVER_SECONDS`) for an unload hand-off that queues pending counts on its first step. Logs rather than raises failures or timeouts since unqueued counts stay pending for the next flush or final shutdown write."""
     timeout = time_left(HAND_OVER_SECONDS if timeout is None else timeout)
     try:
         await save_within(save, what, timeout)

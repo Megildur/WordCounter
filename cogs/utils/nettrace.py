@@ -41,7 +41,7 @@ _NAMES = {
 
 
 def route_of(url: Any) -> str:
-    """The host and path of a request for the log, without the parts that can be an ID or a secret: what follows a webhook, an interaction or an invite, every number, and every long part that isn't one of Discord's own names."""
+    """Returns host and sanitized path for logs, redacting IDs, secrets and tokens after webhook/interaction/invite segments, numeric segments and long non-standard segments."""
     parts = urlsplit(str(url))
     path = []
     private = 0

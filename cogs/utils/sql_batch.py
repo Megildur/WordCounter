@@ -63,7 +63,7 @@ def must_close_connection(cursor: Any, error: BaseException) -> bool:
 
 
 def connection_closed(connection: Any) -> bool:
-    """Whether `connection` can't be used any more: closed (asyncmy's `connected` is False after close(), a cancelled or timed-out read, or a failed write) or its socket already gone (`_stream_broken`: a server that hung up leaves `connected` True until the next write fails). Botzilla has no twin: its modules borrow connections only through `pool.acquire()`, and asyncmy's pool checks a connection before handing it out."""
+    """Returns True if `connection` is no longer usable: closed (`connected` is False after close, cancel, timeout or write failure) or broken at the socket (`_stream_broken`, where a server hangup leaves `connected` True until the next write)."""
     return not getattr(connection, "connected", True) or bool(getattr(connection, "_stream_broken", False))
 
 
@@ -116,7 +116,7 @@ def _most_bytes(value: Any) -> int:
 
 
 def many_rows(sql: str, rows: Sequence[Sequence[Any]], mark: str = "%s") -> list[Statement]:
-    """The statements that write `rows` with `sql` (placeholders written as `mark`: MySQL's `%s`, or the `?` the rest of the code writes): multi-row statements of at most MAX_BYTES each when `sql` is an INSERT of one VALUES group (_one_row), or one statement a row otherwise. Only a row that is bigger by itself passes MAX_BYTES, in a statement of its own."""
+    """Expands `(sql, rows)` into batched statements capped at `MAX_BYTES`: multi-row INSERTs for single-VALUES inserts (`_one_row`), or one statement per row otherwise. Only a single row larger than `MAX_BYTES` exceeds the cap, in its own statement."""
     rows = [tuple(row) for row in rows]
     match = _ONE_ROW[mark].match(sql)
     if not rows or match is None or mark in match.group(3):

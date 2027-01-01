@@ -21,7 +21,7 @@ _ended_on: weakref.ref[asyncio.AbstractEventLoop] | None = None
 
 
 def make_connector(*, limit: int = 30, ttl_dns_cache: float = 300.0) -> aiohttp.TCPConnector:
-    """A connector whose address lookups go through aiodns (aiohttp's AsyncResolver, which aiohttp picks itself once aiodns is installed, and closes with the connector), so a lookup never takes a thread. DNS_RESOLVER=threaded, or aiodns failing to start, gives lookups in threads instead (ThreadedResolver), with a warning for the failure. Call it from a coroutine, never at import: the resolver belongs to the running event loop. Botzilla's Http.make_connector is the same."""
+    """Creates an aiohttp connector using aiodns (`AsyncResolver`) so DNS lookups don't consume worker threads. Falls back to `ThreadedResolver` when `DNS_RESOLVER=threaded` or if aiodns fails to initialize. Call inside a running event loop (same as Botzilla's `Http.make_connector`)."""
     if os.getenv("DNS_RESOLVER", "").strip().lower() == "threaded":
         return aiohttp.TCPConnector(limit=limit, ttl_dns_cache=ttl_dns_cache, resolver=aiohttp.ThreadedResolver())
     try:
@@ -32,7 +32,7 @@ def make_connector(*, limit: int = 30, ttl_dns_cache: float = 300.0) -> aiohttp.
 
 
 def _usable(session: aiohttp.ClientSession | None, loop: asyncio.AbstractEventLoop | None) -> bool:
-    """Whether a session can still be asked: it is open and belongs to the running event loop. Raises aiohttp.ClientConnectionError once the bot has shut down on this loop: a session made then would never be closed, and callers handle that error as a website that can't be reached."""
+    """Returns True if `session` is still open on the running event loop. Raises `aiohttp.ClientConnectionError` once the bot has shut down on this loop so shutdown never leaks a new session (callers treat that as unreachable)."""
     running = asyncio.get_running_loop()
     if _ended_on is not None and _ended_on() is running:
         raise aiohttp.ClientConnectionError("WordCounter is shutting down, so no new web request is made")
@@ -54,7 +54,7 @@ def get_session() -> aiohttp.ClientSession:
 
 
 async def _read_within(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes | None:
-    """An answer's body, or None when it is bigger than `max_bytes`: a size announced up front over the limit is refused without reading it, and a body that grows past it is dropped as soon as it does."""
+    """Reads a response body up to `max_bytes`, returning None if Content-Length exceeds the limit or the streamed body grows past it."""
     if resp.content_length is not None and resp.content_length > max_bytes:
         return None
     body = bytearray()
@@ -66,7 +66,7 @@ async def _read_within(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes | 
 
 
 async def json_answer(resp: aiohttp.ClientResponse, max_bytes: int, keep_status: bool) -> tuple[int, Any]:
-    """(status, parsed JSON) of an answer whatever content type it names. One that isn't JSON, is nested too deep to read or is over the limit has None for the JSON, and status 0 unless `keep_status`. Botzilla's Http.json_answer is the same."""
+    """Returns `(status, parsed_json)` regardless of response content type. Returns `None` for invalid JSON, excessive nesting or bodies over `max_bytes`, with status `0` unless `keep_status` is True (same as Botzilla's `Http.json_answer`)."""
     body = await _read_within(resp, max_bytes)
     if body is not None:
         try:
