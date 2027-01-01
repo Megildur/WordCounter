@@ -279,7 +279,7 @@ def gallery(filename: str, description: str) -> discord.ui.MediaGallery:
 
 
 async def avatar(user: discord.abc.User | None, size: int = 128) -> bytes | None:
-    """A user's avatar as PNG bytes, standing still even when it moves in Discord, or None when there is no user, Discord doesn't answer with a picture within AVATAR_WAIT seconds, or it is bigger than AVATAR_MAX_BYTES. The card draws a plain tile when it gets None."""
+    """Fetches a static PNG avatar for a user, or returns None if the user is missing, the fetch exceeds `AVATAR_WAIT` or the response exceeds `AVATAR_MAX_BYTES` (cards draw a plain tile on None)."""
     if user is None:
         return None
     status, data = await http.get_bytes(

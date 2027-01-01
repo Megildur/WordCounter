@@ -1,8 +1,8 @@
 """Who is in a server, for the website's live checks: the member list first, then Discord. Botzilla's Source/Utils/MemberLookup.py does the same job under the same names.
 
-- `find_member` asks Discord about someone the list doesn't have, whatever `guild.chunked` says: that only compares the list's length with Discord's own count, which can agree while somebody is missing. Discord is asked once at a time about each person in each server, and the answer counts for a few seconds (after that it goes at the next lookup, and 2,000 are kept at most), so a page and the requests it makes don't each ask.
+- `find_member` queries Discord for members missing from the cache regardless of `guild.chunked` (which only compares list length to Discord's count and can match even when members are missing). Requests deduplicate per `(guild, user)` and cache briefly (up to 2,000 entries) so one page load doesn't repeat lookups.
 - `look_in` asks about one person in several servers, within a time limit.
-- `watch` forgets a kept answer the moment an event says it may not hold any more. A member whose roles change is put in the list by discord.py, which is why the list is always asked first, and a kept member reads its roles' permissions from the server, so a permission taken away counts on the very next request.
+- `watch` invalidates cached entries as soon as gateway events make them stale. Role updates populate discord.py's cache (which is always checked first), and cached members read role permissions live from the guild so revoked permissions take effect immediately.
 """
 
 from __future__ import annotations

@@ -64,9 +64,9 @@ type NextPanel = Callable[[SectionMenu, discord.Guild | None, discord.Member | N
 class SectionMenu(AuthorOnlyView):
     """A menu in one message that puts up a new panel on every change.
 
-    `build_ui` draws the header, an optional status banner, the section select, the active section and the bottom buttons. A handler passes what changes (`active_tab`, `pending_confirmation`, `status_banner` or anything else the menu keeps) to `refresh_and_edit` and never sets it on the panel, because the panel stays as it was drawn: it goes on answering until the next one is up, and stays if Discord refuses the next one. Only `author_id` can use it.
+    `build_ui` renders the header, optional status banner, section select, active section and bottom controls. Handlers pass updated fields (`active_tab`, `pending_confirmation`, `status_banner`, etc.) to `refresh_and_edit` without mutating the current panel, keeping it live until the replacement succeeds. Restricted to `author_id`.
 
-    `viewer` is the member who opened the menu, and after a press the one the press came from, with the roles they have by then. Every channel or category a panel names goes through `components.channel_name` and its siblings with it, so a manager isn't told the name of one they can't see. Without a viewer only what everyone in the server sees is named.
+    `viewer` tracks the opening member (updated from each press for fresh roles). Every displayed channel or category goes through `components.channel_name` and siblings so hidden names are never leaked; without a viewer, only channels visible to @everyone are named.
     """
 
     sections: Sequence[Section] = ()
@@ -304,9 +304,9 @@ class SectionMenu(AuthorOnlyView):
     async def refresh_and_edit(self, interaction: discord.Interaction, *, reload: bool = True, **changes: Any) -> None:
         """Puts up a new panel with `changes` made: answers the press if the handler hasn't, reloads the state from the database, builds the panel and edits the message.
 
-        `reload=False` leaves the state as the panel on the message has it, which saves a trip to the database for a press that neither saved anything nor asks for something the panel hasn't read: a question, its Cancel, a refusal of what was typed.
+        Pass `reload=False` to reuse current panel state and skip a database round trip when nothing was saved or newly queried (confirmation prompts, cancellations or validation refusals).
 
-        Handlers that write to the database call `acknowledge` first themselves, because the write can take longer than the 3 seconds Discord gives for a reply. A press that arrives while another redraw is running is answered at once and waits its turn, then starts from the panel that redraw put up. When that is another menu (`open_menu`), it stays as it is, and only shows the banner of something that was saved.
+        Handlers that write to the database call `acknowledge` first so slow writes stay within Discord's 3-second window. Presses arriving during another redraw are acknowledged immediately, wait their turn, and apply on top of the new panel (if another menu replaced it via `open_menu`, that menu stays up and only the status banner shows).
         """
         banner = changes.get("status_banner")
 

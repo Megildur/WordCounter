@@ -188,7 +188,7 @@ def one_line(text: str) -> str:
 
 
 def safe_name(name: str) -> str:
-    """Escapes markdown and mentions, so a display name shows as typed and can't format the message around it, hold a link or look like a ping, a channel or a time. A custom emoji still shows. The "](" every link needs is broken up before escape_markdown runs: its own link pattern runs from the first "[" to the last ")" on a line, escapes only the "[" and leaves everything in between (bold, a spoiler, a code fence) live."""
+    """Escapes markdown and mentions so a display name renders literally without injecting formatting, links, pings, channel mentions or timestamps (custom emoji still render). Breaks up `](` before calling `escape_markdown`, whose regex only escapes the first `[` on a line and leaves markdown inside brackets live."""
     broken = (one_line(name) or "Unnamed").replace("](", "]" + _LINK_BREAK + "(")
     escaped = discord.utils.escape_markdown(broken, ignore_links=False).replace("]" + _LINK_BREAK + "(", "]\\(")
     return discord.utils.escape_mentions(_LIVE_BRACKET.sub(r"\\<", escaped.replace("://", "\\://")))
@@ -252,9 +252,9 @@ async def can_attach(interaction: discord.Interaction, title: str) -> bool:
 
 
 async def make_room(interaction: discord.Interaction) -> None:
-    """Sees to it that a slash command's next follow-up can be private: one that fills a public "thinking" message is seen by everyone.
+    """Clears an unedited public "thinking" message so the next follow-up can be ephemeral (a follow-up that replaces a public thinking message is visible to everyone).
 
-    The message is deleted, or filled with a line that says nothing when Discord doesn't delete it. Raises what Discord raises when neither works, and then nothing private may be sent.
+    Deletes the loading message, or replaces it with a placeholder line if deletion fails. Re-raises if neither succeeds so nothing private is sent publicly.
     """
     try:
         await interaction.delete_original_response()
@@ -288,7 +288,7 @@ async def loads_in_public(interaction: discord.Interaction) -> bool:
 async def private_followup(
     interaction: discord.Interaction, view: discord.ui.LayoutView, *, public_defer: bool = True
 ) -> bool:
-    """Answers privately once the interaction has been deferred. After a public `defer()` the first follow-up replaces the "thinking" message and can't be private, so with `public_defer` that message is taken away first (`make_room`), and when it can't be, nothing is sent. Pass False after `defer(ephemeral=True)`. Returns whether the answer went out; a failure is logged."""
+    """Sends an ephemeral follow-up after a defer. Pass `public_defer=True` after a public `defer()` so the loading message is cleared first (`make_room`); returns False without sending if that fails or if Discord rejects the follow-up."""
     if public_defer:
         try:
             await make_room(interaction)
@@ -305,7 +305,7 @@ def activity_line(words: int, messages: int, attachments: int, emojis: int, *, b
 
 
 def code_span(text: str) -> str:
-    """Puts text a member typed, such as a keyword, in an inline code span, on one line. A backtick can't be escaped inside one, so it would end the span early and leave the rest of the text live (a link, bold), so it is swapped for a look-alike. Text with nothing to show reads "(empty)", because two backticks with nothing between them show as backticks."""
+    """Wraps user text (such as a keyword) in a single-line inline code span, replacing backticks with a lookalike so user text can't break out of the span and inject formatting. Empty or invisible text renders as "(empty)"."""
     shown = one_line(text).replace("`", "ˋ")
     return f"`{shown}`" if shown else "(empty)"
 
@@ -383,7 +383,7 @@ def manager_check_error(interaction: discord.Interaction) -> str | None:
 def clip_text(text: str, limit: int) -> str:
     """Shortens text to `limit` characters or fewer, ending with an ellipsis.
 
-    It cuts at the last line break that fits, or else between two items of a list or two words, whichever comes first in that order and keeps at least half of what fits: a heading's line break must not cost the long line under it. A mention, timestamp, emoji or code span is kept whole or left out, because half of one shows as raw text or turns the rest into code.
+    Cuts at the last line break, list separator or word boundary that keeps at least half the budget so a heading break doesn't truncate a long line below it. Keeps mentions, timestamps, emoji and code spans intact instead of splitting them mid-token.
     """
     if len(text) <= limit:
         return text
@@ -565,9 +565,9 @@ def _action_name(item: discord.ui.Item) -> str:
 class SteadyIds:
     """Keeps each control's custom_id the same when a view redraws itself.
 
-    discord.py gives every control a random custom_id. When a view swaps in fresh controls (a settings menu after a change, a paginator after Next), a second press made before the new drawing shows still carries the old id, and with random ids it reaches nothing. Here each id is built from what the control does (`_action_name`), after a short code made once per message, so ids stay put across redraws and never clash between messages. A button that now does something else ("Turn on" that became "Turn off") has another id, so a second click meant for the old one never does the new thing; `expired.py` answers that click without a word. Controls given their own custom_id are left alone.
+    discord.py assigns random `custom_id`s to new controls, so clicking a button right before a redraw finishes fails. This mixin derives deterministic IDs from a per-message prefix plus `_action_name`, keeping IDs stable across redraws without colliding across messages. A control whose action changes (such as "Turn on" becoming "Turn off") gets a new ID so stale double-clicks don't toggle it back and are silently ignored by `expired.py`. Explicit `custom_id`s are left untouched.
 
-    Several controls with the same callback name and the same words (a "Remove" on every line) are only numbered in the order they stand in, which shifts when one goes, so each needs a name of its own: `key=` on `make_button` and `toggle_button`, `steady_key` on any other control, or a callback with its own `__name__`.
+    Controls sharing the same callback name and label (like per-row "Remove" buttons) are disambiguated by position, which shifts when rows change, so pass `key=` on `make_button`/`toggle_button`, set `steady_key`, or give each callback a distinct `__name__`.
 
     Put it before LayoutView in the bases. A view that replaces another one on the same message calls steady_ids_from(old_view) before it's shown.
     """
@@ -657,7 +657,7 @@ async def send_ephemeral(interaction: discord.Interaction, view: discord.ui.Layo
 
 
 def listen_before_edit(interaction: discord.Interaction, view: discord.ui.LayoutView, message: Any = None) -> None:
-    """Has `view` answer presses on the message that was pressed (or on `message`) before the edit that shows it, because people can press its buttons a moment before discord.py hears that the edit went through. Without it those presses get no answer. The view's custom_ids must be final."""
+    """Registers `view` on the target message before the edit response returns so immediate button presses aren't dropped while discord.py waits for Discord's reply. Finalize `custom_id`s before calling."""
     message_id = getattr(getattr(interaction, "message", None), "id", None) or getattr(message, "id", None)
     if message_id is None or view.is_finished() or not view.is_dispatchable():
         return
@@ -816,7 +816,7 @@ class ConfirmPanel(AuthorOnlyView):
                 self.stop()
 
     async def _took_press(self, interaction: discord.Interaction) -> bool:
-        """For a `confirmed` that writes something the person must hear about: defers, and returns whether Discord took it. When it didn't, they see that the press failed and couldn't be shown a result, so nothing may be written: the question is open again and its buttons go on working."""
+        """Defers the interaction for a destructive confirmation action and returns True if Discord accepted it. If Discord rejects the defer, leaves the confirmation open without writing so the user isn't misled about whether anything ran."""
         try:
             await acknowledge(interaction, "a press on a question")
         except DISCORD_REST_ERRORS as error:
@@ -1025,9 +1025,9 @@ LOOKUP_WAIT = 10.0
 
 
 async def find_channel(message: discord.Message) -> bool:
-    """Makes sure a server message carries its real channel, for the rules that go by a thread's parent, its category or the kind of channel. discord.py gives a message from a thread it doesn't hold (one that was archived, or that opened during a reconnect) a stand-in with nothing but the ID, so the thread is looked up and put on the message, where a later edit or delete finds it too.
+    """Resolves partial or uncached thread channels on a guild message (archived threads or threads created during reconnect) and attaches the full channel object so rules and later edits/deletes see its parent, category and type.
 
-    Returns False when Discord doesn't say what the channel is; leave the message out then, because nothing tells whether the server's rules allow it. That answer is kept for LOOKED_UP_SECONDS too.
+    Returns False if Discord can't resolve the channel (caching failures for `LOOKED_UP_SECONDS`) so callers skip the message rather than guessing its rules.
     """
     if not isinstance(message.channel, discord.PartialMessageable):
         return True
@@ -1131,7 +1131,7 @@ def is_hidden(channel: Any) -> bool:
 def member_can_see(member: Any, channel: Any) -> bool:
     """Whether Discord shows `channel` to this server member, for anything that would tell them its name or what is in it. A role can be given in place of a member: the server's @everyone role says what everybody sees.
 
-    False wherever WordCounter can't tell: someone or somewhere outside the server, a channel Discord hides from WordCounter (from the owner and administrators too), or a thread whose channel isn't in memory. A private thread is seen by who manages threads and by the people WordCounter knows are in it.
+    Returns False whenever WordCounter can't verify access: non-guild channels, obfuscated channels hidden from the bot (even for admins), uncached thread parents, or private threads the user isn't in and can't manage.
     """
     guild = getattr(member, "guild", None)
     if channel is None or guild is None or channel.guild.id != guild.id or is_hidden(channel):

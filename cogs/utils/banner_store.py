@@ -110,7 +110,7 @@ class BannerQueries:
     async def save_banner_settings(
         self, guild_id: int, settings: BannerSettings, *, lock_held: bool = False
     ) -> BannerSettings:
-        """Saves all the settings (made valid by `checked`) and forgets the last banner's fingerprint, so the next update sends a banner even when the numbers are the same as before. Returns what was saved. Pass `lock_held` when the caller has the server's `_guild_lock`, which every write here takes so that none brings back a row a deletion is taking away."""
+        """Saves validated settings (`checked`) and clears the last banner fingerprint so the next update re-uploads even if counts haven't changed. Pass `lock_held=True` when the caller already holds the server's `_guild_lock` (acquired to keep concurrent deletions from losing rows)."""
         settings = checked(settings)
         values = [getattr(settings, name) for name in SETTING_COLUMNS]
         updates = ", ".join(f"{name} = VALUES({name})" for name in SETTING_COLUMNS)

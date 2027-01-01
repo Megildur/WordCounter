@@ -1,6 +1,6 @@
 """Answers a press on a menu, or a form sent from one, that nobody is listening for, instead of leaving Discord's "This interaction failed" on screen. Botzilla's Source/Utils/Expired.py does the same.
 
-A menu stops listening when its view times out, when the bot restarts, or when a new menu replaces it on the same message (a menu that redraws itself keeps its control IDs through `SteadyIds`), but its message keeps its old buttons. discord.py drops a press on such a button without answering. `install` adds an interaction gate, after the blacklist's and the start-up one, and when `discord_shims.listening_for` finds no view, form or button class for a press, even a moment later, answers privately that the menu or the form has expired, or lets the press go quietly when its menu is still up and only that button has gone.
+A menu stops listening after timeout, restart, or replacement by a different menu on the same message (self-redraws keep control IDs via `SteadyIds`), leaving old buttons visible on the message. `install` registers an interaction gate after the blacklist and startup gates: if `discord_shims.listening_for` still finds no listener after a brief wait, it replies ephemerally that the menu or form expired, or drops the press silently when the menu is still live and only that control was removed.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ async def _let_go(interaction: discord.Interaction) -> None:
 
 
 async def _look_again(press: discord_shims.InteractionPress) -> None:
-    """Sends the press on once something listens for it, or answers it when nothing does within `WAIT_SECONDS`: without a word when the menu is still up and only this button has gone from it (the second click of a double click on "Turn on"), as expired otherwise."""
+    """Re-dispatches the interaction if a listener appears within `WAIT_SECONDS`. Otherwise drops it silently if the menu is still live and only that control changed (such as double-clicking "Turn on"), or replies that the menu expired."""
     loop = asyncio.get_running_loop()
     until = loop.time() + WAIT_SECONDS
     while press.look_again() is False and loop.time() < until:  # noqa: ASYNC110 - discord.py's view store has no event to wait on, so it is polled

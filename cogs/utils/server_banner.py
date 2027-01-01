@@ -137,7 +137,7 @@ def _clean_title(title: str) -> str:
 
 
 def checked(settings: BannerSettings) -> BannerSettings:
-    """The settings with every value inside what's allowed: an unknown choice goes back to its default, the refresh to the nearest of REFRESH_CHOICES, the title cleaned and trimmed to TITLE_MAX characters on one line."""
+    """Returns a sanitized copy of the settings: unknown choices reset to defaults, refresh minutes snap to the nearest `REFRESH_CHOICES` option, and the title is collapsed to one visible line capped at `TITLE_MAX`."""
     base = BannerSettings()
     return replace(
         settings,

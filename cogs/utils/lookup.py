@@ -212,7 +212,7 @@ def window(
     start: date | None = None,
     end: date | None = None,
 ) -> Window:
-    """The rows a time frame reads, as of `now`. Days are the server's own (`utc_offset` minutes from UTC), as the daily tables keep them. Months are UTC's, as the monthly tables keep them, so for the hours around the end of one the month it is there can be another than in the server, which is then said. A custom window (start and end) inside the last DAILY_DAYS reads days; one reaching further back is widened to whole months, since older counts are kept per month, and says so. One with no start and an end that isn't in the past is all time. Raises ValueError for a start in the future, an end before its start, or one before Discord."""
+    """Maps a timeframe to the rows it reads as of `now`. Days use the server's `utc_offset` (matching daily tables), while months use UTC (noting when UTC's month or year differs from the server's). Custom ranges within the last `DAILY_DAYS` read daily tables; older ranges widen to whole UTC months and note it. An open start with an end not in the past reads all time. Raises ValueError for future starts, inverted ranges or dates before Discord launched."""
     now = now or datetime.now(UTC)
     utc, today = now.date(), (now + timedelta(minutes=utc_offset)).date()
 
@@ -508,7 +508,7 @@ async def _read_global(db: Any, metric: str, cache_key: str, epoch: int) -> tupl
 
 
 async def _global_numbers(db: Any, query: Query) -> tuple[int, int]:
-    """(sharing servers, their total) for a global lookup. Each reads a whole table, so the answer is kept for GLOBAL_SECONDS, and everyone who asks for the same one while it is read shares that read (one that began before the numbers were last forgotten isn't joined). While the database can't be reached, the last answer is given instead, however old, unless it was forgotten meanwhile."""
+    """Returns `(sharing_servers, total)` for a global lookup. Cached for `GLOBAL_SECONDS` with single-flight deduplication per commit epoch (ignoring reads started before `forget_global`). Falls back to stale cached data during database outages unless invalidated meanwhile."""
     # Only A to Z are folded: the database's LOWER() leaves letters like ß alone where casefold() makes it ss, so a wider fold would give one keyword another's cached count.
     cache_key = KEYWORD_PREFIX + query.keyword.translate(_ASCII_LOWER) if query.keyword is not None else query.metric
     kept, epoch, outage = _global_kept.get(cache_key), _global_epoch, resilience.tracker("database")
@@ -691,7 +691,7 @@ def picked_channel(channel: Any) -> tuple[int | None, str]:
 def expand_channels(
     guild: Any, channel_id: int | None, *, escape: Callable[[str], str] = safe_name, viewer: Any = None
 ) -> tuple[tuple[int, ...], str]:
-    """Returns (the channel ids a lookup reads, a label) for a channel or a category (every channel in it, or only the ones `viewer` can see when one is given: a member, or the @everyone role for an answer everybody reads), or ((), 'the whole server') for none. A thread's counts are kept under its channel, so it stands for that channel. The label is for a Discord message, with a category's name escaped by `escape`; the website passes `str`, since its templates do their own escaping. The label of a category WordCounter can't see says so, since its name here is one Discord made up."""
+    """Returns `(channel_ids, label)` for a channel or category, or `((), 'the whole server')` for None. For categories, filters to channels visible to `viewer` (a member, or `@everyone` for public replies); threads resolve to their parent channel. Escapes category names with `escape` (the website passes `str` since templates escape HTML), and marks obfuscated categories hidden rather than showing Discord's placeholder name."""
     if channel_id is None:
         return (), "the whole server"
     channel = guild.get_channel_or_thread(channel_id)
@@ -764,9 +764,9 @@ async def answer_privately(
 
 
 class SeenAtEachPress:
-    """For an answer with buttons that names channels or counts in them, listed before the view's own base class (an AuthorOnlyView): it goes by what its readers can see at each press, not by what they could when it was sent, because the member and the server a view was made with never change. A public answer about a channel that was closed to some of its readers since isn't changed any more.
+    """Mixin (place before `AuthorOnlyView`) for interactive replies that display channel names or per-channel counts. Rechecks channel visibility on every press instead of trusting what was visible when the message was sent, freezing public replies if their channel later became private.
 
-    `viewer` is the member who alone sees the answer, or None when everybody can, and `picked_id` the channel or category that was asked about, or None for the whole server.
+    `viewer` is the sole reader for ephemeral replies (or None if public), and `picked_id` is the selected channel or category (or None for whole server).
     """
 
     guild: discord.Guild

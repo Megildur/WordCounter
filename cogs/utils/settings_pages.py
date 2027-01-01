@@ -507,7 +507,7 @@ class RulesPages:
             if key == "silent":
                 hint = "Pick command channels in Replies and display to keep answers in one place."
                 banner = (f"{banner[0]} {hint}", SUCCESS_COLOR)
-            # Read again by the redraw, which then finds it kept.
+            # Warms the tracking-config cache for the redraw right below.
             elif not (await self.bot.db.get_guild_tracking_config(self.guild.id))[0]:
                 banner = (
                     f"{banner[0]} Tracking is off, so nothing is counted until you track the whole server or pick channels.",
@@ -527,7 +527,7 @@ class RulesPages:
         return self._pager("keyword_offset", len(self.rules.keywords), "keywords")
 
     def _keyword_options(self, *, describe: bool = False) -> tuple[list[discord.SelectOption], dict[str, str]]:
-        """The keywords on the current page as options for a select, and each option's value with the keyword it stands for. Discord allows 25 options and 100 characters a value (which must be unique), so a keyword over 100 characters gets a unique short key. With `describe` an option says what is special about its rule."""
+        """Builds select options for the current page of keywords along with a `{value: keyword}` map. Keywords over Discord's 100-character option-value limit get a unique short key; set `describe=True` to include rule badges."""
         start, end = self.keyword_window()
         page = self.rules.keywords[start:end]
         used_exact = {rule.keyword for rule in page if len(rule.keyword) <= 100}
