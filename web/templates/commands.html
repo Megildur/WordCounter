@@ -9,7 +9,7 @@
 {% macro entry(cmd) %}
         <article class="cmd">
           <div class="cmd__head">
-            <h2 class="cmd__name">{{ cmd.name }}</h2>
+            <h3 class="cmd__name">{{ cmd.name }}</h3>
             <span class="cmd__tags">
               {% if cmd.reach == "anywhere" %}
                 <span class="reach reach--anywhere" title="Works in DMs, group chats and servers without WordCounter once you add it to your apps">Works anywhere</span>
@@ -58,7 +58,7 @@
         </div>
         <div>
           <dt><span class="reach reach--server">Server with WordCounter</span></dt>
-          <dd>These only work in servers that have WordCounter. <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer">Add it to a server</a>.</dd>
+          <dd>These only work in servers that have WordCounter. <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer">Add it to a server{{ ui.new_tab() }}</a>.</dd>
         </div>
         <div>
           <dt><span class="perm-tag">Permissions</span></dt>
@@ -85,10 +85,11 @@
     </form>
 
     <p class="results" aria-live="polite">
-      <span>Showing <b>{{ shown }}</b> of {{ total }}{% if module_name %} in <b>{{ module_name }}</b>{% endif %}{% if query %} matching <b>{{ query }}</b>{% endif %}</span>
+      <span>Showing <b>{{ shown }}</b> of {{ total }}{% if module_name %} in <b>{{ module_name }}</b>{% endif %}{% if query %} matching <b><bdi>{{ query }}</bdi></b>{% endif %}{% if anywhere %} that work anywhere{% endif %}</span>
     </p>
 
     {% if slash %}
+      <h2 class="subhead display section-gap">Slash commands</h2>
       <div class="cmd-list">
         {% for cmd in slash %}{{ entry(cmd) }}{% endfor %}
       </div>
@@ -116,7 +117,7 @@
       </div>
       <div class="callout__actions">
         {{ ui.dashboard_link("btn btn--primary") }}
-        <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--ghost">Support server</a>
+        <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--ghost">Support server{{ ui.new_tab() }}</a>
       </div>
     </aside>
   </div>

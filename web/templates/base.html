@@ -40,7 +40,7 @@
   <link rel="preload" href="/static/fonts/atkinson-next.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/css/style.css?v={{ asset_version }}">
 </head>
-<body class="{% block body_class %}{% endblock %}">
+<body{% block body_attributes %}{% endblock %}>
   <a class="skip-link" href="#main">Skip to content</a>
 
   <svg class="sprite" aria-hidden="true" focusable="false">
@@ -61,14 +61,14 @@
       <nav class="site-nav" aria-label="Main">
         <a href="/" {% if active_page == 'home' %}aria-current="page"{% endif %}>Home</a>
         <a href="/commands" {% if active_page == 'commands' %}aria-current="page"{% endif %}>Commands</a>
-        <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Support<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg><span class="sr-only">(opens in a new tab)</span></a>
+        <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Support<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg>{{ ui.new_tab() }}</a>
       </nav>
 
       <div class="site-header__actions">
         {% if user %}
           <div class="user-pill">
             {{ cdn_picture(user.avatar_url, 28) }}
-            <span class="user-pill__name" title="{{ user.name }}">{{ user.name }}</span>
+            <bdi class="user-pill__name" title="{{ user.name }}">{{ user.name }}</bdi>
             <a href="/dashboard" class="btn btn--sm btn--quiet" {% if active_page == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
             <form method="post" action="/logout" class="inline-form">
               {{ ui.csrf_field() }}
@@ -81,7 +81,7 @@
             <span>Log in</span>
           </a>
         {% endif %}
-        <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--sm btn--primary">Add to Discord</a>
+        <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--sm btn--primary">Add to Discord{{ ui.new_tab() }}</a>
       </div>
 
       <div class="site-header__mobile">
@@ -101,7 +101,7 @@
                   <a href="/" {% if active_page == 'home' %}aria-current="page"{% endif %}>Home</a>
                   <a href="/commands" {% if active_page == 'commands' %}aria-current="page"{% endif %}>Commands</a>
                   {% if user %}<a href="/dashboard" {% if active_page == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>{% endif %}
-                  <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Support server<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg><span class="sr-only">(opens in a new tab)</span></a>
+                  <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Support server<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg>{{ ui.new_tab() }}</a>
                 </div>
                 <div class="mobile-menu__minor">
                   <a href="/terms" {% if active_page == 'terms' %}aria-current="page"{% endif %}>Terms of Service</a>
@@ -112,7 +112,7 @@
               {% if user %}
                 <div class="mobile-menu__account">
                   {{ cdn_picture(user.avatar_url, 32, cls="avatar-sm") }}
-                  <span>{{ user.name }}</span>
+                  <span><bdi>{{ user.name }}</bdi></span>
                   <form method="post" action="/logout" class="inline-form">
                     {{ ui.csrf_field() }}
                     <button type="submit" class="btn btn--sm btn--danger">Log out</button>
@@ -121,7 +121,7 @@
               {% endif %}
 
               <div class="mobile-menu__actions">
-                <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary btn--block">Add to Discord</a>
+                <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary btn--block">Add to Discord{{ ui.new_tab() }}</a>
                 {% if not user %}
                   <a href="/login" class="btn btn--lg btn--discord btn--block">
                     <svg class="icon" aria-hidden="true"><use href="#i-discord"/></svg>
@@ -163,15 +163,15 @@
           <h2 id="footer-bot" class="footer-heading">Bot</h2>
           <ul>
             <li><a href="/commands">Commands</a></li>
-            <li><a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer">Add to Discord</a></li>
-            <li><a href="{{ source_url }}" target="_blank" rel="noopener noreferrer">Source code</a></li>
+            <li><a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer">Add to Discord{{ ui.new_tab() }}</a></li>
+            <li><a href="{{ source_url }}" target="_blank" rel="noopener noreferrer">Source code{{ ui.new_tab() }}</a></li>
           </ul>
         </nav>
 
         <nav aria-labelledby="footer-help">
           <h2 id="footer-help" class="footer-heading">Help</h2>
           <ul>
-            <li><a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Support server</a></li>
+            <li><a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Support server{{ ui.new_tab() }}</a></li>
             <li><a href="mailto:{{ support_email }}">Email support</a></li>
             <li><a href="/#about-developer">Custom bots</a></li>
             {% if user %}
@@ -185,7 +185,7 @@
             {% else %}
               <li><a href="/login">Log in with Discord</a></li>
             {% endif %}
-            <li><a href="{{ botzilla_url }}" target="_blank" rel="noopener noreferrer">Specimen 01: Botzilla</a></li>
+            <li><a href="{{ botzilla_url }}" target="_blank" rel="noopener noreferrer">Specimen 01: Botzilla{{ ui.new_tab() }}</a></li>
           </ul>
         </nav>
 

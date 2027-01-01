@@ -214,7 +214,7 @@ def needs_attention(guild: discord.Guild, bundle: dict[str, Any]) -> list[tuple[
             told = role_named(problem_text, guild.get_role(settings[column]))
             found.append((f"{name}: {told}", "#jar-roles-title", "Roles"))
     if goal and not goal["completed_at"] and (trouble := goal_problem(guild, goal)):
-        found.append((f"Goal {goal['label']}: {trouble}", "#jar-goal-title", "Goal"))
+        found.append((f"Goal: {trouble}", "#jar-goal-title", "Goal"))
     return found
 
 

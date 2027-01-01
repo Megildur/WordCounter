@@ -82,22 +82,29 @@ def main() -> None:
             "decoration_url": None,
             "status": None,
             "status_label": "",
-            "activity": None,
+            "tag": "MEG",
+            "custom_status": "Counting",
+            "listening": None,
             "invite_url": "https://discord.gg/example",
         },
+        "command_count": 20,
     }
     index_html = core.ENV.get_template("index.html").render(**base_ctx)
     check(
         f"/static/img/botzilla.webp?v={core.ENV.globals['icon_version']}" in index_html,
         "index.html cache-busts botzilla.webp with icon_version",
     )
+    for what in ("/count", "Voice time", "Analytics page","All 20 commands"):
+        check(what in index_html, f"the home page names {what}")
+    about = re.search(r'<meta name="description" content="([^"]+)">', index_html)[1]
+    check(50 < len(about) <= 160, f"a search result shows the whole description ({len(about)} characters)")
     check(index_html.count('aria-label="Main"') == 1, "Only one nav landmark uses aria-label='Main'")
     check(
         index_html.count('<nav aria-label="Mobile menu">') == 1,
         "Mobile nav uses distinct aria-label='Mobile menu'",
     )
     check(
-        'Support server<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg><span class="sr-only">(opens in a new tab)</span>'
+        'Support server<svg class="icon" aria-hidden="true"><use href="#i-out"/></svg><span class="sr-only"> (opens in a new tab)</span>'
         in index_html,
         "Mobile Support server link includes sr-only new-tab notice",
     )
@@ -147,7 +154,7 @@ def main() -> None:
         "member_cell falls back to '?' when name is empty",
     )
 
-    check(">43</a>" in cell_empty, "and its link still has something to read out")
+    check("<bdi>43</bdi></a>" in cell_empty, "and its link still has something to read out")
     check(">?</span>" in str(macros.server_icon({"name": "", "icon_url": None})), "so does a server without a name")
 
     for text, wanted in (

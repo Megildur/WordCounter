@@ -9,6 +9,9 @@
 
 {% macro showcase_class(shot) %}showcase{% if not shot %} showcase--text{% endif %}{% endmacro %}
 
+{# The end of the text of a link that opens a new tab, for a screen reader. #}
+{% macro new_tab() %}<span class="sr-only"> (opens in a new tab)</span>{% endmacro %}
+
 {% macro csrf_field() %}<input type="hidden" name="csrf" value="{{ csrf }}">{% endmacro %}
 
 {% macro stat_strip(items, label, extra_class="") %}
@@ -85,7 +88,7 @@
   <span class="form-label">{{ label }}</span>
   <details class="dropdown">
     <summary class="dropdown__button" aria-label="{{ label }}: {{ menu.current }}">
-      <span>{{ menu.current }}</span>
+      <span><bdi>{{ menu.current }}</bdi></span>
       <svg class="icon dropdown__chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
     </summary>
     <div class="dropdown__menu">
@@ -93,7 +96,7 @@
         {% if group.label %}<p class="dropdown__group">{{ group.label }}</p>{% endif %}
         <ul>
           {% for option in group.options %}
-            <li><a href="{{ option.url }}"{% if option.selected %} aria-current="true"{% endif %}>{{ option.label }}</a></li>
+            <li><a href="{{ option.url }}"{% if option.selected %} aria-current="true"{% endif %}><bdi>{{ option.label }}</bdi></a></li>
           {% endfor %}
         </ul>
       {% endfor %}
@@ -125,7 +128,7 @@
   <h2 class="subhead display section-gap">Keywords</h2>
   <div class="chips">
     {% for keyword, count in stats.keywords %}
-      <span class="chip">{{ keyword }} &middot; {{ count|num }}</span>
+      <span class="chip"><bdi>{{ keyword }}</bdi> &middot; {{ count|num }}</span>
     {% endfor %}
   </div>
 {% endif %}
@@ -142,7 +145,7 @@
         <div class="month__body">
           {% if month.keywords %}
             <div class="chips">
-              {% for keyword, count in month.keywords %}<span class="chip">{{ keyword }} &middot; {{ count|num }}</span>{% endfor %}
+              {% for keyword, count in month.keywords %}<span class="chip"><bdi>{{ keyword }}</bdi> &middot; {{ count|num }}</span>{% endfor %}
             </div>
           {% endif %}
           {% if month.channels %}
@@ -155,7 +158,7 @@
                 <tbody>
                   {% for channel in month.channels %}
                     <tr>
-                      <th scope="row">{{ channel.label }}{% if channel.keywords %}<br><span class="muted">{% for keyword, count in channel.keywords %}{{ keyword }} {{ count|num }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</th>
+                      <th scope="row"><bdi>{{ channel.label }}</bdi>{% if channel.keywords %}<br><span class="muted">{% for keyword, count in channel.keywords %}<bdi>{{ keyword }}</bdi> {{ count|num }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</th>
                       <td class="num">{{ channel.words|num }}</td>
                       <td class="num">{{ channel.messages|num }}</td>
                       <td class="num">{{ channel.attachments|num }}</td>
@@ -197,7 +200,7 @@
 {% macro member_cell(guild_id, row) %}
 <span class="who">
   {% if row.avatar_url %}{{ cdn_picture(row.avatar_url, 32, lazy=True) }}{% else %}<span class="server__initial" aria-hidden="true">{{ row.name[:1] or "?" }}</span>{% endif %}
-  <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}">{{ row.name or row.id }}</a>
+  <a href="/dashboard/{{ guild_id }}/members/{{ row.id }}"><bdi>{{ row.name or row.id }}</bdi></a>
 </span>
 {% endmacro %}
 
@@ -244,7 +247,7 @@
       {% for group in groups %}
         {% if group.label and group.options %}<p class="checklist__group">{{ group.label }}</p>{% endif %}
         {% for option in group.options %}
-          <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if option.checked or option.id|string in ticked %} checked{% endif %}><span>{{ option.label }}</span></label>
+          <label class="checklist__item"><input type="{{ kind }}" name="{{ name }}" value="{{ option.id }}"{% if option.checked or option.id|string in ticked %} checked{% endif %}><span><bdi>{{ option.label }}</bdi></span></label>
         {% endfor %}
       {% endfor %}
     </div>

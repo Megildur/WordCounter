@@ -256,7 +256,7 @@ async def added_up(site: Site) -> None:
         ("a manager", MANAGER, 1, 52, 260, 6),
     ):
         _, text = await site.get("/count?view=channels&timeframe=all", user)
-        row = f'<tr><td>{rank}</td><th scope="row">Hidden channels</th><td class="num">{everyone}</td></tr>'
+        row = f'<tr><td>{rank}</td><th scope="row"><bdi>Hidden channels</bdi></th><td class="num">{everyone}</td></tr>'
         check(row in text, f"/count ranks {who}'s hidden channels as one")
         check("Hidden channel " not in text, f"and lists none of them ({who})")
         _, text = await site.get(f"/members/{WRITER}", user)
@@ -267,6 +267,7 @@ async def added_up(site: Site) -> None:
 
 def months_say(text: str, words: int, keywords: int, what: str) -> None:
     rows = re.findall(r"<tr>\s*<th scope=\"row\">(.*?)</th>\s*<td class=\"num\">([\d,]+)</td>", text, re.S)
+    rows = [(re.sub("</?bdi>", "", name), count) for name, count in rows]
     hidden = [(name, count) for name, count in rows if name.startswith("Hidden")]
     expected = [(f'Hidden channels<br><span class="muted">{KEYWORD} {keywords}</span>', str(words))]
     check(hidden == expected, f"{what} have one row for the hidden channels ({hidden})")

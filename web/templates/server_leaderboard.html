@@ -13,21 +13,21 @@
 </div>
 {% if channel_gone %}{{ ui.gone_channel("This is the whole server's leaderboard instead.") }}{% endif %}
 
-<h2 class="subhead display">{{ labels[metric] }} in {{ channel_label or "the whole server" }}</h2>
+<h2 class="subhead display">{{ labels[metric] }} in {% if channel_label %}<bdi>{{ channel_label }}</bdi>{% else %}the whole server{% endif %}</h2>
 
 {% if metric == "keywords" %}
   {% for leader in keyword_leaders %}
     <section class="panel" aria-labelledby="kw-{{ loop.index }}">
-      <h3 id="kw-{{ loop.index }}" class="cmd__name">{{ leader.keyword }}</h3>
+      <h3 id="kw-{{ loop.index }}" class="cmd__name"><bdi>{{ leader.keyword }}</bdi></h3>
       <div class="table-wrap panel__body">
         <table class="table">
-          <caption class="sr-only">Who says {{ leader.keyword }} most</caption>
+          <caption class="sr-only">Who says <bdi>{{ leader.keyword }}</bdi> most</caption>
           <thead><tr><th scope="col" class="rank">#</th><th scope="col">Member</th><th scope="col" class="num">Times</th></tr></thead>
           <tbody>
             {% for row in leader.rows %}
               <tr>
                 <td class="rank">{{ row.rank }}</td>
-                <td>{{ ui.member_cell(guild.id, row) }}</td>
+                <th scope="row">{{ ui.member_cell(guild.id, row) }}</th>
                 <td class="num">{{ row.count|num }}</td>
               </tr>
             {% endfor %}
@@ -51,7 +51,7 @@
         {% for row in rows %}
           <tr>
             <td class="rank">{{ row.rank }}</td>
-            <td>{{ ui.member_cell(guild.id, row) }}</td>
+            <th scope="row">{{ ui.member_cell(guild.id, row) }}</th>
             <td class="num">{{ row.amount }}</td>
           </tr>
         {% endfor %}
@@ -70,10 +70,10 @@
 
 {% if history %}
   {% set spoken = history|sum(attribute=6) > 0 %}
-  <h2 class="subhead display section-gap">Monthly history for {{ channel_label }}</h2>
+  <h2 class="subhead display section-gap">Monthly history for <bdi>{{ channel_label }}</bdi></h2>
   <div class="table-wrap">
     <table class="table">
-      <caption class="sr-only">Monthly history for {{ channel_label }}</caption>
+      <caption class="sr-only">Monthly history for <bdi>{{ channel_label }}</bdi></caption>
       <thead><tr><th scope="col">Month</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th>{% if spoken %}<th scope="col" class="num">Voice time</th>{% endif %}</tr></thead>
       <tbody>
         {% for year, month, words, messages, attachments, emojis, seconds in history %}

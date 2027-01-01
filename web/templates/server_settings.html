@@ -62,14 +62,14 @@
     <ul class="item-list">
       {% for item in listed %}
         <li>
-          <span>{{ item.label }}</span>
+          <span><bdi>{{ item.label }}</bdi></span>
           <form method="post" class="inline-form">
             {{ ui.csrf_field() }}
             <input type="hidden" name="action" value="remove_channel">
             <input type="hidden" name="list" value="{{ "ignored" if mode == "whole" else "tracked" }}">
             <input type="hidden" name="channel" value="{{ item.id }}">
             {% if mode == "specific" and listed|length == 1 %}{{ ui.confirm("last-channel-confirm", "Turn off tracking too: nothing else is tracked.") }}{% endif %}
-            <button type="submit" class="btn btn--sm btn--quiet">Remove<span class="sr-only"> {{ item.label }}</span></button>
+            <button type="submit" class="btn btn--sm btn--quiet">Remove<span class="sr-only"> <bdi>{{ item.label }}</bdi></span></button>
           </form>
         </li>
       {% endfor %}

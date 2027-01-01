@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% import "_macros.html" as ui with context %}
-{% block body_class %}has-band{% endblock %}
+{% block body_attributes %} class="has-band"{% endblock %}
 
 {% block content %}
 <section class="hero" aria-labelledby="hero-title">
@@ -13,11 +13,11 @@
           WordCounter counts words, messages, attachments, emojis and the keywords you choose, for every member and channel, and, if you turn it on, time in voice channels. It keeps a monthly history, can count messages sent before it joined your server, and can run a swear jar that fines swearing as a game.
         </p>
         <div class="hero__actions">
-          <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Add WordCounter</a>
+          <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Add WordCounter{{ ui.new_tab() }}</a>
           {{ ui.dashboard_link("btn btn--lg btn--ghost", "See your stats", "See your stats") }}
         </div>
         <p class="hero__aside">
-          Questions first? <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Ask in the support server</a>.
+          Questions first? <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Ask in the support server{{ ui.new_tab() }}</a>.
         </p>
       </div>
 
@@ -224,17 +224,17 @@
   </div>
 </section>
 
-<section class="section section--flush-top" aria-labelledby="specimen-title">
+<section class="section section--flush-top" aria-label="From the same lab">
   <div class="wrap">
     <article class="specimen theme-bz">
       <img class="specimen__img" src="/static/img/botzilla.webp?v={{ icon_version }}" alt="" width="144" height="144" loading="lazy">
       <div>
         <p class="eyebrow">Specimen 01 &middot; from the same lab</p>
-        <h2 id="specimen-title" class="display">Botzilla</h2>
+        <h2 class="display">Botzilla</h2>
         <p>One bot for your whole server: it keeps raiders out, welcomes new members and gives everyone something to do, with moderation and AutoMod, welcome cards, leveling, an economy, pixel-art pets and games with friends. Same developer, also free.</p>
       </div>
       <div class="specimen__actions">
-        <a href="{{ botzilla_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Meet Botzilla</a>
+        <a href="{{ botzilla_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Meet Botzilla{{ ui.new_tab() }}</a>
       </div>
     </article>
 
@@ -246,7 +246,7 @@
         <p>A pixel adventure about how Botzilla began, on a research station in orbit. WordCounter is in it too, as the station's archivist, counting every word, step and mistake out loud.</p>
       </div>
       <div class="specimen__actions">
-        <a href="{{ botzilla_url }}/game" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Play the game</a>
+        <a href="{{ botzilla_url }}/game" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">Play the game{{ ui.new_tab() }}</a>
       </div>
     </article>
   </div>
@@ -273,9 +273,9 @@
         <div class="maker__actions">
           <a href="{{ developer.invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--primary">
             <svg class="icon" aria-hidden="true"><use href="#i-discord"/></svg>
-            <span>Contact me on Discord</span>
+            <span>Contact me on Discord</span>{{ ui.new_tab() }}
           </a>
-          <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">or ask in the support server</a>
+          <a class="link" href="{{ support_url }}" target="_blank" rel="noopener noreferrer">or ask in the support server{{ ui.new_tab() }}</a>
         </div>
       </div>
 
@@ -320,7 +320,7 @@
       <p>Add WordCounter to your server, or log in to see what it has counted for you.</p>
     </div>
     <div class="cta-band__actions">
-      <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--ink">Add WordCounter</a>
+      <a href="{{ invite_url }}" target="_blank" rel="noopener noreferrer" class="btn btn--lg btn--ink">Add WordCounter{{ ui.new_tab() }}</a>
       {{ ui.dashboard_link("btn btn--lg btn--ink-ghost") }}
     </div>
   </div>

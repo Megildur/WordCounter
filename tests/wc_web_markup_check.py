@@ -9,7 +9,9 @@ import os
 import re
 import sys
 import types
+from html import escape
 from html.parser import HTMLParser
+from itertools import pairwise
 from unittest import mock
 from urllib.parse import urlsplit
 
@@ -28,6 +30,7 @@ from web import pages as web_pages  # noqa: E402
 FAILS = []
 GUILD, MANAGER, HERE, SPOKE = pages.GUILD, pages.MANAGER, pages.HERE, pages.SPOKE
 HOSTILE = '<b>"Cats\' & dogs"</b>'
+HOSTILE_HTML = escape(HOSTILE)
 
 
 def check(cond: bool, msg: str) -> None:
@@ -54,7 +57,9 @@ class Node:
     def __init__(self, tag: str, attrs: dict[str, str | None], parent: Node | None):
         self.tag, self.attrs, self.parent = tag, attrs, parent
         self.children: list[Node] = []
+        # All the text in it, and what is right in it and not in something inside it.
         self.texts: list[str] = []
+        self.own: list[str] = []
 
     def __str__(self) -> str:
         name = self.attrs.get("id") or self.attrs.get("name") or self.attrs.get("class") or ""
@@ -110,6 +115,7 @@ class Reader(HTMLParser):
         self.at = self.at.parent
 
     def handle_data(self, data):
+        self.at.own.append(data)
         self.at.texts.append(data)
         for node in self.at.above():
             node.texts.append(data)
@@ -202,6 +208,45 @@ def new_tabs_are_safe(root: Node) -> list[str]:
     ]
 
 
+def new_tabs_are_told(root: Node) -> list[str]:
+    links = [link for link in root.all("a") if link.attrs.get("target") == "_blank"]
+    return [f"{link.text()!r}" for link in links if not link.text().endswith(" (opens in a new tab)")]
+
+
+def rows_have_a_header(root: Node) -> list[str]:
+    """A screen reader says a row's header with each of its cells."""
+    rows = [row for body in root.all("tbody") for row in body.all("tr")]
+    return [f"{row.text()!r}" for row in rows if not any(th.attrs.get("scope") == "row" for th in row.all("th"))]
+
+
+def headings_are_an_outline(root: Node) -> list[str]:
+    """One title, which comes first in the page's main part, no step down that skips a level, and no number that is read as part of the word after it."""
+    levels = [
+        (int(node.tag[1]), node.text()) for main in root.all("main") for node in main.walk() if node.tag in HEADINGS
+    ]
+    wrong = [f"{len(titles)} titles"] if len(titles := [text for level, text in levels if level == 1]) != 1 else []
+    if levels and levels[0][0] != 1:
+        wrong.append(f"{levels[0][1]!r} comes before the title")
+    wrong += [f"{text!r} skips a level" for (above, _), (level, text) in pairwise(levels) if level > above + 1]
+    return wrong + [f"{text!r} runs into its number" for _, text in levels if re.match(r"\d+[^\W\d]", text)]
+
+
+def names_are_isolated(root: Node) -> list[str]:
+    """A name from Discord is in a <bdi>, so one written from right to left doesn't turn round the words and numbers next to it. An <option>, a <title> and a <textarea> hold text only."""
+    plain = ("title", "option", "textarea")
+    return [
+        f"{node} {text.strip()[:60]!r}"
+        for node in root.walk()
+        if node.tag not in (*plain, "bdi") and not node.inside("bdi")
+        for text in node.own
+        if HOSTILE in text
+    ]
+
+
+def no_empty_class(root: Node) -> list[str]:
+    return [f"{node}" for node in root.walk() if "class" in node.attrs and not (node.attrs["class"] or "").strip()]
+
+
 def pictures_have_a_size(root: Node) -> list[str]:
     return [f"{i.attrs.get('src')}" for i in root.all("img") if not {"alt", "width", "height"} <= set(i.attrs)]
 
@@ -243,6 +288,11 @@ RULES = {
     typed_text_is_looked_after: '<form method="post"><input type="text" name="keywords"></form>',
     only_controls_are_invalid: '<fieldset aria-invalid="true"></fieldset>',
     new_tabs_are_safe: '<a href="https://discord.com" target="_blank" rel="noopener">Discord</a>',
+    new_tabs_are_told: '<a href="https://discord.com" target="_blank" rel="noopener noreferrer">Discord</a>',
+    rows_have_a_header: "<table><tbody><tr><td>Name</td><td>4</td></tr></tbody></table>",
+    headings_are_an_outline: "<main><h1>Commands</h1><h3>/count</h3></main>",
+    names_are_isolated: f"<main><p>Words in {HOSTILE_HTML}: 4</p></main>",
+    no_empty_class: '<body class=""></body>',
     pictures_have_a_size: '<img src="/static/img/botzilla.webp" alt="">',
     nothing_inline: '<p style="color: red">Red</p>',
     own_files_exist: '<img src="/static/img/gone.webp?v=1">',
@@ -315,7 +365,8 @@ async def server_pages() -> None:
         for path in SERVER_PAGES:
             status, page = await s.get(path)
             check(status == 200, f"{path or '/'} with nothing counted answers ({status})")
-            look(f"{path or '/'} with nothing counted", page)
+            root = look(f"{path or '/'} with nothing counted", page)
+            check(any(node.inside("main") for node in root.all("h2")), f"{path or '/'} says what it is under the name")
 
     payload = pages.server()
     payload["name"] = HOSTILE

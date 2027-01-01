@@ -716,7 +716,7 @@ async def role_forms(page: Page) -> None:
     for path in ("swearjar", "rules/who"):
         answer = await page.client.get(f"/dashboard/{GUILD}/{path}", headers=page.headers)
         text = await answer.text()
-        order = [text.find(f"<span>@{name}</span>") for name in ("Potty", "Clean")]
+        order = [text.find(f"<span><bdi>@{name}</bdi></span>") for name in ("Potty", "Clean")]
         check(-1 < order[0] < order[1], f"the roles on {path} are in Discord's order ({order})")
 
 
@@ -928,7 +928,7 @@ async def needs_attention(page: Page) -> None:
         ("Manage Messages", "jar-mode-title"),
         ("@Staff has moderator permissions", "jar-roles-title"),
         ("@High", "jar-roles-title"),
-        ("Pizza", "jar-goal-title"),
+        ("Goal: WordCounter can't send messages", "jar-goal-title"),
     ):
         check(part in said and f"#{anchor}" in said, f"{part}, with the way to {anchor} ({said})")
     check("<@&" not in said, "with names instead of mentions")

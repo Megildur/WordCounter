@@ -423,7 +423,7 @@ async def member_list() -> None:
         whole = [m.display_name for m in sorted(members, key=lambda m: m.display_name.casefold())]
         for number in (1, 2, 3, 99):
             _, page = await s.get(f"/members?page={number}")
-            shown = re.findall(rf'<a href="/dashboard/{GUILD}/members/\d+">([^<]+)</a>', page)
+            shown = re.findall(rf'<a href="/dashboard/{GUILD}/members/\d+"><bdi>([^<]+)</bdi></a>', page)
             at = min(number, 3) - 1
             check(
                 shown == whole[at * 25 : at * 25 + 25],
@@ -546,11 +546,11 @@ async def not_in_the_list() -> None:
         found = {CACHED: member, CACHED + 1: discord.Member(data=robot, guild=guild, state=s.bot._connection)}
         with discord_finds(found):
             _, page = await s.get(f"/members?q={CACHED}")
-            check(people(page) == [str(CACHED)] and ">faraway</a>" in page, f"is found by it ({people(page)})")
+            check(people(page) == [str(CACHED)] and ">faraway</bdi></a>" in page, f"is found by it ({people(page)})")
             s.bot.conn.execute("INSERT INTO server (guild_id, user_id, count) VALUES (?, ?, 5)", (GUILD, CACHED))
             s.bot.conn.commit()
             _, page = await s.get(f"/members?q={CACHED}")
-            check(">faraway</a>" in page and ">Former member<" not in page, "and isn't called a former one")
+            check(">faraway</bdi></a>" in page and ">Former member<" not in page, "and isn't called a former one")
             await s.db.save_settings(GUILD, {"count_bots": False})
             _, page = await s.get(f"/members?q={CACHED + 1}")
             check(not people(page), "a bot isn't, where bots aren't counted")
@@ -607,7 +607,7 @@ async def count_lookups() -> None:
         s.bot.conn.commit()
 
         def title(page: str) -> str:
-            return re.search(r'id="result-title">([^<]*)<', page).group(1)
+            return re.sub("</?bdi>", "", re.search(r'id="result-title">(.*?)</h3>', page).group(1))
 
         _, page = await s.get(f"/count?what=words&member=m{HERE}&timeframe=all")
         check(f"m{HERE}" in title(page), f"a lookup of one member names them ({title(page)})")
@@ -871,7 +871,7 @@ async def who_has_a_page() -> None:
         )
         s.bot.conn.commit()
         _, page = await s.get("/leaderboard?metric=keywords")
-        ranked = re.findall(r'<h3 id="kw-\d+" class="cmd__name">([^<]+)</h3>', page)
+        ranked = re.findall(r'<h3 id="kw-\d+" class="cmd__name"><bdi>([^<]+)</bdi></h3>', page)
         check(ranked == ["dog"], f"a keyword that is off the list isn't ranked ({ranked})")
 
 

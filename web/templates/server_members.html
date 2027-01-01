@@ -29,7 +29,7 @@
       <tbody>
         {% for row in rows %}
           <tr>
-            <td>{{ ui.member_cell(guild.id, row) }}</td>
+            <th scope="row">{{ ui.member_cell(guild.id, row) }}</th>
             <td class="num">{{ row.words|num }}</td>
             <td class="num">{{ row.messages|num }}</td>
           </tr>

@@ -43,14 +43,14 @@
 
         <div class="prose">
           <section id="introduction">
-            <h2><span class="num">01</span>Introduction</h2>
+            <h2><span class="num">01 </span>Introduction</h2>
             <p>
               This Privacy Policy explains what information <strong>WordCounter</strong> ("we", "us", or "our") collects when you use the WordCounter Discord app and this website, why, who can see it, how we protect it, and what you can do about it. Botzilla and WordCounter are separate bots from the same developer. Each has its own data and its own policy.
             </p>
           </section>
 
           <section id="not-collected">
-            <h2><span class="num">02</span>Information we do not collect</h2>
+            <h2><span class="num">02 </span>Information we do not collect</h2>
             <p>WordCounter does not collect or store:</p>
             <ul>
               <li><strong>The text of your messages.</strong> WordCounter reads each message in a tracked channel so it can count it, then discards the text. The same applies when <code>/analyze_chat</code> reads past messages. Only the resulting numbers are kept.</li>
@@ -65,7 +65,7 @@
           </section>
 
           <section id="collected">
-            <h2><span class="num">03</span>Information we collect and store</h2>
+            <h2><span class="num">03 </span>Information we collect and store</h2>
             <p>We store what WordCounter needs to keep working after a restart, and nothing for advertising or profiling:</p>
             <dl>
               <div>
@@ -110,7 +110,7 @@
               </div>
               <div>
                 <dt>Join and leave notices</dt>
-                <dd>When WordCounter joins or leaves a server, a notice is posted in a public channel of our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">support server</a> showing that server's name, icon and member count, and its owner's display name (or their username, if they haven't set a display name). Anyone in the support server can see them. Server and owner IDs aren't shown there. They're kept only in the log files above. These notices aren't deleted automatically. Server owners can ask us to remove the ones about their server.</dd>
+                <dd>When WordCounter joins or leaves a server, a notice is posted in a public channel of our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">support server{{ ui.new_tab() }}</a> showing that server's name, icon and member count, and its owner's display name (or their username, if they haven't set a display name). Anyone in the support server can see them. Server and owner IDs aren't shown there. They're kept only in the log files above. These notices aren't deleted automatically. Server owners can ask us to remove the ones about their server.</dd>
               </div>
               <div>
                 <dt>The live stats panel</dt>
@@ -157,7 +157,7 @@
           </section>
 
           <section id="processed">
-            <h2><span class="num">04</span>Processed, not stored</h2>
+            <h2><span class="num">04 </span>Processed, not stored</h2>
             <p>These features use your data once and don't save it:</p>
             <ul>
               <li><strong>Live counting:</strong> each new, edited or deleted message is read, counted or recounted, and its text discarded. Only the numbers in section 03 are kept.</li>
@@ -171,13 +171,13 @@
           </section>
 
           <section id="third-party">
-            <h2><span class="num">05</span>Third-party services</h2>
+            <h2><span class="num">05 </span>Third-party services</h2>
             <p>WordCounter talks only to Discord: to read messages and send replies, and on this website to confirm who you are and which servers you manage when you log in. It doesn't send your data to any other service, except what you choose to email to our support address. Mail to {{ support_email }} goes through Cloudflare's Email Routing, which passes it on to a Gmail mailbox (Google), and replies are sent from that mailbox. Cloudflare and Google handle the messages under their own privacy policies. The website is served through Cloudflare, which is described in section 07.</p>
             <p>Apart from these services, our host (see section 08) and the join and leave notices in section 03, we don't share data with anyone. We never sell it or use it for ads.</p>
           </section>
 
           <section id="visibility">
-            <h2><span class="num">06</span>Who can see your data</h2>
+            <h2><span class="num">06 </span>Who can see your data</h2>
             <ul>
               <li><strong>Stats:</strong> anyone in a server can view that server's leaderboards, member stats and counts with WordCounter's commands. Stats from one server are never shown in another, except added into global totals that name no server or person: WordCounter's total words and messages (in its status and on this website) and, only when someone asks for it, the count of attachments, emojis, voice time or a keyword across every server that shares its numbers, which is shown only once at least five such servers have counted it, and only rounded while fewer than 20 have. Every server shares its numbers this way unless its staff turn that off in <code>/settings</code> or on this website. If staff turn on a keyword alert, WordCounter can post in a channel that a member said the keyword, without pinging them.</li>
               <li><strong>Analytics:</strong> members with the Manage Server permission can open a page on this website with their server's daily messages, words, voice time, attachments, emojis and commands, its busiest hours, and its top channels and keywords. It shows totals only and names no member, and it leaves out what the server doesn't count now, as far as the stored totals can tell it apart (threads are stored under their channel, webhooks and bots that have left look like former members, and commands are counted for everyone). It also leaves out every channel that the manager who opens it can't see in Discord. The busiest hours only include a channel's messages from days when at least 5 people wrote in it (bots don't count as people), so they show when a group is active and don't tell which of them wrote at an hour. Managers of small or quiet servers may see no hours at all. WordCounter's developer has a page of their own with every server added together (the usage totals, how many messages, words and voice hours were counted in servers that share their numbers, how many servers use each feature, and whether the bot and its database are working). It names no server and no person.</li>
@@ -189,7 +189,7 @@
           </section>
 
           <section id="website">
-            <h2><span class="num">07</span>This website</h2>
+            <h2><span class="num">07 </span>This website</h2>
             <p>
               <strong>Logging in.</strong> If you log in here with Discord, Discord tells us your user ID, username, display name and avatar. We keep those in a signed cookie called <code>__Host-wordcounter_session</code> in your browser, with a random session code, so you stay logged in for up to 30 days. The name starts with <code>__Host-</code> so your browser only accepts it from this exact site. Only your user ID and a hash of the session code are copied into our database (section 03), so a login can be ended from our side: logging out deletes the cookie and the record, <strong>Log out everywhere</strong> on the dashboard ends every browser you're logged in on, and a deleted or banned account's logins end at once. Your name and avatar are not copied into our database.
             </p>
@@ -211,17 +211,17 @@
           </section>
 
           <section id="security">
-            <h2><span class="num">08</span>Data storage and security</h2>
+            <h2><span class="num">08 </span>Data storage and security</h2>
             <p>
               Counts and settings live in a MySQL database on the bot's host that only the bot can reach. The counts from new messages are normally held in the bot's memory for a couple of seconds so they can be written together. If the database can't be reached, they stay in memory until it is back and are written then. A deletion request clears them from memory as well as from the database.
             </p>
             <p>
-              <a href="https://wispbyte.com" target="_blank" rel="noopener noreferrer">Wispbyte</a>, a hosting company, runs WordCounter and this website and stores the database and log files. No system is perfectly secure, but we keep access limited to the bot and the developer.
+              <a href="https://wispbyte.com" target="_blank" rel="noopener noreferrer">Wispbyte{{ ui.new_tab() }}</a>, a hosting company, runs WordCounter and this website and stores the database and log files. No system is perfectly secure, but we keep access limited to the bot and the developer.
             </p>
           </section>
 
           <section id="rights">
-            <h2><span class="num">09</span>Your rights and deletion</h2>
+            <h2><span class="num">09 </span>Your rights and deletion</h2>
             <p>Data is kept until it's deleted. Removing WordCounter from a server doesn't delete that server's data. You can remove some data yourself, and ask us to remove the rest:</p>
             <ul>
               <li><strong>Members with Manage Server:</strong> reset a member's counts, a channel's counts, or the server's stats and settings, its swear jar or both in <code>/settings</code> &gt; Data &amp; Reset Tools, or on this website.</li>
@@ -230,7 +230,7 @@
               <li><strong>Swear jar:</strong> members with Manage Server can reset one member's swear jar or the whole jar in <code>/swearjar settings</code> or on this website.</li>
               <li><strong>Stats panel:</strong> <code>/owner stats_panel</code> with remove on deletes the panel's settings and its message. Deleting its channel, or WordCounter leaving the server, removes it too (a channel deleted while WordCounter was offline is noticed once it's back).</li>
               <li><strong>Website:</strong> log out at any time and your session cookie and its record are deleted. <strong>Log out everywhere</strong> on the dashboard does it for every browser you used.</li>
-              <li><strong>Everything else:</strong> anyone can ask us to delete the data tied to their Discord user ID, and server owners can ask us to delete all of a server's data, in our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">support server</a> or by email to <a href="mailto:{{ support_email }}">{{ support_email }}</a>. We'll finish within 30 days of the request. A ban from using WordCounter, and a server's choice not to count you, are kept, and a count of past swears that hasn't ended notes your ID until it ends, as described just below; <code>/kept_data</code> in Discord shows you, privately, which of those entries name you. You can ask for a copy of everything stored in our database under your ID too, and we'll send it to you as a text file, zipped if it's a big one. The short-lived server list in the website's memory (section 07) isn't in that file, since it is never saved and is gone within the hour.</li>
+              <li><strong>Everything else:</strong> anyone can ask us to delete the data tied to their Discord user ID, and server owners can ask us to delete all of a server's data, in our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">support server{{ ui.new_tab() }}</a> or by email to <a href="mailto:{{ support_email }}">{{ support_email }}</a>. We'll finish within 30 days of the request. A ban from using WordCounter, and a server's choice not to count you, are kept, and a count of past swears that hasn't ended notes your ID until it ends, as described just below; <code>/kept_data</code> in Discord shows you, privately, which of those entries name you. You can ask for a copy of everything stored in our database under your ID too, and we'll send it to you as a text file, zipped if it's a big one. The short-lived server list in the website's memory (section 07) isn't in that file, since it is never saved and is gone within the hour.</li>
             </ul>
 
             <h3 id="kept">What we keep after a deletion request</h3>
@@ -240,23 +240,23 @@
           </section>
 
           <section id="children">
-            <h2><span class="num">10</span>Children's privacy</h2>
+            <h2><span class="num">10 </span>Children's privacy</h2>
             <p>
               In line with Discord's Terms of Service, WordCounter is not meant for anyone under 13 (or under the minimum legal age for digital consent where you live). We do not knowingly collect or ask for data from children under 13.
             </p>
           </section>
 
           <section id="changes">
-            <h2><span class="num">11</span>Changes to this Privacy Policy</h2>
+            <h2><span class="num">11 </span>Changes to this Privacy Policy</h2>
             <p>
               We may revise this Privacy Policy when we add features or the law requires it. When we do, we'll change the "Last revised" date at the top of this page and announce it in our support server.
             </p>
           </section>
 
           <section id="contact">
-            <h2><span class="num">12</span>Contact us</h2>
+            <h2><span class="num">12 </span>Contact us</h2>
             <p>
-              For privacy questions or deletion requests, ask in our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Discord support server</a> or email <a href="mailto:{{ support_email }}">{{ support_email }}</a>. Those are the two ways to contact us.
+              For privacy questions or deletion requests, ask in our <a href="{{ support_url }}" target="_blank" rel="noopener noreferrer">Discord support server{{ ui.new_tab() }}</a> or email <a href="mailto:{{ support_email }}">{{ support_email }}</a>. Those are the two ways to contact us.
             </p>
           </section>
         </div>

@@ -141,7 +141,7 @@ async def command_list() -> None:
         )
         bot.all_loaded = True
         text = await (await client.get("/commands")).text()
-        names = re.findall(r'<h2 class="cmd__name">([^<]+)</h2>', text)
+        names = re.findall(r'<h3 class="cmd__name">([^<]+)</h3>', text)
         check(
             names == ["/count", "/stats", "Keyword Counts", "User Stats"],
             f"commands and right-click apps are in alphabetical order ({names})",
@@ -149,8 +149,10 @@ async def command_list() -> None:
         check(">All 2 commands</a>" in await (await client.get("/")).text(), "the home page counts the slash commands")
         for query, found in (("TIMEFRAME", 2), ("how far back", 2), ("about count", 1), ("nothing like it", 0)):
             text = await (await client.get("/commands", params={"q": query})).text()
-            count = text.count('<h2 class="cmd__name">')
+            count = text.count('<h3 class="cmd__name">')
             check(count == found, f"searching {query!r} finds {count} (options are searched too)")
+        text = await (await client.get("/commands", params={"anywhere": "1"})).text()
+        check(" that work anywhere</span>" in text, "a list of what works anywhere says that it is one")
 
 
 async def signing_in_and_out() -> None:
