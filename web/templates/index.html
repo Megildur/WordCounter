@@ -39,7 +39,7 @@
       ("Words counted", stats.words|num),
       ("Price", "Free"),
     ], "Live bot stats") }}
-    <p class="stats-note">Pulled from the bot when this page loaded. A dash means it hasn't counted anything yet.</p>
+    <p class="stats-note">Pulled from the bot when this page loaded. A dash means there's no number to show right now.</p>
   </div>
 </section>
 
@@ -109,7 +109,7 @@
       <article class="{{ ui.showcase_class(shot) }}">
         <div>
           <h3>Your stats on the web</h3>
-          <p>Log in with Discord to see your own counts in every server you share with WordCounter. If you can manage a server, you also get its leaderboards, every member's stats, its daily trends and busiest hours, its settings and its swear jar, here in the browser.</p>
+          <p>Log in with Discord to see your own counts in every server you share with WordCounter. If you can manage a server, you also get its leaderboards, every member's stats, its settings, its swear jar and an Analytics page with daily trends, top channels and keywords, and the busiest hours, here in the browser.</p>
           <div class="chips">
             {{ ui.dashboard_link("chip") }}
           </div>
@@ -123,6 +123,21 @@
         <h3>Live tracking</h3>
         <div>
           <p>Every message in a tracked channel is counted as it's sent. Edit or delete a message that was counted and the counts are corrected. Attachments include files, stickers and links, and emojis include both standard and custom ones.</p>
+        </div>
+      </article>
+      <article class="feature-row">
+        <h3>Any number you ask for</h3>
+        <div>
+          <p>Ask for words, messages, attachments, emojis, voice time or a keyword, in a channel, a category or the whole server, for one member or everyone. Pick today, the last 7 or 30 days, a month, a year, all time or your own dates, and get the total or the top members and channels.</p>
+          <div class="chips">
+            <code class="chip">/count</code>
+          </div>
+        </div>
+      </article>
+      <article class="feature-row">
+        <h3>Voice time</h3>
+        <div>
+          <p>See how long members spend in voice and stage channels, next to their messages in the stats and on the leaderboard. WordCounter never joins a call and never records anything, only the time. It's off until a server turns it on.</p>
         </div>
       </article>
       <article class="feature-row">
