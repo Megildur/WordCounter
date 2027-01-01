@@ -323,9 +323,6 @@
     const filters = [...here.querySelectorAll("[data-filter]")].map((filter) => [filter.id, filter.value]);
     here.replaceChildren(...doc.querySelector("main#main").childNodes);
     document.title = doc.title;
-    for (const alert of document.querySelectorAll(".alert")) {
-      if (!here.contains(alert)) alert.closest(".wrap")?.remove();
-    }
     const changedPlace = target.pathname + target.search !== shown;
     // Another address is another page to the browser's Back, such as the keyword list before an added keyword's rule.
     window.history[changedPlace ? "pushState" : "replaceState"](null, "", target.pathname + target.search + target.hash);
@@ -538,7 +535,7 @@
     const toggle = document.getElementById("side-toggle");
     if (event.key === "Escape" && toggle?.checked) {
       toggle.checked = false;
-      document.querySelector(".side-open")?.focus();
+      toggle.focus();
     }
   });
 

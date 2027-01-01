@@ -33,6 +33,8 @@
       </label>
       <label for="side-toggle" class="side-backdrop" aria-hidden="true"></label>
       <nav id="side-nav" class="side-nav" aria-label="{{ guild.name }}">
+        {# Hidden from screen readers, which have the checkbox itself. #}
+        <label for="side-toggle" class="side-close" aria-hidden="true"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>Close menu</label>
         <p class="side-nav__group" id="side-server">Server</p>
         <ul aria-labelledby="side-server">
           {% for key, path, label in server_links %}

@@ -1376,6 +1376,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   cursor: pointer;
 }
 .side-toggle:focus-visible + .side-open { outline: 2px solid var(--mark); outline-offset: 2px; }
+.side-close { display: none; }
 .side-nav__group {
   padding: var(--s-4) 0.75rem var(--s-1);
   font-family: var(--font-mono);
@@ -1413,10 +1414,25 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   }
   .side-toggle:checked ~ .side-nav { transform: none; visibility: visible; transition: transform var(--t-base) var(--ease); }
   .side-toggle:checked ~ .side-backdrop { display: block; position: fixed; inset: 0; z-index: 55; background: rgb(0 0 0 / 0.55); cursor: pointer; }
+  .side-close {
+    display: flex;
+    align-items: center;
+    gap: var(--s-2);
+    min-height: 2.75rem;
+    margin-bottom: var(--s-4);
+    padding-inline: 0.75rem;
+    border-radius: var(--radius);
+    color: var(--text-2);
+    font-weight: 700;
+    cursor: pointer;
+  }
+  /* The open menu covers the button that opened it, so the checkbox's focus is drawn on the one that closes it. */
+  .side-toggle:checked:focus-visible ~ .side-nav .side-close { outline: 2px solid var(--mark); outline-offset: -2px; color: var(--text); }
 }
 @media (min-width: 900px) {
   .console { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: var(--s-6); align-items: start; }
-  .side-open { display: none; }
+  /* The menu is always open here, and a checkbox nobody sees would still be a stop for the Tab key. */
+  .side-open, .side-toggle { display: none; }
   .side-nav { position: sticky; top: calc(var(--header-h) + var(--s-4)); }
 }
 
