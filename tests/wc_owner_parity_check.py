@@ -1,4 +1,4 @@
-r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands, one that fails leaves the others to be synced, and a failed sync shows no raw error; only one of the four runs at a time; cogs leaves a running website alone and reloads OwnerCommands last; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel, where a refused or failed try doesn't count.
+r"""Checks /owner and /ad against Botzilla's: sync, sync_clear, ext and cogs answer privately; a Guild sync adds up every allowed server's commands, one that fails leaves the others to be synced, and a failed sync shows no raw error; only one of the four runs at a time; cogs leaves a running website alone; the cogs are listed from OwnerCommands.py's own folder in a worker thread, cached for autocomplete; export_data is private unless `public`; the blacklist pages stay under Discord's text limit; and /ad is the same for everyone, the bot owner included: in a server WordCounter is in, a post WordCounter makes in the channel itself, only for a member who could post the card there (not timed out, with Send Messages or Send Messages in Threads and Attach Files) and only where WordCounter can, with a private confirmation and private errors; in a DM or a user-install-only server the user's own reply; once a minute per channel, where a refused or failed try doesn't count.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_owner_parity_check.py
@@ -282,8 +282,8 @@ async def reloading_everything():
         check("web" not in every.done, f"/owner cogs leaves the running website alone ({len(every.done)} reloaded)")
         check("/owner ext" in shown and "`web`" in shown, f"and says how to reload it ({shown[-160:]})")
         check(
-            every.done[-1:] == ["OwnerCommands"] and every.done.count("OwnerCommands") == 1,
-            f"/owner cogs reloads its own module last ({every.done[-2:]})",
+            every.done.count("OwnerCommands") == 1 and "cogs.help" in every.done,
+            f"/owner cogs reloads its own module like the others ({every.done})",
         )
 
         stopped = Extensions(["cogs.help"])

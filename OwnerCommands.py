@@ -16,7 +16,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from cogs.utils import blacklist, stored_data
-from cogs.utils.allowed_guilds import AdministratorsOnly, admin_or_refuse, interaction_is_allowed_admin
+from cogs.utils.allowed_guilds import (
+    CHANGING_COMMANDS,
+    STILL_CHANGING,
+    AdministratorsOnly,
+    admin_or_refuse,
+    interaction_is_allowed_admin,
+)
 from cogs.utils.components import (
     BRAND_COLOR,
     ERROR_COLOR,
@@ -312,8 +318,6 @@ def blacklist_pages(lines: list[str]) -> list[list[str]]:
 class OwnerCog(commands.GroupCog, group_name="owner"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        # True while /owner sync, sync_clear, ext or cogs works (_one_at_a_time).
-        self.changing = False
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Runs before every /owner command. discord.py doesn't run it for autocomplete or for a panel's buttons, so `ext_autocomplete` and `DataConfirmView` ask for themselves."""
@@ -324,23 +328,15 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
     async def _one_at_a_time(
         self, interaction: discord.Interaction, work: Callable[..., Awaitable[None]], *args: str
     ) -> None:
-        """Defers privately and runs `work(interaction, *args)`, unless a sync, clear or reload is still running: a sync during a reload would publish a command list with the reloading commands missing."""
+        """Defers privately and runs `work(interaction, *args)`, unless a sync, clear or reload is still running (`CHANGING_COMMANDS`)."""
         await interaction.response.defer(ephemeral=True)
-        if self.changing:
+        if CHANGING_COMMANDS.locked():
             await interaction.followup.send(
-                view=create_v2_view(
-                    "Nothing was changed",
-                    "A sync, clear or reload is still running. Try again when it has answered.",
-                    color=WARNING_COLOR,
-                ),
-                ephemeral=True,
+                view=create_v2_view("Nothing was changed", STILL_CHANGING, color=WARNING_COLOR), ephemeral=True
             )
             return
-        self.changing = True
-        try:
+        async with CHANGING_COMMANDS:
             await work(interaction, *args)
-        finally:
-            self.changing = False
 
     async def all_extensions(self, *, fresh: bool = False) -> list[str]:
         """Every extension /owner ext and /owner cogs may name: the cogs on disk (see cog_extensions), the core ones and whatever is loaded."""
@@ -517,8 +513,6 @@ class OwnerCog(commands.GroupCog, group_name="owner"):
         # Reloading the website closes it for its visitors and reads only the package's own file again, so a running one is left alone.
         if website_left := WEBSITE in self.bot.extensions:
             extensions.remove(WEBSITE)
-        # This module goes last: reloading it replaces this cog, and `changing` with it, so a sync could start beside the reloads after it.
-        extensions.sort(key=lambda name: name == __name__)
         for name in extensions:
             try:
                 if name in self.bot.extensions:

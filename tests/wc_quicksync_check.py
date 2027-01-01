@@ -1,4 +1,4 @@
-r"""Checks Quicksync.py: silence for everybody it isn't for and where WordCounter can't answer (a thread has its own permission), one server's failure not stopping the others, an answer that can't be sent or edited, two runs at once, and options it doesn't have.
+r"""Checks Quicksync.py: silence for everybody it isn't for and where WordCounter can't answer (a thread has its own permission), one server's failure not stopping the others, an answer that can't be sent or edited, two runs at once, a run beside an /owner sync or reload, and options it doesn't have.
 
 Run from the WordCounter repo root:
     .venv\Scripts\python.exe tests\wc_quicksync_check.py
@@ -19,6 +19,7 @@ import aiohttp  # noqa: E402
 import discord  # noqa: E402
 from discord.ext import commands  # noqa: E402
 
+import OwnerCommands  # noqa: E402
 import Quicksync  # noqa: E402
 from cogs.utils import config  # noqa: E402
 
@@ -198,7 +199,7 @@ async def twice():
         tree.gate.set()
         await asyncio.gather(running, waiting)
     check(tree.synced == SERVERS, f"a second run while one is going syncs nothing ({tree.synced})")
-    check(len(second.cards) == 1 and "already" in second.cards[0], f"and is told so ({second.cards})")
+    check(len(second.cards) == 1 and "still running" in second.cards[0], f"and is told so ({second.cards})")
 
     tree, _, _ = await run(context(), tree, cog)
     check(tree.synced == SERVERS * 2, "the next one runs again")
@@ -207,6 +208,52 @@ async def twice():
     tree.failing = {}
     await run(context(), tree, cog)
     check(tree.synced == SERVERS * 3, "also after one that failed")
+
+
+async def beside_owner_commands():
+    """Quicksync and the /owner commands that sync or reload never run together, also once a reload has replaced the cog that is at work."""
+    bot, gate, done = types.SimpleNamespace(tree=Tree()), asyncio.Event(), []
+
+    async def owner(what):
+        """An /owner command that works until the gate opens. Returns what it was told."""
+        sent = mock.AsyncMock()
+        press = types.SimpleNamespace(response=mock.AsyncMock(), followup=types.SimpleNamespace(send=sent))
+
+        async def work(_interaction):
+            done.append(what)
+            await gate.wait()
+
+        await OwnerCommands.OwnerCog(bot)._one_at_a_time(press, work)
+        return texts(sent.call_args.kwargs["view"]) if sent.called else ""
+
+    async def settle():
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    reload = asyncio.create_task(owner("reload"))
+    await settle()
+    ctx = context()
+    await run(ctx, bot.tree)
+    check(
+        not bot.tree.synced and "still running" in ctx.cards[-1],
+        f"during an /owner reload quicksync publishes nothing and says why ({bot.tree.synced}, {ctx.cards})",
+    )
+    second = asyncio.create_task(owner("second"))
+    await settle()
+    check(done == ["reload"] and second.done(), f"nor does /owner from a cog loaded since ({done})")
+    gate.set()
+    told = (await asyncio.gather(reload, second))[1]
+    check("still running" in told, f"which says so too ({told!r})")
+
+    bot.tree.gate = asyncio.Event()
+    syncing = asyncio.create_task(run(context(), bot.tree))
+    await settle()
+    told = await owner("during quicksync")
+    check("still running" in told and done == ["reload"], f"during quicksync /owner changes nothing ({told!r}, {done})")
+    bot.tree.gate.set()
+    await syncing
+    await owner("after")
+    check(done == ["reload", "after"] and bot.tree.synced == SERVERS, f"and afterwards it works again ({done})")
 
 
 async def options():
@@ -237,6 +284,7 @@ async def main():
     await servers()
     await answers()
     await twice()
+    await beside_owner_commands()
     await options()
     print("\nALL PASSED" if not FAILS else f"\nFAILED {len(FAILS)}")
     return 1 if FAILS else 0

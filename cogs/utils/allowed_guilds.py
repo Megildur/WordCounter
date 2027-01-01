@@ -1,9 +1,10 @@
-"""Who may use what exists only in the servers listed in ALLOWED_GUILDS in .env: the /owner commands, quicksync and an error's details.
+"""Who may use what exists only in the servers listed in ALLOWED_GUILDS in .env (the /owner commands, quicksync and an error's details), and the lock that keeps a sync and a reload from running together.
 
 It is the Administrator permission in one of those servers, and never being the bot's owner by itself. Only `Errors.can_see_details` lets the owner in as well.
 """
 
 from __future__ import annotations
+import asyncio
 from typing import Any
 import discord
 from discord import app_commands
@@ -12,6 +13,9 @@ from cogs.utils.components import error_view, is_member_timed_out
 
 REFUSED_TITLE = "Administrators only"
 REFUSED_TEXT = "Only active administrators in an allowed server can use this."
+# Held while /owner sync, sync_clear, ext or cogs or quicksync works: a sync during a reload would publish a command list with the reloading commands missing. A command that finds it held says so and doesn't wait. It is kept here because reloading an extension replaces its cog.
+CHANGING_COMMANDS = asyncio.Lock()
+STILL_CHANGING = "A sync, clear or reload is still running. Try again when it has answered."
 
 
 def is_allowed_admin(member: Any, guild_id: int | None, permissions: discord.Permissions | None = None) -> bool:

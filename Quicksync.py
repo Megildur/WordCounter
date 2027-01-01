@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import discord
 from discord.ext import commands
-from cogs.utils.allowed_guilds import is_allowed_admin
+from cogs.utils.allowed_guilds import CHANGING_COMMANDS, STILL_CHANGING, is_allowed_admin
 from cogs.utils.components import SUCCESS_COLOR, WARNING_COLOR, create_v2_view, error_view
 from cogs.utils.config import ALLOWED_GUILD_IDS
 from cogs.utils.resilience import DISCORD_REST_ERRORS
@@ -15,7 +15,6 @@ log = logging.getLogger(__name__)
 class QuickSync(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.syncing = False
 
     @commands.command(name="quicksync", hidden=True)
     async def quicksync(self, ctx: commands.Context, *, extra: str = "") -> None:
@@ -35,16 +34,11 @@ class QuickSync(commands.Cog):
                 ),
             )
             return
-        if self.syncing:
-            await self._answer(
-                ctx, create_v2_view("Syncing commands", "A sync is already running.", color=WARNING_COLOR)
-            )
+        if CHANGING_COMMANDS.locked():
+            await self._answer(ctx, create_v2_view("Nothing was synced", STILL_CHANGING, color=WARNING_COLOR))
             return
-        self.syncing = True
-        try:
+        async with CHANGING_COMMANDS:
             await self._sync(ctx)
-        finally:
-            self.syncing = False
 
     async def _sync(self, ctx: commands.Context) -> None:
         """Syncs every allowed server, also past one that fails and when the card can't be shown, and says how many worked."""
