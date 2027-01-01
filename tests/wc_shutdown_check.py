@@ -172,7 +172,7 @@ async def failed_clean_up():
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _, context: unread.append(context["message"]))
     try:
-        for case, expected in ((stopped, [("A probe task failed", "clean-up")]), (ended, []), (read_already, [])):
+        for case, expected in ((stopped, [("One probe task failed", "clean-up")]), (ended, []), (read_already, [])):
             with mock.patch.object(background.log, "error") as logged:
                 await case()
             gc.collect()

@@ -104,7 +104,7 @@ async def wait_ended(tasks: Iterable[asyncio.Task | None], what: str, timeout: f
     timeout = time_left(STOP_SECONDS if timeout is None else timeout)
     ended, still = await asyncio.wait(pending, timeout=timeout)
     for task in ended:
-        log_failure(task, f"A {what} task")
+        log_failure(task, f"One {what} task")
     if still:
         log.warning("%d %s task(s) were still running %.1f s after being stopped", len(still), what, timeout)
 
