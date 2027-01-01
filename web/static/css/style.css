@@ -1063,12 +1063,12 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
   cursor: pointer;
   list-style: none;
 }
-@media (min-width: 768px) { .month summary { grid-template-columns: auto minmax(0, 1fr); } .month summary p { text-align: right; } }
+@media (min-width: 768px) { .month summary { grid-template-columns: auto minmax(0, 1fr); } .month__counts { text-align: right; } }
 .month summary::-webkit-details-marker { display: none; }
-.month summary h3 { font-size: var(--step-1); }
-.month summary h3::before { content: "+ "; color: var(--text-3); font-family: var(--font-mono); }
-.month[open] summary h3::before { content: "- "; }
-.month summary p { color: var(--text-2); font-size: 0.9375rem; }
+.month__name { font-size: var(--step-1); font-weight: 700; }
+.month__name::before { content: "+ "; color: var(--text-3); font-family: var(--font-mono); }
+.month[open] .month__name::before { content: "- "; }
+.month__counts { color: var(--text-2); font-size: 0.9375rem; }
 .month__body { padding-bottom: var(--s-5); }
 .month__body .chips { margin-bottom: var(--s-4); }
 

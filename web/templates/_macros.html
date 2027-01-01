@@ -154,8 +154,8 @@
     {% for month in stats.months %}
       <details class="month" {% if loop.first %}open{% endif %}>
         <summary>
-          <h3>{{ month_name(month.month) }} {{ month.year }}</h3>
-          <p>{{ activity(month) }}</p>
+          <span class="month__name">{{ month_name(month.month) }} {{ month.year }}</span>
+          <span class="month__counts">{{ activity(month) }}</span>
         </summary>
         <div class="month__body">
           {% if month.keywords %}
@@ -163,25 +163,29 @@
               {% for keyword, count in month.keywords %}<span class="chip">{{ keyword }} &middot; {{ count|num }}</span>{% endfor %}
             </div>
           {% endif %}
-          <div class="table-wrap">
-            <table class="table">
-              <caption class="sr-only">Channels in {{ month_name(month.month) }} {{ month.year }}</caption>
-              <thead>
-                <tr><th scope="col">Channel</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th></tr>
-              </thead>
-              <tbody>
-                {% for channel in month.channels %}
-                  <tr>
-                    <th scope="row">{{ channel.label }}{% if channel.keywords %}<br><span class="muted">{% for keyword, count in channel.keywords %}{{ keyword }} {{ count|num }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</th>
-                    <td class="num">{{ channel.words|num }}</td>
-                    <td class="num">{{ channel.messages|num }}</td>
-                    <td class="num">{{ channel.attachments|num }}</td>
-                    <td class="num">{{ channel.emojis|num }}</td>
-                  </tr>
-                {% endfor %}
-              </tbody>
-            </table>
-          </div>
+          {% if month.channels %}
+            <div class="table-wrap">
+              <table class="table">
+                <caption class="sr-only">Channels in {{ month_name(month.month) }} {{ month.year }}</caption>
+                <thead>
+                  <tr><th scope="col">Channel</th><th scope="col" class="num">Words</th><th scope="col" class="num">Messages</th><th scope="col" class="num">Attachments</th><th scope="col" class="num">Emojis</th></tr>
+                </thead>
+                <tbody>
+                  {% for channel in month.channels %}
+                    <tr>
+                      <th scope="row">{{ channel.label }}{% if channel.keywords %}<br><span class="muted">{% for keyword, count in channel.keywords %}{{ keyword }} {{ count|num }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}</th>
+                      <td class="num">{{ channel.words|num }}</td>
+                      <td class="num">{{ channel.messages|num }}</td>
+                      <td class="num">{{ channel.attachments|num }}</td>
+                      <td class="num">{{ channel.emojis|num }}</td>
+                    </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+          {% else %}
+            <p class="form-hint">Voice time only this month.</p>
+          {% endif %}
         </div>
       </details>
     {% endfor %}
