@@ -8,10 +8,12 @@ Run from the WordCounter repo root:
 
 import asyncio
 import contextlib
+import itertools
 import json
 import os
 import random
 import sys
+import time
 import traceback
 from dataclasses import replace
 from datetime import timedelta
@@ -28,7 +30,7 @@ from wc_sqlite_db import make_db  # noqa: E402
 
 from cogs import analyze_chat as A  # noqa: E402
 from cogs.counter import Counter  # noqa: E402
-from cogs.utils import database, jar, resets, stored_data, swear_store  # noqa: E402
+from cogs.utils import database, jar, list_history, resets, stored_data, swear_store  # noqa: E402
 from cogs.utils.counting import MessageStats  # noqa: E402
 from cogs.utils.rules import KeywordRule  # noqa: E402
 
@@ -1090,8 +1092,6 @@ async def a_keyword_counted_everywhere_isnt_counted_twice():
 @scenario
 async def an_older_database_keeps_its_counts():
     """The lists of a server from before they were recorded are taken as what they always were, and a channel that holds counts as counted until the update, so nothing is counted twice."""
-    from cogs.utils import list_history
-
     world = World(channels=(GENERAL, MEMES, 3000))
     with world.at(days=10):
         await world.db.add_watched_channels(GUILD, [GENERAL])
@@ -1115,6 +1115,50 @@ async def an_older_database_keeps_its_counts():
     check(ANN not in world.words, f"a channel that was listed all along isn't counted again ({world.words})")
     check(world.words.get(BOB) == 2, f"one that held counts is counted from the update on ({world.words})")
     check(world.words.get(CAT) == 6, f"and one that held none is counted whole ({world.words})")
+
+
+@scenario
+async def a_long_list_history():
+    """The stretches of a list history are what each row says of each moment, and reading thousands of changes takes one pass over them, because it holds everybody up."""
+
+    def plainly(rows):
+        """Each stretch worked out from every row."""
+        since = min((started for name, _, started, _ in rows if name == list_history.KNOWN), default=None)
+        if since is None:
+            return []
+        rows = [row for row in rows if row[0] in list_history.LISTS]
+        moments = sorted({since, *(at for row in rows for at in row[2:] if at and at > since)})
+        stretches = []
+        for start, end in itertools.zip_longest(moments, moments[1:]):
+            on = {
+                (name, channel) for name, channel, began, ended in rows if began <= start and ended_after(ended, start)
+            }
+            listed = {name: {channel for held, channel in on if held == name} for name in list_history.LISTS}
+            rules = dict.fromkeys(listed["jar_include"], "include") | dict.fromkeys(listed["jar_exclude"], "exclude")
+            lists = list_history.Lists(listed["watched"], listed["ignored"], rules, not listed["jar_age"])
+            stretches.append((start, end, lists))
+        return stretches
+
+    def ended_after(ended, moment):
+        return ended is None or ended > moment
+
+    picks, wrong = random.Random(11), []
+    for _ in range(400):
+        rows = [(list_history.KNOWN, 0, picks.randrange(6), None)] * (picks.random() < 0.95)
+        for _ in range(picks.randrange(12)):
+            began = picks.randrange(12)
+            ended = picks.choice([None, began, began + picks.randrange(1, 8)])
+            rows.append((picks.choice(list(list_history.LISTS)), picks.randrange(3), began, ended))
+        if list_history.ListHistory(rows).stretches != plainly(rows):
+            wrong.append(rows)
+    check(not wrong, f"random histories give the stretches their rows say ({len(wrong)} wrong: {wrong[:1]})")
+
+    rows = [(list_history.KNOWN, 0, 1, None)]
+    rows += [("ignored", number % 5, 10 * number, 10 * number + 45) for number in range(1, 10_001)]
+    began = time.perf_counter()
+    stretches = list_history.ListHistory(rows).stretches
+    took = time.perf_counter() - began
+    check(len(stretches) > 10_000 and took < 2, f"20,000 changes are read in {took:.2f} s ({len(stretches)} stretches)")
 
 
 @scenario

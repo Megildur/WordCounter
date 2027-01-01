@@ -4,6 +4,7 @@ The tracking lists and the swear jar's channel rules say what counts today. `lis
 """
 
 from __future__ import annotations
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NamedTuple
 from cogs.utils.mysql import TABLE_OPTIONS
@@ -119,13 +120,24 @@ class ListHistory:
         moments = sorted(
             {since, *(at for *_, started, ended in entries for at in (started, ended) if at and at > since)}
         )
+        # What goes on a list (1) or comes off it (-1) at each moment, so the stretches are made in one pass: a busy server has thousands of changes.
+        changes: defaultdict[int, list[tuple[str, int, int]]] = defaultdict(list)
+        for name, channel_id, started, ended in entries:
+            on = max(started, since)
+            if ended is None or ended > on:
+                changes[on].append((name, channel_id, 1))
+                if ended is not None:
+                    changes[ended].append((name, channel_id, -1))
+        # How many rows say each channel is on each list now.
+        now: dict[str, Counter[int]] = {name: Counter() for name in LISTS}
         for start, end in zip(moments, [*moments[1:], None]):
-            now: dict[str, set[int]] = {name: set() for name in LISTS}
-            for name, channel_id, started, ended in entries:
-                if started <= start and (ended is None or ended > start):
-                    now[name].add(channel_id)
+            for name, channel_id, change in changes[start]:
+                now[name][channel_id] += change
+                if not now[name][channel_id]:
+                    del now[name][channel_id]
             rules = {**dict.fromkeys(now["jar_include"], "include"), **dict.fromkeys(now["jar_exclude"], "exclude")}
-            self.stretches.append((start, end, Lists(now["watched"], now["ignored"], rules, not now["jar_age"])))
+            lists = Lists(set(now["watched"]), set(now["ignored"]), rules, not now["jar_age"])
+            self.stretches.append((start, end, lists))
 
     def left_out(self, counted: Callable[[Lists], bool], channel_id: int, *, swears: bool = False) -> list[Span]:
         """The stretches in which a channel wasn't counted, oldest first. `counted` says whether some lists count it, and `channel_id` is the channel its counts are stored under."""
