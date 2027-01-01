@@ -255,7 +255,7 @@ SwearCounts = Mapping[int, Mapping[int, int]]
 
 
 class SwearJarQueries:
-    """The jar's queries, as a mixin for WordCounterDatabase, which supplies the connection, db_session, the locks, _write and _fetch_value. A block that reads a server's jar rows and writes back what it worked out (languages, words, fines, daily pay) holds that server's `_guild_lock`, and so do the writes that change a server's jar rows (settings, words, channel rules, the goal, turning the jar on or off, member resets); jar day counts, fines and daily pay (which write the swear counts and jar day rows) turning the jar on or off and the resets also hold `_flush_lock`, after the server's lock. What the daily pass does for every server at once (`jar_pass_quiet`, the pruning) holds `_flush_lock` alone, and changes only rows that still are as it expects."""
+    """Swear jar queries mixed into `WordCounterDatabase` (which provides `db_session`, locks, `_write` and `_fetch_value`). Per-guild read-then-write blocks and jar config writes hold `_guild_lock`; writes touching swear counts or jar day rows (day counts, fines, daily payouts, enable/disable and resets) also take `_flush_lock` after `_guild_lock`. Cross-server daily maintenance (`jar_pass_quiet`, pruning) holds `_flush_lock` alone and uses conditional updates."""
 
     async def jar_settings(self, guild_id: int) -> dict[str, Any]:
         await self.ensure_connected()
@@ -314,7 +314,7 @@ class SwearJarQueries:
         return True
 
     async def jar_set_roles(self, guild_id: int, **roles: int | None) -> dict[str, int | None] | None:
-        """Saves the roles the jar hands out (`ROLE_COLUMNS`, None for no role). One that isn't passed stays as it is. Returns the roles there were until then, by column, or None, with nothing changed, when one role would be both of them, because each of the two is taken from people who should keep the other."""
+        """Saves jar role IDs (`ROLE_COLUMNS`, None to clear), leaving omitted columns unchanged. Returns the previous role IDs by column, or None without writing if both roles would point to the same role."""
         unknown = set(roles) - set(ROLE_COLUMNS)
         if unknown:
             raise ValueError(f"unknown swear jar roles: {', '.join(sorted(unknown))}")
@@ -392,7 +392,7 @@ class SwearJarQueries:
             ]
 
     async def jar_pass_quiet(self, guild_ids: Sequence[int], day: int, week: int) -> None:
-        """Marks the finished days up to `day` as paid in those of these servers where nobody wrote on any of them, and `week` as looked at in those with no Potty Mouth role, all in one round trip. Each server is asked again as it is written, under the flush lock that every day count and fine is saved under, so one where something came in meanwhile stays due."""
+        """Marks finished days up to `day` as processed for quiet servers (and marks `week` rotated for servers without a Potty Mouth role) in one round trip. Rechecks each server inside SQL under `_flush_lock` so any server with newly arrived messages stays due."""
         if not guild_ids:
             return
         statements: list[tuple[str, Sequence[Any]]] = []
@@ -580,9 +580,9 @@ class SwearJarQueries:
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int, bool]:
         """Atomically checks any prior fine for `message_id` and records the increase in one transaction.
 
-        `swears` and `amount` are the message's total swears and unmultiplied fine units. When an increase is owed, `on_fine(now)` (if given) supplies `(spam, spam_until)` and changes nothing, and `on_saved(now)` is called once the fine is committed, so a fine that couldn't be saved never counts toward the spam rule. All of it runs while the server's lock is held, so two edits of one message, or a fine and the day's pay, never interleave; other servers' fines run meanwhile. The flush lock is held too, because the fine writes the swear counts and a jar day row, so a data deletion or reset that holds it never has a fine land between its count and its delete.
+        `swears` and `amount` are the message's total swears and base fine units. When an increase is owed, `on_fine(now)` returns `(spam, spam_until)` without mutating state, and `on_saved(now)` runs only after commit so failed fines don't trigger spam penalties. Runs under `_guild_lock` (preventing concurrent edits or payouts from interleaving) and `_flush_lock` (ordering swear counts and jar day rows against resets and deletions).
 
-        `day` is the UTC day the fine belongs to. A fine that waited for those locks behind a reset, a deletion or the jar being turned off must not bring the rows back: `may_save()` is asked once the locks are held, and nothing is written for a server whose jar isn't on. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` when the message has no new swears and owes nothing new, or nothing may be saved. An edit to more swears that cost no more together is counted without a fine: it returns the member's row with a `delta_amount` of 0, calls neither `on_fine` nor `on_saved`, and leaves the streak alone.
+        `day` is the UTC day of the fine. Once locks are acquired, `may_save()` rechecks whether the jar is still enabled and un-reset. Returns `(member_row, completed_goal, delta_amount, spam)`, or `(None, None, 0, False)` if nothing new is owed or saving is skipped. An edit adding swears without raising the fine returns the member row with `delta_amount=0`, skips `on_fine`/`on_saved`, and preserves the streak.
 
         When the answer to the commit was lost, the message's row says whether the fine was saved: a saved one is returned like any other, and one that wasn't raises the error, as does a database that can't be asked.
         """
@@ -767,7 +767,7 @@ class SwearJarQueries:
     ) -> list[tuple[int, int]] | None:
         """Pays one finished day to every member who was active and clean in it. Returns (user_id, new streak) for each, or None with nothing written when the server's jar isn't on or the day was processed already, so a reset, a deletion or a second pass that came first is never undone or paid twice.
 
-        A member counts if they sent at least `active_messages` messages that day and weren't fined. Their streak goes up by one and `credit_for(streak)` units are added to their balance. Members who didn't qualify keep their streak, because only a fine ends it. A fine on this day, on one that was skipped before it or on the next one does so here, after this day's pay, which still goes by the streak it was earned with; anyone fined on a later day is returned with a streak of 0. The day is also saved as processed and old jar_days rows are deleted. It holds the server's lock and then the flush lock, because it reads and deletes jar day rows, which `jar_add_day_messages`, the resets and data deletions write under the flush lock. The writes go in one round trip, since the flush lock also holds back the waiting counts.
+        Members qualify with at least `active_messages` messages and no fine that day, incrementing their streak and crediting `credit_for(streak)` units; inactive clean members keep their streak. Any fine on this day, a skipped day before it, or a later day resets the streak after crediting earlier clean days (members fined on a later day return streak 0). Marks the day processed and prunes old `jar_days` rows in one round trip under `_guild_lock` and `_flush_lock`.
         """
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self._flush_lock, self.db_session:
@@ -975,7 +975,7 @@ class SwearJarQueries:
     ) -> tuple[list[tuple[int, int | None]], dict[int, list[tuple[int, int]]], ListHistory]:
         """Returns what the swear counts already include, in one round trip: the coverage periods, for each channel and thread the stretches /analyze_chat counted, as {channel_id: [(started, ended)]}, and which channels the jar listened in when. Read under the server's lock, so a reset that was let through before the analysis claimed the server is finished.
 
-        A coverage period is (started, ended) in snowflakes that compare with message ids, ended being None while it is open. One is open while the jar is on, and every earlier on and off stretch leaves a closed one. A period starting at 0 is history that /analyze_chat added in every channel at once, from before jar_history kept it for each. The analysis skips messages inside any of them.
+        Each coverage period is a `(started, ended)` snowflake span (`ended` is None while active), covering every interval the jar was enabled. A period starting at 0 marks legacy whole-server history from before per-channel `jar_history`; `/analyze_chat` skips messages inside any of these spans.
         """
         await self.ensure_connected()
         async with self._guild_lock(guild_id), self.db_session:

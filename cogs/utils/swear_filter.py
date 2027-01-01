@@ -197,8 +197,8 @@ def _core(letters: str) -> tuple[str, str]:
 
     Matching holds the interpreter, so a pattern that tries a long message over and over freezes the bot and the website, even from another thread. Three things keep the time in step with the message's length:
     - A run of the same letter, like the two o's in "poop", is one `o{2,}` and not `o+o+`.
-    - A run takes every repeat and gives none back (`++`), because what follows a shorter run is the same letter again, which can't go on the match. Only a last character that `_plain` doesn't count as part of a word may give some back, because a match may end in the middle of its run.
-    - A first character like that isn't tried again from the middle of its run, where the lookarounds would allow a start.
+    - A run consumes all repeats possessively (`++`) since anything after a shorter run would just be the same letter. Only a final character outside `_plain` allows backtracking, because a match can end mid-run.
+    - A non-`_plain` opening character isn't retried from inside its own run where lookarounds would otherwise allow another start.
     """
     runs = [(char, len(list(run))) for char, run in groupby(letters)]
     first = re.escape(letters[0])
@@ -418,7 +418,7 @@ class SwearMatcher:
         return tiers
 
     def _with_censored(self, normalized: str, hits: list[Span]) -> list[Span]:
-        """Returns the matches with the censored words like f*ck added, which are checked one by one because the patterns don't treat a * as a letter. A word the patterns found a swear in already (fuck*ing) isn't counted again and only gets the higher tier, and a harmless one (piss*rro) doesn't count at all. Each different word is looked up once, only the first MAX_STAR_TOKENS of them, and none longer than STAR_TOKEN_LIMIT, so a message full of stars is still read quickly."""
+        """Adds matches for censored tokens like `f*ck`, checked individually because regex patterns don't treat `*` as a letter. Overlapping matches only raise the tier rather than double-counting, and harmless words like `piss*rro` are skipped. Deduplicates tokens and caps checks at `MAX_STAR_TOKENS` tokens of up to `STAR_TOKEN_LIMIT` characters so star-filled messages stay fast."""
         if "*" not in normalized:
             return hits
         kept: list[Span] = []

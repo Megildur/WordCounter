@@ -1,6 +1,8 @@
 """Finds, exports and deletes everything WordCounter stores about a Discord user or server, and holds the blacklist queries.
 
-/owner delete_data, export_data, kept_data and blacklist use it, and /kept_data reads what a deletion keeps. It reads information_schema and searches every table with the column that holds that kind of ID (ID_COLUMNS: a user's is always `user_id`, a server's always `guild_id`), so a new table that uses those names is covered without changes here, and an ID of another kind (a channel's, a role's, or a user's given as a server's) never finds or deletes anything. `find_by_id` counts what it finds and reads the rows only for the export. The one other place a user's id is stored is the JSON lists named in ID_LISTS (the members a saved `/analyze_chat` run has counted, and those a saved past swears run leaves out), which are searched as well. Text that people typed isn't searched. The id search and the deletion skip the blacklist table (only the export shows the ban on the ID itself), a user's deletion keeps the servers' choices not to count them (KEPT_ROWS) and notes them in a past swears run that hasn't ended (ID_LISTS), and KEPT_POLICY is the text that says why.
+Used by `/owner delete_data`, `export_data`, `kept_data`, `blacklist`, and `/kept_data`. Inspects `information_schema` to search every table with the matching ID column (`user_id` for users, `guild_id` for servers), so new tables using those column names are covered automatically and mismatched ID kinds never match. `find_by_id` counts hits and fetches full rows only for exports. User IDs inside JSON lists (`ID_LISTS`: members counted by a saved `/analyze_chat` run, or excluded from a saved past-swears run) are also searched; free-form message text is never searched.
+
+Searches and deletions skip the `blacklist` table (exports still include the target's own ban row). User deletions preserve server exclusion settings (`KEPT_ROWS`) and record the user's ID in active past-swears runs (`ID_LISTS`), explained verbatim by `KEPT_POLICY`.
 """
 
 from __future__ import annotations
@@ -115,7 +117,7 @@ class TooBig(Exception):
 
 
 def id_column(target_id: int, kind: str) -> str:
-    """The column an ID of this kind is looked for in. It raises for a kind there is none of and for a number no Discord ID can be, so a mistake in a caller never turns into a search of the wrong rows (0 marks "the whole server" in some tables)."""
+    """Returns the column name searched for `kind` (`user_id` or `guild_id`). Validates both `kind` and `target_id` so a bad argument can never query sentinel 0 rows."""
     column = ID_COLUMNS.get(kind)
     if column is None:
         raise ValueError(f"an ID is a user's or a server's, not a {kind}'s")
@@ -187,7 +189,7 @@ KEPT_NAMES = {kept.table: (kept.one, kept.several) for kept in (*KEPT_ROWS.value
 
 @dataclass
 class Table:
-    """The rows of one table that mention an id. `count` is how many there are and `matched` names where in them the id is: the column for its kind, or the ID_LISTS lists that have it. `kept` is how many of them a deletion leaves as they are (KEPT_ROWS, and the rows that only note the id for ID_LISTS). `listed` holds the ID_LISTS lists among them, written `column.list`: such a row belongs to a server and only lists the id. `columns` and `rows` stay empty unless `find_by_id` was asked for the rows."""
+    """Matches for one table: total `count`, where the ID appeared (`matched`: ID column or `ID_LISTS` paths), how many rows a deletion keeps (`kept`), and `ID_LISTS` paths (`listed`: server-owned rows that only reference the ID). `columns` and `rows` stay empty unless `find_by_id` was called with `rows=True`."""
 
     name: str
     count: int
@@ -226,7 +228,7 @@ class Found:
 
 @dataclass
 class Deleted:
-    """What a deletion did, as {table: rows}: `removed` are rows deleted, `cleared` are rows that stay and lost only the id from a list in them (ID_LISTS), `kept` are rows that go on naming the id (KEPT_ROWS, and the ID_LISTS rows that note it), and `changing` are rows that still list the id, because something else changed them each time it was taken out. `unstopped` names the cogs that couldn't drop what they hold in memory for the id, so they may save some of it again. `broke_off` is whether an error stopped it before the end: what it names is gone for good, and the rest may still be there."""
+    """Summary of a deletion as `{table: rows}`: `removed` deleted rows, `cleared` rows with the ID stripped from JSON lists (`ID_LISTS`), `kept` rows intentionally preserved (`KEPT_ROWS` and noted `ID_LISTS`), and `changing` rows that kept mutating concurrently. `unstopped` lists cogs whose `forget_target` failed or timed out, and `broke_off` is True if an error aborted the deletion partway."""
 
     removed: dict[str, int] = field(default_factory=dict)
     cleared: dict[str, int] = field(default_factory=dict)
@@ -265,7 +267,7 @@ async def forget_in_memory(bot: Any, target_id: int, kind: Kind) -> list[str]:
 
 
 async def delete(bot: Any, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
-    """Deletes everything stored about a user or a server, in the database (`delete_by_id`) and in memory. The memory is cleared before the delete, so nothing starts saving the ID again while it runs, and again after it, even when it failed, for what came in or was read from the old rows meanwhile. The tables go one after another, so an error partway leaves some of them deleted: it is raised, and a caller that tells somebody what was done passes its own `deleted`, which is filled in on the way."""
+    """Deletes all stored data for a user or server across both the database (`delete_by_id`) and cog memory. Clears memory before deleting (so nothing writes the ID back during the delete) and again afterward even on error (catching anything buffered in between). Tables delete sequentially, so callers that want partial progress on error pass a `deleted` object to populate as tables complete."""
     if deleted is None:
         deleted = Deleted()
     deleted.broke_off = True
@@ -466,7 +468,7 @@ class StoredDataQueries:
         return [tuple(row) for row in await cursor.fetchall() if _holding(row[-1], names, user_id)]
 
     async def find_by_id(self, target_id: int, kind: Kind, *, rows: bool = False) -> Found:
-        """Returns every table that holds a user's or a server's id in the column for its kind (ID_COLUMNS) or, for a user, in a list of ID_LISTS, with how many rows it has there. The rows themselves are read only with `rows=True`, which the export needs and the confirm panels and /owner kept_data don't, so a big server costs no memory. A ban on the id is about them as well, so it is among the rows, with whoever added it hidden, but it is never counted without them, because a deletion doesn't touch it. With `rows=True` it raises TooBig when they are more than an export holds: by their number before any is read, and by their length after each round trip."""
+        """Finds every table holding `target_id` in its kind's ID column (`ID_COLUMNS`) or, for users, inside `ID_LISTS` JSON lists. Pass `rows=True` only for exports so confirmation panels and `/owner kept_data` don't load large result sets into memory. Exports also include the target's own `blacklist` row (with the moderator redacted), and raise `TooBig` if total row counts or serialized size exceed export limits."""
         column = id_column(target_id, kind)
         await self.ensure_connected()
         tables: list[Table] = []
@@ -548,7 +550,7 @@ class StoredDataQueries:
         return Found(target_id, tables, has_rows=rows)
 
     async def _take_out(self, entry: IdList, target_id: int) -> tuple[int, int, int]:
-        """Takes a user's id out of every list of an ID_LISTS table that holds it, notes it in every row that has a `noted` list, and keeps the rows, which belong to a server. Everything else in the JSON stays as it was, unless it can't be read: then the note takes its place. Returns (how many rows lost the id from a list, how many note it, how many couldn't be changed). The write names the JSON as it was read, so a row another connection changed in between isn't overwritten: it is read again, up to TAKE_OUT_TRIES times. Commits what the block has written so far. The caller must have a block open."""
+        """Strips a user's ID from JSON lists in an `ID_LISTS` table and adds it to any `noted` exclusion list while preserving the server-owned rows (replacing unreadable JSON with the note). Uses optimistic compare-and-swap on the raw JSON (retrying up to `TAKE_OUT_TRIES`) so concurrent updates aren't overwritten, commits, and returns `(cleared, noted, still_changing)`. Caller must have a block open."""
         changed = kept = left = 0
         picks = f"({entry.notes}), `{entry.column}`"
         where = " AND ".join(f"`{key}` = ?" for key in entry.keys)
@@ -623,7 +625,7 @@ class StoredDataQueries:
                 return
 
     async def delete_by_id(self, target_id: int, kind: Kind, deleted: Deleted | None = None) -> Deleted:
-        """The database's part of `delete`, noted in `deleted` when one is given and returned. Deletes every row find_by_id would return for an id of this kind, and the hourly counts a member's messages are part of (analytics_store.member_hours_delete), except, for a user, the rows of ID_LISTS, which stay and only lose the id from their lists, or note it so it isn't counted again, and the KEPT_ROWS, which stay whole (both kinds that go on naming the id are counted in `kept`). The blacklist table is not touched.
+        """Database portion of `delete`, recording progress into `deleted` if provided. Deletes every matching row plus hourly buckets the user contributed to (`analytics_store.member_hours_delete`), except for users: `ID_LISTS` rows stay with the ID stripped or noted, `KEPT_ROWS` stay intact, and `blacklist` is untouched.
 
         It holds the id's own lock throughout (a server's is the one its read-then-write blocks take) and `_flush_lock` only for one batch of one table at a time, so messages go on being counted while a big server's rows are counted and deleted. A batch is saved before it is noted in `deleted`, so when an error stops the rest, `deleted` says what is gone for good. The id's waiting counts are dropped under the flush lock before the first look, and so is what messages sent before it still add, so none of them land after it.
         """

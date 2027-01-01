@@ -19,7 +19,7 @@ FLOOR_CACHE_SECONDS = 15
 
 
 def unique_users(bot: Any) -> tuple[int, bool]:
-    """(people, complete): how many different non-bot members share a server with WordCounter, and whether every server's member list is fully loaded. While one isn't, or a server is in an outage, the count is a floor. Banned servers are left out. What was counted is kept on the bot itself, for `reach` too."""
+    """Returns `(people, complete)`: unique human members across non-banned servers, and whether every server's member cache is complete (if False, `people` is a lower bound). Cached on the bot and shared with `reach`."""
     known, everywhere = _everyone(bot)
     return known, everywhere.exact
 
@@ -61,7 +61,7 @@ class Reach:
 
 
 def _tally(guild: Any, into: set[int] | None = None) -> tuple[int, int, int, bool]:
-    """(the people in the member cache, the bots in it, the members missing from it, exact). The people's IDs are added to `into` when it is given. Missing members are counted as people, because Discord's count doesn't say how many of them are bots. That count can stay off from the cached list for good, and discord.py's `guild.chunked` only says yes when the two are equal, so it isn't asked: a count at or below the cached list means every member is there."""
+    """Returns `(cached_humans, cached_bots, missing_members, exact)`. Adds human IDs to `into` if given. Counts uncached members as humans since Discord's `member_count` doesn't separate bots; ignores `guild.chunked` because `member_count` can drift permanently, treating `member_count <= cached` as exact."""
     members = getattr(guild, "members", None) or ()
     people = 0
     for member in members:

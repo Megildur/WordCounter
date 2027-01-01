@@ -112,7 +112,7 @@ def _snowflake(value: Any) -> int | None:
 
 
 def blocked_kind(bot: Any, data: dict) -> str | None:
-    """Runs the same check on a raw INTERACTION_CREATE payload, before discord.py builds an Interaction from it. Returns USER, SERVER or None, looking at the user first. If the check itself fails, the interaction is let through: an error raised while a gateway payload is read would end the connection."""
+    """Checks a raw INTERACTION_CREATE payload before discord.py builds an `Interaction`. Returns `USER`, `SERVER` or None (checking user first). Swallows errors so a parser failure never drops the gateway connection."""
     blocked = ids(bot)
     if not blocked:
         return None
@@ -182,7 +182,7 @@ async def _saved(bot: Any, target_id: int) -> BlacklistEntry | None:
 
 
 async def entry(bot: Any, target_id: int) -> BlacklistEntry | None:
-    """The ban on this ID, or None. Memory follows what is read, so a ban saved or deleted by a try that never heard back from the database takes effect here."""
+    """Fetches the ban row for `target_id` (or None) and syncs `bot.blacklisted` with it, reconciling any earlier write whose commit reply was lost."""
     async with _changing:
         return await _saved(bot, target_id)
 

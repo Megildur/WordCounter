@@ -50,7 +50,7 @@ SERVERS_LIMIT = 2000
 
 
 class WebSessionQueries:
-    """Mixed into WordCounterDatabase. Public methods open their own database block. `_web_kept`, `_web_looking`, `_web_epoch`, `_web_pruned` and `_web_servers` are set up in its __init__: {token hash: (until when it is trusted, on the monotonic clock, the user ID, or None when the session doesn't exist)}, the one used longest ago first; {token hash: the look-up under way}; a number that goes up whenever sessions are ended, so a login whose save was cut off can tell that its own may have been ended meanwhile; when ended rows were last cleared out (monotonic); and {user ID: (when it was kept, their servers, the timer that drops them)}."""
+    """Mixed into `WordCounterDatabase`; public methods open their own block. Relies on five cache fields initialized on the database: `_web_kept` (LRU map of token hash to `(expires_monotonic, user_id | None)`), `_web_looking` (in-flight lookup tasks), `_web_epoch` (incremented on revocation to detect stale logins), `_web_pruned` (monotonic timestamp of last expired-row cleanup) and `_web_servers` (per-user cached server list with expiry timer)."""
 
     def _keep_web_session(self, token_hash: str, owner: int | None, seconds: float) -> None:
         self._web_kept[token_hash] = (time.monotonic() + seconds, owner)
@@ -72,7 +72,7 @@ class WebSessionQueries:
     async def create_web_session(
         self, token_hash: str, user_id: int, lifetime: int, replace_hash: str | None = None
     ) -> None:
-        """Records a new session that ends `lifetime` seconds from now, ends the one it replaces (`replace_hash`, the session the same browser came with, whoever's it was), drops someone's oldest sessions beyond SESSIONS_PER_USER, and clears out up to EXPIRED_BATCH ended rows at most once per EXPIRED_PRUNE_SECONDS, all in one round trip. Raises when the session couldn't be saved, or when its first save went wrong while sessions were being ended (one ended during the second try isn't noticed here, only not remembered as alive): dropping and clearing are tidying, and if they fail the login still stands."""
+        """Creates a new session valid for `lifetime` seconds, revoking `replace_hash` (if any), trimming sessions past `SESSIONS_PER_USER` and pruning up to `EXPIRED_BATCH` expired rows (at most once per `EXPIRED_PRUNE_SECONDS`) in one round trip. If the combined batch fails, retries saving the new session alone so cleanup errors don't block login; raises if saving fails or a concurrent revocation invalidated the session."""
         now = int(time.time())
         row = (token_hash, user_id, now, now + lifetime)
         statements: list[tuple[str, tuple[Any, ...]]] = [(INSERT_SESSION, row)]
