@@ -218,11 +218,14 @@ def crawl(cog, guild_id, channels):
 async def one_server_doesnt_hold_up_another():
     cog, log = World().cog, []
     failing = [Fake(n, log, errors=[refused(503)] * 3) for n in range(1, 5)]
-    with mock.patch.object(A, "CRAWL_RETRY_SECONDS", 0.05):
+    # The wait before a second try is long enough for a busy computer to start the other server's read in it.
+    with mock.patch.object(A, "CRAWL_RETRY_SECONDS", 0.5):
         first, run = crawl(cog, 1, failing)
-        await asyncio.sleep(0.01)
-        other, _ = crawl(cog, 2, [Fake(99, log)])
-        await asyncio.wait_for(asyncio.gather(first, other), 5)
+        async with asyncio.timeout(20):
+            while len(log) < len(failing):
+                await asyncio.sleep(0)
+            other, _ = crawl(cog, 2, [Fake(99, log)])
+            await asyncio.gather(first, other)
     check(log.index(99) == 4, f"a channel is read while another server's four wait to be tried again ({log})")
     check(set(run.finished.values()) == {"done"} and len(run.finished) == 4, "and those are read in the end")
 
