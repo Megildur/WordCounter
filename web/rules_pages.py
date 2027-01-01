@@ -208,7 +208,7 @@ def typed_people(text: str) -> list[str]:
 
 
 def members_named(guild: discord.Guild, names: Iterable[str]) -> dict[str, int]:
-    """The IDs of the members with these names, by name: a username (a bot's with its tag, `name#1234`), then a bot's without the tag, then a nickname or display name, which anybody can set to somebody else's username. One that several members have in the same way is left out, because nobody can tell who was meant. All are looked up in one pass, because `Guild.get_member_named` goes through every member for each name while the whole bot waits."""
+    """Maps typed names to member IDs in a single guild pass (matching usernames with bot tags, bot names without tags, then nicknames/display names). Skips ambiguous matches shared by multiple members, and avoids calling `Guild.get_member_named` per name so lookups don't block the bot."""
     wanted = {name for name in names if name}
     if not wanted:
         return {}
@@ -530,7 +530,7 @@ def turned_back(rule: KeywordRule, field: str, mode: str, form) -> bool:
 
 
 def typed_rule(rule: KeywordRule, typed) -> tuple[KeywordRule, set[str]]:
-    """The rule as a form that came back with a problem shows it, over the one it was opened with, and which modes were turned around on it (`rules.turned_around`). A list ticked before its mode was turned around isn't ticked any more, and is again once the mode is turned back (`turned_back`)."""
+    """Rebuilds a keyword rule from a submitted form after validation errors, layered over the opened rule, tracking any flipped modes (`rules.turned_around`). Clears stale ticks when a mode flipped and restores them if the user flipped it back (`turned_back`)."""
 
     def ids(field: str) -> frozenset[int]:
         return frozenset(value for value in ticked(typed, field) if value)
@@ -895,7 +895,7 @@ async def presets_post(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/count")
 async def count_get(request: web.Request) -> web.Response:
-    """The website's /count: any stat or keyword, in the whole server, a channel or a category, for everyone or one member, over any time frame, as a total or the top members or channels. A lookup in a category reads only the channels this manager can see in it, and in a list of the server's channels the ones they can't see are one row. Read only, so it is a GET form that works without the script."""
+    """Web equivalent of `/count`: looks up any metric or keyword by server, channel or category, member and timeframe as a total or ranking. Category lookups include only channels this manager can see, and channel rankings group hidden channels into one row. Read-only GET form that works without JavaScript."""
     guild, viewer = await manager_access(request)
     bot = request.app["bot"]
     rules = await bot.db.get_rules(guild.id)

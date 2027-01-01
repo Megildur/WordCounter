@@ -100,7 +100,7 @@ def signed_out(request: web.Request) -> bool:
 
 
 def require_user(request: web.Request) -> auth.User:
-    """Returns the signed-in user. Someone who isn't signed in is redirected to /login and back to this page afterwards (/dashboard itself shows them a login button instead, so it asks `signed_out` first). A banned user, whose logins the middleware has just ended, gets a 403 that says so; their next visit is a signed-out one. One banned while the page is being made gets it too. Every dashboard handler goes through this, directly or through `member_access`."""
+    """Returns the signed-in user, or redirects anonymous visitors to `/login` with a return path (`/dashboard` itself checks `signed_out` first to render a login button). Returns 403 for banned users (whose sessions middleware just ended, or who were banned mid-request). Every dashboard handler goes through this directly or via `member_access`."""
     user = current_user(request)
     if request.get("banned") or (user is not None and int(user["id"]) in request.app["bot"].blacklisted):
         raise Banned(text="You've been banned from using WordCounter, so the dashboard is closed to you.")
@@ -160,7 +160,7 @@ def wrong_method_on_a_server(request: web.Request) -> bool:
 async def member_access(request: web.Request) -> tuple[discord.Guild, discord.Member, bool]:
     """Checks the signed-in person may see this server's dashboard, and returns (guild, their member, whether they may use the manager pages).
 
-    The bot not being in the server, or the person not being in it, gives the same 404 as any missing page. A banned server gives a 403, and one Discord has an outage in a 503. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and keeps the answer on the request, so a handler that calls it again, itself or through `manager_access`, gets the same answer without another look-up.
+    Returns 404 if the bot or user isn't in the guild, 403 if the guild is banned, and 503 during a Discord guild outage. `dashboard_guard` runs this before every `/dashboard/{guild_id}` handler and caches the result on `request`, so handler calls (direct or via `manager_access`) reuse it without another lookup.
     """
     if "access" in request:
         return request["access"]
@@ -235,9 +235,9 @@ def _csrf_fallback_path(request: web.Request, guild_id: int | None) -> str:
 
 @web.middleware
 async def dashboard_guard(request: web.Request, handler) -> web.StreamResponse:
-    """Runs before every handler under /dashboard, so none of them can forget the checks: the person is signed in and not banned, a mutating request sent from another site is refused, the person is in the server and (for every page but their own stats) may manage it, and a mutating request carries their CSRF token. One with a bad token is sent back to a safe GET page with the "form expired" message and changes nothing.
+    """Middleware guarding every `/dashboard` route so individual handlers can't skip access checks: verifies login and ban status, blocks cross-site mutations, checks live guild membership and Manage Server permission (except on a member's own stats page), and validates CSRF tokens (redirecting bad tokens to a safe GET page with an "expired form" notice).
 
-    It goes by the route's pattern, not by each handler, so a new page is covered the moment it is added. /dashboard itself is let through signed out, for its login button. The one page under it with no server in its address is the owner's (OWNER_PAGE): everyone but the bot's owner, and every method but GET and HEAD, gets the 404 of a page that doesn't exist. A method the address doesn't take passes the same checks on the person before it gets its 405.
+    Matches by route pattern so newly added pages are covered automatically. Allows signed-out access only to `/dashboard` (for its login page). Restricts `OWNER_PAGE` to the bot owner on GET/HEAD and returns 404 for everyone else; unsupported methods still run auth checks before returning 405.
     """
     resource = request.match_info.route.resource
     pattern = resource.canonical if resource is not None else ""
@@ -475,7 +475,7 @@ def refresh_jar(request: web.Request, guild_id: int) -> None:
 async def save_jar[T](
     request: web.Request, guild_id: int, change: Awaitable[T], changed: Callable[[T], bool] = lambda _: True
 ) -> T:
-    """Awaits a change to what the swear jar goes by and calls `refresh_jar`, also when the change ended in an error, because one whose answer was lost may have been saved. `changed` tells from what the change returned whether anything was saved: a refusal, a NotConfirmed one too, leaves the state that is kept in memory alone."""
+    """Awaits a jar config mutation and refreshes cached jar state via `refresh_jar` (even on error, since a lost commit reply may still have saved). Uses `changed(result)` to skip invalidating memory on no-ops or `NotConfirmed` refusals."""
     saved = True
     try:
         outcome = await change
@@ -518,7 +518,7 @@ async def dashboard(request: web.Request) -> web.Response:
 
     The second list comes from the server list Discord sent at login (kept in memory for an hour, `loaded` is False when there isn't one). It only decides what the page offers. Opening a server and every setting is still checked against the bot's own view of the member in `member_access`.
 
-    Discord is asked about the servers whose member list doesn't have the person when that login list names them, then about the others whose member list isn't complete, LIST_LOOKUPS at most within LIST_LOOKUP_SECONDS. One the login named that Discord isn't asked or doesn't answer about is listed on the login's word.
+    Queries Discord for uncached guild memberships (prioritizing guilds from the login list, then incomplete caches), capped at `LIST_LOOKUPS` within `LIST_LOOKUP_SECONDS`. Guilds named at login that aren't queried in time stay listed based on the login snapshot.
     """
     if signed_out(request):
         # A page and not a redirect, because Discord and other apps ask for a shared link without a login, and following one into Discord's login would leave them nothing to preview.
@@ -780,7 +780,7 @@ class MemberRecord(NamedTuple):
 
 
 async def _member_record(bot: Any, guild: discord.Guild, viewer: discord.Member, member_id: int) -> MemberRecord:
-    """What this server holds on one person, with the channels in their stats named for `viewer`. Someone who isn't in the server and has nothing recorded in it gets a 404, or a manager could look up the name and picture of anyone WordCounter meets in other servers, and note resets for them. Discord is asked about someone the member list doesn't have only when nothing is recorded about them, so the member can be None for someone who is in the server."""
+    """Loads a server's stored record for one user, naming channels for `viewer`. Raises 404 if the user is neither in the server nor has stored data here (preventing cross-server user lookups or spurious resets). Queries Discord for uncached members only when no data is stored, so `member` may be None for a member with existing stats."""
     bundle = await bot.db.dashboard_member_bundle(guild.id, member_id, week_start(utc_day()), include_analyzed=True)
     member = guild.get_member(member_id) if bundle["recorded"] else await find_member(guild, member_id)
     if not bundle["recorded"] and member is None:

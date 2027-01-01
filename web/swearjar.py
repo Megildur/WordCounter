@@ -76,7 +76,7 @@ from web.dashboard import (
 
 routes = web.RouteTableDef()
 
-# Form action to the kind of word change it makes to the ticked words. WORD_RESULTS gives the msg code shown after each kind, and ADD_RESULTS the one after typed words: by whether any was added, and whether any was moved.
+# Maps form actions to word-list edit operations; WORD_RESULTS gives the resulting `msg` code per action, and ADD_RESULTS picks the `msg` code for typed words based on `(any_added, any_moved)`.
 WORD_ACTIONS = {"words_move": "tier", "words_drop": "remove", "words_back": "back"}
 WORD_RESULTS = {"tier": "words_moved", "remove": "words_dropped", "back": "words_back"}
 ADD_RESULTS = {
@@ -164,7 +164,7 @@ def current_role_info(
     label = f"@{role.name}" if role is not None else f"Deleted role ({role_id})"
     if problem:
         problem = role_named(problem, role)
-    # A role that is only in both places is still on the list to pick from.
+    # A role whose only issue is SAME_ROLE is still valid to pick in the dropdown.
     return {"id": role_id, "label": label, "problem": problem, "assignable": problem in (None, SAME_ROLE)}
 
 
@@ -638,7 +638,7 @@ async def _goal(sent: Sent) -> str | Refused:
         return Refused(errors, fields)
     over = goal["started_at"] if is_replaced(goal) else None
     if not await sent.db.jar_set_goal(sent.guild.id, label, target, channel_id, ping, over=over):
-        # A goal nobody was asked about has collected something since the look above, so the next look asks about it.
+        # The unconfirmed goal gained progress since the initial read above, so re-prompt on the next look.
         return await _goal(sent)
     return _quietly(sent, "goal_saved", channel_id)
 
@@ -686,7 +686,7 @@ ACTIONS: dict[str, tuple[Callable[[Sent], Awaitable[str | Saved | Refused]], str
 
 @routes.post(r"/dashboard/{guild_id:[0-9]{1,19}}/swearjar")
 async def swearjar_action(request: web.Request) -> web.Response:
-    """Handles every form on the page, once `dashboard_guard` has checked its CSRF token. The `action` field picks what to do (`ACTIONS`), and the result code goes into the redirect as `msg`. A form with a problem changes nothing: the script gets each problem by its field, and a browser without it the page again with what was typed."""
+    """Dispatches every form POST on the swear jar page after `dashboard_guard` verifies CSRF. Looks up `action` in `ACTIONS` and redirects with the resulting `msg` code; invalid submissions save nothing, returning per-field errors as JSON for `dashboard.js` or re-rendering the page with submitted values."""
     guild, member = await manager_access(request)
     form = await post_form(request)
     action, part = ACTIONS.get(form.get("action"), (None, ""))

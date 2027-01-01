@@ -223,7 +223,7 @@ async def written_first(db: Any, parts: Mapping[str, tuple[Read, str]]) -> dict[
 
 
 async def owner_parts(db: Any, first: int, last: int, tomorrow: int, guild_ids: Sequence[int]) -> dict[str, Any]:
-    """What the owner's page reads. Its three slow parts, which go through whole tables, are kept on the database object for OWNER_KEPT_SECONDS, and whoever asks during a read waits for it, so reloading the page doesn't read them again. `forget_global_totals` puts a new dict in `owner_kept`, so what a read under way finds isn't kept after a server's counts were deleted or it stopped sharing."""
+    """Loads the owner analytics page's data. Caches the three slow full-table queries on `bot.db` for `OWNER_KEPT_SECONDS` with single-flight deduplication so reloads don't re-scan tables; `forget_global_totals` swaps in a fresh dict so in-flight reads don't cache stale data after deletions or opt-outs."""
     keys = {"totals": ("totals", first, last), "adoption": ("adoption",), "tables": ("tables",)}
     parts = {
         "counts": (global_read(first, last), "the bot's daily totals"),
@@ -260,9 +260,10 @@ def page(request: web.Request, template: str, days: int, path: str, **context: A
 
 
 async def ask_for_members(bot: Any, guild: discord.Guild) -> None:
-    """Has Discord send a server's whole member list, at most once in MEMBER_LIST_AGAIN_SECONDS while it succeeds, and waits MEMBER_LIST_SECONDS for it. A view that gives up leaves the request running: discord.py notes a request before sending it, so one cancelled in between, or made without a connection, would keep everyone who asks for that list later (like /analyze_chat) waiting for an answer that never comes.
+    """Requests a guild's full member list from Discord (at most once per `MEMBER_LIST_AGAIN_SECONDS` on success), waiting up to `MEMBER_LIST_SECONDS`. Lets the underlying chunk task finish even if a page times out, since cancelling a pending discord.py chunk request can stall future callers like `/analyze_chat`.
 
-    An answer counts only for the server object it was asked for. After a reconnect that starts a new session discord.py makes every server again with an empty member list, and ends the requests it had under way with whatever part of the list had come."""
+    Results apply only to the `Guild` instance they were requested for, since reconnects create fresh guild objects with empty member caches.
+    """
 
     async def whole_list() -> None:
         if not connected(bot):
@@ -298,7 +299,7 @@ async def ask_for_members(bot: Any, guild: discord.Guild) -> None:
 async def left_out_members(
     bot: Any, guild: discord.Guild, rules: ServerRules, user_ids: Iterable[int]
 ) -> tuple[list[int], list[int]]:
-    """Which of these members the server doesn't count now, and which of the others are bots. It doesn't count the ones it left out by name or by role, bots unless it counts them, and anyone banned from WordCounter. Roles and bots are known only from the member list, so when that isn't complete Discord is asked for it first, and if it doesn't come the page answers 503 instead of showing someone who was left out. Someone who has left the server is a bot only if the bot still knows their account; a webhook can't be told from them, which the page says."""
+    """Returns `(excluded_ids, bot_ids)` for the server's current counting rules: ignored members, ignored roles, bots (unless counted) and banned users. Requests the full member list first if incomplete and returns 503 if unavailable rather than leaking excluded members. Former members are detected as bots only if cached; webhooks can't be distinguished from former members."""
     user_ids = list(user_ids)
     settings = rules.settings
     by_list = (

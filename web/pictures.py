@@ -24,9 +24,10 @@ def cdn_picture(
     id: str | None = None,
     title: str | None = None,
 ) -> Markup:
-    """A picture shown `width` CSS pixels wide (square without a `height`), as AVIF or WebP where the browser reads them and PNG where it doesn't. It stands still unless `animated`, which is for a page's own picture and never for a list of them. An address Discord has in one format only, or that isn't Discord's, is shown as it is.
+    """Renders a responsive `<picture>` element at `width` CSS pixels wide (square unless `height` is set), serving AVIF/WebP with a PNG fallback. Stays static unless `animated=True` (used for hero portraits, never lists). Non-CDN or fixed-format URLs pass through unchanged.
 
-    A browser that reads AVIF takes that source and never falls back when it doesn't load, so an avatar decoration, which Discord documents as PNG only, doesn't go through here."""
+    Browsers supporting AVIF commit to that source without falling back on error, so PNG-only assets like avatar decorations skip this helper.
+    """
     attributes = {
         "src": address,
         "alt": alt,
