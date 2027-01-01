@@ -25,14 +25,14 @@ from cogs.utils import config
 
 failed = 0
 
-# Imports `main` as a process of its own does, with the log files' folder moved out of the repo, and logs a line that ends in half of an emoji. The listener is stopped before the files are looked at, so whatever the import logged has been written by then. discord.py's own two warnings about the voice libraries, which WordCounter doesn't use, are off: they come as the bot is made, and would be the log's first lines.
+# Imports `main` as a process of its own does, with the log files' folder moved out of the repo, and logs a line that ends in half of an emoji. The listener is stopped before the files are looked at, so whatever the import logged has been written by then. discord.py is set to warn that both voice libraries are missing, as it does on the host, where they aren't installed: making the bot turns that off, or the two warnings would be the log's first lines.
 STARTED = """
 import json, logging, sys
 from pathlib import Path
 import discord
 repo, root, report = sys.argv[1:]
 sys.path.insert(0, repo)
-discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = False
+discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = True
 from cogs.utils import config
 config.ROOT = Path(root)
 import main
@@ -98,7 +98,7 @@ def main():
         errors = run.stderr.decode("utf-8", "replace")
         check(run.returncode == 0 and report.exists(), f"main can be imported from another folder ({errors[-300:]})")
         made = json.loads(report.read_text(encoding="utf-8"))["made by the import"] if report.exists() else None
-        check(made == [], f"importing main makes no log file ({made})")
+        check(made == [], f"importing main makes no log file, and no warning about voice ({made})")
         check(not list(elsewhere.iterdir()), "nothing is written to the folder the bot was started from")
         kept = root / "discord.log"
         text = kept.read_text(encoding="utf-8") if kept.exists() else ""

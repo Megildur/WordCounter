@@ -107,6 +107,8 @@ class MyBot(commands.Bot):
         intents = discord.Intents(
             guilds=True, members=True, guild_messages=True, message_content=True, voice_states=True, presences=True
         )
+        # WordCounter never joins a voice channel, so the log needs no warning at each start that the voice libraries aren't installed.
+        discord.VoiceClient.warn_nacl = discord.VoiceClient.warn_dave = False
         super().__init__(
             command_prefix="!wc",
             intents=intents,
