@@ -42,6 +42,7 @@ from cogs.utils.components import (
     member_names,
     own_permissions,
     packed,
+    posted_by_discord,
     private_followup,
     rank_prefix,
     reply_privately,
@@ -1540,7 +1541,7 @@ class SwearJar(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        if message.guild is None or message.author.bot or message.is_system():
+        if message.guild is None or message.author.bot or posted_by_discord(message):
             return
         with self._working_on(message) as work:
             await self._handle_message(message, work)
@@ -1564,7 +1565,7 @@ class SwearJar(commands.Cog):
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
         # discord.py only sends this event for messages it still has cached, so edits to older messages aren't fined.
-        if after.guild is None or after.author.bot or after.is_system() or before.content == after.content:
+        if after.guild is None or after.author.bot or posted_by_discord(after) or before.content == after.content:
             return
         # Without the record of what it was fined, an edit would be charged for the whole message again.
         if past_its_record(after):

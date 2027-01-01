@@ -1919,7 +1919,7 @@ class AnalyzeChat(commands.Cog):
         if run.counts_swears:
             if (
                 not message.author.bot
-                and not message.is_system()
+                and not posted_by_discord(message)
                 and run.coverage.counts(0, effective_id, message.id, sent_in=channel.id)
             ):
                 run.add_swears(author_id, effective_id, message.content)

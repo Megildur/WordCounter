@@ -1054,6 +1054,14 @@ async def the_swear_jars_channels_over_time():
         check(world.swears == {ANN: 1, BOB: 2}, f"{name}: and not again ({world.swears})")
         check(not world.read, f"{name}: nothing is read again ({world.read})")
 
+    world = World()
+    with world.at(days=10):
+        await jar_on(world, "blorp")
+    world.say(GENERAL, ANN, "blorp", days=12)
+    world.kinds[world.say(GENERAL, BOB, "blorp", days=12)] = discord.MessageType.poll_result
+    await world.start("swears")
+    check(world.swears == {ANN: 1}, f"what Discord posts in a member's name isn't their swearing ({world.swears})")
+
     # Tracking that is reset while the jar stays on leaves it with no channel until tracking is set up again.
     world = World()
     with world.at(days=10):

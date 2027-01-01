@@ -637,6 +637,15 @@ async def edits():
     w = await long_on()
     await edit(w, 3, "fuck", system=True)
     check(not w.rows("SELECT 1 FROM jar_fines"), "a notice of Discord's own isn't fined when it changes")
+    for kind in (discord.MessageType.poll_result, discord.MessageType.thread_starter_message):
+        notice = w.message(5, "fuck")
+        notice.type = kind
+        await w.jar.on_message(notice)
+        await w.jar.on_message_edit(SimpleNamespace(content="before"), notice)
+        check(
+            not w.rows("SELECT 1 FROM jar_fines") and not w.jar.day_counts,
+            f"nor is a {kind.name} Discord posts in a member's name, which is no active day of theirs either",
+        )
 
     w = await world()
     for number in range(7):
