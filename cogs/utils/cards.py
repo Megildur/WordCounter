@@ -145,6 +145,9 @@ def _has_glyph(bold: bool, char: str) -> bool:
         result = False
     else:
         face = font(bold, 48)
+        if unicodedata.category(char).startswith("M"):
+            # Raqm, where Pillow has it, draws a dotted circle under an accent or other mark on its own, so one the font lacks would look like one it has.
+            face = face.font_variant(layout_engine=ImageFont.Layout.BASIC)
         pixels = _glyph(face, char)
         # A character the font lacks is drawn as the same placeholder box that U+FFFF gets, so a glyph that matches that box counts as missing.
         result = pixels[0] != (0, 0) and pixels != _missing_glyph(bold)

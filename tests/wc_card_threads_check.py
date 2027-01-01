@@ -6,6 +6,8 @@ import os
 import pathlib
 import sys
 import threading
+import types
+import unicodedata
 from unittest import mock
 
 from PIL import Image
@@ -44,6 +46,23 @@ def text_checks():
         "the rest of a name with them stays, and so does a script the font has",
     )
     check(cards.drawable("Jose\u0301") == "José", "an accent typed on its own joins the letter before it")
+
+    # On the host Pillow lays text out with Raqm, which draws a mark on its own over a dotted circle.
+    real_font, real_glyph = cards.font, cards._glyph
+
+    def raqm_font(bold, size):
+        return types.SimpleNamespace(real=real_font(bold, size), font_variant=real_font(bold, size).font_variant)
+
+    def raqm_glyph(face, char):
+        if not hasattr(face, "real"):
+            return real_glyph(face, char)
+        return ((9, 9), b"circle") if unicodedata.category(char).startswith("M") else real_glyph(face.real, char)
+
+    cards._glyphs.clear()
+    with mock.patch.object(cards, "font", raqm_font), mock.patch.object(cards, "_glyph", raqm_glyph):
+        kept = [cards.drawable(name) for name in ("A\u0336n\u0336a", "1\ufe0f\u20e3 Ana", "नमस्ते")]
+    cards._glyphs.clear()
+    check(kept == ["Ana", "1 Ana", "नमस्ते"], f"a mark the font lacks is left out where Raqm would draw it too ({kept})")
 
     cards_for = {}
     for words in (-5, 0, 10**12):
