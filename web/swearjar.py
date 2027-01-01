@@ -148,8 +148,8 @@ def word_lists(settings: dict[str, Any], overrides: list[Override], tab: str) ->
 
 
 def role_named(problem: str, role: discord.Role | None) -> str:
-    """A problem with a role as a page shows it: with the role's name in place of its mention, which only Discord shows as one."""
-    return problem if role is None else problem.replace(role.mention, f"@{role.name}")
+    """A problem with a role as a page shows it: with the role's name in place of its mention, which only Discord shows as one. The name stands between the characters that set it apart (U+2068 and U+2069, what `<bdi>` does), so one written from right to left doesn't turn the sentence around it."""
+    return problem if role is None else problem.replace(role.mention, f"\u2068@{role.name}\u2069")
 
 
 def current_role_info(

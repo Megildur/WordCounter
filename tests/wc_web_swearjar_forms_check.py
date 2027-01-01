@@ -688,8 +688,8 @@ async def role_forms(page: Page) -> None:
         f"a role somebody else set meanwhile stays ({status}, {saved['potty_role_id']}, {saved['clean_role_id']})",
     )
     for more, wrong, says in (
-        ({"potty_role_id": str(STAFF)}, "potty_role_id", "@Staff has moderator permissions"),
-        ({"clean_role_id": str(HIGH)}, "clean_role_id", "above @High"),
+        ({"potty_role_id": str(STAFF)}, "potty_role_id", "\u2068@Staff\u2069 has moderator permissions"),
+        ({"clean_role_id": str(HIGH)}, "clean_role_id", "above \u2068@High\u2069"),
         ({"clean_role_id": "98765"}, "clean_role_id", "no longer exists"),
         ({"potty_role_id": "²"}, "potty_role_id", "no longer exists"),
         ({"potty_role_id": str(CLEAN)}, "potty_role_id", "two different roles"),
@@ -926,8 +926,9 @@ async def needs_attention(page: Page) -> None:
         said = attention(await page.read())
     for part, anchor in (
         ("Manage Messages", "jar-mode-title"),
-        ("@Staff has moderator permissions", "jar-roles-title"),
-        ("@High", "jar-roles-title"),
+        # A role's name is set apart, so one written from right to left doesn't turn its sentence around.
+        ("\u2068@Staff\u2069 has moderator permissions", "jar-roles-title"),
+        ("\u2068@High\u2069", "jar-roles-title"),
         ("Goal: WordCounter can't send messages", "jar-goal-title"),
     ):
         check(part in said and f"#{anchor}" in said, f"{part}, with the way to {anchor} ({said})")
