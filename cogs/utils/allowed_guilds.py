@@ -19,7 +19,7 @@ STILL_CHANGING = "A sync, clear or reload is still running. Try again when it ha
 
 
 def is_allowed_admin(member: Any, guild_id: int | None, permissions: discord.Permissions | None = None) -> bool:
-    """Whether `member` is an administrator, not timed out, in a server listed in ALLOWED_GUILDS. `permissions` are the ones Discord sent with a press, and without them the ones the member's roles give in the cache. Anything missing (no list, no server, a user who isn't a member) is a no."""
+    """Returns True if `member` is an active (not timed out) Administrator in a guild listed in `ALLOWED_GUILDS`. Uses interaction `permissions` when provided, otherwise cached role permissions; returns False if anything is missing."""
     if guild_id is None or guild_id not in config.ALLOWED_GUILD_IDS or not isinstance(member, discord.Member):
         return False
     if permissions is None:

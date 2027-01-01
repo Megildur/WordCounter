@@ -148,7 +148,7 @@ class Ledger:
 
 
 def with_voice_months(months: list[dict[str, Any]], voice_months: dict[tuple[int, int], int]) -> list[dict[str, Any]]:
-    """A member's months (`get_user_monthly_breakdown`'s records) with each month's voice seconds as `voice`, and a record added for each month they spent time in voice but sent nothing counted, newest first, so voice time alone still has its month."""
+    """Merges monthly voice seconds (`voice`) into `get_user_monthly_breakdown` records, adding voice-only months so they still appear, ordered newest first."""
     have = {(month["year"], month["month"]) for month in months}
     added = [
         {
@@ -179,13 +179,13 @@ def forget_voice(bot: Any, guild_id: int, user_id: int | None = None, channel_id
 
 
 def on_calendar(credit: Credit, now: float, wall: float) -> tuple[int, int]:
-    """When a credit's stretch began and ended in Unix seconds, for `pieces`, from the ledger's clock (`now`) and the host's (`wall`) at this moment. Its whole seconds are counted from the floor of both ends, so stretches that follow each other never lose or double one."""
+    """Converts a credit's monotonic `(started, ended)` timestamps to Unix seconds for `pieces`, anchored to `(now, wall)`. Floors both ends to whole seconds so adjacent stretches neither drop nor double-count a second."""
     ended = int(wall - (now - credit.ended))
     return ended - (int(credit.ended) - int(credit.started)), ended
 
 
 def pieces(started: float, ended: float, utc_offset: int = 0) -> list[tuple[int, int, int, int]]:
-    """A stretch between two Unix times as [(year, month, day, seconds)]: cut at each midnight of the server's time zone (`utc_offset` minutes from UTC, the `day` as YYYYMMDD, like the daily message counts) and at the start of each UTC month (the month, like the monthly message counts). A stretch longer than MAX_CREDIT_SECONDS is cut to its last MAX_CREDIT_SECONDS."""
+    """Splits a Unix-time stretch into `(year, month, day, seconds)` buckets along server-timezone midnights (`utc_offset`, `day` as YYYYMMDD) and UTC month boundaries, capping stretches at `MAX_CREDIT_SECONDS` (keeping the most recent tail)."""
     end = int(ended)
     start = max(int(started), end - MAX_CREDIT_SECONDS)
     out: list[tuple[int, int, int, int]] = []

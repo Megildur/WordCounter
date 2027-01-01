@@ -97,7 +97,7 @@ _UNQUALIFIED = re.compile("([" + _TEXT_STYLE + r"])(?![\uFE0F\uFE0E\U0001F3FB-\U
 
 
 def is_unicode_emoji(text: str) -> bool:
-    """Whether `text` is exactly one Unicode emoji that Discord takes as a reaction: a picture emoji, a text-style symbol with its emoji selector, a keycap, a flag, or pictures joined by zero-width joiners. A text-style symbol without its selector (a plain heart) is refused, so run what a person typed through `qualify_emoji` first. A joined chain of pictures is judged by its shape only, so a chain no keyboard offers still passes and Discord decides."""
+    """Returns True if `text` is a single Unicode emoji Discord accepts as a reaction: an emoji-presentation glyph, a text-style symbol with U+FE0F, a keycap, a flag or a ZWJ sequence. Bare text-style symbols (like a plain heart) fail unless passed through `qualify_emoji` first. ZWJ sequences are validated by structure only, leaving final validity to Discord."""
     # Longer than the longest family or flag is something typed, not one emoji.
     if not text or len(text) > 16:
         return False
@@ -109,7 +109,7 @@ def is_unicode_emoji(text: str) -> bool:
 
 
 def qualify_emoji(text: str) -> str:
-    """`text` with the emoji selector (U+FE0F) added after every text-style symbol that has none, so a heart typed from a keyboard that doesn't add the selector becomes the emoji it was meant to be. Everything else is left alone, so what isn't an emoji stays refused by `is_unicode_emoji`."""
+    """Appends U+FE0F after unqualified text-style emoji symbols so keyboard-typed symbols (like a bare heart) validate as emoji reactions. Leaves all other text unchanged so invalid inputs still fail `is_unicode_emoji`."""
     return _UNQUALIFIED.sub(lambda match: match.group(1) + "\ufe0f", text)
 
 

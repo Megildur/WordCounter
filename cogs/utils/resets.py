@@ -1,6 +1,6 @@
 """Every reset of counts and of the swear jar that Discord and the website offer, so each one clears the database and the bot's memory in the same order. Deleting everything about a person or a server is `stored_data.delete`, which goes through every cog's `forget_target` instead.
 
-A reset is refused while an /analyze_chat run would write what it deletes back. What the cogs hold of the counts is dropped twice: once the reset is sure to go ahead but before it queues for the database's flush lock, so a save that gets that lock after the delete has none of those counts left to write (the delete removes what one ahead of it wrote), and again after it for counts that came in meanwhile. The second time comes even when the reset failed, because a commit whose answer was lost may have been saved.
+Resets are refused while a conflicting `/analyze_chat` run could write deleted counts back. Cog-held memory is cleared twice: once the reset is cleared to proceed (before acquiring the database flush lock, so a save acquiring the lock afterward has nothing stale to write), and again after the delete for anything buffered meanwhile (even if the delete failed, since a lost commit reply may still have landed).
 
 Each function returns None once the reset is done, or the sentence that tells the person why nothing was reset. Which member and which channel are separate arguments by name, and one member's jar has a function of its own, so a pick that was cleared can't quietly turn into "everyone".
 """
@@ -21,7 +21,7 @@ async def _reset(
     forget: Callable[[], None],
     refresh: Callable[[], None] | None = None,
 ) -> str | None:
-    """Runs one reset. `delete` is the database's part and takes the function it calls once nothing can refuse the reset any more, `forget` drops what the cogs hold, and `refresh` has what shows the old numbers read again."""
+    """Executes one reset: runs `delete` (passing `forget` to run once the reset is cleared to proceed), then forgets again and refreshes displays (`refresh`)."""
     began = False
 
     def before() -> None:

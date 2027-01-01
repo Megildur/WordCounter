@@ -1,6 +1,6 @@
 """What WordCounter does when a tracked keyword is said: reacts, posts when the server's total reaches a milestone, or replies each time with a cooldown, as each keyword's rule says (rules.KeywordRule).
 
-The counter calls `KeywordAlerts.heard` after counting a new message, and the work runs in a task of its own so counting never waits for Discord. A milestone needs the keyword's server total: it is read from the database the first time a keyword is heard and then kept in memory and added to (messages heard while it is read each add their own hits once, in turn), and read again TOTAL_SECONDS after it was last read, or as soon as the server's counts are deleted (a reset, a re-analysis, a wipe or a data deletion: `database.counts_version`) or /analyze_chat adds old ones (`database.counts_added`). An edit or a deleted message changes it only at that next read, so deleting a message and sending it again doesn't post the same milestone each time. Nobody is pinged: replies use no mentions.
+The counter calls `KeywordAlerts.heard` after counting a new message, running alerts in background tasks so counting never waits for Discord. Milestone alerts read the server's keyword total from the database on first hit and increment it in memory (concurrent messages each add their hits in turn). Totals refresh after TOTAL_SECONDS, whenever counts are deleted (`database.counts_version`) or when `/analyze_chat` adds historical counts (`database.counts_added`). Edits and deletes wait for the next refresh so deleting and resending a message can't re-trigger the same milestone. Replies never ping anyone.
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ class KeywordAlerts:
         self.waiting: dict[tuple[int, str], dict[int, tuple[int, tuple[int, int]]]] = {}
 
     def heard(self, message: discord.Message, rules: ServerRules, hits: Mapping[str, int]) -> None:
-        """Starts the alerts for the keywords a new message counted, if any keyword has one, or has them wait while MAX_RUNNING of the server's are still running. Nothing starts once the alerts are closed. When MAX_QUEUED already wait, the message only adds to the totals kept and gets no alert, so a milestone it passes isn't posted."""
+        """Queues or starts keyword alerts for a newly counted message (up to `MAX_RUNNING` concurrent tasks per guild). Does nothing once closed; if `MAX_QUEUED` messages are already queued, updates cached totals without posting alerts."""
         wanted = [
             (rule, hits[rule.keyword])
             for rule in rules.keywords
@@ -99,7 +99,7 @@ class KeywordAlerts:
         task.add_done_callback(done)
 
     async def close(self, timeout: float | None = None) -> None:
-        """Cancels the alerts still running, drops those that wait, lets none start any more and waits up to `timeout` (background.STOP_SECONDS when None) for them to end, so none reads the database after it closes."""
+        """Cancels running alerts, drops queued ones, blocks new alerts and waits up to `timeout` (default `background.STOP_SECONDS`) so none query the database after shutdown."""
         self.closed = True
         self.queued.clear()
         await background.close_all(self.tasks, "keyword alert", timeout)

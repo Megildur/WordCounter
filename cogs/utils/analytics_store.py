@@ -72,7 +72,7 @@ def event_change(event: Event) -> tuple[str, tuple[Any, ...], int]:
 def member_hours_delete(
     user_id: int, guild_id: int | None = None, channel_id: int | None = None
 ) -> tuple[str, tuple[Any, ...]]:
-    """The statement that deletes every hourly count a member's messages may be part of, in one server or channel or everywhere. The hours name nobody, so the whole day of each channel the member wrote in goes. It finds those days in daily_counts, so it has to run before the member's rows there are deleted. Written with IN, MariaDB starts from those few days; with EXISTS it reads, and locks, every server's hours."""
+    """Builds the statement that deletes hourly buckets a member contributed to (by guild, channel or globally). Because `hourly_counts` stores no user IDs, removes the entire day for each channel the member posted in; must run before deleting the member's `daily_counts` rows. Uses `IN` so MariaDB scans only those days instead of locking every server's hourly rows."""
     scope = [
         (column, value) for column, value in (("guild_id", guild_id), ("channel_id", channel_id)) if value is not None
     ]
@@ -139,7 +139,7 @@ def keywords_read(
     picky: Collection[str],
     left_out: Collection[int] = (),
 ) -> Read:
-    """Keyword totals as (keyword, channel, member, total) without the members in `left_out`: the keywords in `everyone` count all members alike, so their member is None and the database adds them up, and the ones in `picky` have a rule about whose messages count, so they come one row per member for the caller to check."""
+    """Reads keyword totals as `(keyword, channel, member, total)`, excluding `left_out`. Keywords in `everyone` aggregate in SQL with `member=None`; keywords in `picky` have per-member rules so they return one row per member for the caller to filter."""
     skip = f" AND user_id NOT IN ({_marks(left_out)})" if left_out else ""
     statements = [
         (
@@ -163,7 +163,7 @@ def hours_read(
 ) -> Read:
     """Messages as (channel, hour, total), from the days of a channel in which at least HOURS_PEOPLE people wrote; `bots` aren't people. The hours don't say whose messages they are, so every day of a channel that a member in `left_out` has counts for is left out whole.
 
-    The number goes for each day of each channel, not for the whole time frame, because that is the piece the answer grows and shrinks by: whoever compares two answers, say before and after leaving out one member, sees at least that many people's messages added together in the difference."""
+    The threshold applies per channel and day rather than across the whole timeframe, because that is the unit added or removed when a member is excluded, ensuring any diff reflects at least `HOURS_PEOPLE` users combined."""
     person = f"count > 0 AND user_id NOT IN ({_marks(bots)})" if bots else "count > 0"
     skip = f" AND SUM(CASE WHEN user_id IN ({_marks(left_out)}) THEN 1 ELSE 0 END) = 0" if left_out else ""
     statement = (

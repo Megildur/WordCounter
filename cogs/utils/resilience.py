@@ -98,7 +98,7 @@ class DatabaseClosed(DatabaseUnavailable):
 
 
 def tls_setting_error(error: BaseException) -> bool:
-    """Whether a TLS handshake that no wait can fix is anywhere in `error`'s chain: a certificate that doesn't check out (ssl.SSLCertVerificationError, for a wrong CA or a host name it wasn't issued for) or any other ssl.SSLError, such as a server that answers without TLS. ssl.SSLEOFError and ssl.SSLZeroReturnError are a connection cut in the middle of the handshake, which a later try can get past, so they don't count. Both `__cause__` and `__context__` are followed, each error once, so a chain that loops back on itself ends."""
+    """Returns True if `error`'s exception chain contains an unrecoverable TLS error (`ssl.SSLCertVerificationError` or other `ssl.SSLError` like a non-TLS server). Excludes `ssl.SSLEOFError` and `ssl.SSLZeroReturnError` (mid-handshake disconnects that retries can recover from). Walks both `__cause__` and `__context__` with cycle detection."""
     seen = set()
     pending: list[BaseException | None] = [error]
     while pending:
@@ -116,7 +116,7 @@ def tls_setting_error(error: BaseException) -> bool:
 
 
 def is_transient_error(error: BaseException) -> bool:
-    """Whether `error` means something couldn't be reached right now, so trying again later can work: a lost or refused connection, a timeout, a failed address lookup, a database that went away, a gateway that closed for a reason a reconnect fixes, or a 5xx or 429 answer. A cancellation, a wrong token or intents, a refused database login, a database closed because the bot is stopping, a TLS handshake that can't succeed (a certificate that doesn't check out or a server without TLS; asyncmy reports the database's as 2003, can't connect), an address that can't be used, a mistake in SQL and every other bug are not."""
+    """Returns True for transient reachability errors worth retrying: lost/refused connections, timeouts, DNS failures, database outages, recoverable gateway close codes, 5xx responses and 429s. Returns False for cancellations, bad tokens/intents, refused DB logins, `DatabaseClosed`, unrecoverable TLS errors (wrapped by asyncmy as 2003), invalid addresses, SQL errors and bugs."""
     if not isinstance(error, Exception) or isinstance(error, (*FATAL_LOGIN_ERRORS, DatabaseClosed)):
         return False
     if isinstance(error, mysql_errors.InterfaceError):
@@ -189,7 +189,7 @@ def retry_after(error: BaseException) -> float:
 
 
 def describe(error: BaseException) -> str:
-    """The error's type and text on one line, short enough for a log line and with any secret in it hidden (before it is cut, or half of one could be left)."""
+    """Formats an error's type and message onto one redacted, length-capped line for logging (redacting before truncating so half a secret isn't left behind)."""
     text = " ".join(redact_secrets(str(error)).split())
     summary = f"{type(error).__name__}: {text}" if text else type(error).__name__
     return summary if len(summary) <= 200 else summary[:197] + "..."
@@ -229,7 +229,7 @@ class Backoff:
 
 
 class GuildBackoff:
-    """Which servers' own jobs (a banner, a panel) wait after they failed, in memory only. Each failure in a row waits twice as long as the one before, from `first` seconds up to `cap`, and a server's wait never holds up the others. `waits` holds, by server ID, until when it waits on `clock` and how many failures there were in a row."""
+    """In-memory per-guild exponential backoff for background loops (banners, panels). Doubles from `first` up to `cap` on consecutive failures so one failing guild never stalls others; `waits` maps `guild_id` to `(until_monotonic, consecutive_failures)`."""
 
     def __init__(self, first: float, cap: float) -> None:
         self.first, self.cap = first, cap
@@ -407,7 +407,7 @@ def install_outage_log_filter(handlers: Iterable[logging.Handler] | None = None)
 async def kept_while_down(
     read: Callable[[], Awaitable[T]], kept: T | None, where: str, dependency: str = "database"
 ) -> T:
-    """Returns `await read()`, or `kept` (an older copy of the same thing) when the read can't reach `dependency`: at once while that is known to be in an outage, and when the read fails with a transient error, which is counted on the outage. Without a kept copy the read's error is raised as before. For settings every message reads, so an outage doesn't stop every message from being counted: the copy is at most as old as the outage, and the first read after it reads afresh."""
+    """Returns `await read()`, falling back to stale `kept` data during a `dependency` outage (immediately if already offline, or after recording a transient failure). Re-raises if no cached copy exists. Keeps per-message settings lookups working during outages until the first fresh read after recovery."""
     outage = tracker(dependency)
     if kept is not None and outage.offline:
         return kept
@@ -504,7 +504,7 @@ def keep_running(body: Callable[..., Coroutine[Any, Any, Any]]) -> Callable[...,
 async def start_with_retry(
     bot: Any, token: str, stop: asyncio.Event | None = None, *, backoff: Backoff | None = None
 ) -> None:
-    """What `bot.start(token)` does, except that a login that fails because Discord or the internet can't be reached is tried again after a growing wait (Backoff, 2 s up to 60 s), until it works or `stop` is set. A wrong token or intents that aren't allowed (FATAL_LOGIN_ERRORS), and every other error, are raised at once and end the run. Once logged in, `bot.connect` reconnects by itself for as long as the bot runs."""
+    """Like `bot.start(token)`, but retries transient login/network outages with exponential backoff (2 s to 60 s) until connected or `stop` is set. Immediately raises fatal login errors (bad token or disallowed intents) and unexpected bugs; once connected, `bot.connect` handles reconnects."""
     backoff = backoff or Backoff()
     while True:
         if (stop is not None and stop.is_set()) or bot.is_closed():

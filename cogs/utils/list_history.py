@@ -33,7 +33,7 @@ HAD_SWEARS = "had_swears"
 
 
 def sync_statements(guild_id: int, now: int) -> list[tuple[str, list[tuple[Any, ...]]]]:
-    """The statements, as (sql, rows), that bring a server's `list_history` in step with its lists after a change to any of them. They belong in the change's own transaction, after it."""
+    """Returns `(sql, rows)` statements to sync a server's `list_history` after modifying its tracked, ignored or jar lists. Run inside the same transaction after the list change."""
     statements: list[tuple[str, list[tuple[Any, ...]]]] = [
         (
             "INSERT INTO list_history (guild_id, list_name, channel_id, started, ended) SELECT ?, ?, 0, ?, NULL FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM list_history WHERE guild_id = ? AND list_name = ?)",

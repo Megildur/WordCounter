@@ -607,7 +607,7 @@ def are_ids(values: Iterable[Any]) -> bool:
 
 
 def without_unused_lists(rule: KeywordRule) -> KeywordRule:
-    """The rule without the channels, roles and members its modes don't go by. Kept, they would come back unasked when the mode is changed again, to be left out where they had been the only ones counted."""
+    """Returns a copy with channel, role and member lists cleared when the rule's current modes don't use them, preventing stale lists from reappearing under a flipped mode later."""
     if rule.channel_mode not in LISTED_CHANNEL_MODES and rule.channels:
         rule = replace(rule, channels=frozenset())
     if rule.people_mode == "everyone" and (rule.roles or rule.users):
@@ -639,7 +639,7 @@ def with_lists(now: GuildRules, lists: Mapping[str, frozenset[int]]) -> GuildRul
 
 
 def merged[T](now: Collection[T], was: Collection[T], picked: Collection[T]) -> frozenset[T]:
-    """A list as it will be: what is saved `now`, with the entries this person added to and took off the list as they saw it (`was`). Worked out under the lock, so what somebody else changed since then stays."""
+    """Applies the user's additions and removals (relative to `was`) onto the current saved list `now`. Called under the server lock so concurrent edits aren't lost."""
     return (frozenset(now) - (frozenset(was) - frozenset(picked))) | (frozenset(picked) - frozenset(was))
 
 
@@ -663,7 +663,7 @@ def turned_around(rule: KeywordRule, field: str, mode: str) -> bool:
 
 
 def merge_keyword_rule(now: KeywordRule, was: KeywordRule, picked: KeywordRule) -> KeywordRule:
-    """The rule as it is saved `now`, with what this person changed (`picked`) from the rule as they saw it (`was`). Under the same mode, what they added to and took off a list is done to the list as it is now; a new mode takes the lists they picked for it. Raises ValueError, with a sentence for the person, when they changed a mode or its lists and somebody else has changed that mode."""
+    """Merges a user's `picked` edits (relative to `was`) onto the live saved rule `now`. Within the same mode, merges list diffs onto the current list; under a new mode, uses the picked lists. Raises ValueError with a user-facing message if the user changed a mode or its list while someone else switched that mode."""
     tied = {name for mode, lists in RULE_LISTS.items() for name in (mode, *lists)}
     changes = {
         item.name: getattr(picked, item.name)
@@ -704,7 +704,7 @@ KEYWORDS_PER_SERVER = 500
 
 
 class KeywordChange(NamedTuple):
-    """What came of the keywords somebody typed: the ones added, the ones the server already had, the ones left out for being longer than KEYWORD_LIMIT or past KEYWORDS_PER_SERVER, and, for a whole list, what somebody else changed after it was opened: the ones they added, which were `kept`, and the ones they took off, which were `dropped` from this list too."""
+    """Result of saving user-submitted keywords: added, existing, skipped (over `KEYWORD_LIMIT` or `KEYWORDS_PER_SERVER`), and for whole-list edits, concurrent changes made since the form opened (`kept` additions and `dropped` removals)."""
 
     added: list[str]
     known: list[str]
@@ -748,7 +748,7 @@ def plain(text: str) -> str:
 
 
 def folded(keyword: str) -> str:
-    """What every spelling of one keyword has in common, for telling whether two are the same: `plain` and in lowercase, the way `keyword_pattern` matches. The Turkish İ counts as an i and the Greek ς, which only ends words, as a σ. casefold() would make ß an ss, and take "straße" and "strasse" for one keyword although neither is counted where the other is said."""
+    """Normalizes a keyword for duplicate matching (`plain` + lowercase, matching `keyword_pattern`): maps Turkish `İ` to `i` and Greek final `ς` to `σ`, avoiding `casefold()` which conflates `ß` and `ss` even though neither matches the other."""
     if keyword.isascii():
         return keyword.lower()
     # lower() makes İ an i with a dot of its own, and is asked before the accents are joined because it can leave some apart.
@@ -812,7 +812,7 @@ class Said:
 
 
 def _edge(text: str, end: bool, wildcard: bool, letter: str, marks: str) -> str:
-    """What has to stand before a keyword (or after it, for its `end`) for the keyword to be on its own there. In a `wildcard` pattern a `?` is a letter, and a `*` takes the underscores itself. Next to a letter, a digit or a mark, that is anything which isn't one, past the underscores of formatting; next to an underscore, anything that isn't part of a word; next to a symbol like the ones in `c++` and `:3`, anything but a letter or a digit; next to an emoji, anything that doesn't make another emoji of it."""
+    """Returns the boundary assertion before (or after, when `end=True`) a keyword for whole-word matching. In wildcards, `?` is a word character and `*` absorbs underscores. Checks word/digit/mark boundaries past formatting underscores, non-word characters beside `_`, non-alphanumerics beside symbols like `c++` or `:3`, and non-joining continuations beside emoji."""
     look = "(?!" if end else "(?<!"
     char = text[-1] if end else text[0]
     if char == "_" or (wildcard and char == "*"):
@@ -827,7 +827,7 @@ def _edge(text: str, end: bool, wildcard: bool, letter: str, marks: str) -> str:
 
 
 def _wildcard_source(text: str, letter: str) -> str:
-    """The regular expression for a pattern's `*` and `?`, which match only what `letter` does: letters, digits, underscores and marks. `re` holds the whole bot while it matches, so nothing here may try the splits of a word between two `*`: a row of them is one count, and what stands after a `*` is taken at the first place it fits and never again (an atomic group), which finds the same words, since a later `*` can always stand for what the earlier one left. Only what stands after the last `*` has to be tried further on, because the word must end with it."""
+    """Builds a backtracking-safe regex for `*` and `?` over `letter` (letters, digits, underscores and combining marks). Because `re` holds the GIL, merges adjacent wildcards and wraps tokens after `*` in atomic groups so the engine never tries exponential splits between multiple `*`s; only the suffix after the final `*` backtracks."""
     parts: list[str] = [""]
     for piece in re.split(r"([*?]+)", text):
         if "*" in piece:
@@ -847,7 +847,7 @@ def _wildcard_source(text: str, letter: str) -> str:
 def keyword_pattern(
     keyword: str, match_mode: str = "word", case_sensitive: bool = False, marked: bool = False
 ) -> re.Pattern[str]:
-    """The compiled pattern for a keyword, for the messages that hold its text (KeywordRule.count), read as `Said.spelled` gives them. What may stand next to the keyword is `_edge`'s to say, unless it counts anywhere. `marked` is for a message with marks: a pattern that knows them takes twenty times as long to compile, and most messages have none."""
+    """Compiles a regex for `KeywordRule.count` over `Said.spelled` text, adding `_edge` boundaries unless matching anywhere. Pass `marked=True` only when the message contains combining marks, since mark-aware patterns compile roughly 20x slower."""
     text = plain(keyword) if case_sensitive else folded(keyword)
     if not text:
         return re.compile(r"(?!)")
@@ -1179,7 +1179,7 @@ def rules_from_rows(
     roles: Iterable[tuple[str, int]],
     users: Iterable[tuple[str, int]],
 ) -> ServerRules:
-    """Builds a server's rules from the rows of its tables, as `database.get_rules` reads them: `keywords` rows are the keyword then the columns of `rule_fields()` in order. Whatever a row holds, the server goes on counting: a column that can't be used reads as its default, and a keyword without text or an entry that can't be an ID is passed over and logged."""
+    """Constructs `ServerRules` from raw database rows (`database.get_rules`), where keyword rows start with the keyword followed by `rule_fields()`. Bad column values fall back to defaults and malformed keywords or IDs are logged and skipped so corrupted rows never halt server counting."""
     unusable = 0
     picked: dict[str, dict[str, set[int]]] = {}
     for kind, rows in (("channels", scope), ("roles", roles), ("users", users)):
