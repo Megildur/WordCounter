@@ -1424,9 +1424,11 @@ class AnalyzeChat(commands.Cog):
                 try:
                     # Saved before the run starts, so a resume after another restart edits this message and not the old one.
                     await self.bot.db.set_analysis_run_message(guild.id, message.channel.id, message.id)
-                except Exception as error:
+                except Exception:
                     # Only that restart would miss it. The run itself says on this message when the database can't be used.
-                    log.warning("Could not save the status message of the analysis in guild %s: %r", guild.id, error)
+                    log.warning(
+                        "Could not save the status message of the analysis in guild %s", guild.id, exc_info=True
+                    )
             await self._run_crawl(guild, StatusMessage(message, interaction), record)
             return True
         finally:

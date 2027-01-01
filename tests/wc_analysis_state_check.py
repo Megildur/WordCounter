@@ -721,8 +721,16 @@ async def a_resume_leaves_the_server_free():
     async def down(*_args):
         raise OSError("the database is down")
 
-    with mock.patch.object(world.db, "set_analysis_run_message", down), mock.patch.object(A.log, "warning"):
+    with (
+        mock.patch.object(world.db, "set_analysis_run_message", down),
+        mock.patch.object(A.log, "warning") as warned,
+    ):
         asked = await world.command("whole_server")
+    lines = [call for call in warned.call_args_list if "status message" in call.args[0]]
+    check(
+        len(lines) == 1 and lines[0].kwargs.get("exc_info"),
+        f"the log gets the error itself, so an outage is counted ({lines})",
+    )
     check(world.words == {ANN: 2}, f"a message that couldn't be saved doesn't stop the run ({world.words})")
     check(asked.card.shown and "2" in asked.card.last, f"and its card doesn't stay on Resuming ({asked.card.last!r})")
 
