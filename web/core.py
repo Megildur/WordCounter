@@ -373,6 +373,7 @@ ICON_FILES = (
     "favicon-32.png",
     "apple-touch-icon.png",
     "botzilla.webp",
+    "developer.webp",
 )
 
 

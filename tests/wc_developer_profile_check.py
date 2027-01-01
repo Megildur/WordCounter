@@ -97,7 +97,7 @@ async def the_card():
 
     shown = await card(None, [])
     check(
-        shown["avatar_url"] == D.FALLBACK_AVATAR and shown["name"] and shown["username"] and not shown["listening"],
+        shown["avatar_url"] is None and shown["name"] and shown["username"] and not shown["listening"],
         f"with nobody found the card has its fixed text ({shown})",
     )
 

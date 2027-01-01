@@ -93,7 +93,7 @@ def main() -> None:
     )
     check(index_html.count('aria-label="Main"') == 1, "Only one nav landmark uses aria-label='Main'")
     check(
-        'class="mobile-menu__main" aria-label="Mobile menu"' in index_html,
+        index_html.count('<nav aria-label="Mobile menu">') == 1,
         "Mobile nav uses distinct aria-label='Mobile menu'",
     )
     check(

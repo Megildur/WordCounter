@@ -349,6 +349,8 @@ a.chip:hover { border-color: var(--text-3); color: var(--text); }
 .menu-btn .menu-btn__close,
 .mobile-nav[open] .menu-btn__open { display: none; }
 .mobile-nav[open] .menu-btn__close { display: block; }
+/* A part of the menu button that covers the page under the open menu, so a press beside the menu closes it without a script. */
+.mobile-nav[open] .menu-btn::after { content: ""; position: fixed; inset: var(--header-h) 0 0; background: rgb(0 0 0 / 0.55); cursor: default; }
 
 .mobile-menu {
   position: absolute;
@@ -1385,7 +1387,7 @@ textarea.input { min-height: 8rem; resize: vertical; line-height: 1.5; }
   text-transform: uppercase;
   color: var(--text-3);
 }
-.side-nav__group:first-child { padding-top: 0; }
+.side-close + .side-nav__group { padding-top: 0; }
 .side-nav a {
   display: block;
   padding: 0.5rem 0.75rem;

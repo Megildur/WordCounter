@@ -1,6 +1,6 @@
 """The developer's profile card on the home page.
 
-Fetches the developer's Discord user, cached for an hour (a failed fetch is tried again after a minute), and reads their status and activity from a server the bot shares with them. It falls back to fixed text and a local avatar when Discord has nothing.
+Fetches the developer's Discord user, cached for an hour (a failed fetch is tried again after a minute), and reads their status and activity from a server the bot shares with them. It falls back to fixed text when Discord has nothing, and the page to an avatar of its own.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from cogs.utils.config import DEVELOPER_ID, DEVELOPER_INVITE_URL
 
 log = logging.getLogger("web.developer")
 
-FALLBACK_AVATAR = "/static/img/developer.webp"
 DEFAULT_STATUS = "Creator of WordCounter and Botzilla. Building custom Discord bots."
 DEFAULT_TAG = "BMTH"
 STATUS_LABELS = {"online": "Online", "idle": "Idle", "dnd": "Do not disturb", "offline": "Offline"}
@@ -75,7 +74,7 @@ def _tag(person) -> str:
 
 
 async def developer_profile(bot) -> dict[str, Any]:
-    """Returns the fields the home page shows for the developer, using fixed defaults for the name, tag, status text and avatar when Discord data isn't available."""
+    """Returns the fields the home page shows for the developer, using fixed defaults for the name, tag and status text when Discord data isn't available. `avatar_url` is None then, and the page shows its own picture."""
     member = _member(bot)
     user = await _profile_user(bot)
     person = user or member
@@ -94,7 +93,7 @@ async def developer_profile(bot) -> dict[str, Any]:
         "status_label": STATUS_LABELS.get(status),
         "custom_status": custom_status or DEFAULT_STATUS,
         "listening": listening,
-        "avatar_url": avatar.with_size(256).url if avatar is not None else FALLBACK_AVATAR,
+        "avatar_url": avatar.with_size(256).url if avatar is not None else None,
         "decoration_url": decoration.url if decoration else None,
         "banner_url": banner.with_size(1024).url if banner else None,
         "invite_url": DEVELOPER_INVITE_URL,
