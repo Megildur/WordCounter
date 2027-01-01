@@ -27,7 +27,7 @@ _VIEW_CHANNEL = discord.Permissions(view_channel=True).value
 
 
 class _TrackedOverwrites(list):
-    """A channel's overwrites with the flags of the payload they came in. Channel classes have only `__slots__`, so the flags ride on a list the channel already keeps, and the copy discord.py makes before an update keeps the flags from before it."""
+    """Channel overwrite list that also carries the raw payload's `flags`. Channel classes use `__slots__`, so the flags ride on `_overwrites`, letting discord.py's pre-update copy preserve the previous flags."""
 
     __slots__ = ("channel_flags",)
 
@@ -37,7 +37,7 @@ class _TrackedOverwrites(list):
 
 
 def install_channel_obfuscation_shim() -> None:
-    """Has every server channel remember its payload's flags. Call it before the gateway connects, because a channel read earlier has none. Installing twice does nothing."""
+    """Makes every guild channel store its raw payload flags. Call before the gateway connects, since channels cached earlier won't have them. Safe to call more than once."""
     channel_class = discord.abc.GuildChannel
     original = channel_class._fill_overwrites
     if hasattr(channel_class, "is_obfuscated") or getattr(original, "keeps_channel_flags", False):
@@ -95,7 +95,7 @@ COMPONENT, MODAL_SUBMIT = 3, 5
 
 
 def listening_for(state: Any, data: dict) -> bool | None:
-    """Whether a view, a form or a button class is registered for the press in this raw INTERACTION_CREATE payload. None when that can't be told, as for a press that doesn't name its control. A press nobody listens for is dropped by discord.py without an answer: the menu was being replaced, had timed out, or was sent before a restart."""
+    """Returns whether a view, modal or DynamicItem is registered for the raw INTERACTION_CREATE payload, or None if it can't be determined (for example, no `custom_id`). Unhandled presses are silently dropped by discord.py when a menu was replaced, timed out or came from before a restart."""
     try:
         store = state._view_store
         payload = data.get("data") or {}
@@ -116,7 +116,7 @@ def listening_for(state: Any, data: dict) -> bool | None:
 
 
 def panel_moved_on(state: Any, data: dict) -> bool:
-    """Whether the control pressed in this raw payload belongs to a panel that is still up on its message with other controls: one filed for that message that has been taken out of its view, or one whose id shares the code before the first colon with them (`SteadyIds`)."""
+    """Returns True if the pressed control belongs to a panel still active on the same message with newer controls: either it was removed from that message's view, or its `SteadyIds` prefix (before the first colon) matches an active control there."""
     try:
         custom_id = str(data["data"]["custom_id"])
         code, colon, _ = custom_id.partition(":")
@@ -136,7 +136,7 @@ class _CheckButton(discord.ui.DynamicItem[discord.ui.Button], template=f"{_CHECK
 
 
 def knows_who_listens(bot: Any) -> bool:
-    """Registers a throwaway view, layout view, form and button class, one at a time, and makes sure `listening_for` sees each while it is there, only where it is, and not once it is gone. A discord.py whose internals differ would otherwise have presses that work answered as expired."""
+    """Self-checks `listening_for` with a temporary View, LayoutView, Modal and DynamicItem to confirm it spots each only while registered and on the right message. Guards against discord.py internal changes causing live presses to be answered as expired."""
 
     def press(custom_id: str, message_id: int = 1) -> dict:
         data = {"custom_id": custom_id, "component_type": discord.ComponentType.button.value}
@@ -202,7 +202,7 @@ class InteractionPress:
         return self.listening
 
     def go_on(self) -> None:
-        """Sends a press that a gate took on its way after all: through the gates it hasn't been to, then to discord.py."""
+        """Resumes a press that a gate temporarily held, running the remaining gates and then discord.py's parser."""
         self._chain.pass_on(self)
 
     def interaction(self, log: logging.Logger, problem: str) -> discord.Interaction | None:
@@ -247,7 +247,7 @@ class _InteractionGates:
 
 
 def add_interaction_gate(bot: Any, name: str, gate: InteractionGate) -> None:
-    """Has `gate` look at every interaction before discord.py does; a gate that returns True took it, so nothing after it runs. `name` is one of INTERACTION_GATE_ORDER, which says when it runs, and any other raises ValueError; a name that is there already keeps the gate it has."""
+    """Registers `gate` to inspect every interaction before discord.py; returning True consumes the interaction and stops later gates. `name` must be in INTERACTION_GATE_ORDER (otherwise raises ValueError), which determines run order. Re-adding an existing name keeps the original gate."""
     if name not in INTERACTION_GATE_ORDER:
         raise ValueError(f"No place in INTERACTION_GATE_ORDER for a gate called {name!r}")
     state = bot._connection
@@ -310,7 +310,7 @@ def listen_on_message(interaction: Any, view: discord.ui.view.BaseView, message_
 # Retire when: discord.py has a global error handler for views and forms, and a public way to ask whether a command handles its own errors.
 # The hooks replace `on_error` on the BaseView and Modal classes themselves, so every view and form reports through them unless it defines its own.
 def install_error_hooks(tree: Any, *, command: Any, component: Any, form: Any) -> Callable[[], None]:
-    """Sends errors to `command(interaction, error)`, `component(view, interaction, error, item)` and `form(modal, interaction, error)`. Returns what takes them off again: the ones installed before serve on, unless they were taken off too, and handlers installed since are left alone."""
+    """Routes errors to `command(interaction, error)`, `component(view, interaction, error, item)` and `form(modal, interaction, error)`. Returns an uninstall callback that restores the previous handlers (skipping any already removed) while leaving newer handlers installed on top intact."""
     places = (tree, discord.ui.view.BaseView, discord.ui.Modal)
 
     async def on_command_error(interaction: Any, error: Exception) -> None:
@@ -377,7 +377,7 @@ class _GlobalLimit(asyncio.Event):
 
 
 def install_global_limit_release() -> None:
-    """Has a request that is cut off while it waits out a global rate limit let the others go. Discord answers the next one with what is left of the limit, and that one waits it out. Installing twice does nothing."""
+    """Patches `HTTPClient.request` so cancelling the task waiting out a global rate limit releases the event for other requests. The next request then receives the remaining limit from Discord and takes over waiting. Safe to call more than once."""
     http_class = discord.http.HTTPClient
     original = http_class.request
     if getattr(original, "releases_global_limit", False):
@@ -413,7 +413,7 @@ _perm_inflight: dict[tuple, asyncio.Task[int]] = {}
 async def _fetch_perms_cached(
     key: tuple, bot: Any, route: discord.http.Route, params: dict[str, str] | None = None, *, ttl: float | None = None
 ) -> discord.Permissions:
-    """What the route answers, kept for `ttl` seconds (PERM_CACHE_TTL by default) under `key`, whose second part is the server's ID. Looks at the same moment share one request, and a failed one is never kept."""
+    """Fetches permissions from `route` and caches the result for `ttl` seconds (default PERM_CACHE_TTL) under `key` (whose second element is `guild_id`). Concurrent lookups share one in-flight request, and failures are never cached."""
     kept = _perm_cache.get(key)
     if kept is not None and time.monotonic() - kept[0] < (PERM_CACHE_TTL if ttl is None else ttl):
         _perm_cache.move_to_end(key)
@@ -444,7 +444,7 @@ async def _fetch_perms_cached(
 
 
 def invalidate_perm_cache(guild_id: int | None = None) -> None:
-    """Forgets what was fetched for the server, or for all of them. An answer still on its way was worked out before the change, so it is neither kept nor given to anyone who asks from now on."""
+    """Clears cached and in-flight permission lookups for `guild_id`, or for all servers if None. Dropping in-flight entries ensures a pre-change response won't be cached or served to new callers."""
     for kept in (_perm_cache, _perm_inflight):
         for key in [key for key in kept if guild_id is None or key[1] == guild_id]:
             del kept[key]
@@ -505,7 +505,7 @@ _CDN_FIXED = ("embed/avatars/", "stickers/", "attachments/", "ephemeral-attachme
 def cdn_asset_url(
     asset_or_url: discord.Asset | str | None, *, fmt: str = "avif", size: int | None = None, animated: bool = False
 ) -> str | None:
-    """The picture's address on Discord's CDN in another format, or the address as it is when Discord has no other. `size` is a power of two from 16 to 4096, and the address keeps its own without one. `animated` keeps a moving picture moving as AVIF or WebP; a GIF always moves, and a still picture has none, so it becomes a PNG."""
+    """Rewrites a Discord CDN asset URL to `fmt`, returning non-CDN or fixed-format URLs unchanged. `size`, if given, must be a power of two from 16 to 4096. `animated=True` adds `animated=true` for animated assets in AVIF or WebP; requesting `gif` for a static asset falls back to `png`."""
     if fmt not in _CDN_FORMATS:
         raise ValueError(f"Discord's CDN has no {fmt} pictures")
     if size is not None and not (16 <= size <= 4096 and size.bit_count() == 1):

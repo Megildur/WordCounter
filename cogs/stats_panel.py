@@ -1,6 +1,6 @@
 """The live stats panel: /owner stats_panel posts it in a channel, and a loop edits it every few minutes.
 
-The owner picks the channel (one panel per server). The loop reads every figure from memory and the database totals, draws the card once, or keeps the last one while its numbers are the same, and edits each panel's message, uploading the card only when the message doesn't have it yet, and stops the pass at the first 429, server error or lost connection. A server whose panel can't be updated is tried again after a wait of its own: RATE_LIMITED_WAIT or what Discord asks for after a 429, otherwise one that doubles from FIRST_BACKOFF up to MAX_BACKOFF. A panel whose message was deleted is posted again in the same channel. One whose channel is deleted (also while the bot was offline, noticed once it's back, unless Discord has the server unavailable), or whose server the bot has left, is forgotten.
+The owner picks one channel per server. On each pass, the loop gathers the latest figures from memory and the database, reuses the last card if none of the numbers changed, and edits every panel message (only uploading the card when the message doesn't have it yet). It stops the pass on the first 429, server error or lost connection. If a server's panel fails to update, it backs off on its own timer: RATE_LIMITED_WAIT (or Discord's Retry-After if longer) for a 429, otherwise doubling from FIRST_BACKOFF up to MAX_BACKOFF. Deleted messages are reposted in the same channel. If a panel's channel is deleted (including while the bot was offline, as long as the server is available) or the bot leaves the server, the panel row is removed.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ def up_for(seconds: int) -> str:
 
 
 def missing_in(channel: discord.abc.GuildChannel | discord.Thread) -> tuple[str, ...]:
-    """The names of what the bot lacks in `channel` to post the panel, or nothing. It lacks everything in a channel it can't see: one Discord hides from it, even while the cache still says it's an administrator, as it does for a moment after losing that, a private one, and a thread whose channel isn't in memory. The same goes for a server whose own member isn't in memory (`guild.me` is None), as its permissions can't be read."""
+    """Returns the permission names WordCounter needs to post the panel in `channel`, or an empty tuple if it has them all. Treats every required permission as missing when the bot can't see the channel (a channel Discord obfuscates, even briefly while the cache still shows Administrator, a private channel without View Channel, or a thread whose parent isn't cached) or when `guild.me` isn't cached."""
     everything = tuple(NEEDS_NAMES[name] for name in PANEL_NEEDS)
     if channel.guild.me is None or is_obfuscated_channel(channel):
         return everything
@@ -159,7 +159,7 @@ class StatsPanel(commands.Cog):
         self._mutated: set[int] = set()
         # Servers /owner stats_panel is posting in right now. A deletion of a server's data takes it out, which tells `_post` not to keep the panel.
         self._posting: set[int] = set()
-        # The channel of each server's panel, so events in every other server and channel don't reach the database. None before the first read, and for a server whose panel changed while the panels were being read. One that is gone may still be in here until the next read.
+        # Maps each server to its panel's channel ID so unrelated delete/remove events can skip the database. None before the first load, and maps a server to None if its panel changed mid-load. Removed panels may stay cached here until the next pass.
         self._places: dict[int, int | None] | None = None
         # The last card drawn and the numbers on it.
         self._card: tuple[tuple[tuple[str, str, str], ...], bytes] | None = None
@@ -181,7 +181,7 @@ class StatsPanel(commands.Cog):
         return lock
 
     async def forget_target(self, target_id: int, kind: Kind) -> None:
-        """For a data deletion (`stored_data.delete`): a server's panel goes with its rows, so its wait ends, a pass under way looks the panel up again before it edits or reposts it, and a panel /owner stats_panel is posting there is taken back (`_post`). A user's ID is no server's, and changes nothing."""
+        """Called by `stored_data.delete` when removing data. Clears backoff, marks the server dirty so any in-progress pass rechecks the database, and removes it from `_posting` so `_post` deletes a panel it was mid-way through creating. User IDs never match a server ID, so nothing changes for any server."""
         self._backoff.clear(target_id)
         self._mutated.add(target_id)
         self._posting.discard(target_id)
@@ -237,7 +237,7 @@ class StatsPanel(commands.Cog):
             log.debug("Could not delete the stats panel message %s", message_id, exc_info=True)
 
     async def _refused(self, panel: tuple[int, int, int], error: Exception, doing: str) -> bool:
-        """Handles an edit or a post of a panel that failed (one of DISCORD_REST_ERRORS). A deleted channel takes the panel's row along, and anything else makes the server wait. Returns what `refresh` does: False when Discord is down or out of reach or answered 429, as the other panels would fail too. The server waits then as well, so a panel that times out every time doesn't end every pass before the ones after it."""
+        """Recovers from a failed panel edit or post (one of DISCORD_REST_ERRORS). Deletes the panel row if the channel is gone, and puts the server into backoff for any other error. Returns False on 429s, server errors or network failures so the pass stops early instead of hammering Discord; the server still backs off so a panel that keeps timing out won't block later servers on every pass."""
         guild_id, channel_id, _ = panel
         guild = self.bot.get_guild(guild_id)
         if getattr(error, "code", None) == UNKNOWN_CHANNEL and self.bot.is_ready() and guild and not guild.unavailable:
@@ -266,7 +266,7 @@ class StatsPanel(commands.Cog):
         return True
 
     async def refresh(self, panel: tuple[int, int, int], now: Figures, picture: bytes) -> bool:
-        """Show the current numbers on a panel, posting it again when its message is gone. A failure backs its server off, and an update that worked ends that. False when Discord answered 429 or a server error, or couldn't be reached, so the pass stops instead of asking again. A database error is raised, after a reposted panel that couldn't be saved is taken down again."""
+        """Updates a panel with the current numbers, or reposts it if its message was deleted. Backs off the server on failure and clears backoff on success. Returns False on 429s, server errors or network failures so the loop stops the pass early. If saving a newly reposted message's ID fails, deletes the message and re-raises transient database errors."""
         guild_id, channel_id, message_id = panel
         guild = self.bot.get_guild(guild_id)
         if guild is None:
@@ -374,7 +374,7 @@ class StatsPanel(commands.Cog):
         await self.bot.wait_until_ready()
 
     def _may_hold(self, guild_id: int, channel_id: int | None = None) -> bool:
-        """Whether a server, or one channel of it, may have the panel, going by `_places`. Read under the server's lock, so a panel being posted there is in it."""
+        """Checks `_places` to see if `guild_id` (and optionally `channel_id`) might have a stats panel. Call under the server's lock so an in-flight post is reflected."""
         if self._places is None:
             return True
         if guild_id not in self._places:
@@ -460,7 +460,7 @@ class StatsPanel(commands.Cog):
         return Answer("Stats panel removed", "It's deleted and won't be posted again.")
 
     async def _save_place(self, place: tuple[int, int, int]) -> bool | None:
-        """Save where a server's panel is now. True when it is saved, False when it isn't, and None when the database stopped answering before it said. When the save's answer was lost, what is saved now decides."""
+        """Saves a server's panel location. Returns True if saved, False if the write failed, or None if the commit reply was lost and a follow-up check also failed (when the reply is lost, re-reads the row to see whether it landed)."""
         try:
             await self.bot.db.save_stats_panel(*place)
             saved = True
@@ -477,7 +477,7 @@ class StatsPanel(commands.Cog):
         if saved is not False:
             self._mutated.add(place[0])
             if self._places is not None:
-                # Saved for sure or only perhaps, when it may still be the old place.
+                # Store the new channel if confirmed, or None if uncertain (the old channel might still be saved).
                 self._places[place[0]] = place[1] if saved else None
             # A new panel's message is fresh, whatever kept the old one from being updated.
             self._backoff.clear(place[0])
@@ -537,7 +537,7 @@ class StatsPanel(commands.Cog):
 
     @staticmethod
     def _not_posted(channel: discord.TextChannel, error: Exception) -> Answer:
-        """What to say after Discord didn't take the new panel."""
+        """Builds the error reply when Discord rejects a new stats panel message."""
         if getattr(error, "code", None) == UNKNOWN_CHANNEL:
             return Answer("Can't post there", "That channel was deleted. Pick another one in **channel**.", ERROR_COLOR)
         if isinstance(error, resilience.NETWORK_ERRORS) or resilience.is_transient_error(error):

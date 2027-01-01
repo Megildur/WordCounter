@@ -1,6 +1,6 @@
-"""The dashboard's server banner page (`/banner`) and its preview picture (`/banner.png`): the same settings as /banner in Discord, saved through the same `save_banner_settings`, and the same picture as its Preview (`ServerBanner.picture`).
+"""Dashboard server banner page (`/banner`) and preview image (`/banner.png`). Shares settings, `save_banner_settings` and `ServerBanner.picture` with Discord's `/banner`.
 
-`dashboard_guard` has already checked that the person may manage the server and, for a POST, its CSRF token; each handler checks Manage Server again with `manager_access`, as every dashboard page does. The dashboard's script saves the form and redraws the page in place, and without the script it is an ordinary form post. Either way the preview is asked for again at a new address, so it always shows what was saved.
+`dashboard_guard` verifies Manage Server access and POST CSRF tokens first, and each handler rechecks access via `manager_access`. The dashboard script saves the form and swaps the page in place, while browsers without JS submit a normal POST; both reload the preview with a fresh query token so it reflects the saved settings.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from web.dashboard import guild_context, manager_access, require_user
 
 log = logging.getLogger(__name__)
 routes = web.RouteTableDef()
-# Previews per person, on top of what every dashboard page counts towards: each may read the database, fetch avatars and draw a picture. Opening the page and every save asks for one.
+# Per-user preview limit on top of the general dashboard limit, since each render can hit the database, fetch avatars and draw an image.
 PREVIEWS = RateLimit(10, 30.0)
 
 TOGGLES = (
@@ -117,7 +117,7 @@ async def banner_save(request: web.Request) -> web.Response:
     guild, _ = await manager_access(request)
     bot = request.app["bot"]
     form = await post_form(request)
-    # Plain ASCII digits only (whole_number): a superscript digit passes str.isdigit() and a very long number is refused by int(), and either was a server error. Saving turns any other number into the nearest choice.
+    # Plain ASCII digits only (`whole_number`): superscript digits pass `str.isdigit()` and huge numbers make `int()` raise ValueError. Saving snaps any out-of-list choice to the nearest option.
     refresh = whole_number(form.get("refresh_minutes"))
     settings = BannerSettings(
         *(name in form for name, _, _ in TOGGLES),
@@ -137,7 +137,7 @@ async def banner_save(request: web.Request) -> web.Response:
 
 @routes.get(r"/dashboard/{guild_id:[0-9]{1,19}}/banner.png")
 async def banner_preview(request: web.Request) -> web.Response:
-    """The banner as it would look now with the saved settings, for the page's preview. Browsers never keep it, as no dashboard address is (`site_middleware`): it shows the server's members. A HEAD request gets the headers without a picture being drawn."""
+    """Renders a live preview PNG using the server's saved banner settings. Never cached by browsers (`site_middleware` sets no-store on all dashboard routes since it contains member data). HEAD returns headers without rendering."""
     guild, _ = await manager_access(request)
     bot = request.app["bot"]
     cog = bot.get_cog("ServerBanner")

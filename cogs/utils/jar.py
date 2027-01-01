@@ -215,13 +215,13 @@ def can_ping_everyone(guild: discord.Guild, channel: Any) -> bool:
 def goal_channel_fits(
     guild: discord.Guild, member: discord.Member, goal: Mapping[str, Any] | None, channel: Any
 ) -> bool:
-    """Returns True if `member` may leave or put the goal's announcement in `channel`: the one that is saved, or one they can see and WordCounter can post in."""
+    """Returns True if `member` can pick `channel` for the goal announcement: either the channel already saved on the goal, or one they can see and WordCounter can post in."""
     saved = goal is not None and channel is not None and channel.id == goal["channel_id"]
     return saved or (can_announce(guild, channel) and member_can_see(member, channel))
 
 
 def goal_problem(guild: discord.Guild, goal: Mapping[str, Any]) -> str | None:
-    """Returns what will go wrong with a running goal's announcement in the channel that is saved for it, or None. A goal without a channel has no problem here, and neither has one in a server that isn't loaded."""
+    """Returns a warning message if a running goal's announcement channel has a problem (deleted, can't post or can't ping everyone), or None if it's fine, unset or the bot member isn't cached yet."""
     channel_id = goal["channel_id"]
     if not channel_id or guild.me is None:
         return None
@@ -236,7 +236,7 @@ def goal_problem(guild: discord.Guild, goal: Mapping[str, Any]) -> str | None:
 
 
 def listens_in(watched: Collection[int], ignored: Collection[int], rules: Mapping[int, str]) -> str:
-    """Says where the jar listens before its own exceptions (`rules`), by the server's tracking settings, for both settings pages. A sentence without its full stop, so each can add where those settings are."""
+    """Describes where the jar listens based on the server's tracking settings, before per-channel jar `rules`. Omits the trailing period so the Discord and dashboard pages can append their own note."""
     if not watched:
         where = "only in the channels picked for it" if "include" in rules.values() else "nowhere"
         return f"Tracking is off in this server, so the jar listens {where}"
@@ -323,7 +323,7 @@ def parse_price(text: str) -> int | None:
 
 
 def parse_prices(values: Iterable[str]) -> dict[str, int] | None:
-    """Returns the three tier prices as jar_settings columns, or None unless there are three and each is a price."""
+    """Parses three tier prices into `jar_settings` column values, or returns None if the count is wrong or any value is invalid."""
     prices = [parse_price(value) for value in values]
     if len(prices) != 3 or None in prices:
         return None
@@ -412,9 +412,9 @@ def default_counts() -> dict[str, int]:
 
 
 class WordEdit(NamedTuple):
-    """What an edit of a server's word list saves, and what it comes to for the words somebody typed or picked.
+    """Result of editing a server's word list: database updates plus user-facing summaries of what changed.
 
-    `changes` and `forget` are as in `key_changes`, without the rows that say so already. `skipped` are the words that couldn't be used. `added`, `removed` and `moved` are the words, as they were written, that the list has now and hadn't, that it had and hasn't, and that are in another tier. A word that was where it was asked to be is in none of them. `full` is set when nothing is saved because the server has no room for more words of its own.
+    `changes` and `forget` match `key_changes` with no-op rows filtered out. `skipped` lists unusable inputs. `added`, `removed` and `moved` keep the user's spelling for words that were newly added, removed or moved to another tier (words already in the requested state appear in none of them). `full` is True when the edit is aborted because the server hit its custom-word limit.
     """
 
     changes: list[Override]
@@ -427,7 +427,7 @@ class WordEdit(NamedTuple):
 
 
 def key_changes(action: str, keys: Iterable[str], tier: int | None) -> tuple[list[Override], list[str]]:
-    """Turns a remove, add or tier change on list keys, or putting removed default words "back", into database changes. Returns (changes, forget).
+    """Maps a word-list action ("add", "remove", "back" or a tier change) on `keys` to `(changes, forget)` for the database.
 
     `changes` are (key, tier, removed) rows to save in jar_words. `forget` are keys whose row should be deleted instead: a server's own word that is being removed, or a default word that is back at its default tier.
     """
@@ -485,7 +485,7 @@ def _word_edit(
 
 
 def picked_changes(action: str, keys: Iterable[str], tier: int | None, overrides: Sequence[Override]) -> WordEdit:
-    """Works out what picking words of the list itself changes. `keys` are list keys, and those that aren't on the list any more (or, for "back", that nobody removed) are skipped."""
+    """Computes a `WordEdit` for words picked directly from the list. Skips keys no longer on the list (or, for "back", default words that aren't removed)."""
     if action == "back":
         known = {key for key, _, gone in overrides if gone and key in DEFAULT_TIERS}
     else:
@@ -502,11 +502,11 @@ def word_changes(
     overrides: Sequence[Override],
     languages: Iterable[str] = ALL_LANGUAGES,
 ) -> WordEdit:
-    """Works out what typing `words` into the add, remove or tier form changes in a server that has `languages` on.
+    """Computes a `WordEdit` for `words` typed into the add, remove or tier form, given the server's enabled `languages`.
 
-    A word that only a language that's off has is added as one of the server's own, because the default word isn't fined there. With that language on again, adding the word changes both, or the one in the higher tier would go on counting. Remove and tier look among the server's own words and those of its languages first, and only then in a language that's off.
+    If a default word belongs only to a disabled language, adding it creates a custom word instead since that default isn't active. If that language is enabled later, adding the word updates both entries so a higher-tier copy doesn't keep taking precedence. Remove and tier actions check custom words and enabled languages first, falling back to disabled languages only if needed.
 
-    The edit skips the words that couldn't be used: not on the list (or taken off it already) for remove and tier, or not a word the jar can match for add.
+    Skips words that can't be applied: unmatchable input on add, or words not currently on the list on remove/tier.
     """
     languages = tuple(languages)
     listed = {entry.key for entry in build_entries(overrides)}
@@ -565,7 +565,7 @@ def _unreachable(guild: discord.Guild, role: discord.Role | None) -> str | None:
 
 
 def left_alone(guild: discord.Guild, role: discord.Role | None) -> bool:
-    """Returns True for a role the jar neither gives nor takes: one WordCounter can't reach, or one that makes its holders moderators, whom the jar must not strip of it. A role with another staff permission is still taken from whoever has it, so nobody keeps one they got from the jar."""
+    """Returns True if the jar must neither assign nor remove `role`: either WordCounter can't manage it, or it has elevated Discord moderator permissions that the jar must never strip. Roles with other `_WIDER_POWERS` permissions are still removed from current holders so nobody keeps a jar-granted role."""
     if role is None or _unreachable(guild, role):
         return True
     return bool(role.permissions.value & discord.Permissions.elevated().value)
@@ -598,14 +598,14 @@ def role_problem(
 
 
 def same_roles(settings: Mapping[str, Any]) -> bool:
-    """Returns True if one role is both the Potty Mouth and the clean streak role, which nothing saves any more but a server can still have. The Potty Mouth role doesn't move then, because that would take the clean streak from everyone who earned it."""
+    """Returns True when a server has the same role configured for both Potty Mouth and clean streak (possible in legacy data). Rotating Potty Mouth is skipped then so it doesn't strip the clean-streak role from everyone who earned it."""
     return bool(settings["potty_role_id"]) and settings["potty_role_id"] == settings["clean_role_id"]
 
 
 def saved_role_problem(
     guild: discord.Guild, settings: Mapping[str, Any], column: str, member: discord.Member | None = None
 ) -> str | None:
-    """Returns why the role that is saved in `column` isn't handed out as it should be (or why `member` couldn't pick it), or None when it is fine or there is none."""
+    """Returns a user-facing reason if the saved role in `column` can't be handed out (or can't be picked by `member`), or None if it's valid or unset."""
     if not settings[column]:
         return None
     role = guild.get_role(settings[column])
