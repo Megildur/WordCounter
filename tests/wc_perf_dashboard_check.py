@@ -155,6 +155,7 @@ async def main() -> int:
         blacklisted=set(),
         db=db,
         get_guild=lambda gid: guild if gid == 77 else None,
+        get_user=lambda uid: None,
         get_cog=lambda name: None,
     )
     app = wc_web.create_app(bot)

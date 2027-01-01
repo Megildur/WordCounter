@@ -284,7 +284,7 @@ def person(guild: discord.Guild, user_id: int, bot: Any = None, member: discord.
         }
     if user_id in getattr(bot, "blacklisted", ()):
         return {"id": user_id, "name": "Former member", "avatar_url": None}
-    user = bot.get_user(user_id) if bot is not None and hasattr(bot, "get_user") else None
+    user = bot.get_user(user_id) if bot is not None else None
     if user is not None:
         return {
             "id": user_id,
