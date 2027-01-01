@@ -5,6 +5,7 @@ Each piece is a shim: a `# DPY-SHIM: <id>` comment above it names it, links what
 
 from __future__ import annotations
 import asyncio
+import functools
 import logging
 import time
 from collections import OrderedDict
@@ -359,6 +360,44 @@ def before_loop_of(loop: Any) -> Callable[..., Any] | None:
 def window_start(cooldown: Any) -> float:
     """When the cooldown's current window began, by the clock its turns are taken with. Each new window has another start."""
     return cooldown._window
+
+
+# DPY-SHIM: global-limit-release
+# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Retire when: `HTTPClient.request` lets the other requests go when the one that waits out a global rate limit is cancelled.
+# discord.py holds every request until the one that hit the global limit has waited it out. A time limit that cuts that one off would leave them all held until the bot restarts.
+class _GlobalLimit(asyncio.Event):
+    """discord.py's "no global limit now" event, which remembers the task that waits the limit out."""
+
+    waited_out_by: asyncio.Task[Any] | None = None
+
+    def clear(self) -> None:
+        super().clear()
+        self.waited_out_by = asyncio.current_task()
+
+
+def install_global_limit_release() -> None:
+    """Has a request that is cut off while it waits out a global rate limit let the others go. Discord answers the next one with what is left of the limit, and that one waits it out. Installing twice does nothing."""
+    http_class = discord.http.HTTPClient
+    original = http_class.request
+    if getattr(original, "releases_global_limit", False):
+        return
+
+    @functools.wraps(original)
+    async def request(self: Any, route: Any, **options: Any) -> Any:
+        # Every login makes a new event. One that holds requests is left alone, because they wait on it.
+        if not isinstance(self._global_over, _GlobalLimit) and self._global_over.is_set():
+            self._global_over = _GlobalLimit()
+            self._global_over.set()
+        limit = self._global_over
+        try:
+            return await original(self, route, **options)
+        finally:
+            if not limit.is_set() and getattr(limit, "waited_out_by", None) is asyncio.current_task():
+                limit.set()
+
+    request.releases_global_limit = True
+    http_class.request = request
 
 
 # DPY-SHIM: permission-endpoints

@@ -6,11 +6,13 @@ Run from the WordCounter repo root:
 
 import ast
 import asyncio
+import contextlib
 import functools
 import gc
 import importlib
 import inspect
 import itertools
+import json
 import os
 import pathlib
 import sys
@@ -706,6 +708,84 @@ async def turns(count=20):
         await asyncio.sleep(0)
 
 
+class DiscordAnswers:
+    """An aiohttp session that gives these answers in turn, and a 200 after the last, to discord.py's own HTTPClient. A number is a global rate limit of that many seconds."""
+
+    def __init__(self, *answers):
+        self.answers, self.asked = list(answers), []
+
+    @contextlib.asynccontextmanager
+    async def request(self, method, url, **options):
+        self.asked.append(url.removeprefix(discord.http.Route.BASE))
+        seconds = self.answers.pop(0) if self.answers else None
+        body = {"id": "1", "username": "WordCounter", "discriminator": "0", "avatar": None}
+        if seconds is not None:
+            body = {"message": "You are being rate limited.", "retry_after": seconds, "global": True}
+        answer = types.SimpleNamespace(status=200 if seconds is None else 429, reason="")
+        answer.headers = {"content-type": "application/json", "Via": "1.1 google"}
+        answer.text = mock.AsyncMock(return_value=json.dumps(body))
+        yield answer
+
+    async def close(self):
+        pass
+
+
+async def cut_off_in_a_global_limit():
+    """global-limit-release"""
+
+    async def log_in(client, *answers):
+        session = DiscordAnswers(None, *answers)
+        with mock.patch.object(discord.http.aiohttp, "ClientSession", lambda **options: session):
+            await client.http.static_login("token")
+        session.asked.clear()
+        return session
+
+    async def answered(request):
+        """Whether the request gets its answer within a second."""
+        try:
+            async with asyncio.timeout(1):
+                await request
+        except TimeoutError:
+            return False
+        return True
+
+    async def after_one_cut_off(client):
+        """A request is given up while it waits out a global limit, as a lookup with a time limit is. Whether the next one is answered."""
+        session = await log_in(client, 60.0)
+        cut_off = asyncio.create_task(client.http.get_user(1))
+        await turns()
+        cut_off.cancel()
+        await asyncio.gather(cut_off, return_exceptions=True)
+        return await answered(client.http.get_user(2)), session.asked
+
+    client = discord.Client(intents=discord.Intents.none())
+    went_on, _ = await after_one_cut_off(client)
+    check(not went_on, "discord.py still holds every request when the one waiting out a global limit is cut off")
+
+    discord_shims.install_global_limit_release()
+    installed = discord.http.HTTPClient.request
+    discord_shims.install_global_limit_release()
+    check(discord.http.HTTPClient.request is installed, "requests are wrapped once, however often it's installed")
+    for login in ("the first login", "the one after it"):
+        went_on, asked = await after_one_cut_off(client)
+        check(went_on and asked == ["/users/1", "/users/2"], f"the next request goes through after {login} ({asked})")
+
+    # Others still wait for a limit nobody cut off, and one of those giving up doesn't end it for the rest.
+    session = await log_in(client, 0.2)
+    waits_it_out = asyncio.create_task(client.http.get_user(1))
+    await turns()
+    held = [asyncio.create_task(client.http.get_user(number)) for number in (2, 3)]
+    await turns()
+    held[0].cancel()
+    await turns()
+    asked = list(session.asked)
+    check(asked == ["/users/1"], f"a request held by a global limit that gives up doesn't let the others go ({asked})")
+    check(
+        await answered(asyncio.gather(waits_it_out, held[1])) and sorted(session.asked[1:]) == ["/users/1", "/users/3"],
+        f"a global limit that was waited out lets the others go ({session.asked})",
+    )
+
+
 async def permission_lookups():
     """permission-endpoints"""
     asked, clock = [], types.SimpleNamespace(now=1000.0)
@@ -1130,6 +1210,7 @@ def main():
     asyncio.run(error_hooks())
     loops()
     cooldown_windows()
+    asyncio.run(cut_off_in_a_global_limit())
     asyncio.run(permission_lookups())
     cdn_addresses()
     asyncio.run(database_driver())

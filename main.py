@@ -254,6 +254,8 @@ class MyBot(commands.Bot):
         if not self._installed:
             # Before the gateway connects, so every channel it sends remembers whether Discord hides it from the bot.
             discord_shims.install_channel_obfuscation_shim()
+            # Before the lookups with a time limit, which cut a request off.
+            discord_shims.install_global_limit_release()
             # The interaction gates, in the order discord_shims.INTERACTION_GATE_ORDER runs them: banned users are turned away (the banned IDs are loaded before Discord sends anything), then nobody gets through while the servers are loading, then a press on a menu nobody listens for any more is answered as expired.
             blacklist.install(self)
             startup.install(self)

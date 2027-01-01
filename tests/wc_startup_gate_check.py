@@ -200,6 +200,10 @@ async def banned_first():
     bot = main_module.MyBot()
     with mock.patch.object(bot, "_load", mock.AsyncMock(return_value=0.0)):
         await bot._load_extensions()
+    check(
+        getattr(discord.http.HTTPClient.request, "releases_global_limit", False),
+        "a request cut off while it waits out a global rate limit lets the others go",
+    )
     bot.blacklisted.add(7)
     gate = bot._connection.parsers["INTERACTION_CREATE"]
     answered = []
