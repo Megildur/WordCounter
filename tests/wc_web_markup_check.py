@@ -40,10 +40,15 @@ def check(cond: bool, msg: str) -> None:
 
 
 class Missing(jinja2.Undefined):
-    """A value a template wasn't given: it may be asked about ({% if %}), and writing it or going through it is an error instead of nothing on the page."""
+    """A value a template wasn't given: writing it or going through it is an error instead of nothing on the page. A part of something (a form's errors have one only for a field that has a problem) may be asked about ({% if %}), and a name of its own may not, because there a misspelled one would always count as no."""
 
     __slots__ = ()
     __str__ = __iter__ = __len__ = jinja2.Undefined._fail_with_undefined_error
+
+    def __bool__(self) -> bool:
+        if self._undefined_obj is jinja2.utils.missing:
+            self._fail_with_undefined_error()
+        return False
 
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}

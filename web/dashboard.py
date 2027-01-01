@@ -593,6 +593,8 @@ async def leaderboard(request: web.Request) -> web.Response:
         "channel_id": channel_id,
         "channel_gone": channel_gone(guild, viewer, request.query.get("channel"), include_categories=False),
         "channel_label": channel_label(guild, channel_id, viewer) if channel_id else None,
+        "left_unranked": False,
+        "rank_limit": None,
     }
     rules = (await bot.db.get_rules(guild.id)).settings
 
@@ -601,7 +603,7 @@ async def leaderboard(request: web.Request) -> web.Response:
         if rules.include_left:
             return rows
         staying = lookup.still_here(guild, rows)
-        context["left_unranked"] = context.get("left_unranked", False) or len(staying) < len(rows)
+        context["left_unranked"] = context["left_unranked"] or len(staying) < len(rows)
         return staying
 
     # Each ranking reads the picked channel's months in its own round trip.
