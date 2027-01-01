@@ -463,7 +463,7 @@ async def fetch_channel_role_permissions(
 
 
 # DPY-SHIM: cdn-avif-animated
-# Upstream: nothing proposed yet (https://github.com/Rapptz/discord.py/issues)
+# Upstream: https://github.com/Rapptz/discord.py/pull/10650 (our open PR, for AVIF; `master` has animated WebP already)
 # Retire when: `discord.Asset` can give an AVIF address and one with `animated=true`.
 # discord.py refuses AVIF, both in `Asset.replace` and in a picture it uploads, so these addresses are for browsers and never for a file handed back to it.
 _CDN = "https://cdn.discordapp.com/"
