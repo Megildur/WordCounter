@@ -307,7 +307,7 @@ async def main() -> None:
             html = await resp.text()
             check(resp.status == 200, f"GET /swearjar returns 200 (got {resp.status})")
             check(
-                "Current Potty Mouth role: <strong>@HighPotty</strong>" in html,
+                "Current Potty Mouth role: <strong><bdi>@HighPotty</bdi></strong>" in html,
                 "Displays current unassignable Potty Mouth role",
             )
             check("Keep current (@HighPotty)" in html, "Offers Keep current option for unassignable role")

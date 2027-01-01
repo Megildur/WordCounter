@@ -94,7 +94,7 @@ def main() -> None:
         f"/static/img/botzilla.webp?v={core.ENV.globals['icon_version']}" in index_html,
         "index.html cache-busts botzilla.webp with icon_version",
     )
-    for what in ("/count", "Voice time", "Analytics page","All 20 commands"):
+    for what in ("/count", "Voice time", "Analytics page", "All 20 commands"):
         check(what in index_html, f"the home page names {what}")
     about = re.search(r'<meta name="description" content="([^"]+)">', index_html)[1]
     check(50 < len(about) <= 160, f"a search result shows the whole description ({len(about)} characters)")
