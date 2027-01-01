@@ -164,7 +164,10 @@ def format_error_details(error: BaseException, detailed: bool = False) -> tuple[
     full_traceback = redact_secrets(full_traceback)
 
     if isinstance(original, (app_commands.MissingPermissions, app_commands.BotMissingPermissions)):
-        missing = ", ".join(perm.replace("_", " ").title() for perm in original.missing_permissions)
+        # Discord's settings say server where its API says guild.
+        missing = ", ".join(
+            perm.replace("_", " ").title().replace("Guild", "Server") for perm in original.missing_permissions
+        )
         if isinstance(original, app_commands.MissingPermissions):
             return "Missing permissions", f"You need these permissions to use this command: `{missing}`", full_traceback
         return "Bot is missing permissions", f"WordCounter needs these permissions here: `{missing}`", full_traceback

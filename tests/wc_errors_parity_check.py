@@ -347,7 +347,7 @@ async def told_apart():
     """What the person did, what Discord still shows from an older version, and a bug each get their own log level and card, and the owner is only looked up for a bug."""
     app = discord.app_commands
     for error, says in (
-        (app.MissingPermissions(["manage_guild"]), "Manage Guild"),
+        (app.MissingPermissions(["manage_guild"]), "Manage Server"),
         (app.BotMissingPermissions(["embed_links"]), "Embed Links"),
         (app.CommandOnCooldown(app.Cooldown(1, 60.0), 42.31), "42.3s"),
         (app.CheckFailure("nope"), "isn't available here"),
