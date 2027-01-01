@@ -180,7 +180,10 @@ def read_session(token: str | None) -> User | None:
 
 
 async def check_session(db: Any, token: str | None) -> tuple[User | None, bool, bool]:
-    """Returns (the user, whether the session is known to be over, whether it couldn't be checked). The user is the one in a session cookie that is valid and whose session still exists, or None. A session that has ended gives (None, True, False), so the browser's cookie can be cleared, and so does a cookie that no longer counts (past SESSION_MAX_AGE, or not signed by this website with a key it still accepts); a signed one also has its session row ended, so it can't linger in the table. A valid cookie whose session the database can't be asked about gives (None, False, True): nobody is let in on a guess, nobody's cookie is thrown away over a blip, and the page can say the database is down instead of sending a signed-in person to log in again. Without a cookie, or while no signing key is set (when no cookie can be read), the database isn't asked and nothing is cleared."""
+    """Validates a session cookie against the database and returns `(user, clear_cookie, db_unavailable)`.
+
+    Returns `(None, True, False)` for revoked, expired or invalidly signed cookies so the middleware clears the browser cookie (also deleting any lingering row for expired signed cookies). Returns `(None, False, True)` if the database can't be reached so visitors see a 503 instead of losing their cookie or hitting a login loop. Skips the database when no cookie is present or no signing secret is configured.
+    """
     user = read_session(token)
     if user is None:
         if not token or not secret_keys():
@@ -212,7 +215,7 @@ def check_csrf(user: User, token: str | None) -> bool:
 
 
 def safe_next(path: str | None, default: str = "/dashboard") -> str:
-    """`path` when a login may return to it, otherwise `default`. Only a page of this site in plain ASCII, so ?next= can't be used as an open redirect: `//` and a backslash are refused because browsers read them as another site, and so is a tab, line break or any other space or control character, because browsers drop those from a URL, which turns `/<tab>/host` into `//host`. The pages in NO_RETURN and anything over NEXT_LIMIT are refused too."""
+    """Returns `path` if it is a safe local redirect target, otherwise `default`. Requires a plain ASCII path on this site to prevent open redirects: rejects `//`, backslashes, whitespace and control characters (which browsers strip, turning `/<tab>/host` into `//host`), pages in `NO_RETURN` and paths over `NEXT_LIMIT`."""
     if not path or len(path) > NEXT_LIMIT or not path.isascii():
         return default
     if not path.startswith("/") or path.startswith("//") or "\\" in path:
@@ -323,7 +326,7 @@ def avatar_url(raw: dict[str, Any]) -> str:
 
 
 def managed_servers(raw: Any) -> list[dict[str, Any]] | None:
-    """Cuts Discord's /users/@me/guilds answer down to the servers the person owns or has Manage Server or Administrator in, as [{id, name, icon_url}] sorted by name, or None when the answer isn't a list at all (which means "not loaded", not "manages nothing"). An entry that isn't shaped as expected is skipped, because the answer is only read, never trusted: the id has to be a positive 63-bit number as the database needs, the permissions a non-negative 64-bit one, and the icon hash is checked before it goes into a URL."""
+    """Filters Discord's `/users/@me/guilds` response to servers the user owns or has Manage Server/Administrator in, returning `[{id, name, icon_url}]` sorted by name, or None if the payload isn't a list ("not loaded" vs "manages none"). Skips malformed entries (requiring a positive 63-bit ID, non-negative 64-bit permissions and a valid icon hash)."""
     if not isinstance(raw, list):
         return None
     servers = []

@@ -48,7 +48,7 @@ def _without_address(text: str) -> str:
 
 
 class ProbeFilter(logging.Filter):
-    """Cleans up aiohttp's own server log. It drops the "Pause on PRI/Upgrade" error, so scanner requests that trigger it aren't logged as errors, and it takes every address out of its lines, whatever they say (such as "Error handling request from <address>"), because the Privacy Policy says the log doesn't record who visited."""
+    """Filters aiohttp's server log: drops "Pause on PRI/Upgrade" scanner noise and strips client IP addresses from all log lines so visitor IPs are never logged (per the Privacy Policy)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         error = record.exc_info[1] if record.exc_info else None

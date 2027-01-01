@@ -556,7 +556,7 @@ async def end_banned_logins(db: Any, user_id: int) -> None:
 async def session_step(request: web.Request) -> bool:
     """Works out who is signed in before the page is made, and returns whether a valid cookie's session couldn't be checked. It sets `request["user"]` and `request["session_ended"]` (the cookie is dropped from the answer).
 
-    The pages that act for the signed-in person (PRIVATE_PATHS) need a session that still exists: logging out, "Log out everywhere", a data deletion and a ban end it. It is kept in memory for a little while, so this isn't a database read on every click. A banned person's logins all end there, and `request["banned"]` lets the page tell them why. Any other page reads only the cookie, so one that counts for nothing or belongs to a banned person would otherwise stay in the browser, and keep every page uncached, until it expires. A static file, which shared caches may keep, never sets a cookie."""
+    Private routes (`PRIVATE_PATHS`) require a live database session so logout, "Log out everywhere", data deletion and bans take effect immediately (cached briefly in memory to avoid a DB query on every click); banned users have all sessions ended and `request["banned"]` set. Public routes read only the signed cookie, clearing invalid or banned cookies so they don't linger and defeat caching. Static files never set or clear cookies."""
     token = request.cookies.get(auth.SESSION_COOKIE)
     bot = request.app["bot"]
     if is_private(request.path):
@@ -642,7 +642,7 @@ _static_manifest_ready = False
 
 
 async def static_file(request: web.Request) -> web.StreamResponse:
-    """Serves a file from web/static using the startup static manifest, with the ETag, Range and conditional-request handling of aiohttp's FileResponse. aiohttp's own static route decides a missing file's 404 only after the middleware has run, when that answer would already be set to be cached for a week. The manifest holds each file under its one exact path, so a missing file, a dotfile, a folder, an extra slash and a path that leaves the folder (even through a link) are all a 404 raised before any response exists."""
+    """Serves a file from `web/static` via the startup manifest, keeping aiohttp's ETag, Range and conditional-request behavior. Raising 404 before building a response avoids caching missing files, dotfiles, directories or traversal paths under the 1-week static cache policy."""
     if not _static_manifest_ready:
         await asyncio.to_thread(_ensure_static_manifest)
     target = _STATIC_FILES.get(request.match_info["filename"])
@@ -809,7 +809,7 @@ def origin_verified(request: web.Request) -> bool:
 
 
 def client_address(request: web.Request) -> str | None:
-    """The visitor's address, or None when it can't be trusted, and nothing is limited by address then. In `cloudflare` mode CF-Connecting-IP counts on a connection from Cloudflare's ranges or one carrying the verified X-Origin-Secret in `enforce` mode (a host such as Wispbyte connects through its own front, so the connecting address is the same for every visitor); a custom header name counts only from peers in TRUSTED_PROXY_RANGES, and the trusted proxies it lists are passed over. Anything else is None rather than the connecting address, because that address can be one shared by every visitor, and counting by it would lock them all out together."""
+    """Returns the trusted client IP for rate limiting, or None if the address can't be trusted (disabling IP rate limiting rather than bucketing everyone behind a shared proxy). In `cloudflare` mode, trusts `CF-Connecting-IP` from Cloudflare ranges or verified enforcing `X-Origin-Secret` requests; custom header modes only trust peers in `TRUSTED_PROXY_RANGES`."""
     if not CLIENT_IP_HEADER:
         return None
     mode = CLIENT_IP_HEADER.lower()
@@ -906,7 +906,7 @@ def asked_host(request: web.Request) -> str | None:
 
 
 def sent_from_other_site(request: web.Request) -> bool:
-    """Whether the browser says another site started this request. `Sec-Fetch-Site` is set by the browser and a page can't change it, and `Origin`, or the page named in `Referer` when there is no `Origin` or it is "null", is checked by exact normalized (scheme, hostname, port) against SITE_URL, or against the address asked for when SITE_URL can't be read. A request with none of these is let through, since the form's own token still guards it. Loopback origins are permitted only when SITE_URL itself is local HTTP."""
+    """Returns True if browser headers indicate a cross-site request. Checks `Sec-Fetch-Site` first, then compares normalized `(scheme, hostname, port)` of `Origin` (or `Referer` if `Origin` is absent or `"null"`) against `SITE_URL` (or the requested host). Allows requests with none of these headers since CSRF tokens still protect forms; loopback origins are allowed only when `SITE_URL` is local HTTP."""
     sites = request.headers.getall("Sec-Fetch-Site", [])
     if any(site.strip().lower() in ("cross-site", "same-site") for site in sites):
         return True
@@ -973,7 +973,7 @@ def origin_status() -> str:
 
 
 def origin_allowed(request: web.Request) -> bool:
-    """Whether the request may go on, by the secret Cloudflare adds in `X-Origin-Secret`. With ORIGIN_SECRET empty everything may. With it set, a request that carries the right value always may; one that doesn't may only in `log` mode, which says so in the log (a few times, without any address) so the Cloudflare rule can be checked before `enforce` is switched on. In `enforce` mode the first few refusals are logged the same way, and after that a count of the refusals goes in the log at most every ORIGIN_NOTE_SECONDS. The value is compared in constant time."""
+    """Checks the `X-Origin-Secret` header Cloudflare adds against `ORIGIN_SECRET` in constant time. Always allows requests when `ORIGIN_SECRET` is unset; in `log` mode allows mismatches and logs the first few (without IPs) for rule testing; in `enforce` mode rejects mismatches, logging initial rejections and periodic counts every `ORIGIN_NOTE_SECONDS`."""
     if not ORIGIN_SECRET:
         return True
     global _origin_told, _origin_confirmed, _origin_refused, _origin_noted
@@ -1058,7 +1058,10 @@ def problem(
 
 
 def json_answer(request: web.Request, response: web.StreamResponse) -> web.StreamResponse:
-    """Turns a dashboard POST's answer, or an error of one of its `/api/` addresses, into JSON for the script that asked: {"ok", "message", "errors", "location", "navigate"}. A redirect to a page with a `?msg=` code becomes that message, a 200 for one that worked and a 422 for one that didn't, and `location` (the page without the code) is what the script loads in place. A refusal in STALE_PAGE also has `reload`, and the script loads the page after that one too. An expired form is a 403 that also has `csrf`, the token that works now, so what was typed can be sent again. A redirect with no known code has `navigate` set, so the script goes there as a click would, with a 401 when it leads to the login. An error page becomes its sentence. A handler that answered JSON itself (a form with errors to show next to its fields) is left as it is."""
+    """Converts a dashboard POST response or `/api/` error into JSON for `dashboard.js`: `{"ok", "message", "errors", "location", "navigate"}`.
+
+    Redirects carrying a known `?msg=` code become 200 (success) or 422 (error) with `location` pointing to the clean page URL (adding `reload` for `STALE_PAGE` codes). Expired-CSRF 403s include a fresh `csrf` token so the script can resubmit; other redirects return `navigate` (401 for login redirects). Error pages serialize their message, while handlers that already returned field-error JSON pass through unchanged.
+    """
     if response.content_type == "application/json":
         return response
     if 300 <= response.status < 400 and "Location" in response.headers:
